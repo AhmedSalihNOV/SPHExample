@@ -8,9 +8,26 @@ const DRIVER = SPHExampleGPU.SPHCellList
 
 @testset "partitioned cell-list workspace and unique_cells_host" begin
     grid = CellGrid{2}((Int32(0), Int32(0)), (Int32(4), Int32(4)), Int32(16))
-    # Two sorted runs (fluid then boundary) with overlapping cells
-    two_run = Int32[2, 5, 5, 10, 1, 5, 7, 10]
-    @test unique_cells_host(grid, two_run) == unique_cells_host(grid, sort(two_run))
+    for sample in (
+        Int32[],
+        Int32[3],
+        Int32[1, 1, 4, 9, 9],
+        Int32[2, 5, 5, 10, 1, 5, 7, 10],         # overlapping two-run merge with duplicates
+        Int32[6, 7, 8, 1, 2, 3],                 # disjoint two-run (second run strictly smaller)
+        Int32[1, 3, 5, 5, 2, 2, 2],              # duplicate-heavy second run ending before first run's tail
+        Int32[2, 4, 1, 6, 3, 8],                 # 3 runs (descent during merge -> fallback)
+        Int32[1, 2, 1, 5, 9, 4],                 # 3 runs (descent in second-run tail -> fallback)
+    )
+        @test unique_cells_host(grid, sample) == unique_cells_host(grid, sort(sample))
+    end
+
+    # pair_cell reuses PosCell.cell / PeriodicCellPoint.cell.cell without reading CellID
+    pc = G.PosCell{3, Float32}(SVector(0.0f0, 0.0f0, 0.0f0), Int32(7))
+    dummy_ids = Int32[99]
+    @test K.pair_cell(pc, dummy_ids, Int32(1)) == Int32(7)
+    pcp = K.PeriodicCellPoint(SVector(0.0, 0.0, 0.0), pc, grid, (Int32(1), Int32(2)))
+    @test K.pair_cell(pcp, dummy_ids, Int32(1)) == Int32(7)
+    @test K.pair_cell(SVector(0.0f0, 0.0f0, 0.0f0), dummy_ids, Int32(1)) == Int32(99)
 
     if CUDA.functional()
         for D in (2, 3), T in (Float32, Float64), (nf, nw) in ((0, 8), (8, 0), (13, 9))

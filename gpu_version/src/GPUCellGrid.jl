@@ -1843,26 +1843,85 @@ cell-list rebuild, not necessarily the current particle positions.
 function unique_cells_host(grid::CellGrid{D}, CellID_host::AbstractVector{Int32}) where {D}
     cells = CartesianIndex{D}[]
     isempty(CellID_host) && return cells
+    @inline function cell_coord(c::Int32)
+        l = local_coords(grid, c)
+        return CartesianIndex(ntuple(d -> Int(l[d] + grid.origin[d]), Val(D)))
+    end
     last = Int32(-1)
-    monotonic = true
-    for c in CellID_host
+    split = 0
+    @inbounds for idx in eachindex(CellID_host)
+        c = CellID_host[idx]
         if c < last
-            monotonic = false
+            split = idx
             break
         elseif c != last
-            l = local_coords(grid, c)
-            push!(cells, CartesianIndex(ntuple(d -> Int(l[d] + grid.origin[d]), Val(D))))
+            push!(cells, cell_coord(c))
             last = c
         end
     end
-    monotonic && return cells
-    # Partitioned cell lists contain two sorted runs (fluid then boundary).
+    split == 0 && return cells
+
+    # Partitioned cell lists contain two sorted runs (`firstindex:(split-1)` and `split:lastindex`).
+    # Merge them in linear time without hashing or sorting; fall back only if a third run appears.
+    empty!(cells)
+    i = firstindex(CellID_host)
+    iend = split - 1
+    j = split
+    jend = lastindex(CellID_host)
+    prev_j = @inbounds CellID_host[j]
+    last = Int32(-1)
+    two_runs = true
+    @inbounds while i <= iend && j <= jend
+        ci = CellID_host[i]
+        cj = CellID_host[j]
+        if cj < prev_j
+            two_runs = false
+            break
+        end
+        prev_j = cj
+        if ci <= cj
+            c = ci
+            i += 1
+            ci == cj && (j += 1)
+        else
+            c = cj
+            j += 1
+        end
+        if c != last
+            push!(cells, cell_coord(c))
+            last = c
+        end
+    end
+    if two_runs
+        @inbounds while i <= iend
+            c = CellID_host[i]
+            i += 1
+            if c != last
+                push!(cells, cell_coord(c))
+                last = c
+            end
+        end
+        @inbounds while j <= jend
+            c = CellID_host[j]
+            if c < prev_j
+                two_runs = false
+                break
+            end
+            prev_j = c
+            j += 1
+            if c != last
+                push!(cells, cell_coord(c))
+                last = c
+            end
+        end
+    end
+    two_runs && return cells
+
     empty!(cells)
     ids = sort!(unique(CellID_host))
     sizehint!(cells, length(ids))
     for c in ids
-        l = local_coords(grid, c)
-        push!(cells, CartesianIndex(ntuple(d -> Int(l[d] + grid.origin[d]), Val(D))))
+        push!(cells, cell_coord(c))
     end
     return cells
 end

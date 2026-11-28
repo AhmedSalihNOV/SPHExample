@@ -403,6 +403,12 @@ end
     return SVector{D, T}(x - cell_anchor(global_coords(grid, c), s, T))
 end
 
+# Reuse the linear cell index already loaded inside `PosCell` (and `PeriodicCellPoint`)
+# instead of issuing a second global load from `CellID`.
+@inline pair_cell(p::PosCell, CellID, i) = p.cell
+@inline pair_cell(p::PeriodicCellPoint, CellID, i) = p.cell.cell
+@inline pair_cell(p, CellID, i) = @inbounds CellID[i]
+
 function pos_cells_kernel!(PosCells, Position, CellID, gridarg, H, step, n::Int32)
     step_active(step) || return nothing
     n = step_particle_count(step, n)
@@ -518,7 +524,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         wallᵢ = is_wall(typeᵢ)
         offsets = contact_offsets(boundary_data)
 
-        c      = CellID[source_i]
+        c      = pair_cell(pᵢ, CellID, source_i)
         own_lo = CellStart[c] + Int32(1)
         own_hi = CellStart[c + Int32(1)]
         owner_i = pair_order === nothing ? source_i : pair_order.owners[source_i]
@@ -541,6 +547,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             # Cell one contains only inactive particles. Skip its whole range
             # when a corner stencil reaches a large dormant inlet reserve.
             jlo = FrozenParticles ? max(jlo, CellStart[Int32(2)] + Int32(1)) : jlo
+            jlo <= jhi || continue
             walk_bits = ShortRowBitWalk && K <= 32 && 32 % K == 0 && jhi - jlo < 32
             pending = UInt32(0)
             j = jlo + lane
@@ -1224,7 +1231,7 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
         Pᵢ   = interaction_pressure(Pressure, i, ρᵢ, Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
         psi_i = cleaning_psi(cleaning, i, Fluid, T)
-        c      = CellID[i]
+        c      = pair_cell(pᵢ, CellID, i)
         own_lo = FluidCellStart[c] + Int32(1)
         own_hi = FluidCellStart[c + Int32(1)]
         relᵢ = use_clip ? pair_rel(pᵢ, c, grid, s) : zero(SVector{D, T})
@@ -1241,34 +1248,36 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
             jlo, jhi = use_clip ?
                 clipped_row_range(FluidCellStart, rowcell, dx_lo, dx_hi) :
                 row_range(grid, FluidCellStart, c, row)
-            walk_bits = ShortRowBitWalk && K <= 32 && 32 % K == 0 && jhi - jlo < 32
-            pending = UInt32(0)
-            j = jlo + lane
-            if walk_bits
-                pending = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
-                j = jlo + Int32(trailing_zeros(pending))
-            end
-            while j <= jhi
-                if j != i
-                    xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
-                    xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
-                    if xᵢⱼ² <= H²
-                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
-                            partitioned_fluid_fluid_pair(
-                                dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
-                                i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
-                                Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
-                                SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                                Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
-                                Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal,
-                                vel_rho)
-                    end
-                end
+            if jlo <= jhi
+                walk_bits = ShortRowBitWalk && K <= 32 && 32 % K == 0 && jhi - jlo < 32
+                pending = UInt32(0)
+                j = jlo + lane
                 if walk_bits
-                    pending &= pending - UInt32(1)
+                    pending = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
                     j = jlo + Int32(trailing_zeros(pending))
-                else
-                    j += Int32(K)
+                end
+                while j <= jhi
+                    if j != i
+                        xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
+                        xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                        if xᵢⱼ² <= H²
+                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
+                                partitioned_fluid_fluid_pair(
+                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
+                                    i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
+                                    Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
+                                    SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                    Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                    Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal,
+                                    vel_rho)
+                        end
+                    end
+                    if walk_bits
+                        pending &= pending - UInt32(1)
+                        j = jlo + Int32(trailing_zeros(pending))
+                    else
+                        j += Int32(K)
+                    end
                 end
             end
 
@@ -1338,7 +1347,7 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
             forces = BoundaryForces | (MLᵢ != zero(T)) | (typeᵢ == Floating)
             Pᵢ = forces ? interaction_pressure(Pressure, i, ρᵢ, typeᵢ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure) : zero(T)
             psi_i = cleaning_psi(cleaning, i, typeᵢ, T)
-            c = CellID[i]
+            c = pair_cell(pᵢ, CellID, i)
             own_lo = WallCellStart[c] + Int32(1)
             own_hi = WallCellStart[c + Int32(1)]
             relᵢ = use_clip ? pair_rel(pᵢ, c, grid, s) : zero(SVector{D, T})

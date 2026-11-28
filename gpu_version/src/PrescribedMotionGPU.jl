@@ -83,7 +83,8 @@ function motion_coefficients_kernel!(motion, step, fraction)
 end
 
 function prescribed_motion_kernel!(position, velocity, types, groups, motion, step,
-        pos_cells, cell_ids, grid, H, coefficient_slot, n)
+        pos_cells, cell_ids, grid, H, coefficient_slot, n,
+        vel_rho = nothing, density = nothing, cell_overflow = nothing)
     step_active(step) || return nothing
     slot = (blockIdx().x - 1)*blockDim().x + threadIdx().x
     @inbounds if slot <= n
@@ -92,8 +93,13 @@ function prescribed_motion_kernel!(position, velocity, types, groups, motion, st
             pose = motion.poses[(coefficient_slot-1)*length(motion.nodes) + motion.owners[slot]]
             x = motion.reference[slot]
             position[i] = motion_position(pose, x)
-            velocity[i] = motion_velocity(pose, x)
-            store_pos_cell!(pos_cells, i, position[i], cell_ids, grid, H)
+            v = motion_velocity(pose, x)
+            velocity[i] = v
+            if vel_rho !== nothing
+                store_vel_rho!(vel_rho, i, v, density[i])
+            end
+            ov = store_pos_cell_overflow!(pos_cells, cell_overflow, i, position[i], cell_ids, grid, H)
+            update_cell_overflow!(cell_overflow, ov)
         end
     end
     return nothing
@@ -101,13 +107,15 @@ end
 
 function launch_rotation!(motion::PreparedMotionSystem, position, velocity, types, groups, ids, step;
         fraction = 0.0, pos_cells = nothing, cell_ids = nothing, grid = nothing, H = nothing,
-        prepared::Bool = false, coefficient_slot::Int = 1)
+        prepared::Bool = false, coefficient_slot::Int = 1,
+        vel_rho = nothing, density = nothing, cell_overflow = nothing)
     n = length(motion.indices)
     if !prepared
         @cuda threads=1 blocks=1 motion_coefficients_kernel!(motion, step, Float64(fraction))
     end
     @cuda threads=256 blocks=cld(n,256) prescribed_motion_kernel!(position, velocity, types, groups,
-        motion, step, pos_cells, cell_ids, grid, H, prepared ? coefficient_slot : 1, n)
+        motion, step, pos_cells, cell_ids, grid, H, prepared ? coefficient_slot : 1, n,
+        vel_rho, density, cell_overflow)
     return nothing
 end
 

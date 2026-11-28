@@ -93,6 +93,9 @@ function workspace_signature(host, meta::SimulationMetaData{D,T,S,K,B}, kernel, 
         lanes = config.effective.lanes_per_particle,
         reach = meta.GPUCellSubdivision, x_reach = meta.GPUXCellSubdivision,
         partitioned = meta.GPUPartitionedCellList,
+        pack_vel_rho = meta.GPUPackVelRho,
+        spherical_row_clip = meta.GPUSphericalRowClip,
+        rebuild_skin = meta.GPURebuildSkin,
         fixed_grid = meta.GPUFixedGrid, expansion = meta.GPUGridExpansion,
         deterministic = meta.GPUDeterministicSort, max_cells = meta.GPUMaxCells)
 end
@@ -100,6 +103,7 @@ end
 workspace_zero(::Type{E}) where {E} = zero(E)
 workspace_zero(::Type{ParticleType}) = Fixed
 workspace_zero(::Type{PosCell{D,T}}) where {D,T} = PosCell{D,T}(zero(SVector{D,T}), Int32(0))
+workspace_zero(::Type{VelRho{D,T}}) where {D,T} = VelRho{D,T}(zero(SVector{D,T}), zero(T))
 clear_workspace_array!(array::CuArray) = isempty(array) ? nothing : fill!(array, workspace_zero(eltype(array)))
 clear_workspace_array!(other) = nothing
 
@@ -156,6 +160,7 @@ function reset_workspace!(buffers, host, meta, kernel)
     cl.nrebuilds = cl.grid_status_readbacks = cl.capacity_growths = cl.bbox_host_readbacks = 0
     cl.n_fluid = 0
     isempty(cl.n_fluid_dev) || fill!(cl.n_fluid_dev, Int32(0))
+    fill!(cl.cell_overflow, UInt32(0))
     cl.freeze_count === nothing || fill!(cl.freeze_count, Int32(0))
     # Histogram, permutation, bbox and scan active prefixes are overwritten by
     # the mandatory first rebuild. Keep their capacities, including fixed grids.

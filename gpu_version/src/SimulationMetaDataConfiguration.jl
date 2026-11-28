@@ -318,6 +318,27 @@ fluid–fluid interactions, lets interior fluid particles skip empty wall rows,
 and avoids wall–wall or unused wall-target evaluations when `GPUBoundaryForces`
 is disabled. Set `GPUPartitionedCellList = false` to retain the single mixed
 cell-sorted array.
+
+`GPUPackVelRho = true` (default) maintains a 16-byte packed `(vx, vy, vz, ρ)`
+buffer (`VelRho{3, Float32}`) in supported 3D `Float32` uniform-grid nonperiodic
+simulations so interaction gathers load neighbor velocity and density in one
+128-bit `LDG.E.128` transaction instead of separate velocity and density loads.
+Uses 16 bytes/particle when shared with predictor state (32 bytes/particle when
+`GPUFusePredictor` keeps accepted and predictor caches separate) and zero bytes
+in 2D or `Float64`. Set `GPUPackVelRho = false` to read `Velocity` and `Density`
+directly with zero extra device memory.
+
+`GPUSphericalRowClip = true` (default) enables exact particle-local spherical
+row-range clipping whenever `GPUCellSubdivision >= 2` in supported uniform-grid
+nonperiodic runs. Each target particle clips stencil rows and x-subcell ranges
+against the support sphere of radius `H` using its cell-relative offset and a
+live device-side conservative cell-overflow bound `δ`, preserving every accepted
+neighbor. `GPURebuildSkin = 0.0` (in units of `H`, default `0.0` = disabled)
+optionally triggers a cell-list rebuild once actual particle overflow reaches
+`GPURebuildSkin * H` while spherical row clipping is active (for example
+`GPURebuildSkin = 0.04` on large 3D runs to keep `δ <= 0.04H` across long
+simulations); `0.0` retains the standard `h` rebuild threshold with unchanged
+rebuild cadence. At `GPUCellSubdivision = 1` both options are inactive.
 """
 mutable struct SimulationMetaData{Dimensions,
                                   FloatType <: AbstractFloat,
@@ -367,6 +388,9 @@ mutable struct SimulationMetaData{Dimensions,
     GPUCellSubdivision::Int      # cells per support radius H on axes 2..D (1: edge H, 3^(D-1) rows; 2: edge H/2, 5^(D-1) rows)
     GPUXCellSubdivision::Int     # cells per support radius H along contiguous x-axis (defaults to GPUCellSubdivision)
     GPUPartitionedCellList::Bool # partition reordered particles into fluid and boundary cell-sorted blocks
+    GPUPackVelRho::Bool          # pack 3D Float32 (vx, vy, vz, ρ) into 16-byte VelRho for 128-bit gather loads
+    GPUSphericalRowClip::Bool    # particle-local spherical row-range clipping when GPUCellSubdivision >= 2
+    GPURebuildSkin::Float64      # overflow skin (in units of H) triggering rebuild when spherical clipping is active (0 disables)
     GPUFixedGrid::Bool           # retain initial grid bounds, growing only on explicitly allowed sides
     GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} # (negative, positive) growth per axis
     Periodicity::Union{Nothing, PeriodicBoundary{Dimensions, Float64}}
@@ -501,6 +525,9 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUCellSubdivision::Int                 = 1,
         GPUXCellSubdivision::Int                = max(4, GPUCellSubdivision),
         GPUPartitionedCellList::Bool            = true,
+        GPUPackVelRho::Bool                     = true,
+        GPUSphericalRowClip::Bool               = true,
+        GPURebuildSkin::Real                    = 0.0,
         GPUFixedGrid::Bool                      = false,
         GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), Dimensions),
         Periodicity::Union{Nothing, PeriodicBoundary{Dimensions}} = nothing,
@@ -517,6 +544,9 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
              BMode <: MDBCMode, LMode <: LogMode}
     GPUCellSubdivision >= 1 || throw(ArgumentError("GPUCellSubdivision must be at least 1, got $GPUCellSubdivision"))
     GPUXCellSubdivision >= 1 || throw(ArgumentError("GPUXCellSubdivision must be at least 1, got $GPUXCellSubdivision"))
+    rebuild_skin = Float64(GPURebuildSkin)
+    (isfinite(rebuild_skin) && rebuild_skin >= 0.0) ||
+        throw(ArgumentError("GPURebuildSkin must be finite and nonnegative, got $GPURebuildSkin"))
     GPUFixedGrid || !any(sides -> any(sides), GPUGridExpansion) ||
         throw(ArgumentError("GPUGridExpansion requires GPUFixedGrid = true"))
     GPUOutputQueueBytes >= 0 || throw(ArgumentError("GPUOutputQueueBytes must be nonnegative"))
@@ -537,6 +567,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUBoundaryForces, GPUAsyncOutput, GPUMaxStepsPerSync, GPUUseGraph, GPUClipTimeStepToOutput,
         GPULegacyTimestep,
         GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
+        GPUPackVelRho, GPUSphericalRowClip, rebuild_skin,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
         GPUDoublePosition, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery,
@@ -578,6 +609,10 @@ function Base.setproperty!(m::SimulationMetaData{D, T}, name::Symbol, x) where {
     elseif name === :GPUXCellSubdivision
         v = convert(Int, x)
         v >= 1 || throw(ArgumentError("GPUXCellSubdivision must be at least 1, got $v"))
+        return setfield!(m, name, v)
+    elseif name === :GPURebuildSkin
+        v = Float64(x)
+        (isfinite(v) && v >= 0.0) || throw(ArgumentError("GPURebuildSkin must be finite and nonnegative, got $x"))
         return setfield!(m, name, v)
     else
         return setfield!(m, name, convert(fieldtype(typeof(m), name), x))

@@ -226,21 +226,29 @@ end
 
 # Only `Moving` particles change position; the cell relative form of every
 # other particle is kept current by the final step and the cell list rebuild.
-@inline function store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, gridarg, H)
-    PosCells === nothing && return nothing
-    @inbounds ParticleType[i] == Moving && store_pos_cell!(PosCells, i, Position[i], CellID, gridarg, H)
+@inline function store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, gridarg, H,
+                                       cell_overflow = nothing)
+    PosCells === nothing && cell_overflow === nothing && return nothing
+    @inbounds if ParticleType[i] == Moving
+        ov = store_pos_cell_overflow!(PosCells, cell_overflow, i, Position[i], CellID, gridarg, H)
+        update_cell_overflow!(cell_overflow, ov)
+    end
     return nothing
 end
 
 function motion_kernel!(Position, Velocity, ParticleType, GroupMarker, motion, step,
-                        PosCells, CellID, gridarg, H, n::Int32)
+                        PosCells, CellID, gridarg, H, n::Int32,
+                        vel_rho = nothing, Density = nothing, cell_overflow = nothing)
     step_active(step) || return nothing
     i = thread_index()
     i > n && return nothing
     dt₂       = step_dt(step) / 2
     TotalTime = step_time(step)
     apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, dt₂, TotalTime)
-    store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, gridarg, H)
+    @inbounds if vel_rho !== nothing && ParticleType[i] == Moving
+        store_vel_rho!(vel_rho, i, Velocity[i], Density[i])
+    end
+    store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, gridarg, H, cell_overflow)
     return nothing
 end
 
@@ -251,11 +259,13 @@ Apply the first prescribed-motion half increment. With `pos_cells` the cell
 relative form of the `Moving` particles is refreshed as well.
 """
 function launch_motion!(Position, Velocity, ParticleType, GroupMarker, motion, step;
-                        pos_cells = nothing, CellID = nothing, grid = nothing, H = nothing)
+                        pos_cells = nothing, CellID = nothing, grid = nothing, H = nothing,
+                        vel_rho = nothing, Density = nothing, cell_overflow = nothing)
     n = length(Position)
     n == 0 && return nothing
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) motion_kernel!(
-        Position, Velocity, ParticleType, GroupMarker, motion, step, pos_cells, CellID, grid, H, Int32(n))
+        Position, Velocity, ParticleType, GroupMarker, motion, step, pos_cells, CellID, grid, H, Int32(n),
+        vel_rho, Density, cell_overflow)
     return nothing
 end
 
@@ -283,7 +293,8 @@ end
 
 function prepare_interactions_kernel!(Position, step, n::Int32,
                                       PosCells, CellID, grid, H, Velocity, ParticleType, GroupMarker, motion,
-                                      InvDensity, Pressure, Density, SimConstants, boundary_mode)
+                                      InvDensity, Pressure, Density, SimConstants, boundary_mode,
+                                      vel_rho = nothing, cell_overflow = nothing)
     step_active(step) || return nothing
     i = thread_index()
     i > n && return nothing
@@ -298,7 +309,10 @@ function prepare_interactions_kernel!(Position, step, n::Int32,
         end
         if motion !== nothing
             apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, step_dt(step) / 2, step_time(step))
-            store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, grid, H)
+            if vel_rho !== nothing && ParticleType[i] == Moving
+                store_vel_rho!(vel_rho, i, Velocity[i], Density[i])
+            end
+            store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, grid, H, cell_overflow)
         elseif PosCells !== nothing
             store_pos_cell!(PosCells, i, Position[i], CellID, grid, H)
         end
@@ -323,7 +337,8 @@ function launch_prepare_interactions!(Position, step;
                                       pos_cells = nothing, CellID = nothing, grid = nothing, H = nothing,
                                       Velocity = nothing, ParticleType = nothing, GroupMarker = nothing, motion = nothing,
                                       inverse_density = nothing, pressure = nothing, Density = nothing,
-                                      SimConstants = nothing, boundary_mode = NoMDBC())
+                                      SimConstants = nothing, boundary_mode = NoMDBC(),
+                                      vel_rho = nothing, cell_overflow = nothing)
     inverse_density === nothing || (Density !== nothing && length(inverse_density) == length(Density) == length(Position)) ||
         throw(DimensionMismatch("Reciprocal cache and evaluated density must have one entry per particle"))
     pressure === nothing || (Density !== nothing && SimConstants !== nothing && length(pressure) == length(Density) == length(Position) &&
@@ -334,7 +349,7 @@ function launch_prepare_interactions!(Position, step;
     n == 0 && return nothing
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) prepare_interactions_kernel!(
         Position, step, Int32(n), pos_cells, CellID, grid, H, Velocity, ParticleType, GroupMarker, motion,
-        inverse_density, pressure, Density, SimConstants, boundary_mode)
+        inverse_density, pressure, Density, SimConstants, boundary_mode, vel_rho, cell_overflow)
     return nothing
 end
 
@@ -354,6 +369,38 @@ end
         PosCells[i] = c == Int32(1) ? eltype(PosCells)(zero(x), c) : pos_cell(x, c, grid, cell_size(grid, H))
     end
     return nothing
+end
+
+@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::Nothing) where {D, TP} = 0.0f0
+@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::T) where {D, TP, T <: Real} = zero(T)
+@inline function store_pos_cell_overflow!(PosCells, cell_overflow, i, x::SVector{D, TP},
+                                          CellID, gridarg, H::T) where {D, TP, T <: Real}
+    if PosCells === nothing && cell_overflow === nothing
+        return zero(T)
+    end
+    grid = load_grid(gridarg)
+    @inbounds c = CellID[i]
+    if c == Int32(1)
+        PosCells === nothing || (@inbounds PosCells[i] = eltype(PosCells)(zero(x), c))
+        return zero(T)
+    end
+    s = cell_size(grid, H)
+    pc = pos_cell(x, c, grid, s)
+    PosCells === nothing || (@inbounds PosCells[i] = pc)
+    return cell_overflow === nothing ? zero(T) : cell_overflow_distance(pc.rel, s)
+end
+
+@inline function load_neighbor_vel_rho(::Nothing, Velocity, Density, j::Int32)
+    @inbounds return Velocity[j], Density[j]
+end
+@inline function load_neighbor_vel_rho(vr::AbstractVector{VelRho{D, T}}, Velocity, Density, j::Int32) where {D, T}
+    x = load_vel_rho(vr, j)
+    return x.vel, x.rho
+end
+
+@inline pair_rel(p::PosCell, c::Int32, grid, s) = p.rel
+@inline function pair_rel(x::SVector{D, T}, c::Int32, grid::CellGrid{D}, s) where {D, T}
+    return SVector{D, T}(x - cell_anchor(global_coords(grid, c), s, T))
 end
 
 function pos_cells_kernel!(PosCells, Position, CellID, gridarg, H, step, n::Int32)
@@ -410,7 +457,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                              ::Val{NativeRigid}=Val(false), interaction_mass=nothing,
                              ::Val{PreloadTypes}=Val(false), ρ₀⁻¹ = inv(SimConstants.ρ₀), predictor_output = nothing,
                              ::Val{FuseReferenceForces} = Val(false), cleaning = nothing, pair_signal = nothing, density_budget = nothing,
-                             ::Val{ShortRowBitWalk} = Val(false), ::Val{SkipDBCWallPairs} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs}
+                             ::Val{ShortRowBitWalk} = Val(false), ::Val{SkipDBCWallPairs} = Val(false),
+                             vel_rho = nothing, cell_overflow = nothing, ::Val{SphClip} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -446,9 +494,14 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     slotᵢ = valid ? boundary_slot(boundary_data, ParticleType, source_i) : Int32(0)
     @inbounds if valid && (!FrozenParticles || ParticleType[source_i] != Frozen) && boundary_enabled(boundary_data, slotᵢ)
         pᵢ  = load_pair_point(Pairs, source_i)
-        vᵢ  = boundary_velocity(boundary_data, Velocity, ParticleType, source_i, slotᵢ)
-        viscous_vᵢ = boundary_viscous_velocity(boundary_data, Velocity, ParticleType, source_i, slotᵢ)
-        ρᵢ  = Density[source_i]
+        if vel_rho !== nothing && boundary_data === nothing
+            vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, source_i)
+            viscous_vᵢ = vᵢ
+        else
+            vᵢ  = boundary_velocity(boundary_data, Velocity, ParticleType, source_i, slotᵢ)
+            viscous_vᵢ = boundary_viscous_velocity(boundary_data, Velocity, ParticleType, source_i, slotᵢ)
+            ρᵢ  = Density[source_i]
+        end
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
         typeᵢ = ParticleType[source_i]
         psi_i = cleaning_psi(cleaning,source_i,typeᵢ,T)
@@ -470,13 +523,22 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         own_hi = CellStart[c + Int32(1)]
         owner_i = pair_order === nothing ? source_i : pair_order.owners[source_i]
         anchor_i = pair_order === nothing ? c : pair_order.cells[source_i]
+        use_clip = SphClip && periodicity === nothing && cell_overflow !== nothing
+        relᵢ = use_clip ? pair_rel(pᵢ, c, grid, s) : zero(SVector{D, T})
+        δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
 
         for row in neighbor_rows(periodicity, grid, c, s, pair_position(pᵢ), periodic_bounds, source_i)
-            jlo, jhi = row_range(grid, CellStart, c, row)
+            rowcell  = c + row.off
+            if use_clip
+                dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                dx_lo > dx_hi && continue
+                jlo, jhi = clipped_row_range(CellStart, rowcell, dx_lo, dx_hi)
+            else
+                jlo, jhi = row_range(grid, CellStart, c, row)
+            end
             # Cell one contains only inactive particles. Skip its whole range
             # when a corner stencil reaches a large dormant inlet reserve.
             jlo = FrozenParticles ? max(jlo, CellStart[Int32(2)] + Int32(1)) : jlo
-            rowcell  = c + row.off
             walk_bits = ShortRowBitWalk && K <= 32 && 32 % K == 0 && jhi - jlo < 32
             pending = UInt32(0)
             j = jlo + lane
@@ -515,11 +577,15 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ)
                         end
 
-                        ρⱼ   = Density[j]
+                        if vel_rho !== nothing && boundary_data === nothing
+                            vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
+                        else
+                            ρⱼ = Density[j]
+                            vⱼ = boundary_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
+                        end
                         mass_j = interaction_particle_mass(interaction_mass,j,m₀)
                         ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
                         volume_j = mass_j * ρⱼ⁻¹
-                        vⱼ   = boundary_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
                         vᵢⱼ  = vᵢ - vⱼ
                         if viscous_dt !== nothing
                             pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) * inverse_distance)
@@ -821,7 +887,8 @@ preserving reference pair orientation after sorting periodic sources.
         Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
         ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{Radial}, ::Val{ScalarSPS},
-        ::Val{FuseReferenceForces}, InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces}
+        ::Val{FuseReferenceForces}, InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal,
+        vel_rho = nothing) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -842,10 +909,9 @@ preserving reference pair orientation after sorting periodic sources.
     end
 
     @inbounds begin
-        ρⱼ   = Density[j]
+        vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
         ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
         volume_j = m₀ * ρⱼ⁻¹
-        vⱼ   = Velocity[j]
     end
     vᵢⱼ = vᵢ - vⱼ
     if pair_signal !== nothing
@@ -944,7 +1010,7 @@ end
         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
         ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{Radial}, ::Val{ScalarSPS},
         ::Val{FuseReferenceForces}, boundary_data, offsets, InvDensity, Pressure,
-        interaction_mass, ρ₀⁻¹, cleaning, pair_signal) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces}
+        interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho = nothing) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -965,11 +1031,15 @@ end
     end
 
     @inbounds begin
-        ρⱼ     = Density[j]
+        if vel_rho !== nothing && (boundary_data === nothing || typeⱼ == Fluid)
+            vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
+        else
+            ρⱼ = Density[j]
+            vⱼ = boundary_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
+        end
         mass_j = interaction_particle_mass(interaction_mass, j, m₀)
         ρⱼ⁻¹   = interaction_inverse_density(InvDensity, j, ρⱼ)
         volume_j = mass_j * ρⱼ⁻¹
-        vⱼ     = boundary_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
     end
     vᵢⱼ = vᵢ - vⱼ
     if pair_signal !== nothing
@@ -1104,7 +1174,9 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
                                          ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles}, ::Val{IncludeGravity},
                                          interaction_mass, ρ₀⁻¹, predictor_output, ::Val{FuseReferenceForces},
                                          cleaning, pair_signal, ::Val{ShortRowBitWalk},
-                                         ::Val{SkipWallTargets}, ::Val{SkipWallWall}) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SkipWallTargets, SkipWallWall}
+                                         ::Val{SkipWallTargets}, ::Val{SkipWallWall},
+                                         vel_rho = nothing, cell_overflow = nothing,
+                                         ::Val{SphClip} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SkipWallTargets, SkipWallWall, SphClip}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1121,6 +1193,8 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
     (; m₀, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹, H²) = SimKernel
     s = cell_size(grid, SimKernel.H)
+    use_clip = SphClip && cell_overflow !== nothing
+    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
 
     dρdt = zero(T)
     divergence_sum = zero(T)
@@ -1139,19 +1213,27 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
     @inbounds if is_fluid_i
         # Pure Fluid target: `typeᵢ == Fluid`, `MLᵢ == 1`, `forces == true`, `slotᵢ == 0`.
         pᵢ   = load_pair_point(Pairs, i)
-        vᵢ   = Velocity[i]
-        ρᵢ   = Density[i]
+        vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, i)
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
         Pᵢ   = interaction_pressure(Pressure, i, ρᵢ, Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
         psi_i = cleaning_psi(cleaning, i, Fluid, T)
         c      = CellID[i]
         own_lo = FluidCellStart[c] + Int32(1)
         own_hi = FluidCellStart[c + Int32(1)]
+        relᵢ = use_clip ? pair_rel(pᵢ, c, grid, s) : zero(SVector{D, T})
 
         for row in interaction_rows(grid)
             rowcell = c + row.off
+            dx_lo = -x_reach(grid)
+            dx_hi = x_reach(grid)
+            if use_clip
+                dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                dx_lo > dx_hi && continue
+            end
             # (1) Fluid–Fluid range: every neighbor is guaranteed live Fluid.
-            jlo, jhi = row_range(grid, FluidCellStart, c, row)
+            jlo, jhi = use_clip ?
+                clipped_row_range(FluidCellStart, rowcell, dx_lo, dx_hi) :
+                row_range(grid, FluidCellStart, c, row)
             walk_bits = ShortRowBitWalk && K <= 32 && 32 % K == 0 && jhi - jlo < 32
             pending = UInt32(0)
             j = jlo + lane
@@ -1171,7 +1253,8 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
                                 Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
                                 SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                 Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
-                                Val(FuseReferenceForces), InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal)
+                                Val(FuseReferenceForces), InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal,
+                                vel_rho)
                     end
                 end
                 if walk_bits
@@ -1183,7 +1266,9 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
             end
 
             # (2) Fluid–Wall range: skipped immediately for all interior fluid rows!
-            wlo, whi = row_range(grid, WallCellStart, c, row)
+            wlo, whi = use_clip ?
+                clipped_row_range(WallCellStart, rowcell, dx_lo, dx_hi) :
+                row_range(grid, WallCellStart, c, row)
             wlo = FrozenParticles ? max(wlo, WallCellStart[Int32(2)] + Int32(1)) : wlo
             if wlo <= whi
                 walk_bits_w = ShortRowBitWalk && K <= 32 && 32 % K == 0 && whi - wlo < 32
@@ -1214,7 +1299,7 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
                                         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                         Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                         Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
-                                        interaction_mass, ρ₀⁻¹, cleaning, pair_signal)
+                                        interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho)
                             end
                         end
                     end
@@ -1232,9 +1317,14 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
         slotᵢ = boundary_slot(boundary_data, ParticleType, i)
         if (!FrozenParticles || typeᵢ != Frozen) && boundary_enabled(boundary_data, slotᵢ)
             pᵢ   = load_pair_point(Pairs, i)
-            vᵢ   = boundary_velocity(boundary_data, Velocity, ParticleType, i, slotᵢ)
-            viscous_vᵢ = boundary_viscous_velocity(boundary_data, Velocity, ParticleType, i, slotᵢ)
-            ρᵢ   = Density[i]
+            if vel_rho !== nothing && boundary_data === nothing
+                vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, i)
+                viscous_vᵢ = vᵢ
+            else
+                vᵢ   = boundary_velocity(boundary_data, Velocity, ParticleType, i, slotᵢ)
+                viscous_vᵢ = boundary_viscous_velocity(boundary_data, Velocity, ParticleType, i, slotᵢ)
+                ρᵢ   = Density[i]
+            end
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
             wallᵢ = is_wall(typeᵢ)
             MLᵢ = MotionLimiterValue(T, typeᵢ)
@@ -1244,12 +1334,19 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
             c = CellID[i]
             own_lo = WallCellStart[c] + Int32(1)
             own_hi = WallCellStart[c + Int32(1)]
+            relᵢ = use_clip ? pair_rel(pᵢ, c, grid, s) : zero(SVector{D, T})
 
             if SkipWallWall
                 # Fast wall-fluid-only continuity path (zero wall-wall visits).
                 for row in interaction_rows(grid)
                     rowcell = c + row.off
-                    jlo, jhi = row_range(grid, FluidCellStart, c, row)
+                    if use_clip
+                        dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                        dx_lo > dx_hi && continue
+                        jlo, jhi = clipped_row_range(FluidCellStart, rowcell, dx_lo, dx_hi)
+                    else
+                        jlo, jhi = row_range(grid, FluidCellStart, c, row)
+                    end
                     if jlo <= jhi
                         j = jlo + lane
                         while j <= jhi
@@ -1258,9 +1355,9 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
                             if xᵢⱼ² <= H²
                                 dᵢⱼ = sqrt(xᵢⱼ²)
                                 q   = dᵢⱼ * h⁻¹
-                                ρⱼ  = Density[j]
+                                vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
                                 ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
-                                vᵢⱼ = vᵢ - Velocity[j]
+                                vᵢⱼ = vᵢ - vⱼ
                                 if pair_signal !== nothing
                                     pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) / (xᵢⱼ² + SimKernel.η²))
                                 end
@@ -1281,11 +1378,23 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
                 # pass 0 scans FluidCellStart, pass 1 scans WallCellStart (one shared loop body).
                 for row in interaction_rows(grid)
                     rowcell = c + row.off
+                    dx_lo = -x_reach(grid)
+                    dx_hi = x_reach(grid)
+                    if use_clip
+                        dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                        dx_lo > dx_hi && continue
+                    end
                     for pass in Int32(0):Int32(1)
                         is_fluid_pass = pass == Int32(0)
-                        jlo, jhi = is_fluid_pass ?
-                            row_range(grid, FluidCellStart, c, row) :
-                            row_range(grid, WallCellStart, c, row)
+                        jlo, jhi = if use_clip
+                            is_fluid_pass ?
+                                clipped_row_range(FluidCellStart, rowcell, dx_lo, dx_hi) :
+                                clipped_row_range(WallCellStart, rowcell, dx_lo, dx_hi)
+                        else
+                            is_fluid_pass ?
+                                row_range(grid, FluidCellStart, c, row) :
+                                row_range(grid, WallCellStart, c, row)
+                        end
                         if !is_fluid_pass && FrozenParticles
                             jlo = max(jlo, WallCellStart[Int32(2)] + Int32(1))
                         end
@@ -1312,7 +1421,7 @@ function partitioned_interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGra
                                                     SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                                     Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                                     Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
-                                                    interaction_mass, ρ₀⁻¹, cleaning, pair_signal)
+                                                    interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho)
                                         end
                                     end
                                 end
@@ -1396,7 +1505,9 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                               pair_signal_precleared::Bool = false, short_row_bit_walk::Val = Val(false),
                               boundary_mode = nothing,
                               wall_cell_start = nothing, n_fluid_dev = nothing,
-                              stationary_walls::Val = Val(false), has_floating::Val = Val(false))
+                              stationary_walls::Val = Val(false), has_floating::Val = Val(false),
+                              vel_rho = nothing, cell_overflow = nothing,
+                              spherical_row_clip::Val = Val(false))
     density_budget === nothing || (
         lanes isa Val{1} && radial isa Val{false} && viscous_dt === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion} &&
@@ -1412,6 +1523,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         throw(DimensionMismatch("Reciprocal cache must have one entry per evaluated density"))
     pressure === nothing || length(pressure) == length(Density) ||
         throw(DimensionMismatch("Pressure cache must have one entry per evaluated density"))
+    vel_rho === nothing || length(vel_rho) == length(Density) ||
+        throw(DimensionMismatch("Packed VelRho buffer must have one entry per evaluated particle"))
     interaction_mass === nothing || (length(interaction_mass.groups) == length(Density) &&
         (SimDensityDiffusion isa ZeroDensityDiffusion || SimDensityDiffusion isa FourtakasDensityDiffusion)) ||
         throw(ArgumentError("custom floating interaction masses require dense source group markers and zero/Fourtakas diffusion"))
@@ -1423,9 +1536,10 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     if predictor_output !== nothing
         target_indices === nothing && periodicity === nothing && boundary_data === nothing &&
             include_gravity isa Val{false} || throw(ArgumentError("Fused prediction requires unmapped nonperiodic DBC targets without included gravity"))
-        inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure)
+        inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho)
         for output in (predictor_output.position, predictor_output.velocity, predictor_output.density,
-                       predictor_output.pos_cells, predictor_output.inverse_density, predictor_output.pressure)
+                       predictor_output.pos_cells, predictor_output.inverse_density, predictor_output.pressure,
+                       get(predictor_output, :vel_rho, nothing))
             output === nothing && continue
             length(output) == n || throw(DimensionMismatch("Fused predictor destinations must cover every target"))
             any(input -> input !== nothing && Base.mightalias(input, output), inputs) &&
@@ -1490,7 +1604,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
             FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n),
             use_radial, use_scalar_sps, frozen_particles, include_gravity,
             interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
-            cleaning, pair_signal, short_row_bit_walk, Val(skip_wall_targets), Val(skip_wall_wall))
+            cleaning, pair_signal, short_row_bit_walk, Val(skip_wall_targets), Val(skip_wall_wall),
+            vel_rho, cell_overflow, spherical_row_clip)
         return nothing
     end
     # These diffusion models contribute zero for wall targets on wall-wall pairs.
@@ -1503,7 +1618,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         Pairs, Position, Density, Velocity, ParticleType, SimParticles,
         CellStart, CellID, grid, step,
         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-        FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs))
+        FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
+        vel_rho, cell_overflow, spherical_row_clip)
     return nothing
 end
 
@@ -1526,7 +1642,8 @@ end
 # schedule the type load independently of the distance calculation.
 @inline function mdbc_range(b, A::SMatrix{DP, DP, T}, jlo::Int32, jhi::Int32, lane::Int32, ::Val{K}, ref,
                             Pairs, rowcell::Int32, row, s, Density, ParticleType, SimKernel,
-                            m₀, Velocity = nothing, InvDensity = nothing, ::Val{FluidOnly} = Val(false)) where {K, DP, T, FluidOnly}
+                            m₀, Velocity = nothing, InvDensity = nothing, ::Val{FluidOnly} = Val(false),
+                            vel_rho = nothing) where {K, DP, T, FluidOnly}
     (; h⁻¹, H²) = SimKernel
     j = jlo + lane
     @inbounds while j <= jhi
@@ -1536,14 +1653,22 @@ end
             if xᵢⱼ² <= H²
                 dᵢⱼ = sqrt(xᵢⱼ²)
                 q   = dᵢⱼ * h⁻¹ # in [0, 2]: the guard above enforces xᵢⱼ² <= H² = (2h)²
-                ρⱼ  = Density[j]
+                if Velocity !== nothing && vel_rho !== nothing
+                    vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
+                else
+                    ρⱼ = Density[j]
+                end
 
                 Wᵢⱼ, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ)
 
                 Vⱼ    = divide_by_density(m₀, InvDensity, j, ρⱼ)
                 VⱼWᵢⱼ = Vⱼ * Wᵢⱼ
 
-                b = mdbc_accumulate(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Velocity, j)
+                if Velocity !== nothing && vel_rho !== nothing
+                    b = mdbc_accumulate_vel(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, vⱼ)
+                else
+                    b = mdbc_accumulate(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Velocity, j)
+                end
 
                 xⱼᵢ          = -xᵢⱼ
                 first_column = SVector{DP, T}(VⱼWᵢⱼ, (Vⱼ * ∇ᵢWᵢⱼ)...)
@@ -1555,31 +1680,49 @@ end
     return b, A
 end
 
+@inline mdbc_ghost_rel(ref::PosCell, gp, cg, s, ::Type{T}) where {T} = ref.rel
+@inline mdbc_ghost_rel(ref::SVector{D, T}, gp::SVector{D, TP}, cg::NTuple{D, Int32}, s, ::Type{T}) where {D, TP, T} =
+    SVector{D, T}(gp - cell_anchor(cg, s, TP))
+
 # Visit the (2Rx+1)*(2R+1)^(D-1) cells around the ghost node (Rx the x-reach and
 # R the reach of axes 2..D of the grid).
 # Ghost nodes may lie outside the particle grid, so every row is range
 # checked. `lg` are the local cell coordinates of the node; the row's
 # `rowcell` for `pair_vector` is the (possibly virtual, never dereferenced)
 # linear index of the cell of the row with the node's first coordinate.
-@inline function mdbc_rows(b, A, ref, lg, grid::CellGrid{2}, CellStart, Pairs, s,
+@inline function mdbc_rows(b, A, ref, gp, cg, lg, grid::CellGrid{2}, CellStart, Pairs, s,
                            Density, ParticleType, SimKernel, m₀, lane, lanes::Val, Velocity = nothing, InvDensity = nothing,
-                           fluid_only::Val = Val(false))
+                           fluid_only::Val = Val(false), vel_rho = nothing,
+                           cell_overflow = nothing, ::Val{SphClip} = Val(false)) where {SphClip}
+    T = eltype(Density)
     n1, n2 = grid.dims
     R   = reach(grid)
     Rx  = x_reach(grid)
-    xlo = max(lg[1] - Rx, Int32(0))
-    xhi = min(lg[1] + Rx, n1 - Int32(1))
-    @inbounds if xlo <= xhi
+    use_clip = SphClip && cell_overflow !== nothing
+    rel = use_clip ? mdbc_ghost_rel(ref, gp, cg, s, T) : zero(SVector{2, T})
+    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    xlo_box = max(lg[1] - Rx, Int32(0))
+    xhi_box = min(lg[1] + Rx, n1 - Int32(1))
+    @inbounds if xlo_box <= xhi_box
         for dy in -R:R
             ly = lg[2] + dy
             if (ly >= Int32(0)) & (ly < n2)
+                xlo = xlo_box
+                xhi = xhi_box
+                if use_clip
+                    dx_lo, dx_hi = spherical_row_xbounds(grid, CellRow(Int32(0), dy, Int32(0)), rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_ov)
+                    dx_lo > dx_hi && continue
+                    xlo = max(lg[1] + dx_lo, Int32(0))
+                    xhi = min(lg[1] + dx_hi, n1 - Int32(1))
+                    xlo <= xhi || continue
+                end
                 row0    = Int32(1) + xlo + n1 * ly
                 jlo     = CellStart[row0] + Int32(1)
                 jhi     = CellStart[row0 + (xhi - xlo) + Int32(1)]
                 if jlo <= jhi
                     rowcell = row0 + (lg[1] - xlo)
                     b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, ref, Pairs, rowcell, CellRow(Int32(0), dy, Int32(0)),
-                                      s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only)
+                                      s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
                 end
             end
         end
@@ -1587,28 +1730,42 @@ end
     return b, A
 end
 
-@inline function mdbc_rows(b, A, ref, lg, grid::CellGrid{3}, CellStart, Pairs, s,
+@inline function mdbc_rows(b, A, ref, gp, cg, lg, grid::CellGrid{3}, CellStart, Pairs, s,
                            Density, ParticleType, SimKernel, m₀, lane, lanes::Val, Velocity = nothing, InvDensity = nothing,
-                           fluid_only::Val = Val(false))
+                           fluid_only::Val = Val(false), vel_rho = nothing,
+                           cell_overflow = nothing, ::Val{SphClip} = Val(false)) where {SphClip}
+    T = eltype(Density)
     n1, n2, n3 = grid.dims
     R   = reach(grid)
     Rx  = x_reach(grid)
-    xlo = max(lg[1] - Rx, Int32(0))
-    xhi = min(lg[1] + Rx, n1 - Int32(1))
-    @inbounds if xlo <= xhi
+    use_clip = SphClip && cell_overflow !== nothing
+    rel = use_clip ? mdbc_ghost_rel(ref, gp, cg, s, T) : zero(SVector{3, T})
+    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    xlo_box = max(lg[1] - Rx, Int32(0))
+    xhi_box = min(lg[1] + Rx, n1 - Int32(1))
+    @inbounds if xlo_box <= xhi_box
         for dz in -R:R
             lz = lg[3] + dz
             if (lz >= Int32(0)) & (lz < n3)
                 for dy in -R:R
                     ly = lg[2] + dy
                     if (ly >= Int32(0)) & (ly < n2)
+                        xlo = xlo_box
+                        xhi = xhi_box
+                        if use_clip
+                            dx_lo, dx_hi = spherical_row_xbounds(grid, CellRow(Int32(0), dy, dz), rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_ov)
+                            dx_lo > dx_hi && continue
+                            xlo = max(lg[1] + dx_lo, Int32(0))
+                            xhi = min(lg[1] + dx_hi, n1 - Int32(1))
+                            xlo <= xhi || continue
+                        end
                         row0    = Int32(1) + xlo + n1 * (ly + n2 * lz)
                         jlo     = CellStart[row0] + Int32(1)
                         jhi     = CellStart[row0 + (xhi - xlo) + Int32(1)]
                         if jlo <= jhi
                             rowcell = row0 + (lg[1] - xlo)
                             b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, ref, Pairs, rowcell, CellRow(Int32(0), dy, dz),
-                                              s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only)
+                                              s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
                         end
                     end
                 end
@@ -1641,7 +1798,8 @@ end
 function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVector{D, TP}}, Pairs,
                       GhostPoints, GhostIndex, ParticleType, CellStart, gridarg, step,
                       SimKernel, SimConstants, InvDensity, Pressure, ::Val{K}, ::Val{Compact}, nghost::Int32, periodicity, GhostNormals, periodic_bounds, ::Val{ResetDry}, floating_pose = nothing,
-                      fluid_only::Val = Val(false)) where {D, T, TP, K, Compact, ResetDry}
+                      fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
+                      cell_overflow = nothing, sph_clip::Val = Val(false)) where {D, T, TP, K, Compact, ResetDry}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1672,7 +1830,7 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
 
     @inbounds if valid
         b, A = mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
-            Density, ParticleType, SimKernel, m₀, lane, Val(K), nothing, InvDensity, periodicity, periodic_bounds, fluid_only)
+            Density, ParticleType, SimKernel, m₀, lane, Val(K), nothing, InvDensity, periodicity, periodic_bounds, fluid_only, nothing, cell_overflow, sph_clip)
     end
 
     if K > 1
@@ -1696,6 +1854,9 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
             ρ = isnan(v) ? ρ₀ : v
         end
         Density[i]  = ρ
+        if vel_rho !== nothing
+            store_vel_rho!(vel_rho, i, Velocity[i], ρ)
+        end
         if GhostNormals !== nothing && (ParticleType[i] == Moving || ParticleType[i] == Floating)
             GhostPoints[Compact ? g : i] = gp
         end
@@ -1733,14 +1894,15 @@ function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, 
                       SimKernel, SimConstants; threads::Integer = 128, lanes::Val = Val(1), pos_cells = nothing,
                       compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing, periodicity = nothing,
                       ghost_normals = nothing, periodic_bounds = nothing, reset_dry::Val = Val(false), floating_pose = nothing,
-                      fluid_only::Val = Val(false))
+                      fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
+                      cell_overflow = nothing, spherical_row_clip::Val = Val(false))
     n = length(GhostIndex)
     n == 0 && return nothing
     K = typeof(lanes).parameters[1]
     Pairs = pos_cells === nothing ? Position : pos_cells
     @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
         Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
-        SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only)
+        SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip)
     return nothing
 end
 
@@ -1784,7 +1946,8 @@ end
 @inline function predict_particle!(i, Positionₙ⁺, Velocityₙ⁺, ρₙ⁺, Position, Velocity, Density,
                                    ParticleType, acc, rate, step, SimConstants,
                                    PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure,
-                                   ::Val{ReusePredictors}, ::Val{Carried}) where {ReusePredictors, Carried}
+                                   ::Val{ReusePredictors}, ::Val{Carried},
+                                   vel_rho_half = nothing, cell_overflow = nothing) where {ReusePredictors, Carried}
     dt₂       = step_dt(step) / 2
     (; g, ρ₀, c₀) = SimConstants
     T = eltype(Density)
@@ -1792,13 +1955,15 @@ end
         type = ParticleType[i]
         if type == Frozen
             ρ = Density[i]
+            v_zero = zero(eltype(Velocity))
             Positionₙ⁺[i] = Position[i]
-            Velocityₙ⁺[i] = zero(eltype(Velocity))
+            Velocityₙ⁺[i] = v_zero
             ρₙ⁺[i] = ρ
+            store_vel_rho!(vel_rho_half, i, v_zero, ρ)
             store_inverse_density!(InvDensity, i, ρ)
             store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure))
             store_pos_cell!(PosCellsₙ⁺, i, Position[i], CellID, gridarg, H)
-            return acc
+            return acc, zero(T)
         end
         ML  = MotionLimiterValue(T, type)
         if !Carried
@@ -1806,20 +1971,23 @@ end
         end
         # the increment is promoted to the precision of the position
         xₙ⁺ = Position[i]
+        vₙ⁺ = Velocity[i]
         if !ReusePredictors || type != Fixed
-            xₙ⁺ += Velocity[i] * dt₂ * ML
+            xₙ⁺ += vₙ⁺ * dt₂ * ML
+            vₙ⁺ = vₙ⁺ + acc * dt₂ * ML
             Positionₙ⁺[i] = xₙ⁺
-            Velocityₙ⁺[i] = Velocity[i] + acc * dt₂ * ML
+            Velocityₙ⁺[i] = vₙ⁺
         end
         ρ = Density[i] + rate * dt₂
         ρ = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? Density[i] : limit_density(ρ, ρ₀, ML)
         ρₙ⁺[i] = ρ
+        store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
         store_inverse_density!(InvDensity, i, ρ)
         store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure))
 
-        store_pos_cell!(PosCellsₙ⁺, i, xₙ⁺, CellID, gridarg, H)
+        ov = store_pos_cell_overflow!(PosCellsₙ⁺, cell_overflow, i, xₙ⁺, CellID, gridarg, H)
     end
-    return acc
+    return acc, ov
 end
 
 @inline predict_after_gather!(::Nothing, i, acc, rate, step, constants) = acc
@@ -1827,31 +1995,50 @@ end
     # Preserve the derivative storage conversion for custom models returning wider types.
     acc = convert(eltype(out.source_velocity), acc)
     rate = convert(eltype(out.source_density), rate)
-    return predict_particle!(i, out.position, out.velocity, out.density,
+    cell_overflow = get(out, :cell_overflow, nothing)
+    acc_out, ov = predict_particle!(i, out.position, out.velocity, out.density,
         out.source_position, out.source_velocity, out.source_density, out.types, acc, rate, step, constants,
         out.pos_cells, out.cell_ids, out.grid, out.H, NoMDBC(), out.inverse_density, out.pressure,
-        out.reuse_predictors, Val(false))
+        out.reuse_predictors, Val(false), get(out, :vel_rho, nothing), cell_overflow)
+    update_cell_overflow!(cell_overflow, ov)
+    return acc_out
 end
 
 function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            Position, Velocity, Acceleration, Density, dρdtI,
                            ParticleType, GroupMarker, motion, step, SimConstants,
                            PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure,
-                           reuse_predictors::Val, ::Val{FirstMotion}, carried::Val, n::Int32, cleaning = nothing) where {FirstMotion}
+                           reuse_predictors::Val, ::Val{FirstMotion}, carried::Val, n::Int32, cleaning = nothing,
+                           vel_rho_half = nothing, cell_overflow = nothing) where {FirstMotion}
     step_active(step) || return nothing
     i = thread_index()
-    i > n && return nothing
-    dt₂ = step_dt(step) / 2
-    TotalTime = step_time(step)
-    FirstMotion && apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, dt₂, TotalTime)
-    @inbounds begin
-        cleaning_predict!(cleaning,i,ParticleType[i],step_dt(step))
-        acc = predict_particle!(i, Positionₙ⁺, Velocityₙ⁺, ρₙ⁺, Position, Velocity, Density,
-            ParticleType, Acceleration[i], dρdtI[i], step, SimConstants,
-            PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure, reuse_predictors, carried)
-        ParticleType[i] == Frozen && return nothing
-        carried isa Val{false} && (Acceleration[i] = acc)
-        apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, dt₂, TotalTime)
+    T = eltype(Density)
+    ov = zero(T)
+    if i <= n
+        dt₂ = step_dt(step) / 2
+        TotalTime = step_time(step)
+        FirstMotion && apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, dt₂, TotalTime)
+        @inbounds begin
+            type = ParticleType[i]
+            cleaning_predict!(cleaning,i,type,step_dt(step))
+            acc, ov = predict_particle!(i, Positionₙ⁺, Velocityₙ⁺, ρₙ⁺, Position, Velocity, Density,
+                ParticleType, Acceleration[i], dρdtI[i], step, SimConstants,
+                PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure, reuse_predictors, carried,
+                vel_rho_half, cell_overflow)
+            if type != Frozen
+                carried isa Val{false} && (Acceleration[i] = acc)
+                if motion !== nothing && type == Moving
+                    apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, dt₂, TotalTime)
+                    if cell_overflow !== nothing
+                        ov = max(ov, store_pos_cell_overflow!(nothing, cell_overflow, i, Position[i], CellID, gridarg, H))
+                    end
+                end
+            end
+        end
+    end
+    if cell_overflow !== nothing
+        block_ov = block_reduce(ov, max)
+        threadIdx().x == Int32(1) && update_cell_overflow!(cell_overflow, block_ov)
     end
     return nothing
 end
@@ -1880,7 +2067,8 @@ function launch_half_step!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            ParticleType, GroupMarker, motion, step, SimConstants;
                            pos_cells = nothing, CellID = nothing, grid = nothing, SimKernel = nothing,
                            boundary_mode = SimpleMDBC(), first_motion::Bool = false, reuse_predictors::Bool = false,
-                           inverse_density = nothing, pressure = nothing, carried::Bool = false, cleaning = nothing)
+                           inverse_density = nothing, pressure = nothing, carried::Bool = false, cleaning = nothing,
+                           vel_rho_half = nothing, cell_overflow = nothing)
     n = length(Position)
     n == 0 && return nothing
     H = SimKernel === nothing ? zero(eltype(Density)) : SimKernel.H
@@ -1888,7 +2076,8 @@ function launch_half_step!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
         Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
         Position, Velocity, Acceleration, Density, dρdtI,
         ParticleType, GroupMarker, motion, step, SimConstants,
-        pos_cells, CellID, grid, H, boundary_mode, inverse_density, pressure, Val(reuse_predictors), Val(first_motion), Val(carried), Int32(n), cleaning)
+        pos_cells, CellID, grid, H, boundary_mode, inverse_density, pressure, Val(reuse_predictors), Val(first_motion), Val(carried), Int32(n), cleaning,
+        vel_rho_half, cell_overflow)
     return nothing
 end
 
@@ -1950,13 +2139,14 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
                             partial, ::Val{FlagShift}, boundary_mode, GhostPoints, GhostNormals, BoundarySlots,
                             PosCells, CellID, gridarg, InvDensity, NextInvDensity, NextPressure,
                             diagnostic_partial, particle_ids, damping, ::Val{CommitStep}, n::Int32, cleaning = nothing, pair_signal = nothing,
-                            batch_end = nothing) where {FlagShift, CommitStep}
+                            batch_end = nothing, vel_rho = nothing, cell_overflow = nothing) where {FlagShift, CommitStep}
     step_active(step) || return nothing
     dt = step_dt(step)
     (; g, ρ₀) = SimConstants
     ρ₀⁻¹ = inv(ρ₀)
     T = eltype(Density)
     acc_red = SVector{3, T}(zero(T), T(Inf), zero(T))
+    acc_ov = zero(T)
     cleaning_speed = zero(T)
     acc_diagnostic = diagnostic_init(diagnostic_partial)
 
@@ -1967,6 +2157,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         cleaning_commit!(cleaning,i,type,dt)
         if type == Frozen
             ρ = Density[i]
+            store_vel_rho!(vel_rho, i, Velocity[i], ρ)
             store_inverse_density!(NextInvDensity, i, ρ)
             if NextPressure !== nothing
                 store_pressure!(NextPressure, i, particle_pressure(ρ, type, SimConstants.c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
@@ -2018,7 +2209,8 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         Position[i] = x
         v = damped_velocity(damping, x, v, type, dt, step_time(step) + dt)
         Velocity[i] = v
-        store_pos_cell!(PosCells, i, x, CellID, gridarg, SimKernel.H)
+        store_vel_rho!(vel_rho, i, v, ρ)
+        acc_ov = max(acc_ov, store_pos_cell_overflow!(PosCells, cell_overflow, i, x, CellID, gridarg, SimKernel.H))
         # Keep SimpleMDBC output and the next step's correction at the accepted pose.
         if (boundary_mode isa SimpleMDBC || boundary_mode isa ClonedPressureBoundary) &&
             type == Moving && GhostPoints !== nothing && GhostNormals !== nothing
@@ -2040,6 +2232,10 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
     end
 
     store_step_statistics!(partial, acc_red, pair_signal)
+    if cell_overflow !== nothing
+        block_ov = block_reduce(acc_ov, max)
+        threadIdx().x == Int32(1) && update_cell_overflow!(cell_overflow, block_ov)
+    end
     store_signal!(cleaning,cleaning_speed)
     diagnostic_store!(diagnostic_partial, acc_diagnostic)
     # A single block has completed every particle write at the reduction barrier.
@@ -2118,7 +2314,7 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
                             pos_cells = nothing, CellID = nothing, grid = nothing, commit_step::Bool = false,
                             inverse_density = nothing, next_inverse_density = nothing, next_pressure = nothing,
                             diagnostics = nothing, particle_ids = nothing, damping = (), cleaning = nothing, pair_signal = nothing,
-                            batch_end = nothing)
+                            batch_end = nothing, vel_rho = nothing, cell_overflow = nothing)
     commit_step && red.nblocks != 1 && throw(ArgumentError("fused commit requires one reduction block"))
     commit_step && batch_end !== nothing && throw(ArgumentError("a single-block commit and a batch-end completion are exclusive"))
     batch_end === nothing || step isa StepState ||
@@ -2141,7 +2337,8 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
         Velocityₙ⁺, ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
         red.partial, FlagShift, boundary_mode, ghost_points, ghost_normals, boundary_slots,
         pos_cells, CellID, grid, inverse_density, next_inverse_density, next_pressure,
-        diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n), cleaning, pair_signal, batch_end)
+        diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n), cleaning, pair_signal, batch_end,
+        vel_rho, cell_overflow)
     return nothing
 end
 
@@ -2181,7 +2378,8 @@ end
 # the accumulated displacement bound requires a cell list rebuild.
 function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c₀::T, h::T,
                         diagnostic_partial, diagnostic_result, stage_sampler,dt_limit, timestep_controller = nothing,
-                        ::Val{CommitPrevious} = Val(false), cleaning = nothing, pair_signal = nothing) where {T, CommitPrevious}
+                        ::Val{CommitPrevious} = Val(false), cleaning = nothing, pair_signal = nothing,
+                        rebuild_limit::T = h, cell_overflow = nothing, rebuild_skin::T = zero(T)) where {T, CommitPrevious}
     if CommitPrevious
         threadIdx().x == Int32(1) && commit_kernel!(step)
         # The preceding step's particle writes completed in earlier kernels.
@@ -2232,7 +2430,9 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
             f[F_DISP] = d4
             f[F_DX]   = dx
             s[I_PHASE] = PHASE_DT_READY
-            if dx >= h
+            skin_exceeded = cell_overflow !== nothing && rebuild_skin > zero(T) &&
+                load_cell_overflow(cell_overflow, T) >= rebuild_skin
+            if dx >= rebuild_limit || skin_exceeded
                 s[I_STOP] = STOP_REBUILD
             else
                 GPUStepState.prepare_stage_samples!(stage_sampler, step)
@@ -2259,9 +2459,11 @@ body and open-boundary updates have completed, in place of `launch_commit!`.
 """
 function launch_finish!(state::StepState{T}, red::ReductionWorkspace{SVector{3, T}}, SimKernel,
                         SimConstants; diagnostics = nothing, stage_sampler = nothing,dt_limit=Inf, timestep_controller=nothing,
-                        commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing) where {T}
+                        commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing,
+                        rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T)) where {T}
     @cuda threads=REDUCE_THREADS blocks=1 finish_kernel!(state, finish_arguments(red, SimKernel, SimConstants;
-        diagnostics, stage_sampler, dt_limit, timestep_controller, commit_previous, cleaning, pair_signal)...)
+        diagnostics, stage_sampler, dt_limit, timestep_controller, commit_previous, cleaning, pair_signal,
+        rebuild_limit, cell_overflow, rebuild_skin)...)
     return nothing
 end
 
@@ -2273,12 +2475,13 @@ and the batch-end completion of `launch_final_step!`.
 """
 function finish_arguments(red::ReductionWorkspace{SVector{3, T}}, SimKernel, SimConstants;
                           diagnostics = nothing, stage_sampler = nothing, dt_limit = Inf, timestep_controller = nothing,
-                          commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing) where {T}
+                          commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing,
+                          rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T)) where {T}
     diagnostic_partial = diagnostics === nothing ? nothing : diagnostics.reduction.partial
     diagnostic_result = diagnostics === nothing ? nothing : diagnostics.result
     return (red.partial, Int32(red.nblocks), T(SimConstants.CFL), T(SimConstants.c₀), T(SimKernel.h),
             diagnostic_partial, diagnostic_result, stage_sampler, Float64(dt_limit), timestep_controller,
-            Val(commit_previous), cleaning, pair_signal)
+            Val(commit_previous), cleaning, pair_signal, T(rebuild_limit), cell_overflow, T(rebuild_skin))
 end
 
 # Single thread. Advances the time and the iteration counter after a step ran.

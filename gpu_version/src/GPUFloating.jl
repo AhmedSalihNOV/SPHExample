@@ -41,9 +41,9 @@ using StaticArrays
 
 using ..Constraints: axial_spring_force, axial_coulomb_force
 using ..SimulationGeometry
-using ..GPUCellGrid: thread_index, compact_nonzero!
+using ..GPUCellGrid: thread_index, compact_nonzero!, store_vel_rho!, update_cell_overflow!
 using ..GPUStepState
-using ..GPUKernels: lanes_sum, store_pos_cell!, ELEMENTWISE_THREADS
+using ..GPUKernels: lanes_sum, store_pos_cell!, store_pos_cell_overflow!, ELEMENTWISE_THREADS
 
 include("GPUFloatingConstraints.jl")
 include("GPUFloatingSprings.jl")
@@ -740,7 +740,7 @@ end
 
 function floating_particles_kernel!(PosOut, VelOut, PosIn, indices, ParticleType, GroupMarker, body, origin,
                                     center, velocity, omega, rotation, step, PosCellsOut, CellID, gridarg, H,
-                                    ::Val{2}, n::Int32)
+                                    ::Val{2}, n::Int32, vel_rho = nothing, Density = nothing, cell_overflow = nothing)
     step_active(step) || return nothing
     j = thread_index()
     j > n && return nothing
@@ -754,8 +754,13 @@ function floating_particles_kernel!(PosOut, VelOut, PosIn, indices, ParticleType
         x = center[b] + r
         PosOut[i] = x
         V = velocity[b]
-        VelOut[i] = V + omega[b] * typeof(V)(-r[2], r[1])
-        store_pos_cell!(PosCellsOut, i, x, CellID, gridarg, H)
+        v = V + omega[b] * typeof(V)(-r[2], r[1])
+        VelOut[i] = v
+        if vel_rho !== nothing
+            store_vel_rho!(vel_rho, i, v, Density[i])
+        end
+        ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H)
+        update_cell_overflow!(cell_overflow, ov)
     end
     return nothing
 end
@@ -769,7 +774,7 @@ function floating_particles_kernel!(PosOut::AbstractVector{SVector{3, TP}},
                                     omega::AbstractVector{SVector{3, T}},
                                     rotation::AbstractVector{SVector{5, U}},
                                     step, PosCellsOut, CellID, gridarg, H,
-                                    ::Val{3}, n::Int32) where {T, TP, U}
+                                    ::Val{3}, n::Int32, vel_rho = nothing, Density = nothing, cell_overflow = nothing) where {T, TP, U}
     step_active(step) || return nothing
     j = thread_index()
     j > n && return nothing
@@ -781,8 +786,13 @@ function floating_particles_kernel!(PosOut::AbstractVector{SVector{3, TP}},
         rotated_r = rotate_offset(r, rotation[b])
         x = center[b] + rotated_r
         PosOut[i] = x
-        VelOut[i] = velocity[b] + cross(omega[b], SVector{3, T}(rotated_r))
-        store_pos_cell!(PosCellsOut, i, x, CellID, gridarg, H)
+        v = velocity[b] + cross(omega[b], SVector{3, T}(rotated_r))
+        VelOut[i] = v
+        if vel_rho !== nothing
+            store_vel_rho!(vel_rho, i, v, Density[i])
+        end
+        ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H)
+        update_cell_overflow!(cell_overflow, ov)
     end
     return nothing
 end
@@ -799,7 +809,8 @@ corrector the start-of-step arrays of the next step.
 """
 function launch_floating_particles!(floating, PosOut, VelOut, PosIn, ParticleType, GroupMarker, step,
                                     final::Bool; pos_cells = nothing, CellID = nothing, grid = nothing,
-                                    H = zero(eltype(floating.force)), particle_ids = nothing)
+                                    H = zero(eltype(floating.force)), particle_ids = nothing,
+                                    vel_rho = nothing, Density = nothing, cell_overflow = nothing)
     n = length(floating.indices)
     n == 0 && return nothing
     if hasproperty(floating, :mechanics)
@@ -811,7 +822,7 @@ function launch_floating_particles!(floating, PosOut, VelOut, PosIn, ParticleTyp
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) floating_particles_kernel!(
         PosOut, VelOut, PosIn, floating.indices, ParticleType, GroupMarker, floating.body, floating.center_n,
         center, velocity, omega, floating.rotation, step, pos_cells, CellID, grid, H,
-        Val(floating_dimension(floating.center)), Int32(n))
+        Val(floating_dimension(floating.center)), Int32(n), vel_rho, Density, cell_overflow)
     return nothing
 end
 

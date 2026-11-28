@@ -152,8 +152,16 @@ end
             @test full_support.PairSignal === nothing
             @test length(support.PairSignal) == 1
             pair_signal_bytes = sizeof(T)
+            vel_rho_active = D == 3 && T === Float32
+            vel_rho_bytes = vel_rho_active ? n * sizeof(SPHExampleGPU.GPUCellGrid.VelRho{D, T}) : 0
+            @test full_support.VelRho === nothing && full_support.VelRhoₙ⁺ === nothing
+            if vel_rho_active
+                @test support.VelRho !== nothing && support.VelRho === support.VelRhoₙ⁺
+            else
+                @test support.VelRho === nothing && support.VelRhoₙ⁺ === nothing
+            end
             support_bytes = n * (2 * sizeof(T) + sizeof(SVector{D, T}) +
-                sizeof(SVector{D, position_float_type(f.metadata)})) + pair_signal_bytes
+                sizeof(SVector{D, position_float_type(f.metadata)})) + pair_signal_bytes + vel_rho_bytes
             if uses_pos_cells(support)
                 @test support.PosCells === support.PosCellsₙ⁺
                 @test full_support.PosCells !== full_support.PosCellsₙ⁺
@@ -164,18 +172,25 @@ end
                 sizeof(T) + sizeof(SVector{D, T}) + sizeof(T) + sizeof(SVector{D, T}) +
                 2 * (sizeof(Int) - sizeof(Int32)) + 2 * (sizeof(UInt) - sizeof(UInt8)) +
                 sizeof(SVector{D, T}) +
-                (uses_pos_cells(support) ? sizeof(PosCell{D, T}) : 0)) - pair_signal_bytes
+                (uses_pos_cells(support) ? sizeof(PosCell{D, T}) : 0)) - pair_signal_bytes - vel_rho_bytes
             full_bytes = GPUMemoryBenchmark.device_buffer_bytes((full, full_support))
             compact_bytes = GPUMemoryBenchmark.device_buffer_bytes((compact, support))
             @test full_bytes - compact_bytes == expected
             @test compact_bytes < 0.75 * full_bytes
+            f.metadata.GPUPackVelRho = false
+            unpacked_support = GPUSupportArrays{D, T}(n, f.metadata)
+            @test unpacked_support.VelRho === nothing && unpacked_support.VelRhoₙ⁺ === nothing
+            @test GPUMemoryBenchmark.device_buffer_bytes(unpacked_support) == support_bytes - vel_rho_bytes
+            f.metadata.GPUPackVelRho = true
             f.metadata.GPUCompactBuffers = false
             full_host = AllocateDataStructures(f.geometry, f.metadata)
             @test eltype(full_host.ID) === Int
             @test eltype(full_host.GroupMarker) === UInt
             legacy = upload_particles(full_host, f.metadata)
             legacy_support = GPUSupportArrays{D, T}(n, f.metadata)
-            @test GPUMemoryBenchmark.device_buffer_bytes((legacy, legacy_support)) == full_bytes + pair_signal_bytes
+            @test !vel_rho_active || (legacy_support.VelRho !== nothing && legacy_support.VelRho !== legacy_support.VelRhoₙ⁺)
+            @test GPUMemoryBenchmark.device_buffer_bytes((legacy, legacy_support)) ==
+                full_bytes + pair_signal_bytes + 2 * vel_rho_bytes
             TP = position_float_type(f.metadata)
             @test !hasproperty(f.host, :Cells)
             @test !hasproperty(f.host, :Kernel) && !hasproperty(f.host, :KernelGradient)

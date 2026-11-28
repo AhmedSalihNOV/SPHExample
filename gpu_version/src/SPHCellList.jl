@@ -606,7 +606,7 @@ The driver instead uses the existing reorder scratch, which is idle between
 rebuilds. Fixed entries are initialized after sorting and left untouched during
 steps. Neighbor reads remain dense, without an index map or extra allocation.
 """
-struct GPUSupportArrays{D, T, TP, PC, BD, IC, DS, PI, PS}
+struct GPUSupportArrays{D, T, TP, PC, VR, BD, IC, DS, PI, PS}
     dρdtI::CuVector{T}
     Velocityₙ⁺::CuVector{SVector{D, T}}
     Positionₙ⁺::CuVector{SVector{D, TP}}
@@ -619,6 +619,8 @@ struct GPUSupportArrays{D, T, TP, PC, BD, IC, DS, PI, PS}
     ∇◌rᵢ::CuVector{T}
     PosCells::PC
     PosCellsₙ⁺::PC
+    VelRho::VR
+    VelRhoₙ⁺::VR
     boundary_data::BD
     PeriodicBounds::CuVector{SVector{6,Float64}}
     dual_state::DS
@@ -669,6 +671,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               no_penetration::Bool = false,
                               shifting::Bool = true, shifting_metric::Bool = shifting, reuse_predictors::Bool = false,
                               share_pos_cells::Bool = reuse_predictors,
+                              pack_vel_rho::Bool = false,
                               cache_interaction_fields::Bool = false,
                               fuse_predictor::Bool = false, pairwise_timestep::Bool = false,
                               periodic::Bool = false,
@@ -686,6 +689,9 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
         throw(ArgumentError("Fused predictors require nonperiodic ordinary DBC support"))
     pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
     pcₙ⁺ = TP === T ? nothing : (share_pos_cells && !fuse_predictor ? pc : CuVector{PosCell{D, T}}(undef, n))
+    use_vr = pack_vel_rho && D == 3 && T === Float32 && !periodic && !dual_time_stepping
+    vr = use_vr ? CuVector{VelRho{D, T}}(undef, n) : nothing
+    vrₙ⁺ = !use_vr ? nothing : (share_pos_cells && !fuse_predictor ? vr : CuVector{VelRho{D, T}}(undef, n))
     boundary_slots === nothing || length(boundary_slots) == n ||
         throw(DimensionMismatch("boundary slot map must have one entry per particle"))
     boundary_data = updated_mdbc ? (; active = CUDA.ones(Bool, boundary_count),
@@ -704,7 +710,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
         preserve_pair_order=!dual_time_stepping) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
-    return GPUSupportArrays{D, T, TP, typeof(pc), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images),typeof(signal)}(
+    return GPUSupportArrays{D, T, TP, typeof(pc), typeof(vr), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images),typeof(signal)}(
         CUDA.zeros(T, n),
         CUDA.zeros(SVector{D, T}, reuse_predictors ? 0 : n),
         CUDA.zeros(SVector{D, TP}, reuse_predictors ? 0 : n),
@@ -717,6 +723,8 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
         CUDA.zeros(T, shifting_metric ? n : 0),
         pc,
         pcₙ⁺,
+        vr,
+        vrₙ⁺,
         boundary_data,
         CuVector{SVector{6,Float64}}(undef, periodic ? 1 + max(1, min(512, cld(n, 256))) : 0),
         dual_state,
@@ -728,7 +736,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaData{D, T, S, K, B}; kernel=nothing,
-                              fuse_predictor::Bool = false) where {D, T, S, K, B}
+                              fuse_predictor::Bool = false, pack_vel_rho::Bool = meta.GPUPackVelRho) where {D, T, S, K, B}
     !fuse_predictor || B === NoMDBC || throw(ArgumentError("Fused predictors require NoMDBC support"))
     position_type(gpu) === position_float_type(meta) ||
         throw(ArgumentError("GPU positions and support-array metadata must use the same precision"))
@@ -738,6 +746,7 @@ function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaDat
         shifting_metric = !meta.GPUCompactBuffers,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor,
+        pack_vel_rho = pack_vel_rho && meta.VariableResolution === nothing,
         periodic = meta.Periodicity !== nothing,
         dual_time_stepping = meta.TimeSteppingMode isa DualSPHysicsSymplectic,
         pairwise_timestep = !meta.GPULegacyTimestep && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
@@ -781,6 +790,7 @@ function GPUSupportArrays{D, T}(n::Integer, meta::SimulationMetaData{D, T, S, K,
         shifting = !meta.GPUCompactBuffers || S <: PlanarShifting,
         shifting_metric = !meta.GPUCompactBuffers,
         share_pos_cells = meta.GPUCompactBuffers,
+        pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         periodic = meta.Periodicity !== nothing,
         dual_time_stepping = meta.TimeSteppingMode isa DualSPHysicsSymplectic,
@@ -888,9 +898,25 @@ function boundary_indices_kernel!(slots, owners, sorted_slots, n::Int32)
     return nothing
 end
 
+function pack_vel_rho_kernel!(vel_rho, Velocity, Density, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds store_vel_rho!(vel_rho, i, Velocity[i], Density[i])
+    return nothing
+end
+
+function launch_pack_vel_rho!(vel_rho, Velocity, Density)
+    vel_rho === nothing && return nothing
+    n = length(Velocity)
+    n == 0 && return nothing
+    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) pack_vel_rho_kernel!(
+        vel_rho, Velocity, Density, Int32(n))
+    return nothing
+end
+
 function rebuild_epilogue_kernel!(slots, owners, sorted_slots,
-                                  Positionₙ⁺, Velocityₙ⁺, PosCells,
-                                  Position, Velocity, types, CellID, gridarg, H, n::Int32)
+                                  Positionₙ⁺, Velocityₙ⁺, PosCells, VelRhoOut,
+                                  Position, Velocity, Density, types, CellID, gridarg, H, n::Int32)
     i = thread_index()
     i > n && return nothing
     @inbounds begin
@@ -898,6 +924,9 @@ function rebuild_epilogue_kernel!(slots, owners, sorted_slots,
             slot = sorted_slots[i]
             slots[i] = slot
             slot == 0 || (owners[slot] = i)
+        end
+        if VelRhoOut !== nothing
+            store_vel_rho!(VelRhoOut, i, Velocity[i], Density[i])
         end
         if Positionₙ⁺ !== nothing || PosCells !== nothing
             x = Position[i]
@@ -917,12 +946,13 @@ function launch_rebuild_epilogue!(gpu::GPUParticles, cl::CellListWorkspace, supp
     reuse_predictors = support !== nothing && support.ReusePredictors
     position_half, velocity_half = reuse_predictors ? predictor_arrays(support, gpu) : (nothing, nothing)
     pos_cells = support !== nothing && uses_pos_cells(support) ? support.PosCells : nothing
-    sorted_slots === nothing && position_half === nothing && pos_cells === nothing && return nothing
+    vel_rho = support !== nothing ? support.VelRho : nothing
+    sorted_slots === nothing && position_half === nothing && pos_cells === nothing && vel_rho === nothing && return nothing
     H = kernel === nothing ? zero(eltype(gpu.Density)) : kernel.H
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) rebuild_epilogue_kernel!(
         gpu.BoundarySlot, gpu.GhostIndex, sorted_slots,
-        position_half, velocity_half, pos_cells,
-        gpu.Position, gpu.Velocity, gpu.Type, gpu.CellID, cl.grid_dev, H, Int32(n))
+        position_half, velocity_half, pos_cells, vel_rho,
+        gpu.Position, gpu.Velocity, gpu.Density, gpu.Type, gpu.CellID, cl.grid_dev, H, Int32(n))
     return nothing
 end
 
@@ -1107,6 +1137,8 @@ function predictor_outputs(ctx)
         source_position = gpu.Position, source_velocity = gpu.Velocity, source_density = gpu.Density,
         types = gpu.Type, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid = cl.grid_dev,
         H = SimKernel.H, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
+        vel_rho = get(ctx, :use_vel_rho, false) ? sup.VelRhoₙ⁺ : nothing,
+        cell_overflow = get(ctx, :cell_overflow, nothing),
         reuse_predictors = Val(sup.ReusePredictors))
 end
 
@@ -1165,6 +1197,10 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
     n_fluid_dev = images === nothing && cl.partitioned ? cl.n_fluid_dev : nothing
     stationary_walls = Val(get(ctx, :stationary_walls, false))
     has_floating = Val(floating !== nothing && floating.active)
+    vel_rho = images === nothing && get(ctx, :use_vel_rho, false) ?
+        (density === gpu.Density ? sup.VelRho : sup.VelRhoₙ⁺) : nothing
+    cell_overflow = images === nothing ? get(ctx, :cell_overflow, nothing) : nothing
+    spherical_row_clip = images === nothing ? get(ctx, :spherical_row_clip, Val(false)) : Val(false)
     launch_interactions!(sup.dρdtI,gpu.Acceleration,gpu.Kernel,gpu.KernelGradient,sup.∇Cᵢ,sup.∇◌rᵢ,
         source.Position,source.Density,source.Velocity,source.Type,starts,cells,grid,step,
         SimDensityDiffusion,SimViscosity,SimKernel,SimConstants,FlagKernel,flag_shift;
@@ -1178,7 +1214,8 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
         native_rigid=Val(native_rigid),interaction_mass,predictor_output,pair_signal_precleared,
         short_row_bit_walk=get(ctx, :short_row_bit_walk, Val(false)),
         cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing),cleaning_half),pair_signal=collect_pair_signal ? get(ctx,:pair_signal,sup.PairSignal) : nothing,
-        wall_cell_start, n_fluid_dev, stationary_walls, has_floating)
+        wall_cell_start, n_fluid_dev, stationary_walls, has_floating,
+        vel_rho, cell_overflow, spherical_row_clip)
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
 end
@@ -1219,6 +1256,9 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             pressure = sup.Pressure, Density = density, ParticleType = gpu.Type,
             SimConstants = SimConstants, boundary_mode = boundary_mode)
     end
+    vel_rho = get(ctx, :use_vel_rho, false) ? (half ? sup.VelRhoₙ⁺ : sup.VelRho) : nothing
+    cell_overflow = get(ctx, :cell_overflow, nothing)
+    spherical_row_clip = get(ctx, :spherical_row_clip, Val(false))
     if boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, cl.grid_dev,
@@ -1230,7 +1270,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
-            fluid_only = Val(cl.partitioned))
+            fluid_only = Val(cl.partitioned), vel_rho, cell_overflow, spherical_row_clip)
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
             cl.CellStart, cl.grid_dev, step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
@@ -1239,7 +1279,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = sup.InvDensity,
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
-            fluid_only = Val(cl.partitioned))
+            fluid_only = Val(cl.partitioned), vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip)
     end
     return nothing
 end
@@ -1287,7 +1327,9 @@ function enqueue_state_derivative!(ctx, step, timed::Bool, mdbc_name::AbstractSt
                 motion = !UseMDBC && prepare_motion ? ctx.motion : nothing,
                 inverse_density = sup.InvDensity, pressure = sup.Pressure,
                 Density = gpu.Density, SimConstants = SimConstants,
-                boundary_mode = get(ctx, :boundary_mode, NoMDBC()))
+                boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
+                vel_rho = !UseMDBC && prepare_motion && get(ctx, :use_vel_rho, false) ? sup.VelRho : nothing,
+                cell_overflow = !UseMDBC && prepare_motion ? get(ctx, :cell_overflow, nothing) : nothing)
         end
         flag_shift = is_planar_shifting(FlagShift) ? Val(false) : FlagShift
         launch_solver_interactions!(ctx,gpu.Position,gpu.Density,gpu.Velocity,sup.PosCells,step;
@@ -1347,6 +1389,12 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     position_half, velocity_half = predictor_arrays(sup, gpu)
     fuse_predictor = get(ctx, :fuse_predictor, false)
     pair_signal = get(ctx, :pair_signal, sup.PairSignal)
+    use_vel_rho = get(ctx, :use_vel_rho, false)
+    vel_rho = use_vel_rho ? sup.VelRho : nothing
+    vel_rho_half = use_vel_rho ? sup.VelRhoₙ⁺ : nothing
+    cell_overflow = get(ctx, :cell_overflow, nothing)
+    rebuild_limit = get(ctx, :rebuild_limit, SimKernel.h)
+    rebuild_skin = get(ctx, :rebuild_skin, zero(eltype(gpu.Density)))
 
     # dt of this step from the reduction of the previous one; also decides
     # whether the step may run at all (cell list rebuild, output time).
@@ -1357,11 +1405,13 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
             diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,
             dt_limit=floats ? floating.spring_dt : Inf,
             cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
-            timestep_controller = floats ? rigid_timestep_controller(floating, SimConstants) : nothing)
+            timestep_controller = floats ? rigid_timestep_controller(floating, SimConstants) : nothing,
+            rebuild_limit, cell_overflow, rebuild_skin)
     end
 
     launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
-        pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H, prepared = true)
+        pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H, prepared = true,
+        vel_rho, density = gpu.Density, cell_overflow)
 
     # Stationary cached DBC steps carry the accepted-state caches from final
     # integration; startup and sorting explicitly refresh them.
@@ -1371,7 +1421,8 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     if motion.active && !fused_motion
         @phase HourGlass "Motion" timed launch_motion!(gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker,
                                                        motion, state; pos_cells = sup.PosCells,
-                                                       CellID = gpu.CellID, grid = grid, H = SimKernel.H)
+                                                       CellID = gpu.CellID, grid = grid, H = SimKernel.H,
+                                                       vel_rho, Density = gpu.Density, cell_overflow)
     end
 
     if SingleNeighbor
@@ -1413,19 +1464,22 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
             reuse_predictors = sup.ReusePredictors, inverse_density = sup.InvDensityₙ⁺,
             pressure = sup.Pressureₙ⁺, carried = SingleNeighbor,
             first_motion = SingleNeighbor && fused_motion && motion.active,
-            cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)))
+            cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)),
+            vel_rho_half, cell_overflow)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), :predictor_stored, ctx, state)
 
     if floats
         @phase HourGlass "05c Floating Half TimeStep" timed launch_floating_particles!(
             floating, position_half, velocity_half, gpu.Position, gpu.Type, gpu.GroupMarker, state, false;
-            pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid = grid, H = SimKernel.H, particle_ids = gpu.ID)
+            pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid = grid, H = SimKernel.H, particle_ids = gpu.ID,
+            vel_rho = vel_rho_half, Density = sup.ρₙ⁺, cell_overflow)
     end
 
     launch_rotation!(rotation, position_half, velocity_half, gpu.Type, gpu.GroupMarker, gpu.ID, state;
         fraction = 0.5, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid, H = SimKernel.H,
-        prepared = true, coefficient_slot = 2)
+        prepared = true, coefficient_slot = 2,
+        vel_rho = vel_rho_half, density = sup.ρₙ⁺, cell_overflow)
 
     launch_open_boundary_values!(get(ctx,:open_boundary,nothing),position_half,velocity_half,sup.ρₙ⁺,
         gpu.Type,gpu.GroupMarker,CellStart,grid,SimKernel,SimConstants,state)
@@ -1467,7 +1521,8 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     # commit inside final integration, after this absolute placement has run.
     launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
         fraction = 1.0, pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H,
-        prepared = true, coefficient_slot = 3)
+        prepared = true, coefficient_slot = 3,
+        vel_rho, density = gpu.Density, cell_overflow)
 
     # The last final-integration block can commit the step and select the next
     # timestep when nothing else of the step follows it.
@@ -1477,7 +1532,8 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
             diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit = Inf,
-            cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)), pair_signal, commit_previous = true))
+            cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)), pair_signal, commit_previous = true,
+            rebuild_limit, cell_overflow, rebuild_skin))
 
     @phase HourGlass "11 Update To Final TimeStep" timed launch_final_step!(
         gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density,
@@ -1491,7 +1547,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
         next_pressure = get(ctx, :cache_final_state, false) ? sup.Pressure : nothing,
         diagnostics = get(ctx, :diagnostics, nothing), particle_ids = gpu.ID,
         damping = get(ctx, :damping, ()),cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
-        batch_end)
+        batch_end, vel_rho, cell_overflow)
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
 
     # Rigid final placement reads neither time nor phase, so a one-block
@@ -1499,7 +1555,8 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     if floats
         @phase HourGlass "11b Floating Final TimeStep" timed launch_floating_particles!(
             floating, gpu.Position, gpu.Velocity, gpu.Position, gpu.Type, gpu.GroupMarker, state, true;
-            pos_cells = sup.PosCells, CellID = gpu.CellID, grid = grid, H = SimKernel.H, particle_ids = gpu.ID)
+            pos_cells = sup.PosCells, CellID = gpu.CellID, grid = grid, H = SimKernel.H, particle_ids = gpu.ID,
+            vel_rho, Density = gpu.Density, cell_overflow)
         UseMDBC && GPUKernels.launch_refresh_floating_ghosts!(gpu, floating_mdbc_pose(ctx, false), state)
     end
 
@@ -1513,7 +1570,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
                 dt_limit = floats ? floating.spring_dt : Inf,
                 cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
                 timestep_controller = floats ? rigid_timestep_controller(floating, SimConstants) : nothing,
-                commit_previous = true)
+                commit_previous = true, rebuild_limit, cell_overflow, rebuild_skin)
         else
             @phase HourGlass "12 Update MetaData" timed launch_commit!(state)
         end
@@ -1846,8 +1903,17 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     configuration = cleaning_configuration(configuration,divergence_cleaning)
     fuse_predictor = sup.FusePredictor && predictor_fusion_enabled(SimMetaData;
         motion, floating, external_forces, rotation, open_boundary)
+    use_vel_rho = sup.VelRho !== nothing && open_boundary === nothing &&
+        !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+        sup.PeriodicImages === nothing && cl.periodicity === nothing
+    use_sph_clip = configuration.effective.spherical_row_clip && open_boundary === nothing &&
+        !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+        sup.PeriodicImages === nothing && cl.periodicity === nothing &&
+        density_observer === nothing
     configuration = merge(configuration, (; effective = merge(configuration.effective,
-        (; fuse_predictor, partitioned_cell_list = cl.partitioned))))
+        (; fuse_predictor, partitioned_cell_list = cl.partitioned,
+           pack_vel_rho = use_vel_rho, spherical_row_clip = use_sph_clip,
+           rebuild_skin = use_sph_clip ? configuration.effective.rebuild_skin : 0.0))))
     if state.configuration != configuration
         if state.configuration !== nothing && state.configuration.effective != configuration.effective
             invalidate_graphs!(state)
@@ -1888,6 +1954,12 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     kmax      = effective.max_steps_per_sync
     cache_final_state = open_boundary === nothing && !UseMDBC && !motion.active && (floating === nothing || !floating.active) &&
         sup.InvDensity !== nothing && sup.Pressure !== nothing
+    rebuild_skin = use_sph_clip && effective.rebuild_skin > 0 ?
+        FloatType(effective.rebuild_skin) * SimKernel.H : zero(FloatType)
+    rebuild_limit = h
+    batch_rebuild_limit = rebuild_skin > zero(FloatType) ? min(h, FloatType(4) * rebuild_skin) : h
+    cell_overflow = use_sph_clip ? cl.cell_overflow : nothing
+    spherical_row_clip = Val(use_sph_clip)
 
     ctx = (; gpu, cl, sup, red, motion, floating, external_forces, damping, divergence_cleaning, rotation, open_boundary,state, SimKernel, SimConstants, SimDensityDiffusion,
              SimViscosity, FlagKernel, FlagShift, UseMDBC, SingleNeighbor, threads, lanes, bforces, radial, scalar_sps, preload_types,
@@ -1897,7 +1969,8 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
              frozen_particles = Val(open_boundary !== nothing || cl.frozen_total > 0), cache_final_state, fuse_predictor, diagnostics,
              periodic_cell_coordinates = SimMetaData.GPUPeriodicCellCoordinates,
              logger = LMode === StoreLog ? logger : nothing,
-             density_observer, pair_signal, stationary_walls)
+             density_observer, pair_signal, stationary_walls,
+             use_vel_rho, cell_overflow, spherical_row_clip, rebuild_skin, rebuild_limit)
 
     frame_time = next_output_time(SimMetaData)
     t_out = min(frame_time, sample_deadline)
@@ -1920,6 +1993,9 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     initialize_external_forces = !state.primed && (!isempty(external_forces) || sup.PairSignal !== nothing)
     if !state.primed
         # A caller may supply an already sorted cell list with fresh support arrays.
+        if use_vel_rho && cl.nrebuilds > 0
+            launch_pack_vel_rho!(sup.VelRho, gpu.Velocity, gpu.Density)
+        end
         if cache_final_state && cl.nrebuilds > 0
             prepare_state_caches!(ctx, HostStep(state))
         end
@@ -1941,7 +2017,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     image_generation = sup.PeriodicImages === nothing ? 0 : sup.PeriodicImages.cl.generation
     while true
         if pipeline === nothing
-            K = batch_size(state, h, t_out, kmax)
+            K = batch_size(state, batch_rebuild_limit, t_out, kmax)
             launch_step_batch!(ctx, K, use_graph, timed)
             @timeit HourGlass "13 Read Back State" begin
                 readback!(state)
@@ -1958,14 +2034,14 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                 K = pipeline.queued_steps
                 pipeline.queued = 0
             else
-                K = batch_size(state, h, t_out, kmax)
+                K = batch_size(state, batch_rebuild_limit, t_out, kmax)
                 launch_step_batch!(ctx, K, use_graph, timed)
                 slot = queue_readback!(pipeline, state)
             end
             # Keep the device busy while the host waits, unless the batch is
             # expected to end in a rebuild, which the host must perform.
             dx_end = state.fh[F_DX] + K * d4
-            if dt > 0 && dx_end < h
+            if dt > 0 && dx_end < batch_rebuild_limit
                 reaches = start + K * dt > t_out
                 queue_next = !reaches || isfinite(pipeline.deadline)
                 if reaches && queue_next
@@ -1975,9 +2051,9 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                     pipeline.download = dl
                     launch_advance_output!(state, pipeline.deadline)
                     pipeline.advanced = pipeline.deadline
-                    pipeline.queued_steps = queued_batch_size(t_out, pipeline.deadline, dt, dx_end, d4, h, kmax)
+                    pipeline.queued_steps = queued_batch_size(t_out, pipeline.deadline, dt, dx_end, d4, batch_rebuild_limit, kmax)
                 elseif queue_next
-                    pipeline.queued_steps = queued_batch_size(start + K * dt, t_out, dt, dx_end, d4, h, kmax)
+                    pipeline.queued_steps = queued_batch_size(start + K * dt, t_out, dt, dx_end, d4, batch_rebuild_limit, kmax)
                 end
                 if queue_next
                     pipeline.queued_next = reaches
@@ -2490,8 +2566,9 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         end
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary)
+        pack_vel_rho = SimMetaData.GPUPackVelRho && SimOpenBoundaries === nothing && SimRigidBodyDynamics === nothing
         if !workspace_reused
-            sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor)
+            sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor, pack_vel_rho)
         end
         if sup.dual_state !== nothing && sup.dual_state.images !== nothing &&
             all(isfinite,SimTimeStepping.domain_min) && all(isfinite,SimTimeStepping.domain_max)
@@ -2507,8 +2584,18 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             particle_count = NumberOfPoints)
         state.configuration = rigid_configuration(state.configuration, floating)
         state.configuration = cleaning_configuration(state.configuration,divergence_cleaning)
+        effective_vel_rho = sup.VelRho !== nothing && open_boundary === nothing &&
+            !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+            sup.PeriodicImages === nothing && cl.periodicity === nothing
+        effective_sph_clip = state.configuration.effective.spherical_row_clip && open_boundary === nothing &&
+            !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+            sup.PeriodicImages === nothing && cl.periodicity === nothing &&
+            SimDensityObserver === nothing
         state.configuration = merge(state.configuration,
-            (; effective = merge(state.configuration.effective, (; fuse_predictor, partitioned_cell_list = cl.partitioned))))
+            (; effective = merge(state.configuration.effective,
+                (; fuse_predictor, partitioned_cell_list = cl.partitioned,
+                   pack_vel_rho = effective_vel_rho, spherical_row_clip = effective_sph_clip,
+                   rebuild_skin = effective_sph_clip ? state.configuration.effective.rebuild_skin : 0.0))))
         stationary_walls = !motion.active && rotation === nothing && !floating.active &&
             all(i -> SimParticles.Type[i] == Fluid || (SimParticles.Type[i] == Fixed && iszero(SimParticles.Velocity[i])),
                 eachindex(SimParticles.Type))

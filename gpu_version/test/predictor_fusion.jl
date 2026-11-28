@@ -62,10 +62,14 @@ end
             fused = fixture(D, T; compact, cache, double_position, fused = true, lanes).ctx
             sup = fused.sup
             @test sup.PosCells === nothing || !Base.mightalias(sup.PosCells, sup.PosCellsₙ⁺)
+            @test sup.VelRho === nothing || !Base.mightalias(sup.VelRho, sup.VelRhoₙ⁺)
             @test !cache || (!Base.mightalias(sup.InvDensity, sup.InvDensityₙ⁺) && !Base.mightalias(sup.Pressure, sup.Pressureₙ⁺))
             expected_extra = length(fused.gpu) * (cache ? 2sizeof(T) : 0)
             if compact && double_position
                 expected_extra += length(fused.gpu) * sizeof(SPHExampleGPU.GPUCellGrid.PosCell{D,T})
+            end
+            if compact && sup.VelRho !== nothing
+                expected_extra += length(fused.gpu) * sizeof(SPHExampleGPU.GPUCellGrid.VelRho{D,T})
             end
             @test device_buffer_bytes(sup) - device_buffer_bytes(baseline.sup) == expected_extra
             for pass in 1:2

@@ -71,6 +71,9 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         max_steps_per_sync = meta.GPUMaxStepsPerSync, double_position = meta.GPUDoublePosition,
         cell_subdivision = meta.GPUCellSubdivision, x_cell_subdivision = meta.GPUXCellSubdivision,
         partitioned_cell_list = meta.GPUPartitionedCellList,
+        pack_vel_rho = meta.GPUPackVelRho,
+        spherical_row_clip = meta.GPUSphericalRowClip,
+        rebuild_skin = meta.GPURebuildSkin,
         periodic_cell_coordinates = meta.GPUPeriodicCellCoordinates, periodic_images=meta.GPUPeriodicImages)
     capabilities = (; radial_interactions = options.radial_supported,
         scalar_sps_viscosity = options.scalar_sps_supported, preload_interaction_types = options.preload_types_supported)
@@ -119,6 +122,14 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         x_cell_subdivision = meta.GPUXCellSubdivision,
         partitioned_cell_list = meta.GPUPartitionedCellList && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing,
+        pack_vel_rho = meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
+            !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing,
+        spherical_row_clip = meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
+            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
+            meta.Periodicity === nothing,
+        rebuild_skin = (meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
+            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
+            meta.Periodicity === nothing) ? meta.GPURebuildSkin : 0.0,
         periodicity = meta.Periodicity,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor = meta.GPUFusePredictor && meta.GPUInteractionFastMath && B === NoMDBC &&

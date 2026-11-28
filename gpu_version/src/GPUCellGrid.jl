@@ -48,7 +48,9 @@ using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC
 export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
-       PosCell, CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
+       PosCell, VelRho, CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
+       load_vel_rho, store_vel_rho!, spherical_row_xbounds, clipped_row_range,
+       cell_overflow_distance, overflow_bits, load_cell_overflow, update_cell_overflow!,
        prepare_cell_grid!, sync_cell_grid!, consume_cell_grid!, GRID_OK, GRID_NOT_NEEDED, GRID_CAPACITY,
        GRID_NONFINITE, GRID_COORD_OVERFLOW, GRID_CELL_OVERFLOW, GRID_MAX_CELLS, GRID_FIXED_BOUNDS
 
@@ -393,6 +395,108 @@ end
 
 @inline row_range(grid::CellGrid, CellStart, c::Int32, row::CellRow) = row_range(grid, CellStart, c, row.off)
 
+"""
+    spherical_row_xbounds(grid, row, rel, s, H, H², H⁻¹, δ) -> (dx_lo, dx_hi)
+
+Tighten the x-subcell offset range `[-Rx, Rx]` of stencil row `row` for a target
+particle with cell-relative position `rel`, using the live conservative particle
+cell-overflow bound `δ = max_k max_d max(0, |rel_{k,d}| - s_d / 2)`.
+Returns `dx_lo > dx_hi` when the entire row lies outside the support sphere of
+radius `H`. Every candidate particle with `‖xᵢ - xⱼ‖ <= H` is guaranteed to lie
+in `dx_lo:dx_hi`.
+"""
+@inline function spherical_row_xbounds(grid::CellGrid{2, R, Rx}, row::CellRow,
+                                       rel::SVector{2, T}, s, H::T, H²::T, H⁻¹::T, δ::T) where {R, Rx, T}
+    ε = T(1e-4) * H
+    sx = axis_scale(s, 1)
+    sy = axis_scale(s, 2)
+    my = T(0.5) * sy + δ + ε
+    uy = abs(rel[2] - T(row.dy) * sy)
+    min_dy = max(zero(T), uy - my)
+    r_y² = min_dy * min_dy
+    if r_y² > H²
+        return Int32(1), Int32(0)
+    end
+    rx_max = sqrt(max(zero(T), H² - r_y²)) + T(0.5) * sx + δ + ε
+    inv_sx = T(Rx) * H⁻¹
+    rx_f = T(Rx)
+    lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
+    hi_f = clamp((rel[1] + rx_max) * inv_sx, -rx_f - one(T), rx_f)
+    return unsafe_trunc(Int32, ceil(lo_f)), unsafe_trunc(Int32, floor(hi_f))
+end
+
+@inline function spherical_row_xbounds(grid::CellGrid{3, R, Rx}, row::CellRow,
+                                       rel::SVector{3, T}, s, H::T, H²::T, H⁻¹::T, δ::T) where {R, Rx, T}
+    ε = T(1e-4) * H
+    sx = axis_scale(s, 1)
+    sy = axis_scale(s, 2)
+    sz = axis_scale(s, 3)
+    my = T(0.5) * sy + δ + ε
+    mz = T(0.5) * sz + δ + ε
+    uy = abs(rel[2] - T(row.dy) * sy)
+    uz = abs(rel[3] - T(row.dz) * sz)
+    min_dy = max(zero(T), uy - my)
+    min_dz = max(zero(T), uz - mz)
+    r_yz² = muladd(min_dy, min_dy, min_dz * min_dz)
+    if r_yz² > H²
+        return Int32(1), Int32(0)
+    end
+    rx_max = sqrt(max(zero(T), H² - r_yz²)) + T(0.5) * sx + δ + ε
+    inv_sx = T(Rx) * H⁻¹
+    rx_f = T(Rx)
+    lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
+    hi_f = clamp((rel[1] + rx_max) * inv_sx, -rx_f - one(T), rx_f)
+    return unsafe_trunc(Int32, ceil(lo_f)), unsafe_trunc(Int32, floor(hi_f))
+end
+
+@inline function clipped_row_range(CellStart, rowcell::Int32, dx_lo::Int32, dx_hi::Int32)
+    dx_lo > dx_hi && return Int32(1), Int32(0)
+    @inbounds jlo = CellStart[rowcell + dx_lo] + Int32(1)
+    @inbounds jhi = CellStart[rowcell + dx_hi + Int32(1)]
+    return jlo, jhi
+end
+
+# Non-negative IEEE-754 floats preserve order under UInt32 bit reinterpretation.
+# Float64 rounds upward to the next Float32 so the bound stays strictly conservative.
+@inline overflow_bits(x::Float32) = x <= 0.0f0 ? UInt32(0) :
+    (!isfinite(x) ? reinterpret(UInt32, Inf32) : reinterpret(UInt32, x))
+@inline function overflow_bits(x::Float64)
+    x <= 0.0 && return UInt32(0)
+    !isfinite(x) && return reinterpret(UInt32, Inf32)
+    f = Float32(x)
+    return reinterpret(UInt32, Float64(f) < x ? nextfloat(f) : f)
+end
+
+@inline load_cell_overflow(::Nothing, ::Type{T}) where {T} = zero(T)
+@inline load_cell_overflow(ov::AbstractVector{UInt32}, ::Type{T}) where {T} =
+    T(reinterpret(Float32, @inbounds ov[1]))
+
+@inline function cell_overflow_distance(rel::SVector{D, T}, s::T) where {D, T <: Real}
+    half = T(0.5) * s
+    ov = zero(T)
+    @inbounds for d in 1:D
+        ov = max(ov, abs(rel[d]) - half)
+    end
+    return ov
+end
+
+@inline function cell_overflow_distance(rel::SVector{D, T}, s::SVector{D, T}) where {D, T <: Real}
+    ov = zero(T)
+    @inbounds for d in 1:D
+        ov = max(ov, abs(rel[d]) - T(0.5) * s[d])
+    end
+    return ov
+end
+
+@inline update_cell_overflow!(::Nothing, ov) = nothing
+@inline function update_cell_overflow!(ov_dev::AbstractVector{UInt32}, ov)
+    bits = overflow_bits(ov)
+    bits == UInt32(0) && return nothing
+    @inbounds ov_dev[1] >= bits && return nothing
+    CUDA.atomic_max!(pointer(ov_dev, 1), bits)
+    return nothing
+end
+
 #---------------------------------------------------------------
 # Cell relative positions (DualSPHysics `poscell`)
 #---------------------------------------------------------------
@@ -493,6 +597,49 @@ end
     )
 end
 
+"""
+    VelRho{D, T}
+
+Packed `(velocity, density)` pair for an evaluated particle state. In 3D
+`Float32` the struct is 16 bytes, allowing a single 128-bit `LDG.E.128` /
+`STG.E.128` transaction (`v4.b32`) per particle instead of separate 12-byte
+velocity and 4-byte density accesses across two arrays.
+"""
+struct VelRho{D, T}
+    vel::SVector{D, T}
+    rho::T
+end
+
+@inline load_vel_rho(vr::AbstractVector{VelRho{D, T}}, j::Integer) where {D, T} = @inbounds vr[j]
+@inline function load_vel_rho(vr::CuDeviceArray{VelRho{3, Float32}, N, AS}, j::Integer) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr)), j, Val(16))
+    return VelRho{3, Float32}(
+        SVector{3, Float32}(
+            reinterpret(Float32, v[1].value),
+            reinterpret(Float32, v[2].value),
+            reinterpret(Float32, v[3].value),
+        ),
+        reinterpret(Float32, v[4].value),
+    )
+end
+
+@inline store_vel_rho!(::Nothing, i, v, ρ) = nothing
+@inline function store_vel_rho!(vr::AbstractVector{VelRho{D, T}}, i::Integer, v, ρ) where {D, T}
+    @inbounds vr[i] = VelRho{D, T}(SVector{D, T}(v), T(ρ))
+    return nothing
+end
+@inline function store_vel_rho!(vr::CuDeviceArray{VelRho{3, Float32}, N, AS}, i::Integer,
+                                v::SVector{3, Float32}, ρ::Float32) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    packed = (VecElement(reinterpret(UInt32, v[1])),
+              VecElement(reinterpret(UInt32, v[2])),
+              VecElement(reinterpret(UInt32, v[3])),
+              VecElement(reinterpret(UInt32, ρ)))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr)), packed, i, Val(16))
+    return nothing
+end
+
 @inline function pair_vector(PosCells::AbstractVector{PosCell{D, T}}, pᵢ::PosCell{D, T}, j::Int32,
                              rowcell::Int32, row::CellRow, s::T) where {D, T <: Real}
     pⱼ = load_pos_cell(PosCells, j)
@@ -545,6 +692,7 @@ mutable struct CellListWorkspace{D, T, R, Rx}
     WallCounts::CuVector{Int32}      # capacity >= ncells when partitioned, else empty
     n_fluid_dev::CuVector{Int32}     # 1-element live fluid count when partitioned, else empty
     n_fluid::Int
+    cell_overflow::CuVector{UInt32}  # 1-element live monotonic max cell overflow (Float32 bits)
     Perm::CuVector{Int32}            # length n, new index -> old index
     CellIDScratch::CuVector{Int32}   # length n, cell of particle (old order)
     bbox_ws::BoundingBoxWorkspace{D, T}
@@ -613,6 +761,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         CuVector{Int32}(undef, partitioned ? counts_capacity : 0),
         partitioned ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         0,
+        CUDA.zeros(UInt32, 1),
         CuVector{Int32}(undef, n),
         CuVector{Int32}(undef, n),
         bbox_ws,
@@ -1571,6 +1720,7 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R}, Position::CuVector{SV
     end
 
     @cuda threads=threads blocks=blocks gather_kernel!(ws.Perm, srcs, dsts, Int32(n))
+    fill!(ws.cell_overflow, UInt32(0))
 
     ws.nrebuilds += 1
     return grid

@@ -1,0 +1,404 @@
+module PackedVelRhoAndSphClipTests
+
+using Test, SPHExampleGPU, CUDA, StaticArrays, LinearAlgebra
+
+const G = SPHExampleGPU.GPUCellGrid
+
+include(joinpath(@__DIR__, "..", "benchmark", "cases.jl"))
+
+function vel_rho_roundtrip_kernel!(dst, src_v, src_r, out_v, out_r, n::Int32)
+    i = G.thread_index()
+    i > n && return nothing
+    @inbounds begin
+        G.store_vel_rho!(dst, i, src_v[i], src_r[i])
+        vr = G.load_vel_rho(dst, i)
+        out_v[i] = vr.vel
+        out_r[i] = vr.rho
+    end
+    return nothing
+end
+
+function run_bench_case(build, ::Type{T}; R = 1, Rx = 4, bf = true, part = true,
+                        pack_vr = true, sph_clip = true, skin = 0.0,
+                        double_pos = true, fuse = true, lanes = 1,
+                        scheme = SymplecticTimeStepping(), sim_time = 0.006,
+                        damping = nothing) where {T}
+    return mktempdir() do save
+        kw = build(T, save)
+        meta = kw.SimMetaData
+        meta.GPUCellSubdivision = R
+        meta.GPUXCellSubdivision = Rx
+        meta.GPUBoundaryForces = bf
+        meta.GPUPartitionedCellList = part
+        meta.GPUPackVelRho = pack_vr
+        meta.GPUSphericalRowClip = sph_clip
+        meta.GPURebuildSkin = skin
+        meta.GPUDoublePosition = double_pos
+        meta.GPUFusePredictor = fuse
+        meta.GPULanesPerParticle = lanes
+        meta.GPUUseGraph = true
+        meta.GPUAsyncOutput = false
+        meta.SimulationTime = sim_time
+        meta.OutputTimes = sim_time
+        host = AllocateDataStructures(kw.SimGeometry, meta)
+        logger = SimulationLogger(save)
+        res = try
+            redirect_stdout(devnull) do
+                RunSimulation(; merge(kw, (; SimTimeStepping = scheme, SimDamping = damping))...,
+                    SimParticles = host, SimLogger = logger)
+            end
+        finally
+            close(logger.LoggerIo)
+        end
+        ord = sortperm(host.ID)
+        return (; pos = copy(host.Position[ord]), vel = copy(host.Velocity[ord]),
+                  rho = copy(host.Density[ord]), steps = meta.Iteration,
+                  rebuilds = res.diagnostics.cell_list_rebuilds,
+                  cfg = res.configuration.effective)
+    end
+end
+
+function run_synthetic_3d_updated_mdbc(; R = 2, Rx = 4, pack_vr = true, sph_clip = true,
+                                       skin = 0.0, lanes = 1, bf = false)
+    return mktempdir() do save
+        T = Float32
+        dx = T(0.04)
+        wall_pts = SVector{3, T}[]
+        ghost_pts = SVector{3, T}[]
+        normals = SVector{3, T}[]
+        for i in 0:5, j in 0:5
+            w = SVector{3, T}(i * dx, j * dx, zero(T))
+            nrm = SVector{3, T}(zero(T), zero(T), dx)
+            push!(wall_pts, w)
+            push!(ghost_pts, w + nrm)
+            push!(normals, nrm)
+        end
+        fluid_pts = [SVector{3, T}(i * dx, j * dx, k * dx) for i in 1:4 for j in 1:4 for k in 1:4]
+        geom = [
+            SPHGeometry{3, T}(Particles = particle_struct_array(wall_pts, T(1000);
+                GhostPoints = ghost_pts, GhostNormals = normals),
+                GroupMarker = 1, Type = Moving,
+                Motion = MotionDetails{3, T}(Velocity = T(0.25), StartTime = zero(T), Duration = one(T),
+                    Direction = SVector{3, T}(1, 0, 0))),
+            SPHGeometry{3, T}(fluid_pts; Density = 1002, GroupMarker = 2, Type = Fluid),
+        ]
+        consts = SimulationConstants{T}(dx = dx, c₀ = T(20), g = T(9.81), m₀ = T(1000) * dx^3)
+        meta = SimulationMetaData{3, T, NoShifting, NoKernelOutput, UpdatedMDBC}(
+            SimulationName = "Synth3DUpdatedMDBC", SaveLocation = save,
+            SimulationTime = 0.006, OutputTimes = 0.006,
+            VisualizeInParaview = false, OpenLogFile = false,
+            GPUCellSubdivision = R, GPUXCellSubdivision = Rx,
+            GPUBoundaryForces = bf, GPUPackVelRho = pack_vr,
+            GPUSphericalRowClip = sph_clip, GPURebuildSkin = skin,
+            GPUDoublePosition = true, GPULanesPerParticle = lanes,
+            GPUUseGraph = true, GPUAsyncOutput = false)
+        host = AllocateDataStructures(geom, meta)
+        logger = SimulationLogger(save)
+        res = try
+            redirect_stdout(devnull) do
+                RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
+                    SimKernel = SPHKernelInstance{3, T}(WendlandC2(); dx = dx),
+                    SimLogger = logger, SimParticles = host,
+                    SimViscosity = ArtificialViscosity(),
+                    SimDensityDiffusion = LinearDensityDiffusion(),
+                    SimTimeStepping = SymplecticTimeStepping())
+            end
+        finally
+            close(logger.LoggerIo)
+        end
+        ord = sortperm(host.ID)
+        return (; pos = copy(host.Position[ord]), vel = copy(host.Velocity[ord]),
+                  rho = copy(host.Density[ord]), steps = meta.Iteration,
+                  cfg = res.configuration.effective)
+    end
+end
+
+function run_synthetic_3d_floating(; R = 2, Rx = 4, pack_vr = true, sph_clip = true, lanes = 1)
+    return mktempdir() do save
+        T = Float32
+        dx = T(0.04)
+        fluid_pts = [SVector{3, T}(i * dx, j * dx, k * dx) for i in 0:5 for j in 0:5 for k in 0:3]
+        float_pts = [SVector{3, T}((2 + i) * dx, (2 + j) * dx, (4 + k) * dx) for i in 0:1 for j in 0:1 for k in 0:1]
+        geom = [
+            SPHGeometry{3, T}(fluid_pts; Density = 1000, GroupMarker = 1, Type = Fluid),
+            SPHGeometry{3, T}(float_pts; Density = 1000, GroupMarker = 2, Type = Floating,
+                Floating = FloatingDetails{T}(RelativeWeight = T(0.8))),
+        ]
+        consts = SimulationConstants{T}(dx = dx, c₀ = T(20), g = T(9.81), m₀ = T(1000) * dx^3)
+        meta = SimulationMetaData{3, T}(
+            SimulationName = "Synth3DFloating", SaveLocation = save,
+            SimulationTime = 0.006, OutputTimes = 0.006,
+            VisualizeInParaview = false, OpenLogFile = false,
+            GPUCellSubdivision = R, GPUXCellSubdivision = Rx,
+            GPUPackVelRho = pack_vr, GPUSphericalRowClip = sph_clip,
+            GPUDoublePosition = true, GPULanesPerParticle = lanes,
+            GPUUseGraph = true, GPUAsyncOutput = false)
+        host = AllocateDataStructures(geom, meta)
+        logger = SimulationLogger(save)
+        res = try
+            redirect_stdout(devnull) do
+                RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
+                    SimKernel = SPHKernelInstance{3, T}(WendlandC2(); dx = dx),
+                    SimLogger = logger, SimParticles = host,
+                    SimViscosity = ArtificialViscosity(),
+                    SimDensityDiffusion = LinearDensityDiffusion(),
+                    SimTimeStepping = SymplecticTimeStepping())
+            end
+        finally
+            close(logger.LoggerIo)
+        end
+        ord = sortperm(host.ID)
+        return (; pos = copy(host.Position[ord]), vel = copy(host.Velocity[ord]),
+                  rho = copy(host.Density[ord]), steps = meta.Iteration,
+                  cfg = res.configuration.effective)
+    end
+end
+
+@testset "Packed VelRho4 and spherical row-range clipping" begin
+    @testset "VelRho4 layout and 128-bit device round-trip" begin
+        @test sizeof(G.VelRho{3, Float32}) == 16
+        n = 64
+        v_h = [SVector{3, Float32}(Float32(i) * -0.37f0, Float32(i) * 1.25f0, i == 7 ? Float32(1e-40) : Float32(-0.5f0)) for i in 1:n]
+        r_h = Float32[995.0f0 + 0.13f0 * i for i in 1:n]
+        vr_d = CuVector{G.VelRho{3, Float32}}(undef, n)
+        out_v = CuVector{SVector{3, Float32}}(undef, n)
+        out_r = CuVector{Float32}(undef, n)
+        @cuda threads=64 blocks=1 vel_rho_roundtrip_kernel!(vr_d, CuArray(v_h), CuArray(r_h), out_v, out_r, Int32(n))
+        @test Array(out_v) == v_h
+        @test Array(out_r) == r_h
+    end
+
+    @testset "overflow bit encoding is conservative for Float32, Float64 and nonfinite values" begin
+        @test G.overflow_bits(0.0f0) == UInt32(0)
+        @test G.overflow_bits(-1.0f0) == UInt32(0)
+        @test G.overflow_bits(0.0) == UInt32(0)
+        @test G.overflow_bits(-0.5) == UInt32(0)
+
+        x32 = 0.0375f0
+        @test reinterpret(Float32, G.overflow_bits(x32)) == x32
+        x64 = 0.0375 + 1e-12
+        b64 = G.overflow_bits(x64)
+        @test Float64(reinterpret(Float32, b64)) >= x64
+
+        @test isinf(reinterpret(Float32, G.overflow_bits(Inf32)))
+        @test isinf(reinterpret(Float32, G.overflow_bits(NaN32)))
+        @test isinf(reinterpret(Float32, G.overflow_bits(Inf)))
+        @test isinf(reinterpret(Float32, G.overflow_bits(NaN)))
+    end
+
+    @testset "spherical_row_xbounds never excludes any point within H (2D and 3D)" begin
+        for (D, R, Rx) in ((2, 2, 4), (3, 2, 4), (3, 2, 2)), T in (Float32, Float64)
+            H = T(0.1)
+            H² = H * H
+            H⁻¹ = inv(H)
+            grid = CellGrid{D, R, Rx}(ntuple(_ -> Int32(0), D), ntuple(_ -> Int32(16), D), Int32(16^D))
+            s = cell_size(grid, H)
+            sx = G.axis_scale(s, 1)
+            sy = G.axis_scale(s, 2)
+            sz = D == 3 ? G.axis_scale(s, 3) : zero(T)
+
+            for δ in (zero(T), T(0.04) * H, T(0.12) * H)
+                skipped = 0
+                total_rows = 0
+                for rel in (
+                    SVector{D, T}(ntuple(_ -> zero(T), D)),
+                    SVector{D, T}(ntuple(d -> T(0.5) * G.axis_scale(s, d) + δ, D)),
+                    SVector{D, T}(ntuple(d -> -T(0.5) * G.axis_scale(s, d) - δ, D)),
+                )
+                    for row in G.cell_rows(grid)
+                        total_rows += 1
+                        dx_lo, dx_hi = G.spherical_row_xbounds(grid, row, rel, s, H, H², H⁻¹, δ)
+                        if dx_lo > dx_hi
+                            skipped += 1
+                        else
+                            @test -Int32(Rx) <= dx_lo <= dx_hi <= Int32(Rx)
+                        end
+                        # Check closest possible point in every subcell dx in -Rx:Rx.
+                        for dx in -Int32(Rx):Int32(Rx)
+                            ux = abs(rel[1] - T(dx) * sx)
+                            uy = abs(rel[2] - T(row.dy) * sy)
+                            uz = D == 3 ? abs(rel[3] - T(row.dz) * sz) : zero(T)
+                            mx = max(zero(T), ux - (T(0.5) * sx + δ))
+                            my = max(zero(T), uy - (T(0.5) * sy + δ))
+                            mz = D == 3 ? max(zero(T), uz - (T(0.5) * sz + δ)) : zero(T)
+                            if mx * mx + my * my + mz * mz <= H²
+                                @test dx_lo <= dx <= dx_hi
+                            end
+                        end
+                    end
+                end
+                # Corner rows at R=2 must actually be pruned for small δ.
+                if D == 3 && δ <= T(0.04) * H
+                    @test skipped > 0
+                end
+            end
+
+            # Infinite overflow falls back to full [-Rx, Rx] box.
+            for row in G.cell_rows(grid)
+                dx_lo, dx_hi = G.spherical_row_xbounds(grid, row, zero(SVector{D, T}), s, H, H², H⁻¹, T(Inf))
+                @test dx_lo == -Int32(Rx) && dx_hi == Int32(Rx)
+            end
+        end
+    end
+
+    @testset "metadata validation and effective_configuration" begin
+        @test_throws ArgumentError SimulationMetaData{3, Float32}(SimulationName = "x", SaveLocation = tempdir(), GPURebuildSkin = -0.01)
+        @test_throws ArgumentError SimulationMetaData{3, Float32}(SimulationName = "x", SaveLocation = tempdir(), GPURebuildSkin = NaN)
+        @test_throws ArgumentError SimulationMetaData{3, Float32}(SimulationName = "x", SaveLocation = tempdir(), GPURebuildSkin = Inf)
+
+        k3 = SPHKernelInstance{3, Float32}(WendlandC2(); dx = 0.02f0)
+        m_r1 = SimulationMetaData{3, Float32}(SimulationName = "x", SaveLocation = tempdir())
+        @test_throws ArgumentError (m_r1.GPURebuildSkin = -0.1)
+        c_r1 = effective_configuration(m_r1, k3, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 64)
+        @test c_r1.effective.pack_vel_rho
+        @test !c_r1.effective.spherical_row_clip
+        @test c_r1.effective.rebuild_skin == 0.0
+
+        m_r2 = SimulationMetaData{3, Float32}(SimulationName = "x", SaveLocation = tempdir(),
+            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPURebuildSkin = 0.04)
+        c_r2 = effective_configuration(m_r2, k3, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 64)
+        @test c_r2.effective.pack_vel_rho
+        @test c_r2.effective.spherical_row_clip
+        @test c_r2.effective.rebuild_skin == 0.04
+
+        k2 = SPHKernelInstance{2, Float32}(WendlandC2(); dx = 0.02f0)
+        m_2d = SimulationMetaData{2, Float32}(SimulationName = "x", SaveLocation = tempdir(), GPUCellSubdivision = 2)
+        c_2d = effective_configuration(m_2d, k2, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 64)
+        @test !c_2d.effective.pack_vel_rho
+        @test c_2d.effective.spherical_row_clip
+
+        k3_64 = SPHKernelInstance{3, Float64}(WendlandC2(); dx = 0.02)
+        m_64 = SimulationMetaData{3, Float64}(SimulationName = "x", SaveLocation = tempdir(), GPUCellSubdivision = 2)
+        c_64 = effective_configuration(m_64, k3_64, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 64)
+        @test !c_64.effective.pack_vel_rho
+        @test c_64.effective.spherical_row_clip
+    end
+
+    @testset "GPUPackVelRho is bit-exact across 3D Float32 modes" begin
+        # DBC fused/unfused, partitioned/unpartitioned, single-neighbor, damping
+        damp = DampingZone(SVector{3, Float32}(0.5f0, 0f0, 0f0), SVector{3, Float32}(1.5f0, 0f0, 0f0);
+            rate = 1.0)
+        for (fuse, part, double_pos, scheme, dmp) in (
+            (true,  true,  true,  SymplecticTimeStepping(),     nothing),
+            (false, true,  true,  SymplecticTimeStepping(),     damp),
+            (true,  false, false, SymplecticTimeStepping(),     nothing),
+            (false, true,  true,  SingleNeighborTimeStepping(), nothing),
+        )
+            a = run_bench_case(dambreak_3d, Float32; R = 1, Rx = 4, pack_vr = false, sph_clip = false,
+                fuse, part, double_pos, scheme, damping = dmp, sim_time = 0.006)
+            b = run_bench_case(dambreak_3d, Float32; R = 1, Rx = 4, pack_vr = true, sph_clip = false,
+                fuse, part, double_pos, scheme, damping = dmp, sim_time = 0.006)
+            @test !a.cfg.pack_vel_rho && b.cfg.pack_vel_rho
+            @test a.steps == b.steps > 1
+            @test a.pos == b.pos
+            @test a.vel == b.vel
+            @test a.rho == b.rho
+        end
+
+        # SimpleMDBC
+        a_m = run_bench_case(duckling_3d_mdbc, Float32; R = 1, Rx = 4, pack_vr = false, sph_clip = false, sim_time = 0.004)
+        b_m = run_bench_case(duckling_3d_mdbc, Float32; R = 1, Rx = 4, pack_vr = true, sph_clip = false, sim_time = 0.004)
+        @test a_m.steps == b_m.steps > 1
+        @test a_m.pos == b_m.pos && a_m.vel == b_m.vel && a_m.rho == b_m.rho
+
+        # UpdatedMDBC + moving wall
+        a_u = run_synthetic_3d_updated_mdbc(; R = 2, Rx = 4, pack_vr = false, sph_clip = true)
+        b_u = run_synthetic_3d_updated_mdbc(; R = 2, Rx = 4, pack_vr = true, sph_clip = true)
+        @test a_u.steps == b_u.steps > 1
+        @test a_u.pos == b_u.pos && a_u.vel == b_u.vel && a_u.rho == b_u.rho
+
+        # 3D Floating body
+        a_f = run_synthetic_3d_floating(; R = 2, Rx = 4, pack_vr = false, sph_clip = true)
+        b_f = run_synthetic_3d_floating(; R = 2, Rx = 4, pack_vr = true, sph_clip = true)
+        @test a_f.steps == b_f.steps > 1
+        @test a_f.pos == b_f.pos && a_f.vel == b_f.vel && a_f.rho == b_f.rho
+    end
+
+    @testset "GPUSphericalRowClip preserves exact neighbor set and GPURebuildSkin triggers cleanly" begin
+        for (build, T, double_pos, part) in (
+            (dambreak_3d,      Float32, true,  true),
+            (dambreak_3d,      Float32, false, true),
+            (dambreak_3d,      Float64, false, false),
+            (duckling_3d_mdbc, Float32, true,  true),
+            (still_wedge_mdbc, Float32, true,  true),
+        )
+            a = run_bench_case(build, T; R = 2, Rx = 4, sph_clip = false, skin = 0.0,
+                double_pos, part, lanes = 1, sim_time = 0.006)
+            b = run_bench_case(build, T; R = 2, Rx = 4, sph_clip = true, skin = 0.0,
+                double_pos, part, lanes = 1, sim_time = 0.006)
+            @test !a.cfg.spherical_row_clip && b.cfg.spherical_row_clip
+            @test a.steps == b.steps > 1
+            @test a.rebuilds == b.rebuilds
+            tol = T === Float32 ? 1e-6 : 1e-12
+            @test maximum(norm.(a.pos .- b.pos)) <= tol
+            @test maximum(norm.(a.vel .- b.vel)) <= 10 * tol
+            @test maximum(abs.(a.rho .- b.rho)) <= 1000 * tol
+        end
+
+        # UpdatedMDBC + moving wall and Floating body with SphClip
+        a_u = run_synthetic_3d_updated_mdbc(; R = 2, Rx = 4, sph_clip = false)
+        b_u = run_synthetic_3d_updated_mdbc(; R = 2, Rx = 4, sph_clip = true)
+        @test a_u.steps == b_u.steps > 1
+        @test maximum(norm.(a_u.pos .- b_u.pos)) == 0
+        @test maximum(abs.(a_u.rho .- b_u.rho)) == 0
+
+        a_f = run_synthetic_3d_floating(; R = 2, Rx = 4, sph_clip = false)
+        b_f = run_synthetic_3d_floating(; R = 2, Rx = 4, sph_clip = true)
+        @test a_f.steps == b_f.steps > 1
+        @test maximum(norm.(a_f.pos .- b_f.pos)) == 0
+        @test maximum(abs.(a_f.rho .- b_f.rho)) == 0
+
+        # GPURebuildSkin triggers rebuilds once overflow reaches skin*H while matching physics.
+        base = run_bench_case(dambreak_3d, Float32; R = 2, Rx = 4, sph_clip = true, skin = 0.0,
+            lanes = 1, sim_time = 0.04)
+        tight = run_bench_case(dambreak_3d, Float32; R = 2, Rx = 4, sph_clip = true, skin = 0.02,
+            lanes = 1, sim_time = 0.04)
+        @test tight.rebuilds > base.rebuilds
+        @test tight.steps == base.steps
+        @test maximum(norm.(tight.pos .- base.pos)) < 1e-5
+        @test maximum(abs.(tight.rho .- base.rho)) < 1e-2
+    end
+
+    @testset "GPUWorkspace reuse with packed VelRho4 and SphClip" begin
+        ws = GPUWorkspace()
+        function run_ws(pack_vr, sph_clip, skin)
+            mktempdir() do save
+                kw = dambreak_3d(Float32, save)
+                meta = kw.SimMetaData
+                meta.GPUCellSubdivision = 2
+                meta.GPUXCellSubdivision = 4
+                meta.GPUPackVelRho = pack_vr
+                meta.GPUSphericalRowClip = sph_clip
+                meta.GPURebuildSkin = skin
+                meta.GPUDoublePosition = true
+                meta.GPUAsyncOutput = false
+                meta.SimulationTime = 0.005
+                meta.OutputTimes = 0.005
+                host = AllocateDataStructures(kw.SimGeometry, meta)
+                logger = SimulationLogger(save)
+                try
+                    redirect_stdout(devnull) do
+                        RunSimulation(; kw..., SimParticles = host, SimLogger = logger, SimWorkspace = ws)
+                    end
+                finally
+                    close(logger.LoggerIo)
+                end
+                ord = sortperm(host.ID)
+                return copy(host.Position[ord]), copy(host.Density[ord])
+            end
+        end
+        p1, r1 = run_ws(true, true, 0.0)
+        p2, r2 = run_ws(true, true, 0.0)
+        @test ws.runs == 2 && ws.reuses == 1
+        @test p1 == p2 && r1 == r2
+        # A failed run clears cached workspace storage; re-prime before each signature check.
+        @test_throws ArgumentError run_ws(false, true, 0.0)
+        run_ws(true, true, 0.0)
+        @test_throws ArgumentError run_ws(true, false, 0.0)
+        run_ws(true, true, 0.0)
+        @test_throws ArgumentError run_ws(true, true, 0.04)
+        empty!(ws)
+    end
+end
+
+end # module

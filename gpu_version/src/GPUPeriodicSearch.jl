@@ -270,18 +270,20 @@ end
 @inline function mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
                                    Density, ParticleType, SimKernel, m₀, lane, lanes,
                                    Velocity, InvDensity, ::Nothing, periodic_bounds = nothing,
-                                   fluid_only::Val = Val(false))
+                                   fluid_only::Val = Val(false), vel_rho = nothing,
+                                   cell_overflow = nothing, sph_clip::Val = Val(false))
     cg = cell_coords(gp, bin_scale(grid, SimKernel.H⁻¹))
     lg = ntuple(d -> cg[d] - grid.origin[d], length(cg))
     ref = mdbc_reference(Pairs, gp, cg, s)
-    return mdbc_rows(b, A, ref, lg, grid, CellStart, Pairs, s, Density, ParticleType,
-        SimKernel, m₀, lane, lanes, Velocity, InvDensity, fluid_only)
+    return mdbc_rows(b, A, ref, gp, cg, lg, grid, CellStart, Pairs, s, Density, ParticleType,
+        SimKernel, m₀, lane, lanes, Velocity, InvDensity, fluid_only, vel_rho, cell_overflow, sph_clip)
 end
 
 @inline function mdbc_neighborhood(b, A, gp, Pairs, Position, grid::CellGrid{D}, CellStart, s,
                                    Density, ParticleType, SimKernel, m₀, lane, lanes,
                                    Velocity, InvDensity, periodicity::PeriodicBoundary, periodic_bounds = nothing,
-                                   fluid_only::Val = Val(false)) where {D}
+                                   fluid_only::Val = Val(false), vel_rho = nothing,
+                                   cell_overflow = nothing, sph_clip::Val = Val(false)) where {D}
     cg = cell_coords(gp, bin_scale(grid, SimKernel.H⁻¹))
     pairs = PeriodicPairSource(eltype(Density), Position)
     rows = periodic_bounds === nothing ? PeriodicRows(grid, cg, typeof(periodicity.lower).(s), periodicity) :
@@ -290,7 +292,7 @@ end
         jlo, jhi = periodic_row_range(grid, CellStart, row)
         if jlo <= jhi
             b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, gp, pairs, Int32(0), row,
-                s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only)
+                s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
         end
     end
     return b, A

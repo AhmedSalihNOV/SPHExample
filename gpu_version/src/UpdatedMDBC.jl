@@ -9,6 +9,13 @@ end
     @inbounds speed = SVector{N, T}(zero(T), (VW * velocity[j])...)
     return b + hcat(density, speed)
 end
+@inline function mdbc_accumulate_vel(b::SMatrix{N, 2, T}, mass, W, grad, VW, vⱼ) where {N, T}
+    density = SVector{N, T}(mass * W, (mass * grad)...)
+    speed = SVector{N, T}(zero(T), (VW * vⱼ)...)
+    return b + hcat(density, speed)
+end
+@inline mdbc_accumulate_vel(b::SVector{N, T}, mass, W, grad, VW, vⱼ) where {N, T} =
+    mdbc_accumulate(b, mass, W, grad, VW, nothing, Int32(0))
 
 @inline boundary_slot(::Nothing, types, i) = Int32(0)
 @inline function boundary_slot(data, types, i)
@@ -143,7 +150,8 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
                               prescribed_motion, coefficient_slot::Int32,
                               InvDensity, Pressure, ::Val{K}, ::Val{Compact}, nghost::Int32, periodicity, periodic_bounds,
                               ::Val{MirrorViscosity}, ::Val{NormalImpedance}, floating_state = nothing,
-                              fluid_only::Val = Val(false)) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
+                              fluid_only::Val = Val(false), vel_rho = nothing,
+                              cell_overflow = nothing, sph_clip::Val = Val(false)) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t = thread_index()
@@ -173,7 +181,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         end
         s = cell_size(grid, SimKernel.H)
         b, A = mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
-            Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, periodicity, periodic_bounds, fluid_only)
+            Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, periodicity, periodic_bounds, fluid_only, vel_rho, cell_overflow, sph_clip)
     end
     if K > 1
         b = lanes_sum(b, Val(K))
@@ -215,6 +223,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
             ρ = ρ₀ + pressure / c₀^2
         end
         Density[i] = active ? ρ : ρ₀
+        store_vel_rho!(vel_rho, i, wall_velocity, Density[i])
         store_inverse_density!(InvDensity, i, Density[i])
         p_wall = active ? pressure : zero(T)
         store_pressure!(Pressure, i, iszero(SimConstants.BackgroundPressure) ? p_wall : p_wall + SimConstants.BackgroundPressure)
@@ -242,7 +251,8 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                fraction = 0.0,
                                compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing,
                                periodicity = nothing, periodic_bounds = nothing, mirror_viscosity::Bool = true,
-                               normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false))
+                               normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false),
+                               vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false))
     n = length(GhostIndex)
     n == 0 && return nothing
     if !prepared && prescribed_motion !== nothing
@@ -255,6 +265,6 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
         Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
         CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
         inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
-        Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only)
+        Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip)
     return nothing
 end

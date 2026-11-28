@@ -4,7 +4,8 @@ using CUDA
 using StaticArrays
 using ..SimulationGeometry: Moving
 using ..GPUStepState: step_active, step_time, step_dt
-using ..GPUKernels: store_pos_cell!
+using ..GPUCellGrid: store_vel_rho!, update_cell_overflow!
+using ..GPUKernels: store_pos_cell!, store_pos_cell_overflow!
 
 export RotationMotion, rotation_state, rotation_position
 
@@ -145,7 +146,8 @@ function rotation_coefficients_kernel!(motion, step, fraction)
 end
 
 function rotation_kernel!(position, velocity, types, groups, motion, step,
-                          pos_cells, cell_ids, grid, H, coefficient_slot, n)
+                          pos_cells, cell_ids, grid, H, coefficient_slot, n,
+                          vel_rho = nothing, density = nothing, cell_overflow = nothing)
     step_active(step) || return nothing
     slot = (blockIdx().x - 1) * blockDim().x + threadIdx().x
     @inbounds if slot <= n
@@ -155,9 +157,14 @@ function rotation_kernel!(position, velocity, types, groups, motion, step,
             r = motion.reference[slot] - motion.center
             x = motion.center + SVector(c*r[1] - s*r[2], s*r[1] + c*r[2])
             r = x - motion.center
+            v = SVector(-omega*r[2], omega*r[1])
             position[i] = x
-            velocity[i] = SVector(-omega*r[2], omega*r[1])
-            store_pos_cell!(pos_cells, i, position[i], cell_ids, grid, H)
+            velocity[i] = v
+            if vel_rho !== nothing
+                store_vel_rho!(vel_rho, i, v, density[i])
+            end
+            ov = store_pos_cell_overflow!(pos_cells, cell_overflow, i, position[i], cell_ids, grid, H)
+            update_cell_overflow!(cell_overflow, ov)
         end
     end
     return nothing
@@ -166,14 +173,16 @@ end
 launch_rotation!(::Nothing, args...; kwargs...) = nothing
 function launch_rotation!(motion, position, velocity, types, groups, ids, step;
         fraction = 0.0, pos_cells = nothing, cell_ids = nothing, grid = nothing, H = nothing,
-        prepared::Bool = false, coefficient_slot::Int = 1)
+        prepared::Bool = false, coefficient_slot::Int = 1,
+        vel_rho = nothing, density = nothing, cell_overflow = nothing)
     n = length(motion.indices)
     n == 0 && return nothing
     if !prepared
         @cuda threads=1 blocks=1 rotation_coefficients_kernel!(motion, step, Float64(fraction))
     end
     @cuda threads=256 blocks=cld(n, 256) rotation_kernel!(position, velocity, types, groups,
-        motion, step, pos_cells, cell_ids, grid, H, prepared ? coefficient_slot : 1, n)
+        motion, step, pos_cells, cell_ids, grid, H, prepared ? coefficient_slot : 1, n,
+        vel_rho, density, cell_overflow)
     return nothing
 end
 

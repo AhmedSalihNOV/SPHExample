@@ -234,6 +234,47 @@ if CUDA.functional()
         @test isapprox(maximum(norm.(part.pos .- ref.pos)), 0.0; atol = 1e-6)
         @test isapprox(maximum(abs.(part.rho .- ref.rho)), 0.0; atol = 1e-4)
     end
+
+    @testset "partitioned FourtakasDensityDiffusion respects fast_math" begin
+        T = Float32
+        dx = 0.02f0
+        V = SVector{3, T}
+        # Fluid-only cube so pair order is identical between unpartitioned and partitioned.
+        pts = vec([V(dx * i, dx * j, dx * k) for i in 0:3, j in 0:3, k in 0:3])
+        rho = Float32[1000f0 + 3.5f0 * sin(Float32(i)) for i in eachindex(pts)]
+        vel = [V(0.1f0, -0.05f0, 0.02f0) for _ in pts]
+        geom = [SPHGeometry{3, T}(Particles = particle_struct_array(pts, 1000f0; Density = rho, Velocity = vel),
+            GroupMarker = 1, Type = Fluid)]
+        consts = SimulationConstants{T}(3; dx, c₀ = 20f0, g = 9.81f0)
+        kernel = SPHKernelInstance{3, T}(WendlandC2(); dx)
+        meta = SimulationMetaData{3, T}(SimulationName = "PartFourtakas", SaveLocation = tempdir(),
+            VisualizeInParaview = false, OpenLogFile = false, GPUCompactBuffers = true)
+        host = AllocateDataStructures(geom, meta)
+        gpu = upload_particles(host, meta)
+        cl = CellListWorkspace{3, T}(length(host); reach = 1, x_reach = 4, partitioned = true)
+        DRIVER.rebuild_cell_list!(gpu, cl, kernel.H⁻¹; constants = consts, kernel)
+        sup = GPUSupportArrays{3, T}(gpu, meta)
+        step = SPHExampleGPU.GPUStepState.HostStep(0.001, 0.0)
+        diff = FourtakasDensityDiffusion(full = true)
+        visc = ArtificialViscosity()
+
+        function eval_drho(use_part::Bool, fm::Bool)
+            drho = CUDA.zeros(T, length(gpu))
+            acc = CUDA.zeros(V, length(gpu))
+            K.launch_interactions!(drho, acc, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
+                gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID, cl.grid_dev, step,
+                diff, visc, kernel, consts, Val(false), Val(false);
+                fast_math = fm, fastmath = false,
+                wall_cell_start = use_part ? cl.WallCellStart : nothing,
+                n_fluid_dev = use_part ? cl.n_fluid_dev : nothing)
+            CUDA.synchronize()
+            return Array(drho)
+        end
+
+        for fm in (false, true)
+            @test eval_drho(true, fm) == eval_drho(false, fm)
+        end
+    end
 end
 
 end

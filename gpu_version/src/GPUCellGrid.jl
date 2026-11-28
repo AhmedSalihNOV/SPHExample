@@ -50,7 +50,8 @@ export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
        PosCell, VelRho, CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
        load_vel_rho, store_vel_rho!, spherical_row_xbounds, clipped_row_range,
-       cell_overflow_distance, overflow_bits, load_cell_overflow, update_cell_overflow!,
+       cell_overflow_distance, overflow_bits, load_cell_overflow, load_cell_overflow_accepted,
+       load_cell_overflow_coherent, update_cell_overflow!, block_update_cell_overflow!,
        prepare_cell_grid!, sync_cell_grid!, consume_cell_grid!, GRID_OK, GRID_NOT_NEEDED, GRID_CAPACITY,
        GRID_NONFINITE, GRID_COORD_OVERFLOW, GRID_CELL_OVERFLOW, GRID_MAX_CELLS, GRID_FIXED_BOUNDS
 
@@ -395,6 +396,11 @@ end
 
 @inline row_range(grid::CellGrid, CellStart, c::Int32, row::CellRow) = row_range(grid, CellStart, c, row.off)
 
+# Bitwise finiteness check that LLVM fastmath (nnan/ninf) cannot fold away.
+@inline _is_finite_bits(x::Float32) = (reinterpret(UInt32, x) & UInt32(0x7f800000)) != UInt32(0x7f800000)
+@inline _is_finite_bits(x::Float64) = (reinterpret(UInt64, x) & UInt64(0x7ff0000000000000)) != UInt64(0x7ff0000000000000)
+@inline _is_finite_bits(x::Real) = isfinite(x)
+
 """
     spherical_row_xbounds(grid, row, rel, s, H, H², H⁻¹, δ) -> (dx_lo, dx_hi)
 
@@ -403,10 +409,13 @@ particle with cell-relative position `rel`, using the live conservative particle
 cell-overflow bound `δ = max_k max_d max(0, |rel_{k,d}| - s_d / 2)`.
 Returns `dx_lo > dx_hi` when the entire row lies outside the support sphere of
 radius `H`. Every candidate particle with `‖xᵢ - xⱼ‖ <= H` is guaranteed to lie
-in `dx_lo:dx_hi`.
+in `dx_lo:dx_hi`. Non-finite inputs fall back to the full `[-Rx, Rx]` range so
+`clipped_row_range` can never index `CellStart` out of bounds.
 """
 @inline function spherical_row_xbounds(grid::CellGrid{2, R, Rx}, row::CellRow,
                                        rel::SVector{2, T}, s, H::T, H²::T, H⁻¹::T, δ::T) where {R, Rx, T}
+    rx_i = Int32(Rx)
+    (_is_finite_bits(rel[1]) & _is_finite_bits(rel[2]) & _is_finite_bits(δ)) || return -rx_i, rx_i
     ε = T(1e-4) * H
     sx = axis_scale(s, 1)
     sy = axis_scale(s, 2)
@@ -422,11 +431,16 @@ in `dx_lo:dx_hi`.
     rx_f = T(Rx)
     lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
     hi_f = clamp((rel[1] + rx_max) * inv_sx, -rx_f - one(T), rx_f)
-    return unsafe_trunc(Int32, ceil(lo_f)), unsafe_trunc(Int32, floor(hi_f))
+    (_is_finite_bits(lo_f) & _is_finite_bits(hi_f)) || return -rx_i, rx_i
+    dx_lo = clamp(unsafe_trunc(Int32, ceil(lo_f)), -rx_i, rx_i + Int32(1))
+    dx_hi = clamp(unsafe_trunc(Int32, floor(hi_f)), -rx_i - Int32(1), rx_i)
+    return dx_lo, dx_hi
 end
 
 @inline function spherical_row_xbounds(grid::CellGrid{3, R, Rx}, row::CellRow,
                                        rel::SVector{3, T}, s, H::T, H²::T, H⁻¹::T, δ::T) where {R, Rx, T}
+    rx_i = Int32(Rx)
+    (_is_finite_bits(rel[1]) & _is_finite_bits(rel[2]) & _is_finite_bits(rel[3]) & _is_finite_bits(δ)) || return -rx_i, rx_i
     ε = T(1e-4) * H
     sx = axis_scale(s, 1)
     sy = axis_scale(s, 2)
@@ -446,7 +460,10 @@ end
     rx_f = T(Rx)
     lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
     hi_f = clamp((rel[1] + rx_max) * inv_sx, -rx_f - one(T), rx_f)
-    return unsafe_trunc(Int32, ceil(lo_f)), unsafe_trunc(Int32, floor(hi_f))
+    (_is_finite_bits(lo_f) & _is_finite_bits(hi_f)) || return -rx_i, rx_i
+    dx_lo = clamp(unsafe_trunc(Int32, ceil(lo_f)), -rx_i, rx_i + Int32(1))
+    dx_hi = clamp(unsafe_trunc(Int32, floor(hi_f)), -rx_i - Int32(1), rx_i)
+    return dx_lo, dx_hi
 end
 
 @inline function clipped_row_range(CellStart, rowcell::Int32, dx_lo::Int32, dx_hi::Int32)
@@ -458,18 +475,42 @@ end
 
 # Non-negative IEEE-754 floats preserve order under UInt32 bit reinterpretation.
 # Float64 rounds upward to the next Float32 so the bound stays strictly conservative.
-@inline overflow_bits(x::Float32) = x <= 0.0f0 ? UInt32(0) :
-    (!isfinite(x) ? reinterpret(UInt32, Inf32) : reinterpret(UInt32, x))
+# Check finiteness bitwise first so LLVM fastmath cannot fold NaN/Inf away.
+@inline function overflow_bits(x::Float32)
+    _is_finite_bits(x) || return reinterpret(UInt32, Inf32)
+    return x <= 0.0f0 ? UInt32(0) : reinterpret(UInt32, x)
+end
 @inline function overflow_bits(x::Float64)
+    _is_finite_bits(x) || return reinterpret(UInt32, Inf32)
     x <= 0.0 && return UInt32(0)
-    !isfinite(x) && return reinterpret(UInt32, Inf32)
     f = Float32(x)
     return reinterpret(UInt32, Float64(f) < x ? nextfloat(f) : f)
 end
 
-@inline load_cell_overflow(::Nothing, ::Type{T}) where {T} = zero(T)
-@inline load_cell_overflow(ov::AbstractVector{UInt32}, ::Type{T}) where {T} =
+# `cell_overflow` holds two UInt32 slots:
+#   slot 1: monotonic max overflow for accepted positions (and unfused predictor/motion writes)
+#   slot 2: monotonic max overflow written exclusively by fused gather+predict (`GPUFusePredictor`)
+# Keeping slot 1 read-only while fused prediction writes slot 2 avoids concurrent read/atomic-write races.
+@inline load_cell_overflow_accepted(::Nothing, ::Type{T}) where {T} = zero(T)
+@inline load_cell_overflow_accepted(ov::AbstractVector{UInt32}, ::Type{T}) where {T} =
     T(reinterpret(Float32, @inbounds ov[1]))
+
+@inline load_cell_overflow(::Nothing, ::Type{T}) where {T} = zero(T)
+@inline function load_cell_overflow(ov::AbstractVector{UInt32}, ::Type{T}) where {T}
+    @inbounds bits = length(ov) >= 2 ? max(ov[1], ov[2]) : ov[1]
+    return T(reinterpret(Float32, bits))
+end
+
+# L2-coherent read for `finish_kernel!` (including inside fused `complete_final_step!`
+# where the last block previously read `ov[1]` before `threadfence()`).
+@inline load_cell_overflow_coherent(::Nothing, ::Type{T}) where {T} = zero(T)
+@inline load_cell_overflow_coherent(ov::AbstractVector{UInt32}, ::Type{T}) where {T} =
+    load_cell_overflow(ov, T)
+@inline function load_cell_overflow_coherent(ov::CuDeviceArray{UInt32}, ::Type{T}) where {T}
+    b1 = CUDA.atomic_or!(pointer(ov, 1), UInt32(0))
+    b2 = length(ov) >= 2 ? CUDA.atomic_or!(pointer(ov, 2), UInt32(0)) : UInt32(0)
+    return T(reinterpret(Float32, max(b1, b2)))
+end
 
 @inline function cell_overflow_distance(rel::SVector{D, T}, s::T) where {D, T <: Real}
     half = T(0.5) * s
@@ -488,12 +529,50 @@ end
     return ov
 end
 
-@inline update_cell_overflow!(::Nothing, ov) = nothing
-@inline function update_cell_overflow!(ov_dev::AbstractVector{UInt32}, ov)
-    bits = overflow_bits(ov)
+@inline update_cell_overflow_bits!(::Nothing, bits::UInt32, slot::Int32 = Int32(1)) = nothing
+@inline function update_cell_overflow_bits!(ov_dev::AbstractVector{UInt32}, bits::UInt32, slot::Int32 = Int32(1))
     bits == UInt32(0) && return nothing
-    @inbounds ov_dev[1] >= bits && return nothing
-    CUDA.atomic_max!(pointer(ov_dev, 1), bits)
+    @inbounds ov_dev[slot] >= bits && return nothing
+    CUDA.atomic_max!(pointer(ov_dev, slot), bits)
+    return nothing
+end
+
+@inline update_cell_overflow!(::Nothing, ov, slot::Int32 = Int32(1)) = nothing
+@inline update_cell_overflow!(ov_dev::AbstractVector{UInt32}, ov, slot::Int32 = Int32(1)) =
+    update_cell_overflow_bits!(ov_dev, overflow_bits(ov), slot)
+
+# Block-reduce encoded `UInt32` overflow bits across arbitrary 1D block sizes up to 1024
+# (32 warps) before issuing at most one global `atomic_max!` per block.
+@inline block_update_cell_overflow!(::Nothing, ov, slot::Int32 = Int32(1)) = nothing
+@inline function block_update_cell_overflow!(ov_dev::AbstractVector{UInt32}, ov, slot::Int32 = Int32(1))
+    bits = overflow_bits(ov)
+    if blockDim().x % Int32(32) != Int32(0)
+        update_cell_overflow_bits!(ov_dev, bits, slot)
+        return nothing
+    end
+    tid = threadIdx().x - Int32(1)
+    lane = tid % Int32(32) + Int32(1)
+    warp = tid ÷ Int32(32) + Int32(1)
+    nwarps = blockDim().x ÷ Int32(32)
+    shared = CuStaticSharedArray(UInt32, 32)
+    offset = Int32(16)
+    while offset > Int32(0)
+        other = CUDA.shfl_down_sync(UInt32(0xffffffff), bits, offset)
+        bits = max(bits, other)
+        offset ÷= Int32(2)
+    end
+    lane == Int32(1) && (@inbounds shared[warp] = bits)
+    sync_threads()
+    if warp == Int32(1)
+        bits = lane <= nwarps ? (@inbounds shared[lane]) : UInt32(0)
+        offset = Int32(16)
+        while offset > Int32(0)
+            other = CUDA.shfl_down_sync(UInt32(0xffffffff), bits, offset)
+            bits = max(bits, other)
+            offset ÷= Int32(2)
+        end
+        lane == Int32(1) && update_cell_overflow_bits!(ov_dev, bits, slot)
+    end
     return nothing
 end
 
@@ -692,7 +771,7 @@ mutable struct CellListWorkspace{D, T, R, Rx}
     WallCounts::CuVector{Int32}      # capacity >= ncells when partitioned, else empty
     n_fluid_dev::CuVector{Int32}     # 1-element live fluid count when partitioned, else empty
     n_fluid::Int
-    cell_overflow::CuVector{UInt32}  # 1-element live monotonic max cell overflow (Float32 bits)
+    cell_overflow::CuVector{UInt32}  # 2-element live monotonic max cell overflow (slot 1: accepted, slot 2: fused predictor)
     Perm::CuVector{Int32}            # length n, new index -> old index
     CellIDScratch::CuVector{Int32}   # length n, cell of particle (old order)
     bbox_ws::BoundingBoxWorkspace{D, T}
@@ -761,7 +840,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         CuVector{Int32}(undef, partitioned ? counts_capacity : 0),
         partitioned ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         0,
-        CUDA.zeros(UInt32, 1),
+        CUDA.zeros(UInt32, 2),
         CuVector{Int32}(undef, n),
         CuVector{Int32}(undef, n),
         bbox_ws,

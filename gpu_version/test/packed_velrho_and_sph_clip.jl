@@ -18,6 +18,44 @@ function vel_rho_roundtrip_kernel!(dst, src_v, src_r, out_v, out_r, n::Int32)
     return nothing
 end
 
+function fastmath_nonfinite_clip_kernel!(out_lo, out_hi, out_bits, rels, deltas, grid, s, H, H², H⁻¹, n::Int32)
+    i = G.thread_index()
+    i > n && return nothing
+    row = G.CellRow(Int32(0), Int32(0), Int32(0))
+    @inbounds begin
+        lo, hi = G.spherical_row_xbounds(grid, row, rels[i], s, H, H², H⁻¹, deltas[i])
+        out_lo[i] = lo
+        out_hi[i] = hi
+        out_bits[i] = G.overflow_bits(deltas[i])
+    end
+    return nothing
+end
+
+function coherent_overflow_last_block_kernel!(ov_dev, done, out_val, target_ov::Float32)
+    tid = threadIdx().x
+    # Mirror `final_step_kernel!` -> `complete_final_step!` -> `finish_kernel!`:
+    # every block reads `ov_dev[1]` before the fence (potentially caching 0 in L1),
+    # block 1 publishes a larger overflow via `block_update_cell_overflow!`,
+    # and the last block to finish reads `load_cell_overflow_coherent` after `threadfence()`.
+    _ = @inbounds ov_dev[1]
+    local_ov = (blockIdx().x == Int32(1) && tid == Int32(1)) ? target_ov : 0.0f0
+    G.block_update_cell_overflow!(ov_dev, local_ov, Int32(1))
+    sync_threads()
+    last = CuStaticSharedArray(Int32, 1)
+    if tid == Int32(1)
+        CUDA.threadfence()
+        ticket = CUDA.atomic_add!(pointer(done), Int32(1))
+        is_last = ticket == gridDim().x - Int32(1)
+        is_last && CUDA.threadfence()
+        @inbounds last[1] = Int32(is_last)
+    end
+    sync_threads()
+    if (@inbounds last[1]) != Int32(0) && tid == Int32(1)
+        @inbounds out_val[1] = G.load_cell_overflow_coherent(ov_dev, Float32)
+    end
+    return nothing
+end
+
 function run_bench_case(build, ::Type{T}; R = 1, Rx = 4, bf = true, part = true,
                         pack_vr = true, sph_clip = true, skin = 0.0,
                         double_pos = true, fuse = true, lanes = 1,
@@ -233,12 +271,100 @@ end
                 end
             end
 
-            # Infinite overflow falls back to full [-Rx, Rx] box.
-            for row in G.cell_rows(grid)
-                dx_lo, dx_hi = G.spherical_row_xbounds(grid, row, zero(SVector{D, T}), s, H, H², H⁻¹, T(Inf))
-                @test dx_lo == -Int32(Rx) && dx_hi == Int32(Rx)
+            # Non-finite overflow or relative coordinates fall back to full [-Rx, Rx] box.
+            nonfinite_cases = (
+                (zero(SVector{D, T}), T(Inf)),
+                (zero(SVector{D, T}), T(NaN)),
+                (SVector{D, T}(ntuple(d -> d == 1 ? T(NaN) : zero(T), D)), zero(T)),
+                (SVector{D, T}(ntuple(d -> d == 1 ? T(Inf) : zero(T), D)), T(Inf)),
+                (SVector{D, T}(ntuple(d -> d == 2 ? T(NaN) : zero(T), D)), zero(T)),
+            )
+            for (rel_bad, δ_bad) in nonfinite_cases
+                for row in G.cell_rows(grid)
+                    dx_lo, dx_hi = G.spherical_row_xbounds(grid, row, rel_bad, s, H, H², H⁻¹, δ_bad)
+                    @test dx_lo == -Int32(Rx) && dx_hi == Int32(Rx)
+                end
             end
         end
+
+        # Verify bitwise finiteness guards survive GPU fastmath=true compilation.
+        grid3 = CellGrid{3, 2, 4}((Int32(0), Int32(0), Int32(0)), (Int32(16), Int32(16), Int32(16)), Int32(16^3))
+        H3 = 0.1f0
+        s3 = cell_size(grid3, H3)
+        rels_h = SVector{3, Float32}[
+            SVector(NaN32, 0f0, 0f0),
+            SVector(Inf32, 0f0, 0f0),
+            SVector(0f0, NaN32, 0f0),
+            SVector(0f0, 0f0, -Inf32),
+            SVector(0f0, 0f0, 0f0),
+        ]
+        deltas_h = Float32[0f0, Inf32, 0f0, 0f0, NaN32]
+        out_lo = CUDA.zeros(Int32, length(rels_h))
+        out_hi = CUDA.zeros(Int32, length(rels_h))
+        out_bits = CUDA.zeros(UInt32, length(rels_h))
+        @cuda fastmath=true threads=32 blocks=1 fastmath_nonfinite_clip_kernel!(
+            out_lo, out_hi, out_bits, CuArray(rels_h), CuArray(deltas_h), grid3, s3, H3, H3 * H3, inv(H3), Int32(length(rels_h)))
+        @test all(==(-Int32(4)), Array(out_lo))
+        @test all(==(Int32(4)), Array(out_hi))
+        bits_h = Array(out_bits)
+        @test bits_h[2] == reinterpret(UInt32, Inf32)
+        @test bits_h[5] == reinterpret(UInt32, Inf32)
+    end
+
+    @testset "two-slot cell_overflow, coherent finish read, and launch guards" begin
+        # Cross-block coherent read after threadfence sees block 1's update even when last block cached 0.
+        ov_dev = CUDA.zeros(UInt32, 2)
+        done = CUDA.zeros(Int32, 1)
+        out_val = CUDA.zeros(Float32, 1)
+        target_ov = 0.03125f0
+        @cuda threads=256 blocks=16 coherent_overflow_last_block_kernel!(ov_dev, done, out_val, target_ov)
+        @test only(Array(out_val)) == target_ov
+
+        # Fused prediction with threads=512 (block_update_cell_overflow! > 256 threads) writes slot 2
+        # without mutating slot 1, and rejects 1-slot cell_overflow buffers.
+        kw = dambreak_3d(Float32, tempdir())
+        meta = kw.SimMetaData
+        meta.GPUCellSubdivision = 2
+        meta.GPUXCellSubdivision = 4
+        meta.GPUDoublePosition = true
+        host = AllocateDataStructures(kw.SimGeometry, meta)
+        gpu = upload_particles(host, meta)
+        cl = CellListWorkspace{3, Float64}(length(host); reach = 2, x_reach = 4, partitioned = true)
+        @test length(cl.cell_overflow) == 2
+        sup = GPUSupportArrays{3, Float32}(gpu, meta; fuse_predictor = true)
+        SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, kw.SimKernel.H⁻¹; support = sup, constants = kw.SimConstants, kernel = kw.SimKernel)
+        pos_half, vel_half = SPHExampleGPU.SPHCellList.predictor_arrays(sup, gpu)
+        step = SPHExampleGPU.GPUStepState.HostStep(Float64(0.001), 0.0)
+        pred_out = (; position = pos_half, velocity = vel_half, density = sup.ρₙ⁺,
+            source_position = gpu.Position, source_velocity = gpu.Velocity, source_density = gpu.Density,
+            types = gpu.Type, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid = cl.grid_dev,
+            H = kw.SimKernel.H, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
+            vel_rho = sup.VelRhoₙ⁺, cell_overflow = cl.cell_overflow, reuse_predictors = Val(sup.ReusePredictors))
+        @test_throws DimensionMismatch SPHExampleGPU.GPUKernels.launch_interactions!(
+            sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
+            gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID, cl.grid_dev, step,
+            kw.SimDensityDiffusion, kw.SimViscosity, kw.SimKernel, kw.SimConstants, Val(false), Val(false);
+            threads = 128, lanes = Val(1), pos_cells = sup.PosCells, predictor_output = merge(pred_out, (; cell_overflow = CUDA.zeros(UInt32, 1))),
+            wall_cell_start = cl.WallCellStart, n_fluid_dev = cl.n_fluid_dev,
+            vel_rho = sup.VelRho, cell_overflow = cl.cell_overflow, spherical_row_clip = Val(true))
+
+        fill!(cl.cell_overflow, UInt32(0))
+        SPHExampleGPU.GPUKernels.launch_interactions!(
+            sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
+            gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID, cl.grid_dev, step,
+            kw.SimDensityDiffusion, kw.SimViscosity, kw.SimKernel, kw.SimConstants, Val(false), Val(false);
+            threads = 512, lanes = Val(1), pos_cells = sup.PosCells, predictor_output = pred_out,
+            wall_cell_start = cl.WallCellStart, n_fluid_dev = cl.n_fluid_dev,
+            vel_rho = sup.VelRho, cell_overflow = cl.cell_overflow, spherical_row_clip = Val(true))
+        CUDA.synchronize()
+        ov_slots = Array(cl.cell_overflow)
+        @test ov_slots[1] == UInt32(0)
+
+        # launch_mdbc! with vel_rho requires Velocity.
+        @test_throws ArgumentError SPHExampleGPU.GPUKernels.launch_mdbc!(
+            gpu.Density, gpu.Position, CUDA.zeros(SVector{3, Float64}, 1), CuArray(Int32[1]),
+            gpu.Type, cl.CellStart, cl.grid_dev, step, kw.SimKernel, kw.SimConstants;
+            vel_rho = sup.VelRho)
     end
 
     @testset "metadata validation and effective_configuration" begin

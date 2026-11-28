@@ -1,0 +1,239 @@
+module PartitionedCellListTests
+
+using Test, SPHExampleGPU, CUDA, StaticArrays, LinearAlgebra
+
+const G = SPHExampleGPU.GPUCellGrid
+const K = SPHExampleGPU.GPUKernels
+const DRIVER = SPHExampleGPU.SPHCellList
+
+@testset "partitioned cell-list workspace and unique_cells_host" begin
+    grid = CellGrid{2}((Int32(0), Int32(0)), (Int32(4), Int32(4)), Int32(16))
+    # Two sorted runs (fluid then boundary) with overlapping cells
+    two_run = Int32[2, 5, 5, 10, 1, 5, 7, 10]
+    @test unique_cells_host(grid, two_run) == unique_cells_host(grid, sort(two_run))
+
+    if CUDA.functional()
+        for D in (2, 3), T in (Float32, Float64), (nf, nw) in ((0, 8), (8, 0), (13, 9))
+            n = nf + nw
+            V = SVector{D, T}
+            pos = [V(ntuple(d -> T(0.02 * ((i * (d + 2)) % 11)), D)) for i in 1:n]
+            types = vcat(fill(Fluid, nf), fill(Fixed, nw))
+            # Shuffle input order so fluid and wall particles are interleaved
+            order = collect(n:-1:1)
+            pos = pos[order]
+            types = types[order]
+            geometry = SPHGeometry{D, T}[]
+            nf > 0 && push!(geometry, SPHGeometry{D, T}(pos[types .== Fluid]; Density = T(1000), GroupMarker = 1, Type = Fluid))
+            nw > 0 && push!(geometry, SPHGeometry{D, T}(pos[types .!= Fluid]; Density = T(1000), GroupMarker = 2, Type = Fixed))
+            meta = SimulationMetaData{D, T}(SimulationName = "PartWS", SaveLocation = tempdir(),
+                VisualizeInParaview = false, OpenLogFile = false)
+            host = AllocateDataStructures(geometry, meta)
+            gpu = upload_particles(host, meta)
+            cl = CellListWorkspace{D, T}(length(gpu); reach = 1, x_reach = 4, partitioned = true)
+            grid_out = DRIVER.rebuild_cell_list!(gpu, cl, T(25))
+            CUDA.synchronize()
+
+            nc = Int(grid_out.ncells)
+            fs = Array(view(cl.CellStart, 1:(nc + 1)))
+            ws = Array(view(cl.WallCellStart, 1:(nc + 1)))
+            nf_dev = Int(only(Array(cl.n_fluid_dev)))
+            out_types = Array(gpu.Type)
+            out_cid = Array(gpu.CellID)
+
+            @test nf_dev == nf
+            @test fs[1] == 0
+            @test fs[end] == nf
+            @test ws[1] == nf
+            @test ws[end] == n
+            @test all(==(Fluid), out_types[1:nf])
+            @test all(!=(Fluid), out_types[(nf + 1):n])
+            @test issorted(out_cid[1:nf])
+            @test issorted(out_cid[(nf + 1):n])
+            for c in 1:nc
+                for j in (fs[c] + 1):fs[c + 1]
+                    @test out_cid[j] == c
+                end
+                for j in (ws[c] + 1):ws[c + 1]
+                    @test out_cid[j] == c
+                end
+            end
+
+            # Capacity growth keeps WallCellStart and WallCounts consistent
+            old_gen = cl.generation
+            G.ensure_capacity!(cl, length(cl.Counts) + 500)
+            @test cl.generation == old_gen + 1
+            @test length(cl.WallCellStart) == length(cl.CellStart)
+            @test length(cl.WallCounts) == length(cl.Counts)
+        end
+    end
+end
+
+if CUDA.functional()
+    function build_tank_case(::Type{T}, D, B, save; moving = false, floating = false,
+                             boundary_forces = true, cache = false, radial = false,
+                             double_position = (T === Float32), fuse = true,
+                             single = false, partitioned = true, fixed_grid = false,
+                             sim_time = T(0.008)) where {T}
+        dx = T(0.02)
+        V = SVector{D, T}
+        fluid_pts = vec([V(ntuple(d -> dx * T(idx[d]), D)) for idx in CartesianIndices(ntuple(d -> d == D ? (1:4) : (1:5), D))])
+        wall_pts = vec([V(ntuple(d -> d == D ? -dx * T(idx[d]) : dx * T(idx[d]), D)) for idx in CartesianIndices(ntuple(d -> d == D ? (0:1) : (1:5), D))])
+        normal = V(ntuple(d -> d == D ? T(2) * dx : zero(T), D))
+        ghost_pts = [p + normal for p in wall_pts]
+        ghost_nrm = fill(normal, length(wall_pts))
+        wall_type = moving ? Moving : Fixed
+        motion = moving ? MotionDetails{D, T}(Velocity = T(0.15), StartTime = T(-1), Duration = T(2),
+            Direction = V(ntuple(d -> d == 1 ? one(T) : zero(T), D))) : nothing
+        fluid_vel = [V(ntuple(d -> d == 1 ? T(0.25) : T(-0.05), D)) for _ in fluid_pts]
+        fluid_rho = [T(1000) + T(1.5) * T(sin(i)) for i in eachindex(fluid_pts)]
+        geometry = [
+            SPHGeometry{D, T}(Particles = particle_struct_array(wall_pts, T(1000);
+                GhostPoints = ghost_pts, GhostNormals = ghost_nrm),
+                GroupMarker = 1, Type = wall_type, Motion = motion),
+            SPHGeometry{D, T}(Particles = particle_struct_array(fluid_pts, T(1000);
+                Density = fluid_rho, Velocity = fluid_vel), GroupMarker = 2, Type = Fluid),
+        ]
+        if floating
+            body_pts = vec([V(ntuple(d -> d == D ? dx * T(6 + idx[d]) : dx * T(1 + idx[d]), D))
+                for idx in CartesianIndices(ntuple(_ -> 0:1, D))])
+            body_nrm = fill(-normal, length(body_pts))
+            push!(geometry, SPHGeometry{D, T}(Particles = particle_struct_array(body_pts, T(1000);
+                GhostPoints = [p - normal for p in body_pts], GhostNormals = body_nrm),
+                GroupMarker = 3, Type = Floating, Floating = FloatingDetails{T}(RelativeWeight = T(1.1))))
+        end
+        constants = SimulationConstants{T}(D; dx, c₀ = T(22), g = T(9.81), CFL = T(0.2))
+        kernel = SPHKernelInstance{D, T}(WendlandC2(); dx)
+        meta = SimulationMetaData{D, T, NoShifting, NoKernelOutput, B, NoLog}(
+            SimulationName = "PartTest", SaveLocation = save,
+            SimulationTime = sim_time, OutputTimes = sim_time / 2,
+            VisualizeInParaview = false, OpenLogFile = false,
+            GPUUseGraph = true, GPUMaxStepsPerSync = 16,
+            GPUDoublePosition = double_position,
+            GPUBoundaryForces = boundary_forces,
+            GPUCacheInteractionFields = cache,
+            GPURadialInteractions = radial,
+            GPUFusePredictor = fuse,
+            GPUFixedGrid = fixed_grid,
+            GPUPartitionedCellList = partitioned)
+        return (; SimGeometry = geometry, SimMetaData = meta, SimConstants = constants,
+            SimKernel = kernel, SimViscosity = ArtificialViscosity(),
+            SimDensityDiffusion = LinearDensityDiffusion(),
+            SimTimeStepping = single ? SingleNeighborTimeStepping() : SymplecticTimeStepping())
+    end
+
+    function run_pair(args...; kwargs...)
+        function one_run(partitioned)
+            mktempdir() do save
+                kw = build_tank_case(args..., save; kwargs..., partitioned)
+                host = AllocateDataStructures(kw.SimGeometry, kw.SimMetaData)
+                logger = SimulationLogger(save)
+                res = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(; kw..., SimParticles = host, SimLogger = logger)
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+                o = sortperm(host.ID)
+                return (; res,
+                    pos = copy(host.Position[o]),
+                    vel = copy(host.Velocity[o]),
+                    rho = copy(host.Density[o]),
+                    ids = copy(host.ID[o]),
+                    types = copy(host.Type[o]),
+                    steps = res.performance.steps,
+                    time = res.performance.simulated_time,
+                    rebuilds = res.diagnostics.cell_list_rebuilds,
+                    partitioned_effective = res.configuration.effective.partitioned_cell_list)
+            end
+        end
+        return one_run(false), one_run(true)
+    end
+
+    @testset "partitioned simulations match unpartitioned across modes" begin
+        configs = [
+            (Float32, 2, NoMDBC, (; boundary_forces = true)),
+            (Float32, 2, NoMDBC, (; boundary_forces = false)),
+            (Float32, 2, SimpleMDBC, (; boundary_forces = true)),
+            (Float32, 2, SimpleMDBC, (; boundary_forces = false)),
+            (Float32, 2, UpdatedMDBC, (; boundary_forces = false)), # exercises SkipWallTargets
+            (Float32, 2, UpdatedMDBC, (; boundary_forces = true)),
+            (Float32, 3, NoMDBC, (; boundary_forces = false, radial = true, cache = true)),
+            (Float32, 3, SimpleMDBC, (; boundary_forces = false, single = true)),
+            (Float32, 3, UpdatedMDBC, (; boundary_forces = false)),
+            (Float64, 2, SimpleMDBC, (; boundary_forces = false, double_position = false)),
+            (Float32, 2, NoMDBC, (; moving = true, boundary_forces = false)),
+            (Float32, 2, SimpleMDBC, (; floating = true, boundary_forces = false)),
+            (Float32, 2, UpdatedMDBC, (; floating = true, boundary_forces = false)),
+        ]
+        for (T, D, B, kw) in configs
+            ref, part = run_pair(T, D, B; kw...)
+            @test !ref.partitioned_effective
+            @test part.partitioned_effective
+            @test part.res.configuration.execution.graph_capture_failures == 0
+            @test part.ids == ref.ids
+            @test part.types == ref.types
+            @test part.steps == ref.steps
+            @test part.rebuilds == ref.rebuilds
+            @test isapprox(part.time, ref.time; rtol = 16eps(T))
+            tol = T === Float32 ? 2e-5 : 1e-11
+            pos_err = maximum(norm.(part.pos .- ref.pos)) / 0.02
+            vel_err = maximum(norm.(part.vel .- ref.vel)) / max(1, maximum(norm.(ref.vel)))
+            rho_err = maximum(abs.(part.rho .- ref.rho)) / maximum(abs.(ref.rho))
+            @test pos_err <= tol
+            @test vel_err <= tol
+            @test rho_err <= tol
+        end
+    end
+
+    @testset "partitioned cell list handles fixed-grid fluid freezing" begin
+        T = Float32
+        dx = 0.02f0
+        V = SVector{2, T}
+        wall = [V(0, 0), V(dx, 0), V(2dx, 0)]
+        # Fast fluid particle near right boundary escapes locked grid and freezes
+        fluid = [V(dx, dx), V(2dx, dx), V(3dx, dx)]
+        vel = [V(0, 0), V(0, 0), V(80, 0)]
+        geom = [
+            SPHGeometry{2, T}(wall; Density = 1000f0, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, T}(Particles = particle_struct_array(fluid, 1000f0; Velocity = vel),
+                GroupMarker = 2, Type = Fluid),
+        ]
+        constants = SimulationConstants{T}(2; dx, c₀ = 20f0, g = 0f0)
+        kernel = SPHKernelInstance{2, T}(WendlandC2(); dx)
+        function run_freeze(partitioned)
+            mktempdir() do save
+                meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "PartFreeze", SaveLocation = save,
+                    SimulationTime = 0.005f0, OutputTimes = 0.005f0,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPUFixedGrid = true, GPUUseGraph = true, GPUMaxStepsPerSync = 4,
+                    GPUBoundaryForces = false, GPUPartitionedCellList = partitioned)
+                host = AllocateDataStructures(geom, meta)
+                logger = SimulationLogger(save)
+                res = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = constants,
+                            SimKernel = kernel, SimParticles = host, SimLogger = logger,
+                            SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping())
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+                o = sortperm(host.ID)
+                return (; res, types = copy(host.Type[o]), pos = copy(host.Position[o]),
+                    vel = copy(host.Velocity[o]), rho = copy(host.Density[o]))
+            end
+        end
+        ref = run_freeze(false)
+        part = run_freeze(true)
+        @test part.res.diagnostics.frozen_particles == ref.res.diagnostics.frozen_particles
+        @test part.res.diagnostics.frozen_particles > 0
+        @test part.types == ref.types
+        @test isapprox(maximum(norm.(part.pos .- ref.pos)), 0.0; atol = 1e-6)
+        @test isapprox(maximum(abs.(part.rho .- ref.rho)), 0.0; atol = 1e-4)
+    end
+end
+
+end

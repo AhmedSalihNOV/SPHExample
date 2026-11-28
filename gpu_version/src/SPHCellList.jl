@@ -981,7 +981,7 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
     dsts = (map(f -> getproperty(s, f), fields)...,
         (compact_ghosts ? (s.BoundarySlot,) : ())..., gpu.CellID)
 
-    grid = update_cell_list!(cl, gpu.Position, InverseCutOff, srcs, dsts; prepared, freeze_state, sort_inactive)
+    grid = update_cell_list!(cl, gpu.Position, InverseCutOff, srcs, dsts; prepared, freeze_state, sort_inactive, particle_types = gpu.Type)
 
     # Swap the two sets of persistent arrays.
     gpu.scratch = (
@@ -1161,6 +1161,10 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
         targets,order=images.targets,images.order
         periodic_coordinates=false
     end
+    wall_cell_start = images === nothing && cl.partitioned ? cl.WallCellStart : nothing
+    n_fluid_dev = images === nothing && cl.partitioned ? cl.n_fluid_dev : nothing
+    stationary_walls = Val(get(ctx, :stationary_walls, false))
+    has_floating = Val(floating !== nothing && floating.active)
     launch_interactions!(sup.dρdtI,gpu.Acceleration,gpu.Kernel,gpu.KernelGradient,sup.∇Cᵢ,sup.∇◌rᵢ,
         source.Position,source.Density,source.Velocity,source.Type,starts,cells,grid,step,
         SimDensityDiffusion,SimViscosity,SimKernel,SimConstants,FlagKernel,flag_shift;
@@ -1173,7 +1177,8 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
         fastmath=get(ctx,:interaction_fastmath,true),target_indices=targets,target_count=length(gpu),pair_order=order,
         native_rigid=Val(native_rigid),interaction_mass,predictor_output,pair_signal_precleared,
         short_row_bit_walk=get(ctx, :short_row_bit_walk, Val(false)),
-        cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing),cleaning_half),pair_signal=collect_pair_signal ? get(ctx,:pair_signal,sup.PairSignal) : nothing)
+        cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing),cleaning_half),pair_signal=collect_pair_signal ? get(ctx,:pair_signal,sup.PairSignal) : nothing,
+        wall_cell_start, n_fluid_dev, stationary_walls, has_floating)
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
 end
@@ -1224,7 +1229,8 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = sup.InvDensity,
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
-            normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half))
+            normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
+            fluid_only = Val(cl.partitioned))
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
             cl.CellStart, cl.grid_dev, step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
@@ -1232,7 +1238,8 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             floating_pose = floating_mdbc_pose(ctx, half),
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = sup.InvDensity,
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
-            reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet))
+            reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
+            fluid_only = Val(cl.partitioned))
     end
     return nothing
 end
@@ -1787,7 +1794,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                         floating = nothing, external_forces = (), damping = (), rotation = nothing, open_boundary = nothing,logger = nothing, diagnostics = nothing,
                         divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
                         sample_deadline = Inf, clip_to_sample = false, pair_signal = sup.PairSignal,
-                        pipeline::Union{Nothing, OutputPipeline} = nothing) where {Dimensions, FloatType, SMode, KMode, BMode, LMode,
+                        pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false) where {Dimensions, FloatType, SMode, KMode, BMode, LMode,
                                                    SDD <: SPHDensityDiffusion, SV <: SPHViscosity}
     validate_shifting(SMode, SimMetaData.TimeSteppingMode, SimMetaData.VariableResolution)
     if divergence_cleaning !== nothing
@@ -1839,7 +1846,8 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     configuration = cleaning_configuration(configuration,divergence_cleaning)
     fuse_predictor = sup.FusePredictor && predictor_fusion_enabled(SimMetaData;
         motion, floating, external_forces, rotation, open_boundary)
-    configuration = merge(configuration, (; effective = merge(configuration.effective, (; fuse_predictor))))
+    configuration = merge(configuration, (; effective = merge(configuration.effective,
+        (; fuse_predictor, partitioned_cell_list = cl.partitioned))))
     if state.configuration != configuration
         if state.configuration !== nothing && state.configuration.effective != configuration.effective
             invalidate_graphs!(state)
@@ -1889,7 +1897,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
              frozen_particles = Val(open_boundary !== nothing || cl.frozen_total > 0), cache_final_state, fuse_predictor, diagnostics,
              periodic_cell_coordinates = SimMetaData.GPUPeriodicCellCoordinates,
              logger = LMode === StoreLog ? logger : nothing,
-             density_observer, pair_signal)
+             density_observer, pair_signal, stationary_walls)
 
     frame_time = next_output_time(SimMetaData)
     t_out = min(frame_time, sample_deadline)
@@ -2450,12 +2458,16 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
             diagnostics = SimMetaData.GPUTimestepDiagnosticsEvery == 0 ? nothing :
                 GPUKernels.TimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
+            partitioned = SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
+                !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.Periodicity === nothing &&
+                SimRigidBodyDynamics === nothing && SimOpenBoundaries === nothing && SimDensityObserver === nothing
             cl     = CellListWorkspace{Dimensions, PositionType}(NumberOfPoints;
                          reach = SimMetaData.GPUCellSubdivision, x_reach = SimMetaData.GPUXCellSubdivision,
                          max_cells = SimMetaData.GPUMaxCells,
                          fixed_grid = SimMetaData.GPUFixedGrid, expansion = SimMetaData.GPUGridExpansion,
                          periodicity = SimMetaData.Periodicity,
-                         deterministic = SimMetaData.GPUDeterministicSort)
+                         deterministic = SimMetaData.GPUDeterministicSort,
+                         partitioned)
         end
         motion = MotionArrays(SimGeometry, SimParticles)
         rotation = combine_motions(SimRotation, SimMotion, SimGeometry, SimParticles)
@@ -2496,7 +2508,10 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         state.configuration = rigid_configuration(state.configuration, floating)
         state.configuration = cleaning_configuration(state.configuration,divergence_cleaning)
         state.configuration = merge(state.configuration,
-            (; effective = merge(state.configuration.effective, (; fuse_predictor))))
+            (; effective = merge(state.configuration.effective, (; fuse_predictor, partitioned_cell_list = cl.partitioned))))
+        stationary_walls = !motion.active && rotation === nothing && !floating.active &&
+            all(i -> SimParticles.Type[i] == Fluid || (SimParticles.Type[i] == Fixed && iszero(SimParticles.Velocity[i])),
+                eachindex(SimParticles.Type))
         CUDA.synchronize()
     end
 
@@ -2851,7 +2866,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
                                                                  SimConstants, gpu, cl, sup, red, motion, state;
                                                                  floating = floating, external_forces, damping, divergence_cleaning, rotation, open_boundary,logger = SimLogger, diagnostics,
                                                                  density_observer = SimDensityObserver, output_clip_times = SimOutputClipTimes,
-                                                                 sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline)
+                                                                 sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls)
             accepted_time = SimMetaData.TotalTime
             if sample_index <= length(sample_times) && accepted_time >= sample_deadline
                 if sample_floating

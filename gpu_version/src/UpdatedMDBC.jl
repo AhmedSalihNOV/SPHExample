@@ -142,7 +142,8 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
                               CellStart, gridarg, step, SimKernel, SimConstants, data, motion, groups,
                               prescribed_motion, coefficient_slot::Int32,
                               InvDensity, Pressure, ::Val{K}, ::Val{Compact}, nghost::Int32, periodicity, periodic_bounds,
-                              ::Val{MirrorViscosity}, ::Val{NormalImpedance}, floating_state = nothing) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
+                              ::Val{MirrorViscosity}, ::Val{NormalImpedance}, floating_state = nothing,
+                              fluid_only::Val = Val(false)) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t = thread_index()
@@ -172,7 +173,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         end
         s = cell_size(grid, SimKernel.H)
         b, A = mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
-            Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, periodicity, periodic_bounds)
+            Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, periodicity, periodic_bounds, fluid_only)
     end
     if K > 1
         b = lanes_sum(b, Val(K))
@@ -241,7 +242,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                fraction = 0.0,
                                compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing,
                                periodicity = nothing, periodic_bounds = nothing, mirror_viscosity::Bool = true,
-                               normal_impedance::Bool = false, floating_state = nothing)
+                               normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false))
     n = length(GhostIndex)
     n == 0 && return nothing
     if !prepared && prescribed_motion !== nothing
@@ -254,6 +255,6 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
         Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
         CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
         inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
-        Val(mirror_viscosity), Val(normal_impedance), floating_state)
+        Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only)
     return nothing
 end

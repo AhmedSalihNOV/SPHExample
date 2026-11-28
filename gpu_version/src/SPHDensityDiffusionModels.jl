@@ -203,7 +203,7 @@ Base.@propagate_inbounds function radial_density_diffusion(model::Union{LinearDe
     contraction = -(T(2) * difference * inverse_distance) * factor * d²
     inverse_density = T(1//2) * (ρᵢ⁻¹ + ρⱼ⁻¹)
     value = constants.δᵩ * kernel.h * constants.c₀ * (constants.m₀ * inverse_density) * contraction
-    enabled = !(model isa LinearDensityDiffusion) || ((types[i] == Fluid) & (types[j] == Fluid))
+    enabled = !(model isa LinearDensityDiffusion) || linear_diffusion_fluid_pair(types, i, j)
     Dᵢ = enabled ? value : zero(T)
     return Dᵢ, -Dᵢ
 end

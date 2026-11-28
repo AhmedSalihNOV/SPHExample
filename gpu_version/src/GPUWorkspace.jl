@@ -92,6 +92,7 @@ function workspace_signature(host, meta::SimulationMetaData{D,T,S,K,B}, kernel, 
         pairwise = !meta.GPULegacyTimestep, threads = config.effective.interaction_threads,
         lanes = config.effective.lanes_per_particle,
         reach = meta.GPUCellSubdivision, x_reach = meta.GPUXCellSubdivision,
+        partitioned = meta.GPUPartitionedCellList,
         fixed_grid = meta.GPUFixedGrid, expansion = meta.GPUGridExpansion,
         deterministic = meta.GPUDeterministicSort, max_cells = meta.GPUMaxCells)
 end
@@ -153,6 +154,8 @@ function reset_workspace!(buffers, host, meta, kernel)
     cl.grid_prepared = cl.grid_initialized = false
     cl.newly_frozen = cl.frozen_total = 0
     cl.nrebuilds = cl.grid_status_readbacks = cl.capacity_growths = cl.bbox_host_readbacks = 0
+    cl.n_fluid = 0
+    isempty(cl.n_fluid_dev) || fill!(cl.n_fluid_dev, Int32(0))
     cl.freeze_count === nothing || fill!(cl.freeze_count, Int32(0))
     # Histogram, permutation, bbox and scan active prefixes are overwritten by
     # the mandatory first rebuild. Keep their capacities, including fixed grids.

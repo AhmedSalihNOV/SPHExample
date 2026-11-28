@@ -308,6 +308,16 @@ which changes floating-point summation order and the pair orientation of
 reference density diffusion; exact CPU reference orientation requires
 `GPUCellSubdivision = 1` and `GPUXCellSubdivision = 1`. Exported VTKHDF grid
 cells continue to use cubic edge length `H / GPUCellSubdivision`.
+
+`GPUPartitionedCellList = true` (default) partitions reordered particles in
+supported uniform-grid nonperiodic simulations into two contiguous cell-sorted
+blocks: `Fluid` particles (`1:n_fluid`, indexed by `CellStart`) and boundary /
+non-fluid particles (`n_fluid+1:N`, indexed by `WallCellStart`). This allows
+mDBC ghost interpolation to scan only fluid particles, removes type checks from
+fluid–fluid interactions, lets interior fluid particles skip empty wall rows,
+and avoids wall–wall or unused wall-target evaluations when `GPUBoundaryForces`
+is disabled. Set `GPUPartitionedCellList = false` to retain the single mixed
+cell-sorted array.
 """
 mutable struct SimulationMetaData{Dimensions,
                                   FloatType <: AbstractFloat,
@@ -356,6 +366,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPULegacyTimestep::Bool      # reproduce the old origin-dependent ordinary timestep
     GPUCellSubdivision::Int      # cells per support radius H on axes 2..D (1: edge H, 3^(D-1) rows; 2: edge H/2, 5^(D-1) rows)
     GPUXCellSubdivision::Int     # cells per support radius H along contiguous x-axis (defaults to GPUCellSubdivision)
+    GPUPartitionedCellList::Bool # partition reordered particles into fluid and boundary cell-sorted blocks
     GPUFixedGrid::Bool           # retain initial grid bounds, growing only on explicitly allowed sides
     GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} # (negative, positive) growth per axis
     Periodicity::Union{Nothing, PeriodicBoundary{Dimensions, Float64}}
@@ -489,6 +500,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUClipTimeStepToOutput::Bool            = false,
         GPUCellSubdivision::Int                 = 1,
         GPUXCellSubdivision::Int                = max(4, GPUCellSubdivision),
+        GPUPartitionedCellList::Bool            = true,
         GPUFixedGrid::Bool                      = false,
         GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), Dimensions),
         Periodicity::Union{Nothing, PeriodicBoundary{Dimensions}} = nothing,
@@ -524,7 +536,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUPreloadInteractionTypes,
         GPUBoundaryForces, GPUAsyncOutput, GPUMaxStepsPerSync, GPUUseGraph, GPUClipTimeStepToOutput,
         GPULegacyTimestep,
-        GPUCellSubdivision, GPUXCellSubdivision,
+        GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
         GPUDoublePosition, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery,

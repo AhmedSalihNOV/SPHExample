@@ -3598,6 +3598,7 @@ weighting with its own free-surface scaling and accepts the bare
 | `GPUClipTimeStepToOutput` | `false` | Shorten adaptive timesteps to land exactly on output deadlines, including `SimulationTime`. Changes trajectories and potentially step counts; see "Exact output deadlines" below. |
 | `GPUCellSubdivision` | `1` | Positive integer `R`: cells of edge `H/R` on axes `2..D` (and along `x` when `R > 1` unless `GPUXCellSubdivision` overrides it), a `(2R+1)^D` isotropic stencil, and `(2R+1)^(D-1)` contiguous row ranges. `1` uses `H` on axes `2..D`, `2` uses half-width cells, and `4` uses quarter-width cells. Finer isotropic grids reduce candidates but increase dense-grid memory, row overhead and mDBC work. With reference interactions, only `R = 1, Rx = 1` reproduces the CPU's density-diffusion pair orientation. Radial symmetric diffusion removes that orientation dependence; accumulation and SPS rounding can still differ. Benchmark the intended precision, lane count and boundary mode before changing it. |
 | `GPUXCellSubdivision` | `4` (`max(4, GPUCellSubdivision)`) | Positive integer `Rx`: cells of edge `H/Rx` along the contiguous `x` axis (`CellGrid{D, R, Rx}`). By default (`Rx = 4`), each contiguous x-row is narrowed to `2.25H` (with `R = 1`: `3^(D-1)` row ranges; with `R = 2`: `5^(D-1)` row ranges). Like `GPUCellSubdivision > 1`, `Rx > 1` reorders particles into finer x-subcells, changing summation order and reference density-diffusion pair orientation (set `GPUXCellSubdivision = 1` for strict CPU reference pair orientation); exported VTKHDF grid cells continue to use cubic edge `H / GPUCellSubdivision`. |
+| `GPUPartitionedCellList` | `true` | Partition the uniform cell-sorted particle array into a contiguous fluid block (`1:n_fluid`, indexed by `CellStart`) followed by a contiguous boundary/non-fluid block (`n_fluid+1:N`, indexed by `WallCellStart`). Simple mDBC and Updated mDBC ghost kernels scan only fluid cells; interaction gathers specialize Fluid–Fluid pairs (compile-time fluid diffusion without loading `ParticleType`), skip empty Fluid–Wall rows, skip wall–wall scans for stationary `!GPUBoundaryForces` DBC/Simple mDBC runs, and skip wall target gathers entirely for stationary `!GPUBoundaryForces` `UpdatedMDBC`/`ClonedPressureBoundary` runs. Disabled automatically for variable-resolution, `DualSPHysicsSymplectic`, periodic, rigid-body, open-boundary and density-observer runs. See "Fluid / boundary partitioned cell lists" below. |
 | `GPUDoublePosition` | `false` | Store and integrate the particle positions (and the mDBC ghost node positions) in `Float64` while everything else stays in `FloatType`; the pair loops use cell relative `FloatType` coordinates (see "Double positions" above). Use it for `Float32` runs of domains far from the origin or with many steps. No effect with `FloatType = Float64`. Allocate the particles with `AllocateDataStructures(SimGeometry, SimMetaData)` so that the input is read in `Float64`. |
 | `GPUCacheInteractionFields` | `false` | Cache inverse density and pressure per particle for reuse in neighbor interactions. Adds two `FloatType` scalars per particle (8 bytes with `Float32`, 16 with `Float64`), independently of `GPUCompactBuffers`. Refreshed for each evaluated density state, including predictor and mDBC corrections. Trades memory for fewer neighbor-loop divisions and EOS evaluations; benchmark elapsed solver time for your case. |
 | `GPUFusePredictor` | `true` | Fuse the first gather and half-step prediction for stationary nonperiodic DBC symplectic runs with `GPUInteractionFastMath = true`. Separate predictor caches and cell-relative positions prevent concurrent input overwrites. Prediction inherits interaction fast math and may change trajectories slightly. Moving walls, floating bodies, external forces, rotations, open boundaries, mDBC, periodic, single-neighbor, strict-math and variable-resolution runs retain separate prediction. See "Gather/predictor fusion" below. |
@@ -3857,6 +3858,62 @@ The benchmark accepts a maximum 5 mm position difference by default and reports
 velocity, density, pressure and frame-time differences separately. It requires
 matching step, rebuild and readback counts. See the [measurement notes](benchmark/predictor_fusion.md)
 for results and their limits.
+
+### Fluid / boundary partitioned cell lists
+
+`RunSimulation` enables `GPUPartitionedCellList = true` by default on uniform,
+non-periodic, non-open-boundary, non-rigid-body, non-observer runs outside
+`DualSPHysicsSymplectic`. During each cell-list rebuild, fluid particles are
+packed into indices `1:n_fluid` (indexed by `CellStart`) and all remaining
+particles (`Fixed`, `Moving`, `Floating`, `Frozen`) into `n_fluid+1:N` (indexed
+by `WallCellStart`), with `n_fluid` stored on the device (`n_fluid_dev`) so
+rebuilds add no host readback. Low-level `CellListWorkspace` constructors
+default to `partitioned = false` so existing low-level APIs and buffer layouts
+are preserved unless requested; enabling partitioning adds `WallCellStart` and
+`WallCounts` (`2 * (ncells + 1) * sizeof(Int32)` device bytes, reusing the same
+cell grid).
+
+Because fluid particles keep their identical relative `(CellID, index)` order
+inside `1:n_fluid`, reference `LinearDensityDiffusion` preserves its exact
+fluid–fluid pair orientation. Ghost correction (`launch_mdbc!` and
+`launch_updated_mdbc!`) scans only `CellStart`, eliminating boundary-candidate
+filtering and `ParticleType` loads in ghost stencils. In `launch_interactions!`,
+a single unified kernel handles fluid and boundary targets concurrently: fluid
+targets execute a specialized Fluid–Fluid loop followed by a Fluid–Wall loop
+that skips empty boundary rows in one comparison; stationary
+`GPUBoundaryForces = false` DBC/Simple mDBC runs scan only `CellStart` for wall
+targets (skipping wall–wall pairs); and stationary `GPUBoundaryForces = false`
+`UpdatedMDBC`/`ClonedPressureBoundary` runs skip wall target gathers entirely
+because boundary densities are overwritten by ghost correction before every
+gather.
+
+The effective setting is recorded in `result.configuration.effective.partitioned_cell_list`.
+Validate partitioned workspace mechanics, mDBC/Updated mDBC/DBC modes, moving
+walls, floating bodies, caching, radial interactions and fixed-grid freezing
+with:
+
+```powershell
+julia --project=gpu_version -t 4,0 gpu_version/test/partitioned_cell_list.jl
+```
+
+Paired, warmed, alternating end-to-end `RunSimulation` measurements (5 rounds,
+CUDA graphs, `Float32`, `GPUXCellSubdivision = 4`, NVIDIA RTX A1000 Laptop GPU,
+`sm_86`, Julia 1.12.7) with matching step, rebuild and readback counts:
+
+| Case | Particles (Fluid / Wall) | `GPUBoundaryForces` | Partitioned vs unpartitioned | Max Δx |
+| --- | ---: | :---: | ---: | ---: |
+| 2D Tank, `SimpleMDBC` | 2,440 (2,106 / 334) | `false` | +7.0% (1.08×), IQR [0.900, 0.964] | 1.7e-6 |
+| 2D Tank, `UpdatedMDBC` | 2,440 (2,106 / 334) | `false` | +11.9% (1.14×), IQR [0.877, 0.907] | 1.3e-6 |
+| 3D DamBreak (`dx=0.02`), DBC | 15,128 (8,736 / 6,392) | `true` | +2.7% (1.03×), IQR [0.969, 0.985] | 4.8e-7 |
+| 3D DamBreak (`dx=0.02`), DBC | 15,128 (8,736 / 6,392) | `false` | +16.1% (1.19×), IQR [0.839, 0.898] | 4.6e-7 |
+| 3D DamBreak (`dx=0.02`), `SimpleMDBC` | 15,128 (8,736 / 6,392) | `false` | +11.9% (1.13×), IQR [0.863, 1.026] | 6.4e-7 |
+| 3D DamBreak (`dx=0.02`), `UpdatedMDBC` | 15,128 (8,736 / 6,392) | `false` | +31.9% (1.47×), IQR [0.676, 0.700] | 9.6e-7 |
+| 3D DamBreak (`dx=0.012`), DBC | 55,203 (38,012 / 17,191) | `true` | +0.7% (1.01×), IQR [0.991, 1.052] | 1.8e-7 |
+| 3D DamBreak (`dx=0.012`), DBC | 55,203 (38,012 / 17,191) | `false` | +10.9% (1.12×), IQR [0.852, 1.002] | 2.1e-7 |
+| 3D DamBreak (`dx=0.012`), `SimpleMDBC` | 55,203 (38,012 / 17,191) | `false` | +16.5% (1.20×), IQR [0.795, 0.846] | 3.6e-7 |
+| 3D DamBreak (`dx=0.012`), `UpdatedMDBC` | 55,203 (38,012 / 17,191) | `false` | +39.9% (1.66×), IQR [0.596, 0.627] | 4.5e-7 |
+
+Set `GPUPartitionedCellList = false` to restore the single mixed cell list.
 
 ### Reusing GPU workspaces for parameter sweeps
 

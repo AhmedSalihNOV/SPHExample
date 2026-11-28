@@ -269,25 +269,29 @@ end
 
 @inline function mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
                                    Density, ParticleType, SimKernel, m₀, lane, lanes,
-                                   Velocity, InvDensity, ::Nothing, periodic_bounds = nothing)
+                                   Velocity, InvDensity, ::Nothing, periodic_bounds = nothing,
+                                   fluid_only::Val = Val(false))
     cg = cell_coords(gp, bin_scale(grid, SimKernel.H⁻¹))
     lg = ntuple(d -> cg[d] - grid.origin[d], length(cg))
     ref = mdbc_reference(Pairs, gp, cg, s)
     return mdbc_rows(b, A, ref, lg, grid, CellStart, Pairs, s, Density, ParticleType,
-        SimKernel, m₀, lane, lanes, Velocity, InvDensity)
+        SimKernel, m₀, lane, lanes, Velocity, InvDensity, fluid_only)
 end
 
 @inline function mdbc_neighborhood(b, A, gp, Pairs, Position, grid::CellGrid{D}, CellStart, s,
                                    Density, ParticleType, SimKernel, m₀, lane, lanes,
-                                   Velocity, InvDensity, periodicity::PeriodicBoundary, periodic_bounds = nothing) where {D}
+                                   Velocity, InvDensity, periodicity::PeriodicBoundary, periodic_bounds = nothing,
+                                   fluid_only::Val = Val(false)) where {D}
     cg = cell_coords(gp, bin_scale(grid, SimKernel.H⁻¹))
     pairs = PeriodicPairSource(eltype(Density), Position)
     rows = periodic_bounds === nothing ? PeriodicRows(grid, cg, typeof(periodicity.lower).(s), periodicity) :
         neighbor_rows(periodicity, grid, Int32(0), s, gp, periodic_bounds)
     for row in rows
         jlo, jhi = periodic_row_range(grid, CellStart, row)
-        b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, gp, pairs, Int32(0), row,
-            s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity)
+        if jlo <= jhi
+            b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, gp, pairs, Int32(0), row,
+                s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only)
+        end
     end
     return b, A
 end

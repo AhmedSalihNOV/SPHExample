@@ -70,6 +70,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         short_row_bit_walk = meta.GPUShortRowBitWalk,
         max_steps_per_sync = meta.GPUMaxStepsPerSync, double_position = meta.GPUDoublePosition,
         cell_subdivision = meta.GPUCellSubdivision, x_cell_subdivision = meta.GPUXCellSubdivision,
+        partitioned_cell_list = meta.GPUPartitionedCellList,
         periodic_cell_coordinates = meta.GPUPeriodicCellCoordinates, periodic_images=meta.GPUPeriodicImages)
     capabilities = (; radial_interactions = options.radial_supported,
         scalar_sps_viscosity = options.scalar_sps_supported, preload_interaction_types = options.preload_types_supported)
@@ -116,6 +117,8 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
                 periodic_images=meta.TimeSteppingMode.periodic_images) : nothing,
         kernel_output_mode = K, cell_subdivision = meta.GPUCellSubdivision,
         x_cell_subdivision = meta.GPUXCellSubdivision,
+        partitioned_cell_list = meta.GPUPartitionedCellList && meta.VariableResolution === nothing &&
+            !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing,
         periodicity = meta.Periodicity,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor = meta.GPUFusePredictor && meta.GPUInteractionFastMath && B === NoMDBC &&

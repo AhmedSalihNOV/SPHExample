@@ -51,6 +51,9 @@ const I_GRID_NCELLS = 11
 const I_GRID_FROZEN = 12
 const I_CLIP_OUTPUT = 13 # clip adaptive steps to F_TOUT, stopping at equality
 const NUM_I   = 13
+const STATE_F_BYTES   = NUM_F * sizeof(Float64)
+const STATE_I_BYTES   = NUM_I * sizeof(Int32)
+const STATE_RAW_BYTES = STATE_F_BYTES + STATE_I_BYTES
 
 const STOP_NONE    = Int32(0)
 const STOP_REBUILD = Int32(1)  # the cell list must be rebuilt before the step can run
@@ -74,6 +77,8 @@ The persistent particle arrays are swapped at every cell
 list rebuild; the batch length is also part of the cache key.
 """
 mutable struct StepState{T}
+    raw_dev::CuVector{UInt8}
+    raw_host::Vector{UInt8}
     f::CuVector{Float64}
     i::CuVector{Int32}
     fh::Vector{Float64}
@@ -98,16 +103,19 @@ mutable struct StepState{T}
 end
 
 function StepState{T}(; dt = zero(T), time = zero(T), dx = zero(T), iteration::Integer = 0) where {T}
-    fh = zeros(Float64, NUM_F)
-    ih = zeros(Int32, NUM_I)
+    raw_host = zeros(UInt8, STATE_RAW_BYTES)
+    CUDA.pin(raw_host)
+    fh = unsafe_wrap(Vector{Float64}, Ptr{Float64}(pointer(raw_host)), NUM_F; own = false)
+    ih = unsafe_wrap(Vector{Int32}, Ptr{Int32}(pointer(raw_host, STATE_F_BYTES + 1)), NUM_I; own = false)
     fh[F_DT]   = T(dt)
     fh[F_TIME] = time
     fh[F_DX]   = T(dx)
     fh[F_TOUT] = time
     ih[I_ITER] = iteration
-    CUDA.pin(fh)
-    CUDA.pin(ih)
-    return StepState{T}(CuArray(fh), CuArray(ih), fh, ih, false, 0, false, false, false, false, false, nothing, 0, 0, 0, false, nothing,
+    raw_dev = CuArray(raw_host)
+    f = unsafe_wrap(CuArray, CuPtr{Float64}(pointer(raw_dev)), NUM_F; own = false)
+    i = unsafe_wrap(CuArray, CuPtr{Int32}(pointer(raw_dev, STATE_F_BYTES + 1)), NUM_I; own = false)
+    return StepState{T}(raw_dev, raw_host, f, i, fh, ih, false, 0, false, false, false, false, false, nothing, 0, 0, 0, false, nothing,
                         Dict{Tuple{UInt, Int, Int}, CUDA.CuGraphExec}(), CUDA.zeros(Int32, 1))
 end
 
@@ -172,18 +180,36 @@ are complete on return, including prior work producing the device state.
 function readback!(s::StepState)
     checkbounds(s.fh, eachindex(s.f))
     checkbounds(s.ih, eachindex(s.i))
-    CUDA.context!(CUDA.context(s.f)) do
+    CUDA.context!(CUDA.context(s.raw_dev)) do
         GC.@preserve s begin
             stream = CUDA.stream()
             try
-                unsafe_copyto!(pointer(s.fh), pointer(s.f), length(s.f); stream, async = true)
-                unsafe_copyto!(pointer(s.ih), pointer(s.i), length(s.i); stream, async = true)
+                unsafe_copyto!(pointer(s.raw_host), pointer(s.raw_dev), STATE_RAW_BYTES; stream, async = true)
             finally
-                # Keep the mirrors pinned and device buffers alive until every queued copy completes.
+                # Keep the mirror pinned and device buffer alive until the queued copy completes.
                 CUDA.synchronize(stream)
             end
         end
     end
+    s.readbacks += 1
+    return s
+end
+
+function enqueue_readback!(s::StepState, raw::Vector{UInt8}, event::CuEvent)
+    length(raw) >= STATE_RAW_BYTES || throw(DimensionMismatch("pinned readback buffer must hold at least $STATE_RAW_BYTES bytes"))
+    CUDA.context!(CUDA.context(s.raw_dev)) do
+        stream = CUDA.stream()
+        GC.@preserve s raw begin
+            unsafe_copyto!(pointer(raw), pointer(s.raw_dev), STATE_RAW_BYTES; stream, async = true)
+        end
+        CUDA.record(event, stream)
+    end
+    return nothing
+end
+
+function complete_readback!(s::StepState, raw::Vector{UInt8}, event::CuEvent)
+    CUDA.synchronize(event)
+    raw === s.raw_host || copyto!(s.raw_host, 1, raw, 1, STATE_RAW_BYTES)
     s.readbacks += 1
     return s
 end
@@ -199,7 +225,7 @@ unread until then.
 function enqueue_readback!(s::StepState, fh::Vector{Float64}, ih::Vector{Int32}, event::CuEvent)
     checkbounds(fh, eachindex(s.f))
     checkbounds(ih, eachindex(s.i))
-    CUDA.context!(CUDA.context(s.f)) do
+    CUDA.context!(CUDA.context(s.raw_dev)) do
         stream = CUDA.stream()
         GC.@preserve s fh ih begin
             unsafe_copyto!(pointer(fh), pointer(s.f), length(s.f); stream, async = true)

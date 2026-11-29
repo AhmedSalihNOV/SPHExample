@@ -1726,13 +1726,13 @@ an output that was not anticipated. The host then discards that work and
 proceeds as without the pipeline. `release` returns an unused frame buffer.
 """
 mutable struct OutputPipeline
-    fh::NTuple{2, Vector{Float64}}
-    ih::NTuple{2, Vector{Int32}}
+    raw::NTuple{2, Vector{UInt8}}
     events::NTuple{2, CuEvent}
     slot::Int             # mirror for the next queued readback
     queued::Int           # mirror of a queued batch not yet waited for; 0 if none
     queued_next::Bool     # that batch follows a deadline advance
     queued_steps::Int
+    queued_prepared::Bool # whether the queued batch ran conditional `prepare_cell_grid!`
     advanced::Float64     # deadline installed by the latest device-side advance
     deadline::Float64     # deadline of the interval after the current one; NaN if none
     download::Any         # frame download queued behind the latest batch, or nothing
@@ -1744,22 +1744,21 @@ mutable struct OutputPipeline
 end
 
 function OutputPipeline(state::StepState, acquire, enqueue, release)
-    pinned(T, n) = (a = zeros(T, n); CUDA.pin(a); a)
-    fh = (pinned(Float64, length(state.fh)), pinned(Float64, length(state.fh)))
-    ih = (pinned(Int32, length(state.ih)), pinned(Int32, length(state.ih)))
+    pinned_raw() = (a = zeros(UInt8, length(state.raw_host)); CUDA.pin(a); a)
+    raw = (pinned_raw(), pinned_raw())
     events = (CuEvent(CUDA.EVENT_DISABLE_TIMING), CuEvent(CUDA.EVENT_DISABLE_TIMING))
-    return OutputPipeline(fh, ih, events, 1, 0, false, 0, NaN, NaN, nothing, acquire, enqueue, release, 0, 0)
+    return OutputPipeline(raw, events, 1, 0, false, 0, false, NaN, NaN, nothing, acquire, enqueue, release, 0, 0)
 end
 
 function queue_readback!(p::OutputPipeline, state::StepState)
     slot = p.slot
-    enqueue_readback!(state, p.fh[slot], p.ih[slot], p.events[slot])
+    enqueue_readback!(state, p.raw[slot], p.events[slot])
     p.slot = 3 - slot
     return slot
 end
 
 wait_readback!(p::OutputPipeline, state::StepState, slot::Int) =
-    complete_readback!(state, p.fh[slot], p.ih[slot], p.events[slot])
+    complete_readback!(state, p.raw[slot], p.events[slot])
 
 function discard_download!(p::OutputPipeline)
     if p.download !== nothing
@@ -1782,13 +1781,21 @@ function queued_batch_size(start, deadline, dt, dx, d4, h, kmax::Int)
     return clamp(floor(Int, est) + 1, 1, kmax)
 end
 
-"""
-    launch_step_batch!(ctx, K, use_graph, timed)
+@inline function needs_batch_grid_prepare(cl, open_boundary, dx_curr, K::Int, d4, rebuild_limit, rebuild_skin)
+    (cl.fixed_grid || cl.periodicity !== nothing || open_boundary !== nothing || !cl.grid_initialized || rebuild_skin > 0) && return true
+    # Conservative 2x displacement margin keeps predictable rebuilds on the
+    # zero-extra-sync path while skipping both guarded bbox kernels on batches
+    # far from a rebuild. Non-finite inputs safely fall back to preparing.
+    return !(dx_curr + 2 * K * d4 < rebuild_limit)
+end
 
-Enqueue `K` steps followed by the conditional cell-grid preparation whose
-header the next step-state readback publishes.
 """
-function launch_step_batch!(ctx, K::Int, use_graph::Bool, timed::Bool)
+    launch_step_batch!(ctx, K, use_graph, timed; prepare_grid = true)
+
+Enqueue `K` steps, optionally followed by the conditional cell-grid preparation
+whose header the next step-state readback publishes.
+"""
+function launch_step_batch!(ctx, K::Int, use_graph::Bool, timed::Bool; prepare_grid::Bool = true)
     (; gpu, cl, state, SimKernel, floating, open_boundary, HourGlass) = ctx
     @timeit HourGlass "03 Launch Steps" begin
         if use_graph
@@ -1810,10 +1817,12 @@ function launch_step_batch!(ctx, K::Int, use_graph::Bool, timed::Bool)
 
     # Batch ends have accepted full positions. Fixed grids also check for
     # escapes here and request a rebuild before further steps or output.
-    # Publish the grid header in the existing timestep readback.
-    @timeit HourGlass "02a Prepare Cell Grid" prepare_cell_grid!(cl, gpu.Position, SimKernel.H⁻¹; step = state,
-        freeze_state = cl.fixed_grid || open_boundary !== nothing ? grid_freeze_state(gpu, floating) : nothing,
-        periodic_state = periodic_particle_state(gpu, floating))
+    # Publish the grid header in the existing timestep readback when needed.
+    if prepare_grid
+        @timeit HourGlass "02a Prepare Cell Grid" prepare_cell_grid!(cl, gpu.Position, SimKernel.H⁻¹; step = state,
+            freeze_state = cl.fixed_grid || open_boundary !== nothing ? grid_freeze_state(gpu, floating) : nothing,
+            periodic_state = periodic_particle_state(gpu, floating))
+    end
     return nothing
 end
 
@@ -2032,9 +2041,11 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     generation = cl.generation
     image_generation = sup.PeriodicImages === nothing ? 0 : sup.PeriodicImages.cl.generation
     while true
+        batch_prepared = true
         if pipeline === nothing
             K = batch_size(state, batch_rebuild_limit, t_out, kmax)
-            launch_step_batch!(ctx, K, use_graph, timed)
+            batch_prepared = needs_batch_grid_prepare(cl, open_boundary, state.fh[F_DX], K, state.fh[F_DISP], batch_rebuild_limit, rebuild_skin)
+            launch_step_batch!(ctx, K, use_graph, timed; prepare_grid = batch_prepared)
             @timeit HourGlass "13 Read Back State" begin
                 readback!(state)
                 sync_meta_data!(SimMetaData, state)
@@ -2048,10 +2059,12 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
             if pipeline.queued != 0
                 slot = pipeline.queued
                 K = pipeline.queued_steps
+                batch_prepared = pipeline.queued_prepared
                 pipeline.queued = 0
             else
                 K = batch_size(state, batch_rebuild_limit, t_out, kmax)
-                launch_step_batch!(ctx, K, use_graph, timed)
+                batch_prepared = needs_batch_grid_prepare(cl, open_boundary, state.fh[F_DX], K, d4, batch_rebuild_limit, rebuild_skin)
+                launch_step_batch!(ctx, K, use_graph, timed; prepare_grid = batch_prepared)
                 slot = queue_readback!(pipeline, state)
             end
             # Keep the device busy while the host waits, unless the batch is
@@ -2073,7 +2086,8 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                 end
                 if queue_next
                     pipeline.queued_next = reaches
-                    launch_step_batch!(ctx, pipeline.queued_steps, use_graph, timed)
+                    pipeline.queued_prepared = needs_batch_grid_prepare(cl, open_boundary, dx_end, pipeline.queued_steps, d4, batch_rebuild_limit, rebuild_skin)
+                    launch_step_batch!(ctx, pipeline.queued_steps, use_graph, timed; prepare_grid = pipeline.queued_prepared)
                     pipeline.queued = queue_readback!(pipeline, state)
                 end
             end
@@ -2104,7 +2118,14 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
         end
         if stop == STOP_REBUILD
             @timeit HourGlass "02a Actual Calculate IndexCounter" begin
-                consume_cell_grid!(cl, state.ih) || error("A requested cell-list rebuild has no prepared grid.")
+                if batch_prepared
+                    consume_cell_grid!(cl, state.ih) || error("A requested cell-list rebuild has no prepared grid.")
+                else
+                    prepare_cell_grid!(cl, gpu.Position, SimKernel.H⁻¹;
+                        freeze_state = cl.fixed_grid || open_boundary !== nothing ? grid_freeze_state(gpu, floating) : nothing,
+                        periodic_state = periodic_particle_state(gpu, floating))
+                    sync_cell_grid!(cl)
+                end
                 froze_particles = cl.newly_frozen > 0
                 if froze_particles && ctx.frozen_particles isa Val{false}
                     # Keep the original pair arithmetic until exclusions exist.
@@ -2634,7 +2655,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         SimWorkspace.buffers = (; gpu, red, cl, sup, state, pair_signal)
     end
     gpu_buffers = (; particles = gpu, support = sup, cells = cl,
-        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning,red.partial, state.f, state.i, state.blocks_done, diagnostics, pair_signal, ghost_cache))
+        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning,red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache))
 
     initial_floating = floating.active ? floating_state(floating) : nothing
     floating_markers = [geom.GroupMarker for geom in SimGeometry if geom.Type == Floating]

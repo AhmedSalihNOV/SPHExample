@@ -154,4 +154,40 @@ end
     @test pool.allocated == 0
 end
 
+if CUDA.functional()
+    @testset "coalesced StepState readback and skipped batch grid preparation" begin
+        STEP = SPHExampleGPU.GPUStepState
+        state = STEP.StepState{Float32}(dt = 0.002f0, time = 0.75, dx = 0.01f0, iteration = 42)
+        STEP.set_output_time!(state, 1.25; clip_timestep = true, clip_time = 1.1)
+        raw = zeros(UInt8, STEP.STATE_RAW_BYTES)
+        CUDA.pin(raw)
+        ev = CuEvent(CUDA.EVENT_DISABLE_TIMING)
+        @test_throws DimensionMismatch STEP.enqueue_readback!(state, zeros(UInt8, 8), ev)
+        fill!(state.fh, 0.0)
+        fill!(state.ih, Int32(0))
+        STEP.enqueue_readback!(state, raw, ev)
+        STEP.complete_readback!(state, raw, ev)
+        @test state.fh[STEP.F_DT] ≈ Float64(0.002f0)
+        @test state.fh[STEP.F_TIME] == 0.75
+        @test state.fh[STEP.F_DX] ≈ Float64(0.01f0)
+        @test state.fh[STEP.F_TOUT] == 1.25
+        @test state.fh[STEP.F_TCLIP] == 1.1
+        @test state.ih[STEP.I_ITER] == Int32(42)
+        @test state.ih[STEP.I_CLIP_OUTPUT] == Int32(1)
+        @test state.readbacks == 1
+
+        # needs_batch_grid_prepare skips clear non-rebuild batches and preserves fixed/periodic/skin/uninitialized ones.
+        cl_dyn = CellListWorkspace{2, Float32}(8)
+        @test DRIVER.needs_batch_grid_prepare(cl_dyn, nothing, 0.0f0, 10, 0.001f0, 0.04f0, 0.0f0) # !grid_initialized
+        cl_dyn.grid_initialized = true
+        @test !DRIVER.needs_batch_grid_prepare(cl_dyn, nothing, 0.005f0, 10, 0.0005f0, 0.04f0, 0.0f0)
+        @test DRIVER.needs_batch_grid_prepare(cl_dyn, nothing, 0.025f0, 10, 0.001f0, 0.04f0, 0.0f0)
+        @test DRIVER.needs_batch_grid_prepare(cl_dyn, nothing, 0.0f0, 10, NaN32, 0.04f0, 0.0f0)
+        @test DRIVER.needs_batch_grid_prepare(cl_dyn, nothing, 0.0f0, 10, 0.0f0, 0.04f0, 0.01f0) # rebuild_skin > 0
+        cl_fix = CellListWorkspace{2, Float32}(8; fixed_grid = true)
+        cl_fix.grid_initialized = true
+        @test DRIVER.needs_batch_grid_prepare(cl_fix, nothing, 0.0f0, 1, 0.0f0, 0.04f0, 0.0f0)
+    end
+end
+
 end

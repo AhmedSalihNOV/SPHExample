@@ -76,7 +76,7 @@ function run_still_wedge(;
         GPUDoublePosition = true,
         GPULegacyTimestep = legacy_timestep,
         GPURadialInteractions = true,
-        GPUCacheInteractionFields = true,
+        GPUCacheInteractionFields = false,
         GPUXCellSubdivision = 4,
         GPUShortRowBitWalk = short_row_bit_walk,
         # This small case needs only a few queued frames to overlap disk output.

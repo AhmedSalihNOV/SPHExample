@@ -121,7 +121,8 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         kernel_output_mode = K, cell_subdivision = meta.GPUCellSubdivision,
         x_cell_subdivision = meta.GPUXCellSubdivision,
         partitioned_cell_list = meta.GPUPartitionedCellList && meta.VariableResolution === nothing &&
-            !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing,
+            !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing &&
+            !(D == 2 && B === NoMDBC && meta.GPUBoundaryForces),
         pack_vel_rho = meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing,
         spherical_row_clip = meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&

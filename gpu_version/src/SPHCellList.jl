@@ -2574,6 +2574,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
                 GPUKernels.TimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
             partitioned = SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.Periodicity === nothing &&
+                !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces) &&
                 SimRigidBodyDynamics === nothing && SimOpenBoundaries === nothing && SimDensityObserver === nothing
             cl     = CellListWorkspace{Dimensions, PositionType}(NumberOfPoints;
                          reach = SimMetaData.GPUCellSubdivision, x_reach = SimMetaData.GPUXCellSubdivision,

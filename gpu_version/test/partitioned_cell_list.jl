@@ -168,13 +168,19 @@ if CUDA.functional()
     end
 
     @testset "partitioned simulations match unpartitioned across modes" begin
+        # 2D NoMDBC with GPUBoundaryForces = true skips partitioning automatically
+        # because neither mDBC ghosts nor wall-pair skipping can amortize the split pass.
+        ref_2d_bf, part_2d_bf = run_pair(Float32, 2, NoMDBC; boundary_forces = true)
+        @test !ref_2d_bf.partitioned_effective
+        @test !part_2d_bf.partitioned_effective
+
         configs = [
-            (Float32, 2, NoMDBC, (; boundary_forces = true)),
             (Float32, 2, NoMDBC, (; boundary_forces = false)),
             (Float32, 2, SimpleMDBC, (; boundary_forces = true)),
             (Float32, 2, SimpleMDBC, (; boundary_forces = false)),
             (Float32, 2, UpdatedMDBC, (; boundary_forces = false)), # exercises SkipWallTargets
             (Float32, 2, UpdatedMDBC, (; boundary_forces = true)),
+            (Float32, 3, NoMDBC, (; boundary_forces = true)),
             (Float32, 3, NoMDBC, (; boundary_forces = false, radial = true, cache = true)),
             (Float32, 3, SimpleMDBC, (; boundary_forces = false, single = true)),
             (Float32, 3, UpdatedMDBC, (; boundary_forces = false)),

@@ -82,7 +82,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
     lanes = meta.VariableResolution !== nothing ? 1 : meta.GPULanesPerParticle <= 0 ? choose_lanes(particle_count, Val(D)) : meta.GPULanesPerParticle
     mdbc = mdbc_launch_shape(meta, lanes)
     position_type = position_float_type(meta)
-    origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition &&
+    origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
         meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
     effective = (; sph_kernel = typeof(kernel.kernel), kernel_regularization = kernel.η²,
         variable_resolution = meta.VariableResolution === nothing ? nothing :
@@ -179,7 +179,6 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         end
         for (option,requested_value,effective_value) in (
                 (:GPUDoublePosition,meta.GPUDoublePosition,true),
-                (:GPUOriginShift,meta.GPUOriginShift,false),
                 (:GPUXCellSubdivision,meta.GPUXCellSubdivision,1),
                 (:GPUInteractionFastMath,meta.GPUInteractionFastMath,false),
                 (:GPURadialInteractions,meta.GPURadialInteractions,false),
@@ -195,12 +194,6 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             requested_value == effective_value && continue
             push!(fallbacks,(;option,requested=requested_value,effective=effective_value,reason=:variable_resolution_backend))
         end
-    end
-    if meta.VariableResolution === nothing && requested.origin_shift && !effective.origin_shift
-        reason = meta.GPUDoublePosition ? :double_position_selected :
-            T !== Float32 ? :float64_working_precision :
-            :dual_sphysics_symplectic
-        push!(fallbacks, (; option = :GPUOriginShift, requested = true, effective = false, reason))
     end
     if requested.periodic_images && meta.Periodicity !== nothing && !effective.periodic_images
         reason = B !== NoMDBC ? :unsupported_boundary_mode :

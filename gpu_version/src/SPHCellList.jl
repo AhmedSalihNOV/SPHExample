@@ -140,7 +140,7 @@ canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing
 
 origin_shift_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
-    meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition &&
+    meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
     meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 function compute_position_origin(positions::AbstractVector{SVector{D, TP}}) where {D, TP}
@@ -332,8 +332,7 @@ function upload_particles(SimParticles::StructArray, meta::SimulationMetaData{D,
                           pack_vel_rho::Bool = canonical_vel_rho_enabled(meta),
                           origin::Union{Nothing, SVector{D, Float64}} = nothing) where {D, T, S, K, B}
     compact = meta.GPUCompactBuffers
-    pos_origin = origin !== nothing ? origin :
-        (origin_shift_enabled(meta) ? compute_position_origin(SimParticles.Position) : zero(SVector{D, Float64}))
+    pos_origin = origin === nothing ? zero(SVector{D, Float64}) : origin
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
         ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact, boundary_only = compact,
@@ -2257,8 +2256,15 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
         !(floating !== nothing && hasproperty(floating, :mechanics)) &&
         sup.PeriodicImages === nothing && cl.periodicity === nothing &&
         density_observer === nothing
+    use_origin_shift = configuration.effective.origin_shift && open_boundary === nothing &&
+        !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+        (!iszero(gpu.origin) || state.configuration === nothing || state.configuration.effective.origin_shift)
     configuration = merge(configuration, (; effective = merge(configuration.effective,
-        (; fuse_predictor, partitioned_cell_list = cl.partitioned,
+        (; origin_shift = use_origin_shift,
+           pair_coordinates = use_origin_shift && configuration.effective.pair_coordinates === :absolute ? :origin_shifted :
+               (!use_origin_shift && configuration.effective.pair_coordinates === :origin_shifted ? :absolute :
+                configuration.effective.pair_coordinates),
+           fuse_predictor, partitioned_cell_list = cl.partitioned,
            pack_vel_rho = use_vel_rho, spherical_row_clip = use_sph_clip,
            net_displacement_rebuild = use_net_disp_rebuild,
            rebuild_skin = (use_sph_clip || use_net_disp_rebuild) ? configuration.effective.rebuild_skin : 0.0))))
@@ -2753,16 +2759,10 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     SimMotion === nothing || !(BMode === SimpleMDBC || BMode <: ClonedPressureBoundary) ||
         validate_simple_mdbc_motion(SimMotion, BMode)
     validate_periodic_motion(SimMotion, SimMetaData.Periodicity)
-    if origin_shift_enabled(SimMetaData)
-        SimOpenBoundaries === nothing ||
-            throw(ArgumentError("GPUOriginShift does not support SimOpenBoundaries; use GPUDoublePosition = true instead"))
-        SimRigidBodyDynamics === nothing ||
-            throw(ArgumentError("GPUOriginShift does not support SimRigidBodyDynamics; use GPUDoublePosition = true instead"))
-        !SimMetaData.GPULegacyTimestep ||
-            throw(ArgumentError("GPUOriginShift requires origin-invariant pairwise timesteps (GPULegacyTimestep = false)"))
-        (SimStateSampling === nothing || sample_floating) ||
-            throw(ArgumentError("GPUOriginShift does not support raw device SimStateSampling callbacks; use GPUDoublePosition = true instead"))
-    end
+    use_origin_shift = origin_shift_enabled(SimMetaData) &&
+        SimOpenBoundaries === nothing &&
+        SimRigidBodyDynamics === nothing &&
+        (SimStateSampling === nothing || sample_floating)
     damping = prepare_damping(SimDamping, Val(Dimensions))
     SimMetaData.GPUTimestepDiagnosticsEvery >= 0 || throw(ArgumentError("GPUTimestepDiagnosticsEvery must be nonnegative"))
     SimulationLoggerConfiguration.start_runtime!(SimLogger, SimMetaData.TotalTime)
@@ -2931,7 +2931,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             (; gpu, red, cl, sup, state) = SimWorkspace.buffers
             reset_workspace!(SimWorkspace.buffers, SimParticles, SimMetaData, SimKernel)
         else
-            gpu    = upload_particles(SimParticles, SimMetaData)
+            gpu_origin = use_origin_shift ? compute_position_origin(SimParticles.Position) : zero(SVector{Dimensions, Float64})
+            gpu    = upload_particles(SimParticles, SimMetaData; origin = gpu_origin)
             red    = ReductionWorkspace{SVector{3, FloatType}}(NumberOfPoints)
             divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
             diagnostics = SimMetaData.GPUTimestepDiagnosticsEvery == 0 ? nothing :
@@ -2945,7 +2946,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             else
                 p = SimMetaData.Periodicity
                 PeriodicBoundary{Dimensions}(p.axis; min = p.lower - gpu.origin[p.axis],
-                    max = p.upper - gpu.origin[p.axis], shift = p.shift)
+                    max = p.upper - gpu.origin[p.axis],
+                    shift = setindex(SVector{Dimensions, Float64}(p.translation), 0.0, p.axis))
             end
             cl     = CellListWorkspace{Dimensions, PositionType}(NumberOfPoints;
                          reach = SimMetaData.GPUCellSubdivision, x_reach = SimMetaData.GPUXCellSubdivision,
@@ -3011,7 +3013,11 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             SimDensityObserver === nothing
         state.configuration = merge(state.configuration,
             (; effective = merge(state.configuration.effective,
-                (; fuse_predictor, partitioned_cell_list = cl.partitioned,
+                (; origin_shift = use_origin_shift,
+                   pair_coordinates = use_origin_shift && state.configuration.effective.pair_coordinates === :absolute ? :origin_shifted :
+                       (!use_origin_shift && state.configuration.effective.pair_coordinates === :origin_shifted ? :absolute :
+                        state.configuration.effective.pair_coordinates),
+                   fuse_predictor, partitioned_cell_list = cl.partitioned,
                    pack_vel_rho = effective_vel_rho, spherical_row_clip = effective_sph_clip,
                    net_displacement_rebuild = effective_net_disp_rebuild,
                    rebuild_skin = (effective_sph_clip || effective_net_disp_rebuild) ? state.configuration.effective.rebuild_skin : 0.0))))

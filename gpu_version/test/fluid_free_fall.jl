@@ -12,8 +12,8 @@ function fluid_free_fall(D, T; double_position, compact, graph, scheme)
                  for i in reverse(0:(2^D - 1))]
     geometry = [SPHGeometry{D, T}(positions; Density = constants.ρ₀, Type = Fluid, GroupMarker = 1)]
     metadata = SimulationMetaData{D, T}(
-        SimulationName = "FluidFreeFall", SaveLocation = tempdir(), SimulationTime = T(0.1),
-        OutputTimes = T(0.025), GPUDoublePosition = double_position,
+        SimulationName = "FluidFreeFall", SaveLocation = tempdir(), SimulationTime = T(0.16),
+        OutputTimes = T(0.04), GPUDoublePosition = double_position,
         GPUCompactBuffers = compact, GPUUseGraph = graph, GPUMaxStepsPerSync = 32,
         VisualizeInParaview = false, OpenLogFile = false)
     metadata.TimeSteppingMode = scheme

@@ -71,13 +71,14 @@ function read_vtkhdf_last_points(path::String)
     end
 end
 
-@testset "GPUOriginShift configuration and fallbacks" begin
+@testset "GPUOriginShift configuration and defaults" begin
     kernel = SPHKernelInstance{3, Float32}(WendlandC2(); dx = 0.02f0)
     diff = LinearDensityDiffusion()
     visc = ArtificialViscosity()
 
-    m_shift = SimulationMetaData{3, Float32}(SimulationName = "Shift", SaveLocation = tempdir(),
-        GPUOriginShift = true)
+    # Enabled by default on Float32
+    m_shift = SimulationMetaData{3, Float32}(SimulationName = "Shift", SaveLocation = tempdir())
+    @test m_shift.GPUOriginShift == true
     @test position_float_type(m_shift) === Float32
     @test host_position_float_type(m_shift) === Float64
     cfg = SPHExampleGPU.GPUConfiguration.effective_configuration(m_shift, kernel, diff, visc; particle_count = 1000)
@@ -87,20 +88,27 @@ end
     @test cfg.effective.pair_coordinates === :origin_shifted
     @test isempty(cfg.fallbacks)
 
+    m_off = SimulationMetaData{3, Float32}(SimulationName = "Off", SaveLocation = tempdir(),
+        GPUOriginShift = false)
+    @test position_float_type(m_off) === Float32
+    @test host_position_float_type(m_off) === Float32
+    cfg_off = SPHExampleGPU.GPUConfiguration.effective_configuration(m_off, kernel, diff, visc; particle_count = 1000)
+    @test cfg_off.effective.origin_shift == false
+    @test cfg_off.effective.pair_coordinates === :absolute
+
     m_dbl = SimulationMetaData{3, Float32}(SimulationName = "Dbl", SaveLocation = tempdir(),
-        GPUDoublePosition = true, GPUOriginShift = true)
+        GPUDoublePosition = true)
     @test position_float_type(m_dbl) === Float64
     @test host_position_float_type(m_dbl) === Float64
     cfg_dbl = SPHExampleGPU.GPUConfiguration.effective_configuration(m_dbl, kernel, diff, visc; particle_count = 1000)
     @test cfg_dbl.effective.origin_shift == false
-    @test any(fb -> fb.option === :GPUOriginShift && fb.reason === :double_position_selected, cfg_dbl.fallbacks)
+    @test isempty(cfg_dbl.fallbacks)
 
-    m_f64 = SimulationMetaData{3, Float64}(SimulationName = "F64", SaveLocation = tempdir(),
-        GPUOriginShift = true)
+    m_f64 = SimulationMetaData{3, Float64}(SimulationName = "F64", SaveLocation = tempdir())
     cfg_f64 = SPHExampleGPU.GPUConfiguration.effective_configuration(m_f64,
         SPHKernelInstance{3, Float64}(WendlandC2(); dx = 0.02), diff, visc; particle_count = 1000)
     @test cfg_f64.effective.origin_shift == false
-    @test any(fb -> fb.option === :GPUOriginShift && fb.reason === :float64_working_precision, cfg_f64.fallbacks)
+    @test isempty(cfg_f64.fallbacks)
 end
 
 @testset "GPUOriginShift saves VRAM vs GPUDoublePosition on 3D Float32" begin
@@ -286,18 +294,20 @@ end
     @test parse(Float64, last_cols[4]) > 24_999.0
     @test parse(Float64, last_cols[5]) < -39_999.0
 
-    # Validation: GPULegacyTimestep = true rejected with GPUOriginShift = true
+    # GPULegacyTimestep = true automatically disables origin shifting (no error).
     dir = mktempdir()
-    pts = [SVector{2, Float64}(offset[1] + 0.02 * i, offset[2]) for i in 1:4]
+    pts = [SVector{2, Float64}(0.02 * i, 0.0) for i in 1:4]
     geom = [SPHGeometry{2, Float32}(pts; Density = 1000.0f0, GroupMarker = 1, Type = Fluid)]
-    meta = SimulationMetaData{2, Float32}(SimulationName = "LegacyErr", SaveLocation = dir,
+    meta = SimulationMetaData{2, Float32}(SimulationName = "LegacyAutoOff", SaveLocation = dir,
         SimulationTime = 0.001, OutputTimes = 0.001, VisualizeInParaview = false, OpenLogFile = false,
         GPUOriginShift = true, GPULegacyTimestep = true)
     host = AllocateDataStructures(geom, meta)
-    @test_throws ArgumentError RunSimulation(; SimGeometry = geom, SimMetaData = meta,
+    res_leg = RunSimulation(; SimGeometry = geom, SimMetaData = meta,
         SimConstants = consts, SimKernel = kernel, SimLogger = SimulationLogger(dir),
         SimParticles = host, SimViscosity = ArtificialViscosity(),
         SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
+    @test res_leg.configuration.effective.origin_shift == false
+    @test res_leg.configuration.effective.pair_coordinates === :absolute
 end
 
 end # module

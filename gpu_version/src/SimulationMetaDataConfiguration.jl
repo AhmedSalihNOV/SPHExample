@@ -196,17 +196,19 @@ cell relative positions in `FloatType`, see `GPUCellGrid.PosCell`. Allocate
 the host particles with `AllocateDataStructures(SimGeometry, SimMetaData)` so
 that they hold `Float64` positions from the input files onwards.
 
-`GPUOriginShift = true` keeps device `Position` and `GhostPoints` in `Float32`
-(eliminating `Float64` position arrays and `PosCell` conversions) while
-retaining `Float64` host positions on `AllocateDataStructures`: on upload, the
-`Float64` domain bounding-box midpoint is subtracted in `Float64` before
-converting to `Float32`, and added back in `Float64` on download, VTKHDF
-output, grid-cell export and host measurements. This recovers `Float32`
-mantissa precision for domains offset far from `(0, 0, 0)` wherever the local
-domain span fits in 24 mantissa bits; use `GPUDoublePosition = true` when
-`Float64` position accumulation itself is required. Inactive when
-`GPUDoublePosition = true`, `FloatType = Float64`, `VariableResolution`, or
-`DualSPHysicsSymplectic`.
+`GPUOriginShift = true` (default) keeps device `Position` and `GhostPoints` in
+`Float32` (eliminating `Float64` position arrays and `PosCell` conversions)
+while retaining `Float64` host positions on `AllocateDataStructures`: in
+`RunSimulation`, the `Float64` domain bounding-box midpoint is subtracted in
+`Float64` on upload before converting to `Float32`, and added back in `Float64`
+on download, VTKHDF output, grid-cell export and host measurements. This
+recovers `Float32` mantissa precision for domains offset far from `(0, 0, 0)`
+wherever the local domain span fits in 24 mantissa bits; set
+`GPUDoublePosition = true` when `Float64` position accumulation itself is
+required, or `GPUOriginShift = false` for unshifted `Float32` coordinates.
+Automatically inactive when `GPUDoublePosition = true`, `FloatType = Float64`,
+`GPULegacyTimestep = true`, `VariableResolution`, `DualSPHysicsSymplectic`,
+`SimOpenBoundaries`, `SimRigidBodyDynamics`, or raw device `SimStateSampling`.
 
 `GPUCompactBuffers = true` omits unused ghost, kernel-output and shifting
 buffers (and omits inactive `Cells`, `Kernel`, `KernelGradient`, `GhostPoints`
@@ -596,7 +598,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), Dimensions),
         Periodicity::Union{Nothing, PeriodicBoundary{Dimensions}} = nothing,
         GPUDoublePosition::Bool                 = false,
-        GPUOriginShift::Bool                    = false,
+        GPUOriginShift::Bool                    = true,
         GPUPeriodicCellCoordinates::Bool        = false,
         GPUPeriodicImages::Bool                 = true,
         GPUCacheInteractionFields::Bool         = false,

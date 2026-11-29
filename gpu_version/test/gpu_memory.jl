@@ -206,7 +206,7 @@ end
             @test (legacy_support.VelRhoₙ⁺ !== nothing) == vel_rho_active
             @test GPUMemoryBenchmark.device_buffer_bytes((legacy, legacy_support)) ==
                 full_bytes + pair_signal_bytes
-            TP = position_float_type(f.metadata)
+            HTP = host_position_float_type(f.metadata)
             @test !hasproperty(f.host, :Cells)
             @test !hasproperty(f.host, :Kernel) && !hasproperty(f.host, :KernelGradient)
             @test !hasproperty(f.host, :GhostPoints) && !hasproperty(f.host, :GhostNormals)
@@ -214,7 +214,7 @@ end
                 @test hasproperty(full_host, field)
             end
             expected_host_saving = n * (sizeof(CartesianIndex{D}) + sizeof(T) + sizeof(SVector{D, T}) +
-                sizeof(SVector{D, TP}) + sizeof(SVector{D, T}) +
+                sizeof(SVector{D, HTP}) + sizeof(SVector{D, T}) +
                 (sizeof(Int) - sizeof(Int32)) + (sizeof(UInt) - sizeof(UInt8)))
             @test GPUMemoryBenchmark.host_particle_bytes(full_host) -
                   GPUMemoryBenchmark.host_particle_bytes(f.host) == expected_host_saving

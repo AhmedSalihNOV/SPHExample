@@ -896,7 +896,7 @@ relerr(a, b) = maximum(abs.(a .- b) ./ max.(abs.(b), eps(eltype(b))))
         end
         simtime = 0.02
         ref,   mref, _    = run_shifted(Float64, simtime)
-        plain, mp,   _    = run_shifted(Float32, simtime)
+        plain, mp,   _    = run_shifted(Float32, simtime; GPUOriginShift = false)
         dbl,   md,   save = run_shifted(Float32, simtime; GPUDoublePosition = true)
         near,  _          = run_gpu(case, Float32, simtime)
         ref0,  _          = run_gpu(case, Float64, simtime)

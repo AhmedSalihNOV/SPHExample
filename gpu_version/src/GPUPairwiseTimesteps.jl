@@ -25,6 +25,53 @@ end
     return nothing
 end
 
+struct DisjointPairOffset
+    offset::Int32
+end
+
+@inline write_pair_max!(signal, value, block_offset) = write_pair_max!(signal, value)
+
+@inline function write_pair_max!(signal::PairSignalPartials, value, ::Nothing)
+    @inbounds signal.values[blockIdx().x] = value
+    return nothing
+end
+
+@inline function write_pair_max!(signal::PairSignalPartials, value, off::DisjointPairOffset)
+    @inbounds signal.values[off.offset + blockIdx().x] = value
+    return nothing
+end
+
+@inline function write_pair_max!(signal::PairSignalPartials, value, block_offset::Int32)
+    n = Int32(length(signal.values))
+    slot = block_offset + blockIdx().x
+    if slot <= n
+        @inbounds signal.values[slot] = value
+    else
+        wrap = slot - n
+        @inbounds signal.values[wrap] = max(signal.values[wrap], value)
+    end
+    return nothing
+end
+
+function clear_pair_signal_partials_kernel!(values, first_slot::Int32, step)
+    step_active(step) || return nothing
+    i = first_slot + (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x - Int32(1)
+    i <= Int32(length(values)) && (@inbounds values[i] = zero(eltype(values)))
+    return nothing
+end
+
+clear_pair_signal_partials!(::Nothing, step, keep_blocks::Integer = 0) = nothing
+clear_pair_signal_partials!(signal, step, keep_blocks::Integer = 0) = nothing
+function clear_pair_signal_partials!(signal::PairSignalPartials, step, keep_blocks::Integer = 0)
+    first_slot = Int(keep_blocks) + 1
+    n = length(signal.values)
+    first_slot > n && return nothing
+    count = n - first_slot + 1
+    @cuda threads=REDUCE_THREADS blocks=cld(count, REDUCE_THREADS) clear_pair_signal_partials_kernel!(
+        signal.values, Int32(first_slot), step)
+    return nothing
+end
+
 @inline function store_partial_warp_signal!(signal, rate)
     write_pair_max!(signal, rate)
     return nothing
@@ -41,8 +88,8 @@ function reset_pair_signal!(signal,step)
     return nothing
 end
 
-@inline store_pair_signal!(::Nothing,rate) = nothing
-@inline function store_pair_signal!(signal,rate::T) where {T}
+@inline store_pair_signal!(::Nothing, rate, block_offset = nothing) = nothing
+@inline function store_pair_signal!(signal, rate::T, block_offset = nothing) where {T}
     if !(signal isa PairSignalPartials) && blockDim().x % Int32(32) != 0
         store_partial_warp_signal!(signal,rate)
         return nothing
@@ -70,7 +117,7 @@ end
         value = lane <= nwarps ? (@inbounds shared[lane]) : SVector(zero(T))
         nwarps > Int32(1) && (value = warp_reduce(value,pair_max,lane,Int32(32)))
         if lane == 1
-            write_pair_max!(signal,value[1])
+            write_pair_max!(signal, value[1], block_offset)
         end
     end
     return nothing

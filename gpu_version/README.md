@@ -3883,14 +3883,35 @@ inside `1:n_fluid`, reference `LinearDensityDiffusion` preserves its exact
 fluid–fluid pair orientation. Ghost correction (`launch_mdbc!` and
 `launch_updated_mdbc!`) scans only `CellStart`, eliminating boundary-candidate
 filtering and `ParticleType` loads in ghost stencils. In `launch_interactions!`,
-a single unified kernel handles fluid and boundary targets concurrently: fluid
-targets execute a specialized Fluid–Fluid loop followed by a Fluid–Wall loop
-that skips empty boundary rows in one comparison; stationary
-`GPUBoundaryForces = false` DBC/Simple mDBC runs scan only `CellStart` for wall
-targets (skipping wall–wall pairs); and stationary `GPUBoundaryForces = false`
-`UpdatedMDBC`/`ClonedPressureBoundary` runs skip wall target gathers entirely
-because boundary densities are overwritten by ghost correction before every
-gather.
+fluid targets (`1:n_fluid`) and boundary targets (`n_fluid+1:N`) are compiled
+into separate `partitioned_fluid_interaction_kernel!` and
+`partitioned_wall_interaction_kernel!` kernels sized from host-tracked `n_fluid`
+(initialized from `SimParticles.Type` and refreshed only on fixed-grid freezing,
+with zero readbacks on ordinary rebuilds):
+
+- Fluid targets execute a specialized Fluid–Fluid loop followed by a Fluid–Wall
+  loop that skips empty boundary rows in one comparison.
+- Stationary `GPUBoundaryForces = false` `UpdatedMDBC`/`ClonedPressureBoundary`
+  runs skip launching the wall kernel entirely (zero wall threads launched),
+  keeping wall `Acceleration`, `dρdtI`, and `∇Cᵢ` zeroed on startup and freeze
+  rebuilds.
+- Stationary `GPUBoundaryForces = false` DBC/Simple mDBC runs launch a lean
+  wall–fluid-only continuity kernel (`SkipWallWall`, 31 registers and 100%
+  occupancy at 128 threads/block on `sm_86`, vs 55 registers / 75% occupancy in
+  the unified kernel), omitting redundant wall pair-signal reductions.
+- When both fluid and wall kernels run (outside `GPUSyncTimers = true`), they
+  write disjoint `PairSignalPartials` slots (`cld(N * K, threads) + 1` entries)
+  and execute concurrently via a non-blocking stream fork/join captured directly
+  into the CUDA step graph, avoiding sequential wave-tail serialization.
+
+On NVIDIA RTX A1000 Laptop GPU (`sm_86`, 5-round warmed alternating paired A/B
+with matching step, rebuild, and readback counts), splitting the partitioned
+interaction kernel with concurrent CUDA-graph dispatch improves whole-solver
+throughput by `+4.7%` (`1.047×`) on 171k 3D DamBreak DBC (`GPUBoundaryForces = false`),
+`+2.2%` (`1.022×`) with `GPUBoundaryForces = true`, `+4.6%` (`1.046×`, bit-exact)
+on 366k 3D Duckling `SimpleMDBC` (`dx = 0.005`), `+3.2%` (`1.032×`, bit-exact)
+on 55k 3D Duckling `SimpleMDBC` (`dx = 0.01`), and `+1.4%` (`1.014×`, bit-exact)
+on 2D `StillWedge` `UpdatedMDBC`.
 
 The effective setting is recorded in `result.configuration.effective.partitioned_cell_list`.
 Validate partitioned workspace mechanics, mDBC/Updated mDBC/DBC modes, moving

@@ -1087,7 +1087,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         CuVector{Int32}(undef, partitioned ? counts_capacity + 1 : 0),
         CuVector{Int32}(undef, partitioned ? counts_capacity : 0),
         partitioned ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
-        0,
+        -1,
         CUDA.zeros(UInt32, 2),
         CuVector{Int32}(undef, n),
         CuVector{Int32}(undef, n),
@@ -2034,6 +2034,17 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R}, Position::CuVector{SV
                 ws.grid_dev, Int32(1))
             @cuda threads=threads blocks=cld(ncells, threads) cell_sort_kernel!(ws.Perm, ws.WallCellStart,
                 ws.grid_dev, sort_inactive ? Int32(1) : Int32(2))
+        end
+
+        # Refresh host-side fluid count only when unknown (standalone rebuilds)
+        # or when fixed-grid freezing may have moved fluid particles to Frozen.
+        # Invalidate captured graphs if the fluid/wall launch split changed.
+        if ws.newly_frozen > 0 || ws.n_fluid < 0
+            new_nf = Int(only(Array(ws.n_fluid_dev)))
+            if ws.n_fluid >= 0 && new_nf != ws.n_fluid
+                ws.generation += 1
+            end
+            ws.n_fluid = new_nf
         end
     else
         fill!(Counts, Int32(0))

@@ -58,6 +58,7 @@ const DRIVER = SPHExampleGPU.SPHCellList
             out_cid = Array(gpu.CellID)
 
             @test nf_dev == nf
+            @test cl.n_fluid == nf
             @test fs[1] == 0
             @test fs[end] == nf
             @test ws[1] == nf
@@ -186,6 +187,7 @@ if CUDA.functional()
             (Float32, 3, UpdatedMDBC, (; boundary_forces = false)),
             (Float64, 2, SimpleMDBC, (; boundary_forces = false, double_position = false)),
             (Float32, 2, NoMDBC, (; moving = true, boundary_forces = false)),
+            (Float32, 2, UpdatedMDBC, (; moving = true, boundary_forces = false)),
             (Float32, 2, SimpleMDBC, (; floating = true, boundary_forces = false)),
             (Float32, 2, UpdatedMDBC, (; floating = true, boundary_forces = false)),
         ]
@@ -358,6 +360,157 @@ if CUDA.functional()
                 @test cached.rho == ref.rho
             end
         end
+    end
+
+    @testset "split fluid/wall kernels handle PairSignalPartials, SkipWallTargets, and edge splits" begin
+        T = Float32
+        dx = 0.02f0
+        V = SVector{2, T}
+        consts = SimulationConstants{T}(2; dx, c₀ = 22f0, g = 9.81f0)
+        kernel = SPHKernelInstance{2, T}(WendlandC2(); dx)
+        diff = LinearDensityDiffusion()
+        visc = ArtificialViscosity()
+        step = SPHExampleGPU.GPUStepState.HostStep(0.001, 0.0)
+        PAIR = SPHExampleGPU.GPUPairwiseTimesteps
+
+        # 33 fluid + 33 wall = 66 particles with threads=32 ->
+        # total_blocks = cld(66, 32) = 3, fluid_blocks = 2, wall_blocks = 2 (2 + 2 = 3 + 1 wrap case).
+        fluid_pts = [V(dx * ((i - 1) % 11 + 1), dx * ((i - 1) ÷ 11 + 1)) for i in 1:33]
+        wall_pts  = [V(dx * ((i - 1) % 11 + 1), -dx * ((i - 1) ÷ 11)) for i in 1:33]
+        fluid_vel = [V(0.3f0 * sin(Float32(i)), -0.2f0 * cos(Float32(i))) for i in 1:33]
+        wall_vel  = [V(0.0f0, 0.0f0) for _ in 1:33]
+        geom = [
+            SPHGeometry{2, T}(Particles = particle_struct_array(wall_pts, 1000f0; Velocity = wall_vel),
+                GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, T}(Particles = particle_struct_array(fluid_pts, 1000f0; Velocity = fluid_vel),
+                GroupMarker = 2, Type = Fluid),
+        ]
+        meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
+            SimulationName = "SplitPairSignal", SaveLocation = tempdir(),
+            VisualizeInParaview = false, OpenLogFile = false, GPUCompactBuffers = true)
+        host = AllocateDataStructures(geom, meta)
+        gpu_ref = upload_particles(host, meta)
+        cl_ref = CellListWorkspace{2, position_float_type(meta)}(length(host); reach = 1, x_reach = 4, partitioned = false)
+        DRIVER.rebuild_cell_list!(gpu_ref, cl_ref, kernel.H⁻¹; constants = consts, kernel)
+        sup_ref = GPUSupportArrays{2, T}(gpu_ref, meta)
+
+        gpu = upload_particles(host, meta)
+        cl = CellListWorkspace{2, position_float_type(meta)}(length(host); reach = 1, x_reach = 4, partitioned = true)
+        DRIVER.rebuild_cell_list!(gpu, cl, kernel.H⁻¹; constants = consts, kernel)
+        @test cl.n_fluid == 33
+        sup = GPUSupportArrays{2, T}(gpu, meta)
+        nblocks = cld(length(gpu), 32)
+        @test nblocks == 3
+
+        function eval_split(; partitioned::Bool, n_fluid_arg, boundary_mode, boundary_forces::Bool, stationary::Bool, dirty_partials::T = 0f0)
+            g = partitioned ? gpu : gpu_ref
+            c = partitioned ? cl : cl_ref
+            s = partitioned ? sup : sup_ref
+            drho = fill!(CUDA.zeros(T, length(g)), T(-99))
+            acc  = fill!(CUDA.zeros(V, length(g)), V(T(-99), T(-99)))
+            ps = PAIR.PairSignalPartials(fill!(CUDA.zeros(T, nblocks), dirty_partials), CUDA.zeros(T, 1))
+            K.launch_interactions!(drho, acc, g.Kernel, g.KernelGradient, s.∇Cᵢ, s.∇◌rᵢ,
+                g.Position, g.Density, g.Velocity, g.Type, c.CellStart, g.CellID, c.grid_dev, step,
+                diff, visc, kernel, consts, Val(false), Val(false);
+                threads = 32, lanes = Val(1),
+                boundary_forces = Val(boundary_forces), boundary_mode,
+                stationary_walls = Val(stationary), pair_signal = ps,
+                wall_cell_start = partitioned ? c.WallCellStart : nothing,
+                n_fluid_dev = partitioned ? c.n_fluid_dev : nothing,
+                n_fluid = partitioned ? n_fluid_arg : nothing)
+            CUDA.synchronize()
+            ids = Array(g.ID)
+            ord = sortperm(ids)
+            return (; drho_raw = Array(drho), acc_raw = Array(acc),
+                drho = Array(drho)[ord], acc = Array(acc)[ord],
+                types = Array(g.Type)[ord],
+                partials = Array(ps.values), max_sig = maximum(Array(ps.values)))
+        end
+
+        # Full Fluid + Wall wrap case (fluid_blocks=2, wall_blocks=2, total_blocks=3)
+        ref_full = eval_split(; partitioned = false, n_fluid_arg = nothing, boundary_mode = NoMDBC(), boundary_forces = true, stationary = false, dirty_partials = 999f0)
+        part_tight = eval_split(; partitioned = true, n_fluid_arg = cl.n_fluid, boundary_mode = NoMDBC(), boundary_forces = true, stationary = false, dirty_partials = 999f0)
+        part_loose = eval_split(; partitioned = true, n_fluid_arg = nothing, boundary_mode = NoMDBC(), boundary_forces = true, stationary = false, dirty_partials = 999f0)
+        @test isapprox(part_tight.max_sig, ref_full.max_sig; rtol = 1e-5)
+        @test part_tight.max_sig == part_loose.max_sig
+        @test part_tight.max_sig < 999f0
+        @test isapprox(part_tight.drho, ref_full.drho; rtol = 1e-5, atol = 1e-5)
+        @test isapprox(part_tight.acc, ref_full.acc; rtol = 1e-5, atol = 1e-5)
+
+        # SkipWallTargets with stationary_walls=true: wall kernel is NOT launched
+        # (wall sentinel -99 untouched), fluid entries match, and dirty trailing PairSignalPartials slot 3 is cleared to 0.
+        part_skip = eval_split(; partitioned = true, n_fluid_arg = cl.n_fluid, boundary_mode = UpdatedMDBC(), boundary_forces = false, stationary = true, dirty_partials = 999f0)
+        @test part_skip.partials[3] == 0f0
+        @test isapprox(part_skip.max_sig, ref_full.max_sig; rtol = 1e-5)
+        fluid_mask = ref_full.types .== Fluid
+        @test isapprox(part_skip.drho[fluid_mask], ref_full.drho[fluid_mask]; rtol = 1e-5, atol = 1e-5)
+        @test isapprox(part_skip.acc[fluid_mask], ref_full.acc[fluid_mask]; rtol = 1e-5, atol = 1e-5)
+        @test all(==(T(-99)), part_skip.drho_raw[34:end])
+        @test all(==(V(T(-99), T(-99))), part_skip.acc_raw[34:end])
+
+        # Degenerate zero-fluid (nf == 0) with SkipWallTargets clears dirty PairSignalPartials cleanly.
+        wall_only_geom = [SPHGeometry{2, T}(wall_pts; Density = 1000f0, GroupMarker = 1, Type = Fixed)]
+        w_host = AllocateDataStructures(wall_only_geom, meta)
+        w_gpu = upload_particles(w_host, meta)
+        w_cl = CellListWorkspace{2, position_float_type(meta)}(length(w_host); reach = 1, x_reach = 4, partitioned = true)
+        DRIVER.rebuild_cell_list!(w_gpu, w_cl, kernel.H⁻¹; constants = consts, kernel)
+        @test w_cl.n_fluid == 0
+        w_sup = GPUSupportArrays{2, T}(w_gpu, meta)
+        w_ps = PAIR.PairSignalPartials(fill!(CUDA.zeros(T, cld(length(w_gpu), 32)), 777f0), CUDA.zeros(T, 1))
+        K.launch_interactions!(w_sup.dρdtI, w_gpu.Acceleration, w_gpu.Kernel, w_gpu.KernelGradient, w_sup.∇Cᵢ, w_sup.∇◌rᵢ,
+            w_gpu.Position, w_gpu.Density, w_gpu.Velocity, w_gpu.Type, w_cl.CellStart, w_gpu.CellID, w_cl.grid_dev, step,
+            diff, visc, kernel, consts, Val(false), Val(false);
+            threads = 32, lanes = Val(1), boundary_forces = Val(false), boundary_mode = UpdatedMDBC(),
+            stationary_walls = Val(true), pair_signal = w_ps,
+            wall_cell_start = w_cl.WallCellStart, n_fluid_dev = w_cl.n_fluid_dev, n_fluid = w_cl.n_fluid)
+        CUDA.synchronize()
+        @test all(iszero, Array(w_ps.values))
+
+        # Fixed-grid freezing with UpdatedMDBC + GPUBoundaryForces = false keeps wall Acceleration zero
+        # and matches unpartitioned after cl.n_fluid shrinks and graphs are invalidated.
+        f_wall = [V(0, 0), V(dx, 0), V(2dx, 0)]
+        f_nrm  = fill(V(0, 2dx), length(f_wall))
+        f_fluid = [V(dx, dx), V(2dx, dx), V(3dx, dx)]
+        f_vel = [V(0, 0), V(0, 0), V(80, 0)]
+        f_geom = [
+            SPHGeometry{2, T}(Particles = particle_struct_array(f_wall, 1000f0;
+                GhostPoints = [p + V(0, 2dx) for p in f_wall], GhostNormals = f_nrm),
+                GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, T}(Particles = particle_struct_array(f_fluid, 1000f0; Velocity = f_vel),
+                GroupMarker = 2, Type = Fluid),
+        ]
+        function run_mdbc_freeze(part_flag)
+            mktempdir() do save
+                m = SimulationMetaData{2, T, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
+                    SimulationName = "PartFreezeMDBC", SaveLocation = save,
+                    SimulationTime = 0.005f0, OutputTimes = 0.005f0,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPUFixedGrid = true, GPUUseGraph = true, GPUMaxStepsPerSync = 4,
+                    GPUBoundaryForces = false, GPUPartitionedCellList = part_flag)
+                h = AllocateDataStructures(f_geom, m)
+                lg = SimulationLogger(save)
+                r = try
+                    redirect_stdout(devnull) do
+                        RunSimulation(SimGeometry = f_geom, SimMetaData = m, SimConstants = consts,
+                            SimKernel = kernel, SimParticles = h, SimLogger = lg,
+                            SimViscosity = visc, SimDensityDiffusion = diff,
+                            SimTimeStepping = SymplecticTimeStepping())
+                    end
+                finally
+                    isopen(lg.LoggerIo) && close(lg.LoggerIo)
+                end
+                o = sortperm(h.ID)
+                return (; res = r, types = copy(h.Type[o]), pos = copy(h.Position[o]),
+                    vel = copy(h.Velocity[o]), rho = copy(h.Density[o]), acc = copy(h.Acceleration[o]))
+            end
+        end
+        m_ref = run_mdbc_freeze(false)
+        m_part = run_mdbc_freeze(true)
+        @test m_part.res.diagnostics.frozen_particles == m_ref.res.diagnostics.frozen_particles > 0
+        @test m_part.types == m_ref.types
+        @test isapprox(maximum(norm.(m_part.pos .- m_ref.pos)), 0.0; atol = 1e-6)
+        @test isapprox(maximum(abs.(m_part.rho .- m_ref.rho)), 0.0; atol = 1e-4)
+        @test all(i -> m_part.types[i] != Fixed || iszero(m_part.acc[i]), eachindex(m_part.types))
     end
 end
 

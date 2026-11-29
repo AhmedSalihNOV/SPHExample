@@ -170,7 +170,11 @@ function reset_workspace!(buffers, host, meta, kernel)
     cl.grid_prepared = cl.grid_initialized = false
     cl.newly_frozen = cl.frozen_total = 0
     cl.nrebuilds = cl.grid_status_readbacks = cl.capacity_growths = cl.bbox_host_readbacks = 0
-    cl.n_fluid = 0
+    new_nf = cl.partitioned ? count(==(Fluid), host.Type) : -1
+    if cl.partitioned && cl.n_fluid >= 0 && new_nf != cl.n_fluid
+        cl.generation += 1
+    end
+    cl.n_fluid = new_nf
     isempty(cl.n_fluid_dev) || fill!(cl.n_fluid_dev, Int32(0))
     fill!(cl.cell_overflow, UInt32(0))
     cl.freeze_count === nothing || fill!(cl.freeze_count, Int32(0))

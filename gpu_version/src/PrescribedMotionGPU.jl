@@ -25,10 +25,12 @@ struct PreparedMotionSystem{N,I,V,P,G,O}
 end
 Adapt.@adapt_structure PreparedMotionSystem
 
-prepare_prescribed_motion(::Nothing, geometry, particles) = nothing
-prepare_prescribed_motion(motion::PrescribedMotion, geometry, particles) = prepare_prescribed_motion(MotionSystem(motion), geometry, particles)
-function prepare_prescribed_motion(system::MotionSystem, geometry, particles)
+prepare_prescribed_motion(::Nothing, geometry, particles; origin = nothing) = nothing
+prepare_prescribed_motion(motion::PrescribedMotion, geometry, particles; origin = nothing) =
+    prepare_prescribed_motion(MotionSystem(motion), geometry, particles; origin)
+function prepare_prescribed_motion(system::MotionSystem, geometry, particles; origin = nothing)
     D = length(first(system.motions).center)
+    shift = origin === nothing ? zero(SVector{D, Float64}) : SVector{D, Float64}(origin)
     all(p -> length(p) == D, particles.Position) || throw(DimensionMismatch("prescribed motion dimension differs from particles"))
     selected, owners, markers = Int[], Int32[], Int[]
     for (slot, node) in enumerate(system.motions)
@@ -47,12 +49,13 @@ function prepare_prescribed_motion(system::MotionSystem, geometry, particles)
     isempty(selected) && throw(ArgumentError("motion system has no particle groups"))
     nodes = map(system.motions) do node
         parent = node.parent === nothing ? 0 : findfirst(n -> n.id == node.parent, system.motions)
-        local_node = DeviceMotion(device_trajectory(node.translation), device_trajectory(node.rotation), node.center, node.axis)
+        local_node = DeviceMotion(device_trajectory(node.translation), device_trajectory(node.rotation), node.center - shift, node.axis)
         (; motion = local_node, parent = Int32(parent), marker = Int32(something(node.group_marker, 0)))
     end
     initial_pose = motion_state(first(system.motions), 0.0)
+    refs = [SVector{D, Float64}(particles.Position[k]) - shift for k in selected]
     return PreparedMotionSystem(nodes, CuArray(Int32.(selected)),
-        CuArray(SVector{D,Float64}.(particles.Position[selected])),
+        CuArray(refs),
         CuArray(fill(initial_pose, 3length(nodes))), CuArray(markers), CuArray(owners))
 end
 
@@ -167,13 +170,15 @@ end
 prepare_prescribed_mdbc!(motions::Tuple, step, fraction::Float64) =
     foreach(m -> prepare_prescribed_mdbc!(m, step, fraction), motions)
 
-function combine_motions(legacy, system, geometry, particles)
+function combine_motions(legacy, system, geometry, particles; origin = nothing)
     system = system isa PrescribedMotion ? MotionSystem(system) : system
     if legacy !== nothing && system !== nothing
         any(n -> n.group_marker == legacy.group_marker, system.motions) &&
             throw(ArgumentError("SimRotation and SimMotion cannot prescribe the same group"))
     end
-    a = prepare_rotation(legacy, geometry, particles)
-    b = prepare_prescribed_motion(system, geometry, particles)
+    a = legacy === nothing ? nothing :
+        (origin === nothing ? prepare_rotation(legacy, geometry, particles) :
+                              prepare_rotation(legacy, geometry, particles; origin = SVector{2, Float64}(origin)))
+    b = prepare_prescribed_motion(system, geometry, particles; origin)
     return a === nothing ? b : b === nothing ? a : (a,b)
 end

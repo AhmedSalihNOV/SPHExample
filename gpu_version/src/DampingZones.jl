@@ -264,6 +264,29 @@ function damping_kernel!(zones, position, velocity, types, step, n)
     return nothing
 end
 
+function shift_damping_zone(zone::DampingZone{D}, origin::SVector{D, Float64}) where {D}
+    return DampingZone{D}(zone.origin - origin, zone.direction, zone.length,
+        zone.overlimit, zone.rate, zone.factors)
+end
+function shift_damping_zone(zone::DampingBox{D}, origin::SVector{D, Float64}) where {D}
+    return DampingBox{D}(zone.minimum_min - origin, zone.minimum_max - origin,
+        zone.maximum_min - origin, zone.maximum_max - origin,
+        zone.directions, zone.overlimit, zone.rate, zone.factors)
+end
+function shift_damping_zone(zone::DampingCylinder, origin::SVector{3, Float64})
+    return DampingCylinder(zone.axis_origin - origin, zone.axis_direction,
+        zone.radius_min, zone.radius_max, zone.overlimit, zone.rate, zone.factors)
+end
+function shift_damping_zone(zone::UniformFlowZone{D, N}, origin::SVector{D, Float64}) where {D, N}
+    return UniformFlowZone{D, N}(zone.lower - origin, zone.upper - origin,
+        zone.direction, zone.times, zone.speeds, zone.axis, zone.coefdt,
+        zone.psi, zone.beta, zone.subtract, zone.divisor)
+end
+function shift_damping(zones::Tuple, origin::SVector{D, Float64}) where {D}
+    (isempty(zones) || iszero(origin)) && return zones
+    return map(z -> shift_damping_zone(z, origin), zones)
+end
+
 function launch_damping!(zones::Tuple, position, velocity, types, step)
     isempty(zones) && return nothing
     n = length(types)

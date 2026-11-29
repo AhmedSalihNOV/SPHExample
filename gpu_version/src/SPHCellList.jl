@@ -20,10 +20,10 @@ using Logging, LoggingExtras
 
 using ..SimulationEquations
 using ..SimulationGeometry
-using ..PeriodicBoundaries: wrap_periodic_position
+using ..PeriodicBoundaries: PeriodicBoundary, wrap_periodic_position
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
-using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, normal_wall_impedance, is_planar_shifting, shifting_fraction
+using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, normal_wall_impedance, is_planar_shifting, shifting_fraction, host_position_float_type
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
 using ..PreProcess
@@ -37,7 +37,7 @@ using ..SPHDensityDiffusionModels
 using ..GPUReductions
 using ..GPUStepState
 using ..ExternalForces: prepare_external_forces, launch_external_forces!
-using ..DampingZones: prepare_damping, launch_damping!
+using ..DampingZones: prepare_damping, shift_damping, launch_damping!
 using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_cleaning,
     cleaning_fields, cleaning_configuration, reorder_cleaning!
 using ..PrescribedRotation: RotationMotion, prepare_rotation, launch_rotation!, update_rotation_indices!
@@ -105,29 +105,32 @@ mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
     KernelGradient::CuVector{SVector{D, T}}
 
     scratch::S
+    origin::SVector{D, Float64}
 end
 
 function GPUParticles{D, T, TP, S}(Position, Velocity::VV, Density::DV, VelRho::VR,
                                   ID::CuVector{I}, Type, GroupMarker::CuVector{G},
                                   GhostPoints, GhostNormals, Acceleration, CellID,
                                   GhostIndex, BoundarySlot, Kernel, KernelGradient,
-                                  scratch::S) where {D, T, TP, S, I <: Integer, G <: Unsigned,
+                                  scratch::S,
+                                  origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned,
                                                      VV <: AbstractVector{SVector{D, T}},
                                                      DV <: AbstractVector{T},
                                                      VR <: Union{Nothing, CuVector{VelRho{D, T}}}}
     return GPUParticles{D, T, TP, S, I, G, VV, DV, VR}(Position, Velocity, Density, VelRho,
         ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, CellID,
-        GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch)
+        GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
 end
 
 function GPUParticles{D, T, TP, S}(Position, Velocity::CuVector{SVector{D, T}}, Density::CuVector{T},
                                   ID::CuVector{I}, Type, GroupMarker::CuVector{G},
                                   GhostPoints, GhostNormals, Acceleration, CellID,
                                   GhostIndex, BoundarySlot, Kernel, KernelGradient,
-                                  scratch::S) where {D, T, TP, S, I <: Integer, G <: Unsigned}
+                                  scratch::S,
+                                  origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned}
     return GPUParticles{D, T, TP, S}(Position, Velocity, Density, nothing,
         ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, CellID,
-        GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch)
+        GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
 end
 
 @inline has_canonical_vel_rho(gpu::GPUParticles) = gpu.VelRho !== nothing
@@ -135,6 +138,26 @@ end
 canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing
+
+origin_shift_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
+    meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition &&
+    meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+
+function compute_position_origin(positions::AbstractVector{SVector{D, TP}}) where {D, TP}
+    isempty(positions) && return zero(SVector{D, Float64})
+    lo = SVector{D, Float64}(ntuple(_ -> Inf, Val(D)))
+    hi = SVector{D, Float64}(ntuple(_ -> -Inf, Val(D)))
+    found = false
+    @inbounds for x in positions
+        xf = SVector{D, Float64}(x)
+        all(isfinite, xf) || continue
+        lo = min.(lo, xf)
+        hi = max.(hi, xf)
+        found = true
+    end
+    found || return zero(SVector{D, Float64})
+    return 0.5 .* (lo .+ hi)
+end
 
 Base.length(p::GPUParticles) = length(p.Position)
 
@@ -160,6 +183,30 @@ allocated_download_fields(gpu::GPUParticles) =
 
 # Device copy of a host vector, converted to element type `E` when it differs.
 _upload(::Type{E}, x::AbstractVector) where {E} = CuArray(convert(Vector{E}, x))
+
+function _upload_shifted(::Type{SVector{D, TP}}, x::AbstractVector, origin::SVector{D, Float64};
+                         skip_zero::Bool = false) where {D, TP}
+    iszero(origin) && return _upload(SVector{D, TP}, x)
+    buf = Vector{SVector{D, TP}}(undef, length(x))
+    @inbounds for i in eachindex(x)
+        v = x[i]
+        buf[i] = skip_zero && iszero(v) ? zero(SVector{D, TP}) : SVector{D, TP}(SVector{D, Float64}(v) - origin)
+    end
+    return CuArray(buf)
+end
+
+function _copy_shifted_to_device!(dst::CuVector{SVector{D, TP}}, src::AbstractVector, origin::SVector{D, Float64};
+                                  skip_zero::Bool = false) where {D, TP}
+    if iszero(origin)
+        return copyto!(dst, convert(Vector{SVector{D, TP}}, src))
+    end
+    buf = Vector{SVector{D, TP}}(undef, length(src))
+    @inbounds for i in eachindex(src)
+        v = src[i]
+        buf[i] = skip_zero && iszero(v) ? zero(SVector{D, TP}) : SVector{D, TP}(SVector{D, Float64}(v) - origin)
+    end
+    return copyto!(dst, buf)
+end
 
 """
     upload_particles(SimParticles::StructArray; position_type = eltype of the host positions,
@@ -189,12 +236,14 @@ function upload_particles(SimParticles::StructArray;
                           position_type::Type{TP} = eltype(eltype(SimParticles.Position)),
                           compact_metadata::Bool = false, kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
-                          boundary_only::Bool = false, pack_vel_rho::Bool = false) where {TP}
+                          boundary_only::Bool = false, pack_vel_rho::Bool = false,
+                          origin::Union{Nothing, SVector} = nothing) where {TP}
     D = length(eltype(SimParticles.Position))
     T = eltype(SimParticles.Density)
     n = length(SimParticles)
+    pos_origin = origin === nothing ? zero(SVector{D, Float64}) : SVector{D, Float64}(origin)
 
-    Position   = _upload(SVector{D, TP}, SimParticles.Position)
+    Position   = _upload_shifted(SVector{D, TP}, SimParticles.Position, pos_origin)
     use_vel_rho = pack_vel_rho && D == 3 && T === Float32
     if use_vel_rho
         vr_host = Vector{VelRho{D, T}}(undef, n)
@@ -231,7 +280,7 @@ function upload_particles(SimParticles::StructArray;
     GhostPoints = if !ghost_data
         CuVector{SVector{D, TP}}(undef, 0)
     elseif has_host_ghosts
-        _upload(SVector{D, TP}, SimParticles.GhostPoints[selected])
+        _upload_shifted(SVector{D, TP}, SimParticles.GhostPoints[selected], pos_origin; skip_zero = !compact_ghosts)
     else
         CUDA.zeros(SVector{D, TP}, length(selected))
     end
@@ -275,16 +324,20 @@ function upload_particles(SimParticles::StructArray;
         kernel_output ? (hasproperty(SimParticles, :KernelGradient) ? CuArray(SimParticles.KernelGradient) : CUDA.zeros(SVector{D, T}, n)) :
                         CuVector{SVector{D, T}}(undef, 0),
         scratch,
+        pos_origin,
     )
 end
 
 function upload_particles(SimParticles::StructArray, meta::SimulationMetaData{D, T, S, K, B};
-                          pack_vel_rho::Bool = canonical_vel_rho_enabled(meta)) where {D, T, S, K, B}
+                          pack_vel_rho::Bool = canonical_vel_rho_enabled(meta),
+                          origin::Union{Nothing, SVector{D, Float64}} = nothing) where {D, T, S, K, B}
     compact = meta.GPUCompactBuffers
+    pos_origin = origin !== nothing ? origin :
+        (origin_shift_enabled(meta) ? compute_position_origin(SimParticles.Position) : zero(SVector{D, Float64}))
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
         ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact, boundary_only = compact,
-        pack_vel_rho)
+        pack_vel_rho, origin = pos_origin)
 end
 
 # Host copy of a device vector; converted element-wise when the host element
@@ -296,6 +349,22 @@ function _download!(dst::AbstractVector, src::AbstractVector)
         copyto!(dst, Array(src))
     end
     return dst
+end
+
+function _copy_unshifted!(dst::AbstractVector{SVector{D, E}}, src::AbstractVector{SVector{D, S}},
+                          origin::SVector{D, Float64}; skip_zero::Bool = false) where {D, E, S}
+    iszero(origin) && return copyto!(dst, src)
+    @inbounds for i in eachindex(dst, src)
+        v = src[i]
+        dst[i] = skip_zero && iszero(v) ? zero(SVector{D, E}) : SVector{D, E}(SVector{D, Float64}(v) + origin)
+    end
+    return dst
+end
+
+function _download_unshifted!(dst::AbstractVector{SVector{D, E}}, src::CuVector{SVector{D, S}},
+                              origin::SVector{D, Float64}; skip_zero::Bool = false) where {D, E, S}
+    iszero(origin) && return _download!(dst, src)
+    return _copy_unshifted!(dst, Array(src), origin; skip_zero)
 end
 
 """
@@ -315,14 +384,17 @@ function download_particles!(SimParticles::StructArray, gpu::GPUParticles{D, T},
                              fields = allocated_download_fields(gpu, SimParticles);
                              cells::Bool = false) where {D, T}
     foreach(f -> require_particle_field(gpu, f, SimParticles), fields)
-    _download!(SimParticles.Position, gpu.Position)
+    _download_unshifted!(SimParticles.Position, gpu.Position, gpu.origin)
     owners = gpu.BoundarySlot !== nothing && any(f -> f in (:GhostPoints, :GhostNormals), fields) ?
         Array(gpu.GhostIndex) : nothing
     vr_host = has_canonical_vel_rho(gpu) && any(f -> f in (:Velocity, :Density), fields) ?
         Array(gpu.VelRho) : nothing
     for f in fields
         if owners !== nothing && f in (:GhostPoints, :GhostNormals)
-            expand_boundary_field!(getproperty(SimParticles, f), Array(getproperty(gpu, f)), owners)
+            expand_boundary_field!(getproperty(SimParticles, f), Array(getproperty(gpu, f)), owners;
+                origin = f === :GhostPoints ? gpu.origin : nothing)
+        elseif f === :GhostPoints && !iszero(gpu.origin)
+            _download_unshifted!(SimParticles.GhostPoints, gpu.GhostPoints, gpu.origin; skip_zero = true)
         elseif vr_host !== nothing && f === :Velocity
             dst = SimParticles.Velocity
             @inbounds for i in eachindex(vr_host)
@@ -362,10 +434,12 @@ function require_particle_field(gpu::GPUParticles, field::Symbol, SimParticles =
     return array
 end
 
-function expand_boundary_field!(dst, src, owners)
+function expand_boundary_field!(dst, src, owners; origin = nothing)
     fill!(dst, zero(eltype(dst)))
+    shifted = origin !== nothing && !iszero(origin)
+    E = eltype(dst)
     @inbounds for slot in eachindex(owners)
-        dst[owners[slot]] = src[slot]
+        dst[owners[slot]] = shifted ? E(SVector{length(origin), Float64}(src[slot]) + origin) : src[slot]
     end
     return dst
 end
@@ -417,6 +491,7 @@ mutable struct OutputDownload{D}
     event::CuEvent                  # recorded behind the copies of the current frame
     changing_fields::UInt           # one bit per field to refresh between rebuilds
     rebuild_count::Union{Nothing, Int}
+    origin::SVector{D, Float64}     # world-space origin subtracted on GPU upload
 end
 
 function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = nothing) where {D}
@@ -465,7 +540,7 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
         end)
     end
     return OutputDownload{D}(names, buffers, vel_rho, cid, ghost_index, body_state, memory,
-        CuEvent(CUDA.EVENT_DISABLE_TIMING), changing_fields, nothing)
+        CuEvent(CUDA.EVENT_DISABLE_TIMING), changing_fields, nothing, gpu.origin)
 end
 
 # Asynchronous device to host copy into page-locked memory on the current stream.
@@ -543,7 +618,7 @@ function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where
     return OutputDownload{D}(prototype.fields, buffers, vel_rho, similar(prototype.cid),
         need_ghosts ? similar(prototype.ghost_index) : nothing,
         prototype.floating === nothing ? nothing : map(similar, prototype.floating),
-        CUDA.HostMemory[], prototype.event, UInt(0), nothing)
+        CUDA.HostMemory[], prototype.event, UInt(0), nothing, prototype.origin)
 end
 
 # Only the collector acquires frames and updates `allocated`; the writer returns
@@ -611,7 +686,12 @@ function apply_download!(dl::OutputDownload{D}, SimParticles::StructArray, grid:
     for (f, buf) in zip(dl.fields, dl.buffers)
         fields === nothing || f in fields || continue
         if dl.ghost_index !== nothing && f in (:GhostPoints, :GhostNormals)
-            expand_boundary_field!(getproperty(SimParticles, f), buf, dl.ghost_index)
+            expand_boundary_field!(getproperty(SimParticles, f), buf, dl.ghost_index;
+                origin = f === :GhostPoints ? dl.origin : nothing)
+        elseif f === :Position && !iszero(dl.origin)
+            _copy_unshifted!(SimParticles.Position, buf, dl.origin)
+        elseif f === :GhostPoints && !iszero(dl.origin)
+            _copy_unshifted!(SimParticles.GhostPoints, buf, dl.origin; skip_zero = true)
         else
             copyto!(getproperty(SimParticles, f), buf)
         end
@@ -2553,7 +2633,16 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     SimMotion === nothing || !(BMode === SimpleMDBC || BMode <: ClonedPressureBoundary) ||
         validate_simple_mdbc_motion(SimMotion, BMode)
     validate_periodic_motion(SimMotion, SimMetaData.Periodicity)
-    external_forces = prepare_external_forces(SimExternalForces, SimParticles, Val(Dimensions), FloatType)
+    if origin_shift_enabled(SimMetaData)
+        SimOpenBoundaries === nothing ||
+            throw(ArgumentError("GPUOriginShift does not support SimOpenBoundaries; use GPUDoublePosition = true instead"))
+        SimRigidBodyDynamics === nothing ||
+            throw(ArgumentError("GPUOriginShift does not support SimRigidBodyDynamics; use GPUDoublePosition = true instead"))
+        !SimMetaData.GPULegacyTimestep ||
+            throw(ArgumentError("GPUOriginShift requires origin-invariant pairwise timesteps (GPULegacyTimestep = false)"))
+        (SimStateSampling === nothing || sample_floating) ||
+            throw(ArgumentError("GPUOriginShift does not support raw device SimStateSampling callbacks; use GPUDoublePosition = true instead"))
+    end
     damping = prepare_damping(SimDamping, Val(Dimensions))
     SimMetaData.GPUTimestepDiagnosticsEvery >= 0 || throw(ArgumentError("GPUTimestepDiagnosticsEvery must be nonnegative"))
     SimulationLoggerConfiguration.start_runtime!(SimLogger, SimMetaData.TotalTime)
@@ -2600,6 +2689,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     end
     StoreLogOutput = LMode === StoreLog
     PositionType   = position_float_type(SimMetaData)
+    HostPositionType = host_position_float_type(SimMetaData)
     paraview_pressure_range = ParaviewPressureRange === nothing ?
         OpenExternalPrograms.hydrostatic_pressure_range(SimParticles, SimConstants) :
         ParaviewPressureRange
@@ -2633,9 +2723,10 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
                  hasproperty(geom.Particles, :GhostNormals)), SimGeometry) ||
                 throw(ArgumentError("$(BMode) requires ParticleNormalsPath or geometry ghost fields."))
         else
-            # Directions use working precision; ghost positions use position precision.
+            # Directions use working precision; ghost positions use host position precision
+            # so offset world coordinates are preserved before subtracting the origin on upload.
             points, ghosts, normals = LoadBoundaryNormals(
-                Val(Dimensions), PositionType, ParticleNormalsPath)
+                Val(Dimensions), HostPositionType, ParticleNormalsPath)
             if all(geom -> isempty(geom.CSVFile), SimGeometry)
                 # Generated particles can have a different order from the CSV normals.
                 tolerance = Float64(SimConstants.dx) * 1e-3
@@ -2729,27 +2820,36 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
                 !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.Periodicity === nothing &&
                 !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces) &&
                 SimRigidBodyDynamics === nothing && SimOpenBoundaries === nothing && SimDensityObserver === nothing
+            device_periodicity = if SimMetaData.Periodicity === nothing || iszero(gpu.origin)
+                SimMetaData.Periodicity
+            else
+                p = SimMetaData.Periodicity
+                PeriodicBoundary{Dimensions}(p.axis; min = p.lower - gpu.origin[p.axis],
+                    max = p.upper - gpu.origin[p.axis], shift = p.shift)
+            end
             cl     = CellListWorkspace{Dimensions, PositionType}(NumberOfPoints;
                          reach = SimMetaData.GPUCellSubdivision, x_reach = SimMetaData.GPUXCellSubdivision,
                          max_cells = SimMetaData.GPUMaxCells,
                          fixed_grid = SimMetaData.GPUFixedGrid, expansion = SimMetaData.GPUGridExpansion,
-                         periodicity = SimMetaData.Periodicity,
+                         periodicity = device_periodicity,
                          deterministic = SimMetaData.GPUDeterministicSort,
                          partitioned)
             if partitioned
                 cl.n_fluid = count(==(Fluid), SimParticles.Type)
             end
         end
+        external_forces = prepare_external_forces(SimExternalForces, SimParticles, Val(Dimensions), FloatType; origin = gpu.origin)
+        device_damping = shift_damping(damping, gpu.origin)
         motion = MotionArrays(SimGeometry, SimParticles)
-        rotation = combine_motions(SimRotation, SimMotion, SimGeometry, SimParticles)
+        rotation = combine_motions(SimRotation, SimMotion, SimGeometry, SimParticles; origin = gpu.origin)
         if rotation !== nothing && !(SimTimeStepping isa DualSPHysicsSymplectic)
             launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID,
                 HostStep(zero(FloatType), SimMetaData.TotalTime))
-            copyto!(SimParticles.Position, gpu.Position)
+            _download_unshifted!(SimParticles.Position, gpu.Position, gpu.origin)
             copyto!(SimParticles.Velocity, gpu.Velocity)
         end
         floating = FloatingArrays(SimGeometry, SimParticles, SimConstants; position_type = PositionType,
-                                  time = SimMetaData.TotalTime)
+                                  time = SimMetaData.TotalTime, origin = gpu.origin)
         open_boundary = prepare_open_boundary(SimOpenBoundaries,SimParticles,SimConstants,SimKernel,SimMetaData)
         if SimRigidBodyDynamics !== nothing
             floating = attach_rigid_dynamics(floating, SimRigidBodyDynamics, SimParticles, SimKernel; gravity = SimConstants.g)
@@ -2978,7 +3078,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             apply_download!(dl, SimParticles, job.grid;
                 fields = measurement_fields === nothing ? () : measurement_fields)
         end
-        sample_floating || log_floating(job.time, dl.floating)
+        sample_floating || log_floating(job.time, dl.floating === nothing || iszero(dl.origin) ? dl.floating :
+            merge(dl.floating, (; center = [SVector{Dimensions, Float64}(c) + dl.origin for c in dl.floating.center])))
         SimMetaData.IndexCounter = length(UniqueCells)
         output.save_particles(job.counter, job.time; download = dl, staged_slot = direct_writer_slabs)
         if SimMetaData.ExportGridCells
@@ -2986,7 +3087,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             # not the cells from the last neighbor rebuild or anisotropic x-subcells.
             export_scale = typeof(SimKernel.H⁻¹)(reach(job.grid)) * SimKernel.H⁻¹
             grid_cells = occupied_cells_host(first(dl.buffers), export_scale,
-                grid_cells_scratch, grid_cells_seen)
+                grid_cells_scratch, grid_cells_seen; origin = dl.origin)
             output.save_grid(job.counter, grid_cells, SimParticles, job.time)
         end
         if !SimMetaData.GPUAsyncOutput
@@ -3161,7 +3262,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             end
             @timeit HourGlass "00 SimulationLoop" SimulationLoop(SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData,
                                                                  SimConstants, gpu, cl, sup, red, motion, state;
-                                                                 floating = floating, external_forces, damping, divergence_cleaning, rotation, open_boundary,logger = SimLogger, diagnostics,
+                                                                 floating = floating, external_forces, damping = device_damping, divergence_cleaning, rotation, open_boundary,logger = SimLogger, diagnostics,
                                                                  density_observer = SimDensityObserver, output_clip_times = SimOutputClipTimes,
                                                                  sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache, wall_dispatch)
             accepted_time = SimMetaData.TotalTime

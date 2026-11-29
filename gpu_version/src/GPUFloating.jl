@@ -74,7 +74,8 @@ function initial_body_center(geometry)
 end
 
 function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, SimConstants;
-                        position_type::Type{TP} = T, time = zero(T)) where {D, T, TP}
+                        position_type::Type{TP} = T, time = zero(T),
+                        origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP}
     D in (2, 3) || throw(ArgumentError("floating bodies require 2D or 3D particles"))
     floating = filter(geom -> geom.Type == Floating || geom.Floating !== nothing, SimGeometry)
     for geom in floating
@@ -115,7 +116,8 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, Si
         isempty(members) && error("The floating body with group marker $g has no particles.")
         mₖ = T(geom.Floating.RelativeWeight) * SimConstants.m₀
         positions  = SimParticles.Position[members]
-        c          = geom.Floating.Center === nothing ? sum(SVector{D, TP}.(positions)) / length(members) : SVector{D,TP}(initial_body_center(geom))
+        c_world    = geom.Floating.Center === nothing ? sum(SVector{D, Float64}.(positions)) / length(members) : initial_body_center(geom)
+        c          = iszero(origin) ? SVector{D, TP}(c_world) : SVector{D, TP}(c_world - origin)
         all(isfinite,c) || throw(ArgumentError("floating Center is not representable in $TP"))
         count[b]   = length(members)
         center[b]  = c
@@ -123,7 +125,7 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, Si
         if D == 2
             override = geom.Floating.Inertia
             override === nothing || override isa Real || throw(ArgumentError("2D floating Inertia must be a positive scalar"))
-            inertia[b] = override === nothing ? mₖ * sum(x -> T(sum(abs2, SVector{D, TP}(x) - c)), positions) : T(override)
+            inertia[b] = override === nothing ? mₖ * sum(x -> T(sum(abs2, SVector{D, Float64}(x) - c_world)), positions) : T(override)
             (isfinite(inertia[b]) && inertia[b] > zero(T)) ||
                 throw(ArgumentError("Floating body $g has zero or invalid moment of inertia."))
             inertia_inv[b] = inv(inertia[b])
@@ -133,7 +135,7 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, Si
             override = geom.Floating.Inertia
             if override === nothing
                 for x in positions
-                    r = SVector{3, T}(SVector{D, TP}(x) - c)
+                    r = SVector{3, T}(SVector{D, Float64}(x) - c_world)
                     Ibody += mₖ * (dot(r, r) * identity - r * transpose(r))
                 end
             else
@@ -165,12 +167,13 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, Si
         stiffness_rate,damping_rate = 0.0,0.0
         for spring in geom.Floating.Springs
             spring isa Union{LinearSpring{D,T},CoulombDamper{D,T}} || throw(ArgumentError("floating springs/dampers for group $g must use dimension $D and physics type $T"))
-            offset = SVector{D,TP}(spring.Attachment)-c
+            offset = SVector{D,TP}(SVector{D,Float64}(spring.Attachment) - c_world)
+            anchor = SVector{D,TP}(SVector{D,Float64}(spring.Anchor) - origin)
             if spring isa CoulombDamper
-                push!(springs,DeviceSpring(SVector{D,TP}(spring.Anchor),offset,zero(T),zero(T),spring.RestLength,spring.Force))
+                push!(springs,DeviceSpring(anchor,offset,zero(T),zero(T),spring.RestLength,spring.Force))
                 continue
             end
-            push!(springs,DeviceSpring(SVector{D,TP}(spring.Anchor),offset,spring.Stiffness,spring.Damping,spring.RestLength))
+            push!(springs,DeviceSpring(anchor,offset,spring.Stiffness,spring.Damping,spring.RestLength))
             # Bound translational and rotational attachment mobility. Using
             # the inverse-inertia norm also bounds every 3D body orientation.
             inverse_inertia = D == 2 ? Float64(inertia_inv[b]) : sqrt(sum(abs2,inertia_inv[b]))
@@ -189,16 +192,20 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, Si
         if config !== nothing
             config isa FloatingConstraints{D,T} ||
                 throw(ArgumentError("Floating constraints for group $g must use dimension $D and physics type $T."))
-            constraints[b] = config
+            shifted_config = (config.hinge && !iszero(origin)) ?
+                typeof(config)(config.active, config.translation_free, config.velocity,
+                    config.rotation_free, config.omega, config.hinge, config.point - origin, config.axis,
+                    config.hinge_prescribed, config.hinge_velocity) : config
+            constraints[b] = shifted_config
             if time >= pause[b]
-                omega[b] = constrained_omega(zero(eltype(omega)), config, Val(D))
-                velocity[b] = config.hinge ? angular_cross(omega[b], SVector{D,T}(c - typeof(c)(config.point))) : constrained_velocity(velocity[b],config)
+                omega[b] = constrained_omega(zero(eltype(omega)), shifted_config, Val(D))
+                velocity[b] = shifted_config.hinge ? angular_cross(omega[b], SVector{D,T}(c - typeof(c)(shifted_config.point))) : constrained_velocity(velocity[b], shifted_config)
             end
         end
     end
 
     zv(E) = CUDA.zeros(E, nstate)
-    common = (active = nbodies > 0, nbodies = Int32(nbodies), count = count,
+    common = (active = nbodies > 0, nbodies = Int32(nbodies), count = count, origin = origin,
               constrained = any(c -> c.active, constraints), constraints = CuArray(constraints),
               initial_velocity = any(!iszero,velocity),
               frozen = CUDA.zeros(Int32, nstate),
@@ -325,10 +332,16 @@ function floating_state(f)
     return merge(state, (; constraint_force = Array(f.constraint_force),
         constraint_torque = Array(f.constraint_torque), gravity_force = Array(f.gravity_force)))
 end
-floating_state(f, ::Val{2}) = (center = Array(f.center), velocity = Array(f.velocity),
+function _world_centers(f)
+    centers = Array(f.center)
+    (hasproperty(f, :origin) && !iszero(f.origin)) || return centers
+    o = f.origin
+    return [SVector{length(o), Float64}(c) + o for c in centers]
+end
+floating_state(f, ::Val{2}) = (center = _world_centers(f), velocity = Array(f.velocity),
                                angle = Array(f.angle), omega = Array(f.omega),
                                load_force = Array(f.load_force), load_torque = Array(f.load_torque))
-floating_state(f, ::Val{3}) = (center = Array(f.center), velocity = Array(f.velocity),
+floating_state(f, ::Val{3}) = (center = _world_centers(f), velocity = Array(f.velocity),
                                orientation = Array(f.orientation), omega = Array(f.omega),
                                load_force = Array(f.load_force), load_torque = Array(f.load_torque))
 

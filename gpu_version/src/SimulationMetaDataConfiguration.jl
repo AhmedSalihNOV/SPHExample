@@ -9,7 +9,7 @@ export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShif
        MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, ClonedPressureBoundary,
        LogMode, NoLog, StoreLog,
        TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, DualSPHysicsSymplectic,
-       OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type
+       OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
 
 # CPU-compatible mode types mirror the CPU package. They select code paths at compile
 # time (as type parameters of `SimulationMetaData`) instead of run time flags,
@@ -195,6 +195,18 @@ count; with it enabled, changing `OutputTimes` can also change the trajectory.
 cell relative positions in `FloatType`, see `GPUCellGrid.PosCell`. Allocate
 the host particles with `AllocateDataStructures(SimGeometry, SimMetaData)` so
 that they hold `Float64` positions from the input files onwards.
+
+`GPUOriginShift = true` keeps device `Position` and `GhostPoints` in `Float32`
+(eliminating `Float64` position arrays and `PosCell` conversions) while
+retaining `Float64` host positions on `AllocateDataStructures`: on upload, the
+`Float64` domain bounding-box midpoint is subtracted in `Float64` before
+converting to `Float32`, and added back in `Float64` on download, VTKHDF
+output, grid-cell export and host measurements. This recovers `Float32`
+mantissa precision for domains offset far from `(0, 0, 0)` wherever the local
+domain span fits in 24 mantissa bits; use `GPUDoublePosition = true` when
+`Float64` position accumulation itself is required. Inactive when
+`GPUDoublePosition = true`, `FloatType = Float64`, `VariableResolution`, or
+`DualSPHysicsSymplectic`.
 
 `GPUCompactBuffers = true` omits unused ghost, kernel-output and shifting
 buffers (and omits inactive `Cells`, `Kernel`, `KernelGradient`, `GhostPoints`
@@ -399,6 +411,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} # (negative, positive) growth per axis
     Periodicity::Union{Nothing, PeriodicBoundary{Dimensions, Float64}}
     GPUDoublePosition::Bool      # integrate positions in Float64 (pair loops use cell relative positions in FloatType)
+    GPUOriginShift::Bool         # subtract Float64 domain center on upload and add back on output so device positions stay Float32
     GPUPeriodicCellCoordinates::Bool # opt-in cell-relative arithmetic for periodic force pairs
     GPUPeriodicImages::Bool      # dense periodic force sources for supported DBC runs
     GPUCacheInteractionFields::Bool # cache reciprocal density for interaction loops
@@ -417,6 +430,17 @@ Element precision of the particle positions: `Float64` with
 `FloatType = Float64` the option changes nothing.
 """
 position_float_type(m::SimulationMetaData{D, T}) where {D, T} = m.GPUDoublePosition || m.VariableResolution !== nothing ? Float64 : T
+
+"""
+    host_position_float_type(SimMetaData) -> Type
+
+Element precision of host `Position` and `GhostPoints` allocated by
+`AllocateDataStructures`: `Float64` with `GPUDoublePosition`, `GPUOriginShift`,
+or variable resolution (so offset world coordinates are not quantized before
+subtracting the origin on upload), otherwise `FloatType`.
+"""
+host_position_float_type(m::SimulationMetaData{D, T}) where {D, T} =
+    m.GPUDoublePosition || m.GPUOriginShift || m.VariableResolution !== nothing ? Float64 : T
 
 # Particle fields that can be written to the output files. `Position` is always
 # written as the point coordinates and is not listed. `Kernel` and
@@ -536,6 +560,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), Dimensions),
         Periodicity::Union{Nothing, PeriodicBoundary{Dimensions}} = nothing,
         GPUDoublePosition::Bool                 = false,
+        GPUOriginShift::Bool                    = false,
         GPUPeriodicCellCoordinates::Bool        = false,
         GPUPeriodicImages::Bool                 = true,
         GPUCacheInteractionFields::Bool         = false,
@@ -573,7 +598,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
         GPUPackVelRho, GPUSphericalRowClip, rebuild_skin,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
-        GPUDoublePosition, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
+        GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery,
     )
 end

@@ -8,7 +8,7 @@ using StaticArrays
 using StructArrays
 
 using ..SimulationGeometry
-using ..SimulationMetaDataConfiguration: SimulationMetaData, StoreKernelOutput, NoMDBC, position_float_type
+using ..SimulationMetaDataConfiguration: SimulationMetaData, StoreKernelOutput, NoMDBC, position_float_type, host_position_float_type
 
 function metadata_storage_type(::Type{N}, ::Type{W}, values) where {N <: Integer, W <: Integer}
     return sizeof(N) < sizeof(W) && all(x -> typemin(N) <= x <= typemax(N), values) ? N : W
@@ -51,7 +51,7 @@ function AllocateDataStructures(SimGeometry::Vector{<:SPHGeometry{Dimensions, Fl
     has_geom_ghosts = any(geom -> hasproperty(geom.Particles, :GhostPoints) ||
                                   hasproperty(geom.Particles, :GhostNormals), SimGeometry)
     return AllocateDataStructures(SimGeometry;
-        position_type = position_float_type(SimMetaData),
+        position_type = host_position_float_type(SimMetaData),
         cells = !compact || SimMetaData.ExportGridCells,
         kernel_output = !compact || KMode === StoreKernelOutput,
         ghost_data = !compact || BMode !== NoMDBC || has_geom_ghosts,

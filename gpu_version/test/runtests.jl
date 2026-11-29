@@ -1183,6 +1183,7 @@ relerr(a, b) = maximum(abs.(a .- b) ./ max.(abs.(b), eps(eltype(b))))
     end
 
     include(joinpath(@__DIR__, "floating_bodies.jl"))
+    include(joinpath(@__DIR__, "origin_shift.jl"))
 
     if HAVE_CPU
         @testset "matches CPU reference: $(name) ($(nameof(typeof(scheme))))" for (name, simtime, scheme) in (

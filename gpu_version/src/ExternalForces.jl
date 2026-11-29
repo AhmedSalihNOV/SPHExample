@@ -199,7 +199,15 @@ end
     return SVector{D,T}(project(acc, Val(D)))
 end
 
-function prepare_external_forces(forces, particles, ::Val{D}, ::Type{T}; sample_once::Bool = true) where {D,T}
+function shift_external_force(force::ExternalForce{D, T, A, V}, origin::SVector{D, Float64}) where {D, T, A, V}
+    iszero(origin) && return force
+    return ExternalForce{D, T, A, V}(force.group_marker, force.times, force.linear, force.angular,
+        force.linear_velocity, force.angular_velocity, force.center - embed(origin),
+        force.global_gravity, force.start_time, force.end_time)
+end
+
+function prepare_external_forces(forces, particles, ::Val{D}, ::Type{T}; sample_once::Bool = true,
+                                 origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D,T}
     forces === nothing && return ()
     histories = forces isa ExternalForce ? (forces,) : Tuple(forces)
     markers = Int[]
@@ -212,8 +220,9 @@ function prepare_external_forces(forces, particles, ::Val{D}, ::Type{T}; sample_
         all(==(Fluid), particles.Type[selected]) || throw(ArgumentError("external forces require an exclusively fluid GroupMarker"))
     end
     return map(histories) do force
-        history = Adapt.adapt(CuArray, force)
-        sample_once ? (; history, sample = CuArray(fill(sample_force(force, zero(T)), 2))) : history
+        shifted = shift_external_force(force, origin)
+        history = Adapt.adapt(CuArray, shifted)
+        sample_once ? (; history, sample = CuArray(fill(sample_force(shifted, zero(T)), 2))) : history
     end
 end
 

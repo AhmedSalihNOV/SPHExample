@@ -69,6 +69,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         mdbc_threads = meta.GPUMDBCThreads, mdbc_lanes_per_ghost = meta.GPUMDBCLanesPerGhost,
         short_row_bit_walk = meta.GPUShortRowBitWalk,
         max_steps_per_sync = meta.GPUMaxStepsPerSync, double_position = meta.GPUDoublePosition,
+        origin_shift = meta.GPUOriginShift,
         cell_subdivision = meta.GPUCellSubdivision, x_cell_subdivision = meta.GPUXCellSubdivision,
         partitioned_cell_list = meta.GPUPartitionedCellList,
         pack_vel_rho = meta.GPUPackVelRho,
@@ -80,6 +81,8 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
     lanes = meta.VariableResolution !== nothing ? 1 : meta.GPULanesPerParticle <= 0 ? choose_lanes(particle_count, Val(D)) : meta.GPULanesPerParticle
     mdbc = mdbc_launch_shape(meta, lanes)
     position_type = position_float_type(meta)
+    origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition &&
+        meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
     effective = (; sph_kernel = typeof(kernel.kernel), kernel_regularization = kernel.η²,
         variable_resolution = meta.VariableResolution === nothing ? nothing :
             (; method=:two_domain_mls,region=meta.VariableResolution.region,follow=meta.VariableResolution.follow,
@@ -102,11 +105,11 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         viscosity_path = viscosity isa ZeroViscosity ? :disabled : options.scalar_sps ? :scalar_sps :
             options.radial && !(viscosity isa LaminarSPS) ? :radial_symmetric : :reference_ordered,
-        dimensions = D, float_type = T, position_type,
+        dimensions = D, float_type = T, position_type, origin_shift,
         periodic_images = periodic_images_enabled(meta,kernel),
         pair_coordinates = periodic_images_enabled(meta,kernel) ? :periodic_images_cell_relative : meta.Periodicity !== nothing ?
             (meta.GPUPeriodicCellCoordinates ? :periodic_cell_relative : :translated_absolute) :
-            position_type === T ? :absolute : :cell_relative,
+            position_type === T ? (origin_shift ? :origin_shifted : :absolute) : :cell_relative,
         time_stepping = typeof(meta.TimeSteppingMode), boundary_mode = B, shifting_mode = S,
         timestep_criterion = meta.TimeSteppingMode isa DualSPHysicsSymplectic ? :reference_pairwise :
             meta.GPULegacyTimestep ? :legacy_absolute_position : :pairwise_signal,
@@ -171,6 +174,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         end
         for (option,requested_value,effective_value) in (
                 (:GPUDoublePosition,meta.GPUDoublePosition,true),
+                (:GPUOriginShift,meta.GPUOriginShift,false),
                 (:GPUXCellSubdivision,meta.GPUXCellSubdivision,1),
                 (:GPUInteractionFastMath,meta.GPUInteractionFastMath,false),
                 (:GPURadialInteractions,meta.GPURadialInteractions,false),
@@ -186,6 +190,12 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             requested_value == effective_value && continue
             push!(fallbacks,(;option,requested=requested_value,effective=effective_value,reason=:variable_resolution_backend))
         end
+    end
+    if meta.VariableResolution === nothing && requested.origin_shift && !effective.origin_shift
+        reason = meta.GPUDoublePosition ? :double_position_selected :
+            T !== Float32 ? :float64_working_precision :
+            :dual_sphysics_symplectic
+        push!(fallbacks, (; option = :GPUOriginShift, requested = true, effective = false, reason))
     end
     if requested.periodic_images && meta.Periodicity !== nothing && !effective.periodic_images
         reason = B !== NoMDBC ? :unsupported_boundary_mode :

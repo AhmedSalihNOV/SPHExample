@@ -86,8 +86,9 @@ pressure/velocity probes via `MeasurementProbe(...; trajectory = t -> ...)`.
     return rotated_position(SVector{2,Float64}(reference_position), motion.center, angle)
 end
 
-prepare_rotation(::Nothing, geometry, particles) = nothing
-function prepare_rotation(motion::RotationMotion, geometry, particles)
+prepare_rotation(::Nothing, geometry, particles; origin = zero(SVector{2, Float64})) = nothing
+function prepare_rotation(motion::RotationMotion, geometry, particles;
+                          origin::SVector{2, Float64} = zero(SVector{2, Float64}))
     all(p -> length(p) == 2, particles.Position) || throw(ArgumentError("prescribed rotation requires 2D particles"))
     selected = findall(==(motion.group_marker), particles.GroupMarker)
     isempty(selected) && throw(ArgumentError("rotation GroupMarker $(motion.group_marker) is absent"))
@@ -96,11 +97,12 @@ function prepare_rotation(motion::RotationMotion, geometry, particles)
         throw(ArgumentError("rotation and MotionDetails cannot prescribe the same group"))
     order = sortperm(particles.ID[selected])
     selected = selected[order]
-    return (; group_marker = motion.group_marker, center = motion.center,
+    refs = [SVector{2, Float64}(particles.Position[k]) - origin for k in selected]
+    return (; group_marker = motion.group_marker, center = motion.center - origin,
         times = CuArray(motion.times), angles = CuArray(motion.angles),
         indices = CuArray(Int32.(selected)),
         coefficients = CUDA.zeros(SVector{3,Float64}, 3),
-        reference = CuArray(SVector{2,Float64}.(particles.Position[selected])))
+        reference = CuArray(refs))
 end
 
 function inverse_permutation_kernel!(inverse, permutation, n)

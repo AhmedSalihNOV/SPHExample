@@ -84,7 +84,7 @@ function workspace_signature(host, meta::SimulationMetaData{D,T,S,K,B}, kernel, 
     owners = ghosts && hasproperty(host, :GhostPoints) ? findall(!iszero, host.GhostPoints) : Int[]
     config = effective_configuration(meta, kernel, ZeroDensityDiffusion(), ArtificialViscosity(); particle_count = length(host))
     return (; device = CUDA.device(), context = CUDA.context(), host_type = typeof(host), metadata_type = typeof(meta),
-        count = length(host), position_type = position_float_type(meta), kernel_type = typeof(kernel),
+        count = length(host), position_type = position_float_type(meta), origin_shift = meta.GPUOriginShift, kernel_type = typeof(kernel),
         id_type = compact ? metadata_storage_type(Int32, Int, host.ID) : Int,
         group_type = compact ? group_marker_storage_type(host.GroupMarker, UInt) : UInt,
         ghost_count = length(owners), compact, cache = meta.GPUCacheInteractionFields,
@@ -123,6 +123,7 @@ function reset_workspace!(buffers, host, meta, kernel)
     end
     # Reordering swaps live/scratch arrays. Restore input order into whichever
     # buffers are live now, before the regular first-run rebuild initializes caches.
+    gpu.origin = origin_shift_enabled(meta) ? compute_position_origin(host.Position) : zero(gpu.origin)
     canonical_vr = has_canonical_vel_rho(gpu)
     if canonical_vr
         V = eltype(gpu.Velocity)
@@ -139,7 +140,11 @@ function reset_workspace!(buffers, host, meta, kernel)
         destination = getproperty(gpu, name)
         isempty(destination) && continue
         if hasproperty(host, name)
-            copyto!(destination, convert(Vector{eltype(destination)}, getproperty(host, name)))
+            if name === :Position
+                _copy_shifted_to_device!(destination, host.Position, gpu.origin)
+            else
+                copyto!(destination, convert(Vector{eltype(destination)}, getproperty(host, name)))
+            end
         else
             clear_workspace_array!(destination)
         end
@@ -152,7 +157,8 @@ function reset_workspace!(buffers, host, meta, kernel)
         clear_workspace_array!(gpu.GhostNormals)
     elseif !isempty(gpu.GhostPoints)
         selected = gpu.BoundarySlot === nothing ? eachindex(host) : owners
-        copyto!(gpu.GhostPoints, convert(Vector{eltype(gpu.GhostPoints)}, host.GhostPoints[selected]))
+        _copy_shifted_to_device!(gpu.GhostPoints, host.GhostPoints[selected], gpu.origin;
+            skip_zero = gpu.BoundarySlot === nothing)
         copyto!(gpu.GhostNormals, convert(Vector{eltype(gpu.GhostNormals)}, host.GhostNormals[selected]))
     end
     if gpu.BoundarySlot !== nothing

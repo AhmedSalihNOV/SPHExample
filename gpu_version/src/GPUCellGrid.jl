@@ -2204,16 +2204,20 @@ Passing reusable `scratch` and `seen` containers avoids per-frame allocations.
 """
 function occupied_cells_host(positions::AbstractVector{<:SVector{D}}, inverse_cell,
                              scratch::Vector{CartesianIndex{D}} = CartesianIndex{D}[],
-                             seen::Set{CartesianIndex{D}} = Set{CartesianIndex{D}}()) where {D}
+                             seen::Set{CartesianIndex{D}} = Set{CartesianIndex{D}}();
+                             origin::Union{Nothing, SVector{D, Float64}} = nothing) where {D}
     empty!(seen)
     empty!(scratch)
     isempty(positions) && return scratch
+    shifted = origin !== nothing && !iszero(origin)
     @inbounds begin
-        prev = CartesianIndex(cell_coords(positions[1], inverse_cell))
+        p1 = shifted ? SVector{D, Float64}(positions[1]) + origin : positions[1]
+        prev = CartesianIndex(cell_coords(p1, inverse_cell))
         push!(seen, prev)
         push!(scratch, prev)
         for i in 2:length(positions)
-            c = CartesianIndex(cell_coords(positions[i], inverse_cell))
+            p = shifted ? SVector{D, Float64}(positions[i]) + origin : positions[i]
+            c = CartesianIndex(cell_coords(p, inverse_cell))
             if c != prev && !(c in seen)
                 push!(seen, c)
                 push!(scratch, c)

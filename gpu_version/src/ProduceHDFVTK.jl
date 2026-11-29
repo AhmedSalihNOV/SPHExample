@@ -1036,6 +1036,25 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     fill_field!(dest::AbstractMatrix, src::AbstractMatrix)            = copyto!(dest, src)
     fill_field!(dest::AbstractVector{T}, src::AbstractVector) where {T} = map!(T, dest, src)
 
+    function fill_shifted_field!(dest::AbstractMatrix{T}, src::AbstractVector{SVector{D, S}},
+                                 origin::SVector{D, Float64}; skip_zero::Bool = false) where {T, D, S}
+        iszero(origin) && return components!(dest, src)
+        size(dest) == (3, length(src)) || throw(DimensionMismatch("expected a 3 × $(length(src)) matrix, got $(size(dest))"))
+        @inbounds for i in eachindex(src)
+            v = src[i]
+            if skip_zero && iszero(v)
+                dest[1, i] = zero(T)
+                dest[2, i] = zero(T)
+                dest[3, i] = zero(T)
+            else
+                dest[1, i] = T(Float64(v[1]) + origin[1])
+                dest[2, i] = T(Float64(v[2]) + origin[2])
+                dest[3, i] = D == 3 ? T(Float64(v[3]) + origin[3]) : zero(T)
+            end
+        end
+        return dest
+    end
+
     function fill_pressure!(dest::AbstractVector{T}, density::AbstractVector,
                             c₀::Real, ρ₀::Real, boundary_mode = NoMDBC(), types = nothing, p_bg::Real = zero(T)) where {T}
         c0 = T(c₀)
@@ -1064,16 +1083,26 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     `3 × N` component matrix `dest`, zeroing non-owner columns.
     """
     function fill_boundary_field!(dest::AbstractMatrix{T}, src::AbstractVector{SVector{D, S}},
-                                  owners::AbstractVector{<:Integer}) where {T, D, S}
+                                  owners::AbstractVector{<:Integer};
+                                  origin::Union{Nothing, SVector{D, Float64}} = nothing) where {T, D, S}
         size(dest, 1) == 3 || throw(DimensionMismatch("expected a 3 × N matrix, got $(size(dest))"))
         fill!(dest, zero(T))
+        shifted = origin !== nothing && !iszero(origin)
         @inbounds for slot in eachindex(owners)
             col = owners[slot]
             v = src[slot]
-            dest[1, col] = v[1]
-            dest[2, col] = v[2]
-            if D == 3
-                dest[3, col] = v[3]
+            if shifted
+                dest[1, col] = T(Float64(v[1]) + origin[1])
+                dest[2, col] = T(Float64(v[2]) + origin[2])
+                if D == 3
+                    dest[3, col] = T(Float64(v[3]) + origin[3])
+                end
+            else
+                dest[1, col] = v[1]
+                dest[2, col] = v[2]
+                if D == 3
+                    dest[3, col] = v[3]
+                end
             end
         end
         return dest
@@ -2447,8 +2476,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             fidx = download_field_index(download)
             positions = download.buffers[fidx[:Position]]
             owners = download.ghost_index
+            dl_origin = download.origin
             cols = next_columns(frame_writer)
-            fill_field!(view(frame_writer.positions, :, cols), positions)
+            fill_shifted_field!(view(frame_writer.positions, :, cols), positions, dl_origin)
             for (buf, name) in zip(frame_writer.data, output_vars)
                 sym = Symbol(name)
                 if sym === :Pressure && !haskey(fidx, :Pressure)
@@ -2461,7 +2491,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                 if buf isa AbstractMatrix
                     dest = view(buf, :, cols)
                     if owners !== nothing && sym in (:GhostPoints, :GhostNormals)
-                        fill_boundary_field!(dest, src, owners)
+                        fill_boundary_field!(dest, src, owners; origin = sym === :GhostPoints ? dl_origin : nothing)
+                    elseif sym === :GhostPoints && !iszero(dl_origin)
+                        fill_shifted_field!(dest, src, dl_origin; skip_zero = true)
                     else
                         fill_field!(dest, src)
                     end
@@ -2472,9 +2504,15 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             return nothing
         end
 
+        function unshift_body_state(bs, origin)
+            (bs === nothing || iszero(origin)) && return bs
+            return merge(bs, (; center = [SVector{length(origin), Float64}(c) + origin for c in bs.center]))
+        end
+
         function save_particle_data(iteration, time = SimMetaData.TotalTime;
                                     download = nothing, staged_slot::Bool = false,
-                                    body_state = has_floating && download !== nothing ? download.floating : nothing)
+                                    body_state = has_floating && download !== nothing ?
+                                        unshift_body_state(download.floating, download.origin) : nothing)
             has_floating && body_state === nothing &&
                 throw(ArgumentError("Floating-body output requires the body state matching this particle frame"))
             floating_frame = has_floating ? (; state = body_state, markers = floating_markers, time) : nothing
@@ -2533,8 +2571,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                 fidx = download_field_index(download)
                 positions = download.buffers[fidx[:Position]]
                 owners = download.ghost_index
+                dl_origin = download.origin
                 if multi_file
-                    components!(pos_buf, positions)
+                    fill_shifted_field!(pos_buf, positions, dl_origin)
                     output_data = map(output_vars) do name
                         sym = Symbol(name)
                         if sym === :Pressure && !haskey(fidx, :Pressure)
@@ -2548,7 +2587,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                         buf === nothing && return src isa Vector && eltype(src) === eltype(field_source(name)) ? src :
                             copyto!(field_source(name), src)
                         if owners !== nothing && sym in (:GhostPoints, :GhostNormals)
-                            return fill_boundary_field!(buf, src, owners)
+                            return fill_boundary_field!(buf, src, owners; origin = sym === :GhostPoints ? dl_origin : nothing)
+                        elseif sym === :GhostPoints && !iszero(dl_origin)
+                            return fill_shifted_field!(buf, src, dl_origin; skip_zero = true)
                         end
                         return components!(buf, src)
                     end

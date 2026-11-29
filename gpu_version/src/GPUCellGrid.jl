@@ -38,6 +38,7 @@ than of the distance to the origin.
 """
 module GPUCellGrid
 
+using Adapt
 using CUDA
 using StaticArrays
 using ..PeriodicBoundaries: PeriodicBoundary, wrap_periodic_position
@@ -48,7 +49,8 @@ using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC
 export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
-       PosCell, VelRho, CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
+       PosCell, VelRho, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
+       CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
        load_vel_rho, store_vel_rho!, spherical_row_xbounds, clipped_row_range,
        cell_overflow_distance, overflow_bits, load_cell_overflow, load_cell_overflow_accepted,
        load_cell_overflow_coherent, update_cell_overflow!, block_update_cell_overflow!,
@@ -718,6 +720,252 @@ end
     unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr)), packed, i, Val(16))
     return nothing
 end
+
+"""
+    VelRhoVelView(data)
+
+Zero-allocation `AbstractVector{SVector{D, T}}` view over the velocity component
+of a canonical `VelRho{D, T}` buffer. On CUDA devices, element loads/stores
+access bytes `0..11` directly without touching the density slot (`bytes 12..15`).
+"""
+struct VelRhoVelView{D, T, A <: AbstractVector{VelRho{D, T}}} <: AbstractVector{SVector{D, T}}
+    data::A
+end
+
+"""
+    VelRhoRhoView(data)
+
+Zero-allocation `AbstractVector{T}` view over the density component of a
+canonical `VelRho{D, T}` buffer. On CUDA devices, element loads/stores access
+only the density slot (`bytes 12..15`) without reading or writing velocity.
+"""
+struct VelRhoRhoView{D, T, A <: AbstractVector{VelRho{D, T}}} <: AbstractVector{T}
+    data::A
+end
+
+Adapt.adapt_structure(to, v::VelRhoVelView{D, T}) where {D, T} = VelRhoVelView(Adapt.adapt(to, v.data))
+Adapt.adapt_structure(to, v::VelRhoRhoView{D, T}) where {D, T} = VelRhoRhoView(Adapt.adapt(to, v.data))
+
+Base.parent(v::VelRhoVelView) = v.data
+Base.parent(v::VelRhoRhoView) = v.data
+Base.size(v::VelRhoVelView) = size(v.data)
+Base.size(v::VelRhoRhoView) = size(v.data)
+Base.IndexStyle(::Type{<:VelRhoVelView}) = IndexLinear()
+Base.IndexStyle(::Type{<:VelRhoRhoView}) = IndexLinear()
+
+Base.similar(v::VelRhoVelView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+Base.similar(v::VelRhoRhoView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRhoVelView{3, Float32, <:CuDeviceArray{VelRho{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    return SVector{3, Float32}(unsafe_load(ptr, 1, Val(4)), unsafe_load(ptr, 2, Val(4)), unsafe_load(ptr, 3, Val(4)))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoVelView{3, Float32, <:CuDeviceArray{VelRho{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{3, Float32}(val)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, sv[1], 1, Val(4))
+    unsafe_store!(ptr, sv[2], 2, Val(4))
+    unsafe_store!(ptr, sv[3], 3, Val(4))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRhoRhoView{3, Float32, <:CuDeviceArray{VelRho{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    return unsafe_load(ptr, 4, Val(4))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoRhoView{3, Float32, <:CuDeviceArray{VelRho{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, Float32(val), 4, Val(4))
+    return v
+end
+
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRhoVelView{D, T}, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    return @inbounds v.data[i].vel
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoVelView{D, T}, val, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    @inbounds v.data[i] = VelRho{D, T}(SVector{D, T}(val), v.data[i].rho)
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRhoRhoView{D, T}, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    return @inbounds v.data[i].rho
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoRhoView{D, T}, val, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    @inbounds v.data[i] = VelRho{D, T}(v.data[i].vel, T(val))
+    return v
+end
+
+const CuVelRhoVelView{D, T} = VelRhoVelView{D, T, <:CuVector}
+const CuVelRhoRhoView{D, T} = VelRhoRhoView{D, T, <:CuVector}
+
+function Base.Array(v::CuVelRhoVelView{D, T}) where {D, T}
+    h = Array(v.data)
+    out = Vector{SVector{D, T}}(undef, length(h))
+    @inbounds for i in eachindex(h)
+        out[i] = h[i].vel
+    end
+    return out
+end
+function Base.Array(v::CuVelRhoRhoView{D, T}) where {D, T}
+    h = Array(v.data)
+    out = Vector{T}(undef, length(h))
+    @inbounds for i in eachindex(h)
+        out[i] = h[i].rho
+    end
+    return out
+end
+Base.collect(v::CuVelRhoVelView) = Array(v)
+Base.collect(v::CuVelRhoRhoView) = Array(v)
+
+function _fill_vel_rho_view_kernel!(dst, val, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds dst[i] = val
+    return nothing
+end
+
+function _copy_vel_rho_view_kernel!(dst, src, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds dst[i] = src[i]
+    return nothing
+end
+
+function _broadcast_vel_rho_view_kernel!(dst, bc, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds dst[i] = bc[i]
+    return nothing
+end
+
+function Base.fill!(v::CuVelRhoVelView{D, T}, val) where {D, T}
+    n = length(v)
+    n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, SVector{D, T}(val), Int32(n))
+    return v
+end
+function Base.fill!(v::CuVelRhoRhoView{D, T}, val) where {D, T}
+    n = length(v)
+    n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, T(val), Int32(n))
+    return v
+end
+
+function Base.copy(v::CuVelRhoVelView{D, T}) where {D, T}
+    out = CuVector{SVector{D, T}}(undef, length(v))
+    copyto!(out, v)
+    return out
+end
+function Base.copy(v::CuVelRhoRhoView{D, T}) where {D, T}
+    out = CuVector{T}(undef, length(v))
+    copyto!(out, v)
+    return out
+end
+
+function _device_copy_view!(dst, src)
+    n = length(src)
+    length(dst) >= n || throw(BoundsError(dst, n))
+    n == 0 && return dst
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src, Int32(n))
+    return dst
+end
+
+function _host_copy_from_vel_view!(dst::AbstractVector, src::CuVelRhoVelView)
+    h = Array(src.data)
+    length(dst) >= length(h) || throw(BoundsError(dst, length(h)))
+    @inbounds for i in eachindex(h)
+        dst[i] = h[i].vel
+    end
+    return dst
+end
+function _host_copy_from_rho_view!(dst::AbstractVector, src::CuVelRhoRhoView)
+    h = Array(src.data)
+    length(dst) >= length(h) || throw(BoundsError(dst, length(h)))
+    @inbounds for i in eachindex(h)
+        dst[i] = h[i].rho
+    end
+    return dst
+end
+function _host_copy_to_vel_view!(dst::CuVelRhoVelView{D, T}, src::AbstractVector) where {D, T}
+    length(dst) >= length(src) || throw(BoundsError(dst, length(src)))
+    isempty(src) && return dst
+    tmp = CuArray(convert(Vector{SVector{D, T}}, src))
+    return _device_copy_view!(dst, tmp)
+end
+function _host_copy_to_rho_view!(dst::CuVelRhoRhoView{D, T}, src::AbstractVector) where {D, T}
+    length(dst) >= length(src) || throw(BoundsError(dst, length(src)))
+    isempty(src) && return dst
+    tmp = CuArray(convert(Vector{T}, src))
+    return _device_copy_view!(dst, tmp)
+end
+
+Base.copyto!(dst::CuVector, src::CuVelRhoVelView) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuVector, src::CuVelRhoRhoView) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuVelRhoVelView, src::CuVector) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuVelRhoRhoView, src::CuVector) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuVelRhoVelView, src::CuVelRhoVelView) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuVelRhoRhoView, src::CuVelRhoRhoView) = _device_copy_view!(dst, src)
+Base.copyto!(dst::Vector, src::CuVelRhoVelView) = _host_copy_from_vel_view!(dst, src)
+Base.copyto!(dst::Vector, src::CuVelRhoRhoView) = _host_copy_from_rho_view!(dst, src)
+Base.copyto!(dst::AbstractVector, src::CuVelRhoVelView) = _host_copy_from_vel_view!(dst, src)
+Base.copyto!(dst::AbstractVector, src::CuVelRhoRhoView) = _host_copy_from_rho_view!(dst, src)
+Base.copyto!(dst::CuVelRhoVelView, src::Vector) = _host_copy_to_vel_view!(dst, src)
+Base.copyto!(dst::CuVelRhoRhoView, src::Vector) = _host_copy_to_rho_view!(dst, src)
+Base.copyto!(dst::CuVelRhoVelView, src::AbstractVector) = _host_copy_to_vel_view!(dst, src)
+Base.copyto!(dst::CuVelRhoRhoView, src::AbstractVector) = _host_copy_to_rho_view!(dst, src)
+
+Base.Broadcast.BroadcastStyle(::Type{VelRhoVelView{D, T, A}}) where {D, T, A} = Base.Broadcast.BroadcastStyle(A)
+Base.Broadcast.BroadcastStyle(::Type{VelRhoRhoView{D, T, A}}) where {D, T, A} = Base.Broadcast.BroadcastStyle(A)
+
+function Base.copyto!(dst::Union{CuVelRhoVelView, CuVelRhoRhoView},
+                      bc::Base.Broadcast.Broadcasted{Nothing})
+    axes(dst) == axes(bc) || Base.Broadcast.throwdm(axes(dst), axes(bc))
+    n = length(dst)
+    n == 0 && return dst
+    bc′ = Base.Broadcast.preprocess(dst, bc)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _broadcast_vel_rho_view_kernel!(dst, bc′, Int32(n))
+    return dst
+end
+function Base.copyto!(dst::Union{CuVelRhoVelView, CuVelRhoRhoView},
+                      bc::Base.Broadcast.Broadcasted)
+    return copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
+end
+
+Base.mightalias(a::VelRhoVelView, b::VelRhoVelView) = Base.mightalias(a.data, b.data)
+Base.mightalias(a::VelRhoRhoView, b::VelRhoRhoView) = Base.mightalias(a.data, b.data)
+Base.mightalias(a::VelRhoVelView, b::VelRhoRhoView) = Base.mightalias(a.data, b.data)
+Base.mightalias(a::VelRhoRhoView, b::VelRhoVelView) = Base.mightalias(a.data, b.data)
+Base.mightalias(a::VelRhoVelView, b::AbstractArray) = Base.mightalias(a.data, b)
+Base.mightalias(a::AbstractArray, b::VelRhoVelView) = Base.mightalias(a, b.data)
+Base.mightalias(a::VelRhoRhoView, b::AbstractArray) = Base.mightalias(a.data, b)
+Base.mightalias(a::AbstractArray, b::VelRhoRhoView) = Base.mightalias(a, b.data)
+
+"""
+    vel_rho_pair(Velocity, Density)
+
+Return the backing `VelRho` array when `Velocity` and `Density` are canonical
+views over the same `VelRho` buffer, or `nothing` otherwise.
+"""
+@inline vel_rho_pair(Velocity::VelRhoVelView, Density::VelRhoRhoView) =
+    Velocity.data === Density.data ? Velocity.data : nothing
+@inline vel_rho_pair(Velocity, Density) = nothing
+
+"""
+    is_canonical_vel_rho(vel_rho, Velocity, Density) -> Bool
+
+Compile-time predicate indicating that `Velocity` and `Density` are canonical
+views backed by `vel_rho`, so a single 128-bit `store_vel_rho!` updates both
+without separate `Velocity`/`Density` stores.
+"""
+@inline is_canonical_vel_rho(::Nothing, Velocity, Density) = false
+@inline is_canonical_vel_rho(::AbstractVector{<:VelRho}, ::VelRhoVelView, ::VelRhoRhoView) = true
+@inline is_canonical_vel_rho(vr, Velocity, Density) = false
 
 @inline function pair_vector(PosCells::AbstractVector{PosCell{D, T}}, pᵢ::PosCell{D, T}, j::Int32,
                              rowcell::Int32, row::CellRow, s::T) where {D, T <: Real}
@@ -1500,9 +1748,17 @@ function cell_sort_kernel!(Perm, CellStart, gridarg, first_cell::Int32 = Int32(1
     return nothing
 end
 
+@inline _gather_copy!(dst, src, i, old) = (@inbounds dst[i] = src[old]; nothing)
+@inline function _gather_copy!(dst::CuDeviceArray{VelRho{3, Float32}, N, AS},
+                               src::CuDeviceArray{VelRho{3, Float32}, N, AS}, i, old) where {N, AS}
+    vr = load_vel_rho(src, old)
+    store_vel_rho!(dst, i, vr.vel, vr.rho)
+    return nothing
+end
+
 @inline gather_fields!(i, old, ::Tuple{}, ::Tuple{}) = nothing
 @inline function gather_fields!(i, old, srcs::Tuple, dsts::Tuple)
-    @inbounds dsts[1][i] = srcs[1][old]
+    _gather_copy!(dsts[1], srcs[1], i, old)
     gather_fields!(i, old, Base.tail(srcs), Base.tail(dsts))
 end
 

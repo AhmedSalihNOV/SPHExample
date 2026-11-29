@@ -95,7 +95,7 @@ function prescribed_motion_kernel!(position, velocity, types, groups, motion, st
             position[i] = motion_position(pose, x)
             v = motion_velocity(pose, x)
             velocity[i] = v
-            if vel_rho !== nothing
+            if vel_rho !== nothing && !(velocity isa VelRhoVelView)
                 store_vel_rho!(vel_rho, i, v, density[i])
             end
             ov = store_pos_cell_overflow!(pos_cells, cell_overflow, i, position[i], cell_ids, grid, H)

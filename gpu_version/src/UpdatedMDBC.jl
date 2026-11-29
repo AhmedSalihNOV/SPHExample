@@ -234,9 +234,12 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
             pressure += approaching_wall_pressure(wall_velocity, ghost_velocity, normal, c₀, ρ₀)
             ρ = ρ₀ + pressure / c₀^2
         end
-        Density[i] = active ? ρ : ρ₀
-        store_vel_rho!(vel_rho, i, wall_velocity, Density[i])
-        store_inverse_density!(InvDensity, i, Density[i])
+        ρ_wall = active ? ρ : ρ₀
+        Density[i] = ρ_wall
+        if vel_rho !== nothing && !(Density isa VelRhoRhoView)
+            store_vel_rho!(vel_rho, i, wall_velocity, ρ_wall)
+        end
+        store_inverse_density!(InvDensity, i, ρ_wall)
         p_wall = active ? pressure : zero(T)
         store_pressure!(Pressure, i, iszero(SimConstants.BackgroundPressure) ? p_wall : p_wall + SimConstants.BackgroundPressure)
         # With rotation, the physical surface is halfway from boundary to ghost.
@@ -268,6 +271,12 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                ghost_cache = nothing)
     n = length(GhostIndex)
     n == 0 && return nothing
+    canonical_vr = vel_rho_pair(Velocity, Density)
+    if vel_rho === nothing
+        vel_rho = canonical_vr
+    elseif canonical_vr !== nothing && vel_rho !== canonical_vr
+        throw(ArgumentError("Packed VelRho argument in launch_updated_mdbc! must match canonical Velocity/Density views"))
+    end
     if !prepared && prescribed_motion !== nothing
         prepare_prescribed_mdbc!(prescribed_motion, step, Float64(fraction))
     end

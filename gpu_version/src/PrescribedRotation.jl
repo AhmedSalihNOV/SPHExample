@@ -4,7 +4,7 @@ using CUDA
 using StaticArrays
 using ..SimulationGeometry: Moving
 using ..GPUStepState: step_active, step_time, step_dt
-using ..GPUCellGrid: store_vel_rho!, update_cell_overflow!
+using ..GPUCellGrid: store_vel_rho!, update_cell_overflow!, VelRhoVelView
 using ..GPUKernels: store_pos_cell!, store_pos_cell_overflow!
 
 export RotationMotion, rotation_state, rotation_position
@@ -160,7 +160,7 @@ function rotation_kernel!(position, velocity, types, groups, motion, step,
             v = SVector(-omega*r[2], omega*r[1])
             position[i] = x
             velocity[i] = v
-            if vel_rho !== nothing
+            if vel_rho !== nothing && !(velocity isa VelRhoVelView)
                 store_vel_rho!(vel_rho, i, v, density[i])
             end
             ov = store_pos_cell_overflow!(pos_cells, cell_overflow, i, position[i], cell_ids, grid, H)

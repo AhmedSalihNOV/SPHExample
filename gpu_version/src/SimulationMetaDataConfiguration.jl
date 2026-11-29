@@ -319,14 +319,18 @@ and avoids wall–wall or unused wall-target evaluations when `GPUBoundaryForces
 is disabled. Set `GPUPartitionedCellList = false` to retain the single mixed
 cell-sorted array.
 
-`GPUPackVelRho = true` (default) maintains a 16-byte packed `(vx, vy, vz, ρ)`
-buffer (`VelRho{3, Float32}`) in supported 3D `Float32` uniform-grid nonperiodic
-simulations so interaction gathers load neighbor velocity and density in one
-128-bit `LDG.E.128` transaction instead of separate velocity and density loads.
-Uses 16 bytes/particle when shared with predictor state (32 bytes/particle when
-`GPUFusePredictor` keeps accepted and predictor caches separate) and zero bytes
-in 2D or `Float64`. Set `GPUPackVelRho = false` to read `Velocity` and `Density`
-directly with zero extra device memory.
+`GPUPackVelRho = true` (default) uses 16-byte packed `(vx, vy, vz, ρ)`
+(`VelRho{3, Float32}`) as canonical on-device storage for velocity and density
+in supported 3D `Float32` uniform-grid nonperiodic simulations. Interaction
+gathers and elementwise integration kernels read and write velocity and density
+in single 128-bit `LDG.E.128` / `STG.E.128` transactions instead of separate
+velocity and density accesses, while `GPUParticles.Velocity` and `.Density`
+expose zero-allocation component views over `VelRho`. With
+`GPUCompactBuffers = true`, predictor state reuses the reorder `VelRho` scratch
+(eliminating separate `ρₙ⁺` and shadow `VelRho` buffers, saving 4 bytes/particle
+relative to `GPUPackVelRho = false` and 36 bytes/particle relative to shadow
+packing on fused 3D DBC). Inactive in 2D or `Float64`. Set `GPUPackVelRho = false`
+to store separate `Velocity` and `Density` device arrays.
 
 `GPUSphericalRowClip = true` (default) enables exact particle-local spherical
 row-range clipping whenever `GPUCellSubdivision >= 2` in supported uniform-grid

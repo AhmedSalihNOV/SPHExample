@@ -3599,7 +3599,7 @@ weighting with its own free-surface scaling and accepts the bare
 | `GPUCellSubdivision` | `1` | Positive integer `R`: cells of edge `H/R` on axes `2..D` (and along `x` when `R > 1` unless `GPUXCellSubdivision` overrides it), a `(2R+1)^D` isotropic stencil, and `(2R+1)^(D-1)` contiguous row ranges. `1` uses `H` on axes `2..D`, `2` uses half-width cells, and `4` uses quarter-width cells. Finer isotropic grids reduce candidates but increase dense-grid memory, row overhead and mDBC work. With reference interactions, only `R = 1, Rx = 1` reproduces the CPU's density-diffusion pair orientation. Radial symmetric diffusion removes that orientation dependence; accumulation and SPS rounding can still differ. Benchmark the intended precision, lane count and boundary mode before changing it. |
 | `GPUXCellSubdivision` | `4` (`max(4, GPUCellSubdivision)`) | Positive integer `Rx`: cells of edge `H/Rx` along the contiguous `x` axis (`CellGrid{D, R, Rx}`). By default (`Rx = 4`), each contiguous x-row is narrowed to `2.25H` (with `R = 1`: `3^(D-1)` row ranges; with `R = 2`: `5^(D-1)` row ranges). Like `GPUCellSubdivision > 1`, `Rx > 1` reorders particles into finer x-subcells, changing summation order and reference density-diffusion pair orientation (set `GPUXCellSubdivision = 1` for strict CPU reference pair orientation); exported VTKHDF grid cells continue to use cubic edge `H / GPUCellSubdivision`. |
 | `GPUPartitionedCellList` | `true` | Partition the uniform cell-sorted particle array into a contiguous fluid block (`1:n_fluid`, indexed by `CellStart`) followed by a contiguous boundary/non-fluid block (`n_fluid+1:N`, indexed by `WallCellStart`). Simple mDBC and Updated mDBC ghost kernels scan only fluid cells; interaction gathers specialize Fluid–Fluid pairs (compile-time fluid diffusion without loading `ParticleType`), skip empty Fluid–Wall rows, skip wall–wall scans for stationary `!GPUBoundaryForces` DBC/Simple mDBC runs, and skip wall target gathers entirely for stationary `!GPUBoundaryForces` `UpdatedMDBC`/`ClonedPressureBoundary` runs. Disabled automatically for 2D `NoMDBC` runs with `GPUBoundaryForces = true` (where neither mDBC nor wall-pair skipping applies), as well as variable-resolution, `DualSPHysicsSymplectic`, periodic, rigid-body, open-boundary and density-observer runs. See "Fluid / boundary partitioned cell lists" below. |
-| `GPUPackVelRho` | `true` | Maintain a 16-byte packed `(vx, vy, vz, ρ)` buffer (`VelRho{3, Float32}`) in supported 3D `Float32` uniform-grid nonperiodic runs so interaction gathers (and `UpdatedMDBC` ghost gathers) load neighbor velocity and density in a single 128-bit `LDG.E.128` transaction instead of separate velocity and density reads. Adds 16 bytes/particle when shared with predictor state (32 bytes/particle when `GPUFusePredictor` keeps accepted and predictor buffers separate), and 0 bytes in 2D or `Float64`. Set `false` to read `Velocity` and `Density` directly with zero extra memory. |
+| `GPUPackVelRho` | `true` | Use 16-byte packed `(vx, vy, vz, ρ)` (`VelRho{3, Float32}`) as canonical on-device velocity/density storage in supported 3D `Float32` uniform-grid nonperiodic runs so interaction gathers (and `UpdatedMDBC` ghost gathers) and elementwise integration kernels issue single 128-bit `LDG.E.128` / `STG.E.128` transactions without duplicating `Velocity`/`Density` buffers. With `GPUCompactBuffers = true`, predictor state reuses `scratch.VelRho` (`-4` bytes/particle vs `GPUPackVelRho = false`, zero extra bytes on fused predictor), and `0` bytes overhead when `GPUCompactBuffers = false`. Inactive in 2D or `Float64`. Set `false` to store separate `Velocity` and `Density` arrays. |
 | `GPUSphericalRowClip` | `true` | Enable exact particle-local spherical row-range clipping whenever `GPUCellSubdivision >= 2` in supported uniform-grid nonperiodic runs. Each target particle (and mDBC ghost) skips out-of-sphere `(dy, dz)` rows and narrows each row's `x`-subcell range using its cell-relative offset and a live 8-byte (two-slot) device-side conservative cell-overflow bound `δ`, preserving every accepted neighbor. Inactive at `GPUCellSubdivision = 1`. |
 | `GPURebuildSkin` | `0.0` | Optional particle cell-overflow skin in units of `H` (for example `0.04`) that triggers a cell-list rebuild once actual device overflow reaches `GPURebuildSkin * H` while `GPUSphericalRowClip` is active, keeping `δ` tight across long high-speed runs. `0.0` (default) retains the standard `h` rebuild threshold with unchanged rebuild cadence. |
 | `GPUDoublePosition` | `false` | Store and integrate the particle positions (and the mDBC ghost node positions) in `Float64` while everything else stays in `FloatType`; the pair loops use cell relative `FloatType` coordinates (see "Double positions" above). Use it for `Float32` runs of domains far from the origin or with many steps. No effect with `FloatType = Float64`. Allocate the particles with `AllocateDataStructures(SimGeometry, SimMetaData)` so that the input is read in `Float64`. |
@@ -3925,15 +3925,20 @@ Set `GPUPartitionedCellList = false` to restore the single mixed cell list.
 Two additional GPU memory and neighbor-search optimizations compose directly with
 partitioned cell lists:
 
-- **128-bit packed `VelRho{3, Float32}` (`GPUPackVelRho = true`, default):** In
-  3D `Float32` uniform-grid nonperiodic runs (outside `DualSPHysicsSymplectic`,
-  open boundaries and native rigid bodies), `GPUSupportArrays` maintains a
-  16-byte packed `(vx, vy, vz, ρ)` buffer loaded via aligned `v4.b32`
-  (`LDG.E.128` / `STG.E.128`), mirroring `PosCell{3, Float32}`. With
-  `GPUCompactBuffers = true` and separate prediction, accepted and predictor
-  states share one buffer (`+16` bytes/particle; `+32` bytes/particle when
-  `GPUFusePredictor` keeps them disjoint; `0` bytes in 2D or `Float64`, and `0`
-  bytes with `GPUPackVelRho = false`). Results are bit-exact (`max |Δx| = 0`).
+- **Canonical 128-bit `VelRho{3, Float32}` (`GPUPackVelRho = true`, default):** In
+  3D `Float32` uniform-grid nonperiodic runs (outside `DualSPHysicsSymplectic`
+  and variable resolution), `GPUParticles` stores accepted `(vx, vy, vz, ρ)`
+  canonically in a 16-byte `VelRho{3, Float32}` device vector accessed via
+  aligned `v4.b32` (`LDG.E.128` / `STG.E.128`), mirroring `PosCell{3, Float32}`,
+  with zero-allocation `VelRhoVelView` / `VelRhoRhoView` component views exposed
+  through `.Velocity` and `.Density`. With `GPUCompactBuffers = true`,
+  predictor state reuses `scratch.VelRho` (always disjoint from accepted
+  `gpu.VelRho`, so `GPUFusePredictor` adds `0` extra `VelRho` bytes and
+  separate `ρₙ⁺` is omitted: `-4` bytes/particle relative to
+  `GPUPackVelRho = false` and `-36` bytes/particle relative to shadow-buffer
+  packing on fused 3D DBC). Elementwise predictor, corrector, rebuild, and
+  output-staging paths read/write `VelRho` directly without redundant per-field
+  stores. Results are bit-exact (`max |Δx| = 0`).
 - **Dynamic spherical row-range clipping (`GPUSphericalRowClip = true`, default
   when `GPUCellSubdivision >= 2`):** Uses each target particle's cell-relative
   offset and a live 8-byte (two-slot) device-side monotonic overflow bound `δ`
@@ -3950,12 +3955,12 @@ Paired alternating end-to-end `RunSimulation` timings (`NVIDIA RTX A1000 Laptop 
 
 | Comparison / Workload | `GPUBoundaryForces` | Loop Time (`A → B`) | Speed-Up (`IQR`) | `max \|Δx\|` |
 | --- | :---: | ---: | ---: | ---: |
-| **Isolated `GPUPackVelRho`** (`R=1, Rx=4`, partitioned) | | | | |
-| `DamBreak3D_dp0.02` (17k, 97 steps) | `true` | `59.99 → 58.59 ms` | 1.04× (+3.5%), `[0.964, 0.995]` | `0.0` |
-| `DamBreak3D_dp0.02` (17k, 97 steps) | `false` | `48.20 → 47.26 ms` | 1.02× (+2.4%), `[0.972, 0.981]` | `0.0` |
-| `Duckling3D_MDBC_dp0.01` (55k, 235 steps) | `true` | `246.78 → 243.63 ms` | 1.01× (+1.3%), `[0.987, 0.988]` | `0.0` |
-| `DamBreak3D_dp0.0085` (171k, 114 steps) | `true` | `634.30 → 600.16 ms` | 1.06× (+5.3%), `[0.945, 0.947]` | `0.0` |
-| `DamBreak3D_dp0.0085` (171k, 114 steps) | `false` | `590.19 → 561.31 ms` | 1.05× (+4.9%), `[0.950, 0.951]` | `0.0` |
+| **Isolated `GPUPackVelRho`** (`R=1, Rx=4`, partitioned, canonical `VelRho4`) | | | | |
+| `DamBreak3D_dp0.02` (17k, 97 steps) | `true` | `57.72 → 56.60 ms` | 1.02× (+1.9%), `[0.977, 0.987]` | `0.0` |
+| `DamBreak3D_dp0.02` (17k, 97 steps) | `false` | `48.05 → 44.86 ms` | 1.07× (+6.6%), `[0.922, 0.942]` | `0.0` |
+| `Duckling3D_MDBC_dp0.01` (55k, 157 steps) | `true` | `165.42 → 164.21 ms` | 1.01× (+0.7%), `[0.986, 0.994]` | `0.0` |
+| `DamBreak3D_dp0.0085` (171k, 114 steps) | `true` | `644.90 → 599.79 ms` | 1.08× (+7.0%), `[0.930, 0.931]` | `0.0` |
+| `DamBreak3D_dp0.0085` (171k, 114 steps) | `false` | `600.04 → 549.46 ms` | 1.09× (+8.4%), `[0.913, 0.914]` | `0.0` |
 | **Isolated `GPUSphericalRowClip`** (`R=2, Rx=4`, partitioned + `VelRho4`) | | | | |
 | `Duckling3D_MDBC_dp0.01` (55k, `skin=0.0`) | `false` | `187.54 → 176.84 ms` | 1.06× (+5.7%), `[0.933, 0.945]` | `0.0` |
 | `DamBreak3D_dp0.0085` (171k, 0.04s, `skin=0.0`) | `false` | `1876.41 → 1826.11 ms` | 1.03× (+2.6%), `[0.973, 0.974]` | `0.0` |

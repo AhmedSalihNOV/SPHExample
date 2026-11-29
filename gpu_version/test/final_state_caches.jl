@@ -122,7 +122,7 @@ end
                 end
                 @test snapshot(candidate) == snapshot(baseline)
                 check_caches(candidate, Array(candidate.gpu.Density))
-                check_caches(baseline, Array(baseline.sup.ρₙ⁺))
+                check_caches(baseline, Array(DRIVER.predictor_density(baseline.sup, baseline.gpu)))
                 for ctx in (baseline, candidate)
                     # Deliberately stale caches cannot survive a reorder refresh.
                     fill!(ctx.sup.InvDensity, T(NaN))

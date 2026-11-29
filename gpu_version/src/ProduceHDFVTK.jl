@@ -2545,7 +2545,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                         src = download.buffers[fidx[sym]]
                         name == "Type" && return map!(Int8, type_buf, src)
                         buf = get(vec_bufs, name, nothing)
-                        buf === nothing && return eltype(src) === eltype(field_source(name)) ? src :
+                        buf === nothing && return src isa Vector && eltype(src) === eltype(field_source(name)) ? src :
                             copyto!(field_source(name), src)
                         if owners !== nothing && sym in (:GhostPoints, :GhostNormals)
                             return fill_boundary_field!(buf, src, owners)

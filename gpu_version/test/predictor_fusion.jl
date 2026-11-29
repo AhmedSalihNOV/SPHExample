@@ -62,14 +62,13 @@ end
             fused = fixture(D, T; compact, cache, double_position, fused = true, lanes).ctx
             sup = fused.sup
             @test sup.PosCells === nothing || !Base.mightalias(sup.PosCells, sup.PosCellsₙ⁺)
-            @test sup.VelRho === nothing || !Base.mightalias(sup.VelRho, sup.VelRhoₙ⁺)
+            vr_acc = DRIVER.accepted_vel_rho(fused.gpu)
+            vr_half = DRIVER.predictor_vel_rho(sup, fused.gpu)
+            @test vr_acc === nothing || !Base.mightalias(vr_acc, vr_half)
             @test !cache || (!Base.mightalias(sup.InvDensity, sup.InvDensityₙ⁺) && !Base.mightalias(sup.Pressure, sup.Pressureₙ⁺))
             expected_extra = length(fused.gpu) * (cache ? 2sizeof(T) : 0)
             if compact && double_position
                 expected_extra += length(fused.gpu) * sizeof(SPHExampleGPU.GPUCellGrid.PosCell{D,T})
-            end
-            if compact && sup.VelRho !== nothing
-                expected_extra += length(fused.gpu) * sizeof(SPHExampleGPU.GPUCellGrid.VelRho{D,T})
             end
             @test device_buffer_bytes(sup) - device_buffer_bytes(baseline.sup) == expected_extra
             for pass in 1:2
@@ -108,7 +107,7 @@ end
                 @test all(iszero, Array(velocity)[frozen])
                 @test Array(fused.gpu.Density)[frozen] == T[980]
                 if cache
-                    half = Array(sup.ρₙ⁺)
+                    half = Array(DRIVER.predictor_density(sup, fused.gpu))
                     @test Array(sup.InvDensityₙ⁺) ≈ inv.(half) rtol = 2eps(T)
                     @test Array(sup.Pressureₙ⁺) ≈ EquationOfStateGamma7.(half, fused.SimConstants.c₀, fused.SimConstants.ρ₀) rtol = 20eps(T) atol = 20eps(T)
                     @test Array(sup.InvDensity) ≈ inv.(Array(fused.gpu.Density)) rtol = 2eps(T)

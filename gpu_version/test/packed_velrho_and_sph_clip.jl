@@ -193,7 +193,7 @@ function run_synthetic_3d_floating(; R = 2, Rx = 4, pack_vr = true, sph_clip = t
 end
 
 @testset "Packed VelRho4 and spherical row-range clipping" begin
-    @testset "VelRho4 layout and 128-bit device round-trip" begin
+    @testset "VelRho4 layout, canonical views and 128-bit device round-trip" begin
         @test sizeof(G.VelRho{3, Float32}) == 16
         n = 64
         v_h = [SVector{3, Float32}(Float32(i) * -0.37f0, Float32(i) * 1.25f0, i == 7 ? Float32(1e-40) : Float32(-0.5f0)) for i in 1:n]
@@ -204,6 +204,29 @@ end
         @cuda threads=64 blocks=1 vel_rho_roundtrip_kernel!(vr_d, CuArray(v_h), CuArray(r_h), out_v, out_r, Int32(n))
         @test Array(out_v) == v_h
         @test Array(out_r) == r_h
+
+        # Component views read/write independently without extra device memory or cross-field clobbering.
+        vv = G.VelRhoVelView(vr_d)
+        rv = G.VelRhoRhoView(vr_d)
+        @test G.vel_rho_pair(vv, rv) === vr_d
+        @test Base.mightalias(vv, vr_d) && Base.mightalias(rv, vr_d) && Base.mightalias(vv, rv)
+        @test !Base.mightalias(vv, out_v)
+        @test Array(vv) == v_h
+        @test Array(rv) == r_h
+        @test SPHExampleGPU.SimulationLoggerConfiguration.device_buffer_bytes((vr_d, vv, rv)) == n * 16
+        fill!(rv, 1005.25f0)
+        @test Array(vv) == v_h
+        @test all(==(1005.25f0), Array(rv))
+        rv .+= 2.5f0
+        @test all(==(1007.75f0), Array(rv))
+        @test Array(vv) == v_h
+        copyto!(vv, fill(SVector{3, Float32}(1f0, -2f0, 3f0), n))
+        @test all(==(SVector{3, Float32}(1f0, -2f0, 3f0)), Array(vv))
+        @test all(==(1007.75f0), Array(rv))
+        v_copy = copy(vv)
+        r_copy = copy(rv)
+        @test v_copy isa CuVector{SVector{3, Float32}} && Array(v_copy) == Array(vv)
+        @test r_copy isa CuVector{Float32} && Array(r_copy) == Array(rv)
     end
 
     @testset "overflow bit encoding is conservative for Float32, Float64 and nonfinite values" begin
@@ -332,21 +355,29 @@ end
         cl = CellListWorkspace{3, Float64}(length(host); reach = 2, x_reach = 4, partitioned = true)
         @test length(cl.cell_overflow) == 2
         sup = GPUSupportArrays{3, Float32}(gpu, meta; fuse_predictor = true)
+        @test gpu.VelRho !== nothing && gpu.scratch.VelRho !== nothing
+        @test sup.VelRho === nothing && sup.VelRhoₙ⁺ === nothing && isempty(sup.ρₙ⁺)
         SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, kw.SimKernel.H⁻¹; support = sup, constants = kw.SimConstants, kernel = kw.SimKernel)
         pos_half, vel_half = SPHExampleGPU.SPHCellList.predictor_arrays(sup, gpu)
+        rho_half = SPHExampleGPU.SPHCellList.predictor_density(sup, gpu)
+        vr_acc = SPHExampleGPU.SPHCellList.accepted_vel_rho(gpu)
+        vr_half = SPHExampleGPU.SPHCellList.predictor_vel_rho(sup, gpu)
+        @test vr_acc === gpu.VelRho && vr_half === gpu.scratch.VelRho
+        @test !Base.mightalias(vr_acc, vr_half)
         step = SPHExampleGPU.GPUStepState.HostStep(Float64(0.001), 0.0)
-        pred_out = (; position = pos_half, velocity = vel_half, density = sup.ρₙ⁺,
+        pred_out = (; position = pos_half, velocity = vel_half, density = rho_half,
             source_position = gpu.Position, source_velocity = gpu.Velocity, source_density = gpu.Density,
+            source_vel_rho = vr_acc,
             types = gpu.Type, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid = cl.grid_dev,
             H = kw.SimKernel.H, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
-            vel_rho = sup.VelRhoₙ⁺, cell_overflow = cl.cell_overflow, reuse_predictors = Val(sup.ReusePredictors))
+            vel_rho = vr_half, cell_overflow = cl.cell_overflow, reuse_predictors = Val(sup.ReusePredictors))
         @test_throws DimensionMismatch SPHExampleGPU.GPUKernels.launch_interactions!(
             sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
             gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID, cl.grid_dev, step,
             kw.SimDensityDiffusion, kw.SimViscosity, kw.SimKernel, kw.SimConstants, Val(false), Val(false);
             threads = 128, lanes = Val(1), pos_cells = sup.PosCells, predictor_output = merge(pred_out, (; cell_overflow = CUDA.zeros(UInt32, 1))),
             wall_cell_start = cl.WallCellStart, n_fluid_dev = cl.n_fluid_dev,
-            vel_rho = sup.VelRho, cell_overflow = cl.cell_overflow, spherical_row_clip = Val(true))
+            vel_rho = vr_acc, cell_overflow = cl.cell_overflow, spherical_row_clip = Val(true))
 
         fill!(cl.cell_overflow, UInt32(0))
         SPHExampleGPU.GPUKernels.launch_interactions!(
@@ -355,16 +386,37 @@ end
             kw.SimDensityDiffusion, kw.SimViscosity, kw.SimKernel, kw.SimConstants, Val(false), Val(false);
             threads = 512, lanes = Val(1), pos_cells = sup.PosCells, predictor_output = pred_out,
             wall_cell_start = cl.WallCellStart, n_fluid_dev = cl.n_fluid_dev,
-            vel_rho = sup.VelRho, cell_overflow = cl.cell_overflow, spherical_row_clip = Val(true))
+            vel_rho = vr_acc, cell_overflow = cl.cell_overflow, spherical_row_clip = Val(true))
         CUDA.synchronize()
         ov_slots = Array(cl.cell_overflow)
         @test ov_slots[1] == UInt32(0)
 
-        # launch_mdbc! with vel_rho requires Velocity.
+        # Canonical OutputDownload stages VelRho in a single pinned buffer and unpacks cleanly.
+        dl = SPHExampleGPU.SPHCellList.OutputDownload(gpu, (:ID, :Velocity, :Density); cells = false)
+        try
+            @test dl.vel_rho !== nothing
+            @test length(dl.vel_rho) == length(gpu)
+            SPHExampleGPU.SPHCellList.enqueue_download!(dl, gpu)
+            back = deepcopy(host)
+            SPHExampleGPU.SPHCellList.finish_download!(dl, back, cl.grid)
+            @test back.Velocity == Array(gpu.Velocity)
+            @test back.Density == Array(gpu.Density)
+        finally
+            SPHExampleGPU.SPHCellList.free!(dl)
+        end
+
+        # launch_mdbc! with a non-canonical external vel_rho still requires Velocity,
+        # while canonical VelRhoRhoView updates gpu.VelRho in place without needing Velocity.
+        unpacked_rho = copy(gpu.Density)
         @test_throws ArgumentError SPHExampleGPU.GPUKernels.launch_mdbc!(
+            unpacked_rho, gpu.Position, CUDA.zeros(SVector{3, Float64}, 1), CuArray(Int32[1]),
+            gpu.Type, cl.CellStart, cl.grid_dev, step, kw.SimKernel, kw.SimConstants;
+            vel_rho = vr_acc)
+        SPHExampleGPU.GPUKernels.launch_mdbc!(
             gpu.Density, gpu.Position, CUDA.zeros(SVector{3, Float64}, 1), CuArray(Int32[1]),
             gpu.Type, cl.CellStart, cl.grid_dev, step, kw.SimKernel, kw.SimConstants;
-            vel_rho = sup.VelRho)
+            vel_rho = vr_acc)
+        CUDA.synchronize()
     end
 
     @testset "metadata validation and effective_configuration" begin

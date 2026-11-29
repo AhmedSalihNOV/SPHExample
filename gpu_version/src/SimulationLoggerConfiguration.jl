@@ -116,6 +116,8 @@ module SimulationLoggerConfiguration
         if x isa CuArray
             return length(x) * sizeof(eltype(x))
         elseif x isa AbstractArray
+            p = parent(x)
+            p !== x && return device_buffer_bytes(p, seen)
             isbitstype(eltype(x)) && return 0
             return sum(v -> device_buffer_bytes(v, seen), x; init = 0)
         end

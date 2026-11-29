@@ -245,7 +245,7 @@ function motion_kernel!(Position, Velocity, ParticleType, GroupMarker, motion, s
     dt₂       = step_dt(step) / 2
     TotalTime = step_time(step)
     apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, dt₂, TotalTime)
-    @inbounds if vel_rho !== nothing && ParticleType[i] == Moving
+    @inbounds if vel_rho !== nothing && !(Velocity isa VelRhoVelView) && ParticleType[i] == Moving
         store_vel_rho!(vel_rho, i, Velocity[i], Density[i])
     end
     store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, gridarg, H, cell_overflow)
@@ -309,7 +309,7 @@ function prepare_interactions_kernel!(Position, step, n::Int32,
         end
         if motion !== nothing
             apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, step_dt(step) / 2, step_time(step))
-            if vel_rho !== nothing && ParticleType[i] == Moving
+            if vel_rho !== nothing && !(Velocity isa VelRhoVelView) && ParticleType[i] == Moving
                 store_vel_rho!(vel_rho, i, Velocity[i], Density[i])
             end
             store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, grid, H, cell_overflow)
@@ -1541,6 +1541,12 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         throw(DimensionMismatch("Reciprocal cache must have one entry per evaluated density"))
     pressure === nothing || length(pressure) == length(Density) ||
         throw(DimensionMismatch("Pressure cache must have one entry per evaluated density"))
+    canonical_vr = vel_rho_pair(Velocity, Density)
+    if vel_rho === nothing
+        vel_rho = canonical_vr
+    elseif canonical_vr !== nothing && vel_rho !== canonical_vr
+        throw(ArgumentError("Packed VelRho argument must match canonical Velocity/Density views"))
+    end
     vel_rho === nothing || length(vel_rho) == length(Density) ||
         throw(DimensionMismatch("Packed VelRho buffer must have one entry per evaluated particle"))
     interaction_mass === nothing || (length(interaction_mass.groups) == length(Density) &&
@@ -1554,6 +1560,20 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     if predictor_output !== nothing
         target_indices === nothing && periodicity === nothing && boundary_data === nothing &&
             include_gravity isa Val{false} || throw(ArgumentError("Fused prediction requires unmapped nonperiodic DBC targets without included gravity"))
+        vr_out = get(predictor_output, :vel_rho, nothing)
+        canonical_out = vel_rho_pair(predictor_output.velocity, predictor_output.density)
+        if vr_out === nothing
+            vr_out = canonical_out
+        elseif canonical_out !== nothing && vr_out !== canonical_out
+            throw(ArgumentError("Fused predictor vel_rho must match canonical predictor Velocity/Density views"))
+        end
+        vr_src = get(predictor_output, :source_vel_rho, nothing)
+        if vr_src === nothing
+            vr_src = vel_rho_pair(predictor_output.source_velocity, predictor_output.source_density)
+        end
+        if vr_out !== get(predictor_output, :vel_rho, nothing) || vr_src !== get(predictor_output, :source_vel_rho, nothing)
+            predictor_output = merge(predictor_output, (; vel_rho = vr_out, source_vel_rho = vr_src))
+        end
         inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho)
         for output in (predictor_output.position, predictor_output.velocity, predictor_output.density,
                        predictor_output.pos_cells, predictor_output.inverse_density, predictor_output.pressure,
@@ -2097,7 +2117,7 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
             ρ = isnan(v) ? ρ₀ : v
         end
         Density[i]  = ρ
-        if vel_rho !== nothing
+        if vel_rho !== nothing && !(Density isa VelRhoRhoView)
             store_vel_rho!(vel_rho, i, Velocity[i], ρ)
         end
         if ghost_cache === nothing && GhostNormals !== nothing && (ParticleType[i] == Moving || ParticleType[i] == Floating)
@@ -2141,7 +2161,7 @@ function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, 
                       cell_overflow = nothing, spherical_row_clip::Val = Val(false), ghost_cache = nothing)
     n = length(GhostIndex)
     n == 0 && return nothing
-    vel_rho === nothing || Velocity !== nothing ||
+    vel_rho === nothing || Density isa VelRhoRhoView || Velocity !== nothing ||
         throw(ArgumentError("Packed VelRho updates in launch_mdbc! require Velocity"))
     K = typeof(lanes).parameters[1]
     Pairs = pos_cells === nothing ? Position : pos_cells
@@ -2192,19 +2212,25 @@ end
                                    ParticleType, acc, rate, step, SimConstants,
                                    PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure,
                                    ::Val{ReusePredictors}, ::Val{Carried},
-                                   vel_rho_half = nothing, cell_overflow = nothing) where {ReusePredictors, Carried}
+                                   vel_rho_half = nothing, cell_overflow = nothing,
+                                   vel_rho_src = nothing) where {ReusePredictors, Carried}
     dt₂       = step_dt(step) / 2
     (; g, ρ₀, c₀) = SimConstants
     T = eltype(Density)
+    canonical_dst = is_canonical_vel_rho(vel_rho_half, Velocityₙ⁺, ρₙ⁺)
     @inbounds begin
         type = ParticleType[i]
         if type == Frozen
-            ρ = Density[i]
+            ρ = vel_rho_src !== nothing ? load_vel_rho(vel_rho_src, i).rho : Density[i]
             v_zero = zero(eltype(Velocity))
             Positionₙ⁺[i] = Position[i]
-            Velocityₙ⁺[i] = v_zero
-            ρₙ⁺[i] = ρ
-            store_vel_rho!(vel_rho_half, i, v_zero, ρ)
+            if canonical_dst
+                store_vel_rho!(vel_rho_half, i, v_zero, ρ)
+            else
+                Velocityₙ⁺[i] = v_zero
+                ρₙ⁺[i] = ρ
+                store_vel_rho!(vel_rho_half, i, v_zero, ρ)
+            end
             store_inverse_density!(InvDensity, i, ρ)
             store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure))
             store_pos_cell!(PosCellsₙ⁺, i, Position[i], CellID, gridarg, H)
@@ -2216,17 +2242,33 @@ end
         end
         # the increment is promoted to the precision of the position
         xₙ⁺ = Position[i]
-        vₙ⁺ = Velocity[i]
+        vₙ⁺, ρ_old = if vel_rho_src !== nothing
+            vr = load_vel_rho(vel_rho_src, i)
+            vr.vel, vr.rho
+        else
+            Velocity[i], Density[i]
+        end
+        ρ = ρ_old + rate * dt₂
+        ρ = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_old : limit_density(ρ, ρ₀, ML)
         if !ReusePredictors || type != Fixed
             xₙ⁺ += vₙ⁺ * dt₂ * ML
             vₙ⁺ = vₙ⁺ + acc * dt₂ * ML
             Positionₙ⁺[i] = xₙ⁺
-            Velocityₙ⁺[i] = vₙ⁺
+            if canonical_dst
+                store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
+            else
+                Velocityₙ⁺[i] = vₙ⁺
+                ρₙ⁺[i] = ρ
+                store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
+            end
+        else
+            # Fixed particles with reused predictor scratch keep their initialized
+            # position and velocity untouched and update only the density slot.
+            ρₙ⁺[i] = ρ
+            if !canonical_dst
+                store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
+            end
         end
-        ρ = Density[i] + rate * dt₂
-        ρ = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? Density[i] : limit_density(ρ, ρ₀, ML)
-        ρₙ⁺[i] = ρ
-        store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
         store_inverse_density!(InvDensity, i, ρ)
         store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure))
 
@@ -2247,7 +2289,8 @@ end
     return predict_particle!(i, out.position, out.velocity, out.density,
         out.source_position, out.source_velocity, out.source_density, out.types, acc, rate, step, constants,
         out.pos_cells, out.cell_ids, out.grid, out.H, NoMDBC(), out.inverse_density, out.pressure,
-        out.reuse_predictors, Val(false), get(out, :vel_rho, nothing), cell_overflow)
+        out.reuse_predictors, Val(false), get(out, :vel_rho, nothing), cell_overflow,
+        get(out, :source_vel_rho, nothing))
 end
 
 @inline predict_after_gather!(::Nothing, i, acc, rate, step, constants) = acc
@@ -2261,7 +2304,7 @@ function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            ParticleType, GroupMarker, motion, step, SimConstants,
                            PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure,
                            reuse_predictors::Val, ::Val{FirstMotion}, carried::Val, n::Int32, cleaning = nothing,
-                           vel_rho_half = nothing, cell_overflow = nothing) where {FirstMotion}
+                           vel_rho_half = nothing, cell_overflow = nothing, vel_rho_src = nothing) where {FirstMotion}
     step_active(step) || return nothing
     i = thread_index()
     T = eltype(Density)
@@ -2276,7 +2319,7 @@ function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
             acc, ov = predict_particle!(i, Positionₙ⁺, Velocityₙ⁺, ρₙ⁺, Position, Velocity, Density,
                 ParticleType, Acceleration[i], dρdtI[i], step, SimConstants,
                 PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure, reuse_predictors, carried,
-                vel_rho_half, cell_overflow)
+                vel_rho_half, cell_overflow, FirstMotion ? nothing : vel_rho_src)
             if type != Frozen
                 carried isa Val{false} && (Acceleration[i] = acc)
                 if motion !== nothing && type == Moving
@@ -2320,13 +2363,20 @@ function launch_half_step!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            vel_rho_half = nothing, cell_overflow = nothing)
     n = length(Position)
     n == 0 && return nothing
+    canonical_dst = vel_rho_pair(Velocityₙ⁺, ρₙ⁺)
+    if vel_rho_half === nothing
+        vel_rho_half = canonical_dst
+    elseif canonical_dst !== nothing && vel_rho_half !== canonical_dst
+        throw(ArgumentError("Packed vel_rho_half must match canonical predictor Velocity/Density views"))
+    end
+    vel_rho_src = first_motion ? nothing : vel_rho_pair(Velocity, Density)
     H = SimKernel === nothing ? zero(eltype(Density)) : SimKernel.H
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) half_step_kernel!(
         Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
         Position, Velocity, Acceleration, Density, dρdtI,
         ParticleType, GroupMarker, motion, step, SimConstants,
         pos_cells, CellID, grid, H, boundary_mode, inverse_density, pressure, Val(reuse_predictors), Val(first_motion), Val(carried), Int32(n), cleaning,
-        vel_rho_half, cell_overflow)
+        vel_rho_half, cell_overflow, vel_rho_src)
     return nothing
 end
 
@@ -2388,12 +2438,14 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
                             partial, ::Val{FlagShift}, boundary_mode, GhostPoints, GhostNormals, BoundarySlots,
                             PosCells, CellID, gridarg, InvDensity, NextInvDensity, NextPressure,
                             diagnostic_partial, particle_ids, damping, ::Val{CommitStep}, n::Int32, cleaning = nothing, pair_signal = nothing,
-                            batch_end = nothing, vel_rho = nothing, cell_overflow = nothing) where {FlagShift, CommitStep}
+                            batch_end = nothing, vel_rho = nothing, cell_overflow = nothing,
+                            vel_rho_half = nothing) where {FlagShift, CommitStep}
     step_active(step) || return nothing
     dt = step_dt(step)
     (; g, ρ₀) = SimConstants
     ρ₀⁻¹ = inv(ρ₀)
     T = eltype(Density)
+    canonical_dst = is_canonical_vel_rho(vel_rho, Velocity, Density)
     acc_red = SVector{3, T}(zero(T), T(Inf), zero(T))
     acc_ov = zero(T)
     cleaning_speed = zero(T)
@@ -2405,8 +2457,10 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         type = ParticleType[i]
         cleaning_commit!(cleaning,i,type,dt)
         if type == Frozen
-            ρ = Density[i]
-            store_vel_rho!(vel_rho, i, Velocity[i], ρ)
+            ρ = canonical_dst ? load_vel_rho(vel_rho, i).rho : Density[i]
+            if !canonical_dst
+                store_vel_rho!(vel_rho, i, Velocity[i], ρ)
+            end
             store_inverse_density!(NextInvDensity, i, ρ)
             if NextPressure !== nothing
                 store_pressure!(NextPressure, i, particle_pressure(ρ, type, SimConstants.c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
@@ -2416,13 +2470,27 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         end
         ML = MotionLimiterValue(T, type)
 
+        v_old, ρ = if canonical_dst
+            vr = load_vel_rho(vel_rho, i)
+            vr.vel, vr.rho
+        else
+            Velocity[i], Density[i]
+        end
+        vₙ⁺, ρ_half = if vel_rho_half !== nothing
+            vr_h = load_vel_rho(vel_rho_half, i)
+            vr_h.vel, vr_h.rho
+        else
+            Velocityₙ⁺[i], ρₙ⁺[i]
+        end
+
         # DensityEpsi! followed by LimitDensityAtBoundary! (CPU order: "07
         # Final Density", "08 Final LimitDensityAtBoundary")
-        ρ    = Density[i]
-        epsi = -divide_by_density(dρdtI[i], InvDensity, i, ρₙ⁺[i]) * dt
+        epsi = -divide_by_density(dρdtI[i], InvDensity, i, ρ_half) * dt
         ρ   *= (2 - epsi) / (2 + epsi)
-        ρ    = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρₙ⁺[i] : limit_density(ρ, ρ₀, ML)
-        Density[i]  = ρ
+        ρ    = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_half : limit_density(ρ, ρ₀, ML)
+        if !canonical_dst
+            Density[i] = ρ
+        end
         cleaning_speed = max(cleaning_speed,signal_value(cleaning,type,ρ,SimConstants))
         # The predictor reciprocal must be consumed before an aliased cache is overwritten.
         store_inverse_density!(NextInvDensity, i, ρ)
@@ -2434,11 +2502,9 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         acc = Acceleration[i]
         acc += ConstructGravitySVector(acc, g * GravityFactorValue(T, type))
         Acceleration[i] = acc
-        v = Velocity[i] + acc * dt * ML
-        Velocity[i] = v
+        v = v_old + acc * dt * ML
 
         # Symplectic corrector: the position moves with the half step velocity
-        vₙ⁺ = Velocityₙ⁺[i]
         old_x = Position[i]
         x = old_x
         if FlagShift === true
@@ -2457,8 +2523,12 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         end
         Position[i] = x
         v = damped_velocity(damping, x, v, type, dt, step_time(step) + dt)
-        Velocity[i] = v
-        store_vel_rho!(vel_rho, i, v, ρ)
+        if canonical_dst
+            store_vel_rho!(vel_rho, i, v, ρ)
+        else
+            Velocity[i] = v
+            store_vel_rho!(vel_rho, i, v, ρ)
+        end
         acc_ov = max(acc_ov, store_pos_cell_overflow!(PosCells, cell_overflow, i, x, CellID, gridarg, SimKernel.H))
         # Keep SimpleMDBC output and the next step's correction at the accepted pose.
         if (boundary_mode isa SimpleMDBC || boundary_mode isa ClonedPressureBoundary) &&
@@ -2560,7 +2630,7 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
                             pos_cells = nothing, CellID = nothing, grid = nothing, commit_step::Bool = false,
                             inverse_density = nothing, next_inverse_density = nothing, next_pressure = nothing,
                             diagnostics = nothing, particle_ids = nothing, damping = (), cleaning = nothing, pair_signal = nothing,
-                            batch_end = nothing, vel_rho = nothing, cell_overflow = nothing)
+                            batch_end = nothing, vel_rho = nothing, cell_overflow = nothing, vel_rho_half = nothing)
     commit_step && red.nblocks != 1 && throw(ArgumentError("fused commit requires one reduction block"))
     commit_step && batch_end !== nothing && throw(ArgumentError("a single-block commit and a batch-end completion are exclusive"))
     batch_end === nothing || step isa StepState ||
@@ -2571,6 +2641,18 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
         throw(DimensionMismatch("Next-state pressure cache must have one entry per density"))
     n = length(Position)
     n == 0 && return nothing
+    canonical_dst = vel_rho_pair(Velocity, Density)
+    if vel_rho === nothing
+        vel_rho = canonical_dst
+    elseif canonical_dst !== nothing && vel_rho !== canonical_dst
+        throw(ArgumentError("Packed vel_rho must match canonical Velocity/Density views"))
+    end
+    canonical_half = vel_rho_pair(Velocityₙ⁺, ρₙ⁺)
+    if vel_rho_half === nothing
+        vel_rho_half = canonical_half
+    elseif canonical_half !== nothing && vel_rho_half !== canonical_half
+        throw(ArgumentError("Packed vel_rho_half must match canonical predictor Velocity/Density views"))
+    end
     if diagnostics !== nothing
         diagnostics.reduction.nblocks == red.nblocks || throw(DimensionMismatch("Timestep diagnostic reduction must match the step reduction"))
         particle_ids !== nothing && length(particle_ids) == n || throw(DimensionMismatch("Timestep diagnostics require one stable ID per particle"))
@@ -2584,7 +2666,7 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
         red.partial, FlagShift, boundary_mode, ghost_points, ghost_normals, boundary_slots,
         pos_cells, CellID, grid, inverse_density, next_inverse_density, next_pressure,
         diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n), cleaning, pair_signal, batch_end,
-        vel_rho, cell_overflow)
+        vel_rho, cell_overflow, vel_rho_half)
     return nothing
 end
 

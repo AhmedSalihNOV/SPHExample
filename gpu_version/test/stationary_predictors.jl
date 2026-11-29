@@ -68,7 +68,8 @@ function snapshot(ctx)
     fields = (:Position, :Velocity, :Density, :Acceleration, :Kernel, :KernelGradient,
               :ID, :Type, :GroupMarker)
     state = NamedTuple{fields}(Tuple(Array(getproperty(gpu, field))[order] for field in fields))
-    return (; state, density_rate = Array(ctx.sup.dρdtI)[order], density_half = Array(ctx.sup.ρₙ⁺)[order],
+    return (; state, density_rate = Array(ctx.sup.dρdtI)[order],
+        density_half = Array(DRIVER.predictor_density(ctx.sup, gpu))[order],
         reduction = Array(ctx.red.partial), time = Array(ctx.state.f), flags = Array(ctx.state.i),
         body = FLOATING.floating_state(ctx.floating))
 end
@@ -136,8 +137,9 @@ end
                 @test a.flags == b.flags
                 # The final integration changes full density; the cache still belongs
                 # to the predictor evaluated by the corrector.
-                @test Array(cached.sup.InvDensity) ≈ inv.(Array(cached.sup.ρₙ⁺)) rtol = 2eps(T)
-                @test Array(cached.sup.Pressure) ≈ EquationOfStateGamma7.(Array(cached.sup.ρₙ⁺), f.constants.c₀, f.constants.ρ₀) rtol = 10eps(T) atol = 10eps(T)
+                cached_half = Array(DRIVER.predictor_density(cached.sup, cached.gpu))
+                @test Array(cached.sup.InvDensity) ≈ inv.(cached_half) rtol = 2eps(T)
+                @test Array(cached.sup.Pressure) ≈ EquationOfStateGamma7.(cached_half, f.constants.c₀, f.constants.ρ₀) rtol = 10eps(T) atol = 10eps(T)
                 for ctx in (reference, cached)
                     DRIVER.rebuild_cell_list!(ctx.gpu, ctx.cl, f.kernel.H⁻¹;
                         support = ctx.sup, floating = ctx.floating, constants = f.constants, kernel = f.kernel,
@@ -163,18 +165,21 @@ end
             fixed = count(==(Fixed), f.host.Type)
             @test isempty(compact.Positionₙ⁺)
             @test isempty(compact.Velocityₙ⁺)
-            @test length(compact.ρₙ⁺) == n
+            canonical_vr = DRIVER.has_canonical_vel_rho(gpu)
+            @test length(compact.ρₙ⁺) == (canonical_vr ? 0 : n)
             @test length(compact.dρdtI) == n
             @test compact.ReusePredictors
             half_position, half_velocity = DRIVER.predictor_arrays(compact, gpu)
             @test half_position === gpu.scratch.Position
             @test half_velocity === gpu.scratch.Velocity
+            @test DRIVER.predictor_density(compact, gpu) === (canonical_vr ? gpu.scratch.Density : compact.ρₙ⁺)
             bytes = GPUMemoryBenchmark.device_buffer_bytes
-            saving = n * (sizeof(eltype(full.Positionₙ⁺)) + sizeof(eltype(full.Velocityₙ⁺)))
+            saving = n * (sizeof(eltype(full.Positionₙ⁺)) + sizeof(eltype(full.Velocityₙ⁺)) +
+                (canonical_vr ? sizeof(eltype(full.ρₙ⁺)) : 0))
             @test bytes((gpu, full, cells)) - bytes((gpu, compact, cells)) == saving
             if D == 3 && T == Float32 && double_position
-                @test saving == 36 * n
-                @test saving >= 36 * fixed
+                @test saving == 40 * n
+                @test saving >= 40 * fixed
             end
             f.metadata.GPUCompactBuffers = false
             legacy = GPUSupportArrays{D, T}(gpu, f.metadata)
@@ -217,6 +222,7 @@ end
         ctx = context(f, 3, Float32; compact = true, forces = true, single = false, lanes = 1)
         (; gpu, sup, cl, motion) = ctx
         position_half, velocity_half = DRIVER.predictor_arrays(sup, gpu)
+        density_half = DRIVER.predictor_density(sup, gpu)
         position_before = Array(gpu.Position)
         velocity_before = Array(gpu.Velocity)
         fixed = findall(==(Fixed), Array(gpu.Type))
@@ -226,7 +232,7 @@ end
         fill!(position_half, sentinel_position)
         fill!(velocity_half, sentinel_velocity)
         fill!(sup.dρdtI, 100f0)
-        DRIVER.launch_half_step!(position_half, velocity_half, sup.ρₙ⁺,
+        DRIVER.launch_half_step!(position_half, velocity_half, density_half,
             gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density, sup.dρdtI,
             gpu.Type, gpu.GroupMarker, motion, HostStep(1f-4, 0f0), f.constants;
             pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid = cl.grid_dev, SimKernel = f.kernel,
@@ -235,7 +241,7 @@ end
         @test all(==(sentinel_velocity), Array(velocity_half)[fixed])
         @test all(!=(sentinel_position), Array(position_half)[fluid])
         @test all(!=(sentinel_velocity), Array(velocity_half)[fluid])
-        @test all(Array(sup.ρₙ⁺)[fixed] .> Array(gpu.Density)[fixed])
+        @test all(Array(density_half)[fixed] .> Array(gpu.Density)[fixed])
         @test Array(gpu.Position) == position_before
         @test Array(gpu.Velocity) == velocity_before
     end

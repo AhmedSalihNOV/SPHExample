@@ -41,7 +41,7 @@ using StaticArrays
 
 using ..Constraints: axial_spring_force, axial_coulomb_force
 using ..SimulationGeometry
-using ..GPUCellGrid: thread_index, compact_nonzero!, store_vel_rho!, update_cell_overflow!
+using ..GPUCellGrid: thread_index, compact_nonzero!, store_vel_rho!, update_cell_overflow!, VelRhoVelView
 using ..GPUStepState
 using ..GPUKernels: lanes_sum, store_pos_cell!, store_pos_cell_overflow!, ELEMENTWISE_THREADS
 
@@ -756,7 +756,7 @@ function floating_particles_kernel!(PosOut, VelOut, PosIn, indices, ParticleType
         V = velocity[b]
         v = V + omega[b] * typeof(V)(-r[2], r[1])
         VelOut[i] = v
-        if vel_rho !== nothing
+        if vel_rho !== nothing && !(VelOut isa VelRhoVelView)
             store_vel_rho!(vel_rho, i, v, Density[i])
         end
         ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H)
@@ -788,7 +788,7 @@ function floating_particles_kernel!(PosOut::AbstractVector{SVector{3, TP}},
         PosOut[i] = x
         v = velocity[b] + cross(omega[b], SVector{3, T}(rotated_r))
         VelOut[i] = v
-        if vel_rho !== nothing
+        if vel_rho !== nothing && !(VelOut isa VelRhoVelView)
             store_vel_rho!(vel_rho, i, v, Density[i])
         end
         ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H)

@@ -123,7 +123,19 @@ function reset_workspace!(buffers, host, meta, kernel)
     end
     # Reordering swaps live/scratch arrays. Restore input order into whichever
     # buffers are live now, before the regular first-run rebuild initializes caches.
+    canonical_vr = has_canonical_vel_rho(gpu)
+    if canonical_vr
+        V = eltype(gpu.Velocity)
+        T = eltype(gpu.Density)
+        vr_host = Vector{eltype(gpu.VelRho)}(undef, length(host))
+        v_host, r_host = host.Velocity, host.Density
+        @inbounds for i in eachindex(vr_host)
+            vr_host[i] = eltype(gpu.VelRho)(V(v_host[i]), T(r_host[i]))
+        end
+        copyto!(gpu.VelRho, vr_host)
+    end
     for name in (:Position, :Velocity, :Density, :ID, :Type, :GroupMarker, :Acceleration, :Kernel, :KernelGradient)
+        canonical_vr && name in (:Velocity, :Density) && continue
         destination = getproperty(gpu, name)
         isempty(destination) && continue
         if hasproperty(host, name)

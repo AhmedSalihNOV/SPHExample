@@ -51,17 +51,18 @@ const CLASSIC = Val(typeof(PlanarShifting(0.1)))
 
             motion = MotionArrays(geometry, host)
             position_half, velocity_half = DRIVER.predictor_arrays(support, gpu)
-            KERNELS.launch_half_step!(position_half, velocity_half, support.ρₙ⁺,
+            density_half = DRIVER.predictor_density(support, gpu)
+            KERNELS.launch_half_step!(position_half, velocity_half, density_half,
                 gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density, support.dρdtI,
                 gpu.Type, gpu.GroupMarker, motion, step, constants;
                 SimKernel = kernel, boundary_mode = NoMDBC())
-            unfused = map(Array, (position_half, velocity_half, support.ρₙ⁺))
+            unfused = map(Array, (position_half, velocity_half, density_half))
             @test unfused[1][fluid] ≈ speed * T(0.0005) rtol = tolerance
             @test unfused[1][only(findall(==(Fixed), types))] == offset
 
             output = DRIVER.predictor_outputs((; gpu, sup = support, cl = cells, SimKernel = kernel))
             interactions!(output)
-            for (fused, reference) in zip(map(Array, (position_half, velocity_half, support.ρₙ⁺)), unfused)
+            for (fused, reference) in zip(map(Array, (position_half, velocity_half, density_half)), unfused)
                 @test all(isapprox(a, b; rtol = tolerance) for (a, b) in zip(fused, reference))
             end
         end

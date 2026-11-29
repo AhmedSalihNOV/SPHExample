@@ -476,9 +476,10 @@ function _precompile_run(case, lanes::Int, double_position::Bool)
     state = StepState{T}(; time = meta.TotalTime, iteration = meta.Iteration,
                            dx = one(T) + case.SimKernel.h)
     pos_half, vel_half = SPHCellList.predictor_arrays(sup, gpu)
+    rho_half = SPHCellList.predictor_density(sup, gpu)
     launch_final_step!(
         gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density,
-        sup.dρdtI, sup.ρₙ⁺, pos_half, vel_half, gpu.Type,
+        sup.dρdtI, rho_half, pos_half, vel_half, gpu.Type,
         sup.∇Cᵢ, sup.∇◌rᵢ, state, case.SimKernel, case.SimConstants, red,
         Val(SMode <: PlanarShifting ? SMode : false);
         boundary_mode = BMode(),

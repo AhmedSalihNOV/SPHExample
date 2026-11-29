@@ -83,10 +83,14 @@ Unused ghost and kernel-output fields may be empty device vectors. IDs and
 group markers may use lossless 32-bit device storage; host and output fields
 retain their original types.
 """
-mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned}
+mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
+                            VV <: AbstractVector{SVector{D, T}},
+                            DV <: AbstractVector{T},
+                            VR <: Union{Nothing, CuVector{VelRho{D, T}}}}
     Position::CuVector{SVector{D, TP}}
-    Velocity::CuVector{SVector{D, T}}
-    Density::CuVector{T}
+    Velocity::VV
+    Density::DV
+    VelRho::VR
     ID::CuVector{I}
     Type::CuVector{ParticleType}
     GroupMarker::CuVector{G}
@@ -103,14 +107,34 @@ mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned}
     scratch::S
 end
 
-function GPUParticles{D, T, TP, S}(Position, Velocity, Density, ID::CuVector{I}, Type,
-                                  GroupMarker::CuVector{G}, GhostPoints, GhostNormals,
-                                  Acceleration, CellID, GhostIndex, BoundarySlot, Kernel,
-                                  KernelGradient, scratch::S) where {D, T, TP, S, I <: Integer, G <: Unsigned}
-    return GPUParticles{D, T, TP, S, I, G}(Position, Velocity, Density, ID, Type,
-        GroupMarker, GhostPoints, GhostNormals, Acceleration, CellID,
+function GPUParticles{D, T, TP, S}(Position, Velocity::VV, Density::DV, VelRho::VR,
+                                  ID::CuVector{I}, Type, GroupMarker::CuVector{G},
+                                  GhostPoints, GhostNormals, Acceleration, CellID,
+                                  GhostIndex, BoundarySlot, Kernel, KernelGradient,
+                                  scratch::S) where {D, T, TP, S, I <: Integer, G <: Unsigned,
+                                                     VV <: AbstractVector{SVector{D, T}},
+                                                     DV <: AbstractVector{T},
+                                                     VR <: Union{Nothing, CuVector{VelRho{D, T}}}}
+    return GPUParticles{D, T, TP, S, I, G, VV, DV, VR}(Position, Velocity, Density, VelRho,
+        ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, CellID,
         GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch)
 end
+
+function GPUParticles{D, T, TP, S}(Position, Velocity::CuVector{SVector{D, T}}, Density::CuVector{T},
+                                  ID::CuVector{I}, Type, GroupMarker::CuVector{G},
+                                  GhostPoints, GhostNormals, Acceleration, CellID,
+                                  GhostIndex, BoundarySlot, Kernel, KernelGradient,
+                                  scratch::S) where {D, T, TP, S, I <: Integer, G <: Unsigned}
+    return GPUParticles{D, T, TP, S}(Position, Velocity, Density, nothing,
+        ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, CellID,
+        GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch)
+end
+
+@inline has_canonical_vel_rho(gpu::GPUParticles) = gpu.VelRho !== nothing
+
+canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
+    meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing
 
 Base.length(p::GPUParticles) = length(p.Position)
 
@@ -165,12 +189,33 @@ function upload_particles(SimParticles::StructArray;
                           position_type::Type{TP} = eltype(eltype(SimParticles.Position)),
                           compact_metadata::Bool = false, kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
-                          boundary_only::Bool = false) where {TP}
+                          boundary_only::Bool = false, pack_vel_rho::Bool = false) where {TP}
     D = length(eltype(SimParticles.Position))
     T = eltype(SimParticles.Density)
     n = length(SimParticles)
 
     Position   = _upload(SVector{D, TP}, SimParticles.Position)
+    use_vel_rho = pack_vel_rho && D == 3 && T === Float32
+    if use_vel_rho
+        vr_host = Vector{VelRho{D, T}}(undef, n)
+        v_host, r_host = SimParticles.Velocity, SimParticles.Density
+        @inbounds for i in 1:n
+            vr_host[i] = VelRho{D, T}(SVector{D, T}(v_host[i]), T(r_host[i]))
+        end
+        vel_rho_dev = CuArray(vr_host)
+        vel_rho_scratch = CuVector{VelRho{D, T}}(undef, n)
+        Velocity = VelRhoVelView(vel_rho_dev)
+        Density = VelRhoRhoView(vel_rho_dev)
+        scratch_velocity = VelRhoVelView(vel_rho_scratch)
+        scratch_density = VelRhoRhoView(vel_rho_scratch)
+    else
+        vel_rho_dev = nothing
+        vel_rho_scratch = CuVector{VelRho{D, T}}(undef, 0)
+        Velocity = CuArray(SimParticles.Velocity)
+        Density = CuArray(SimParticles.Density)
+        scratch_velocity = CuVector{SVector{D, T}}(undef, n)
+        scratch_density = CuVector{T}(undef, n)
+    end
     I = compact_metadata ? metadata_storage_type(Int32, Int, SimParticles.ID) : Int
     G = compact_metadata ? group_marker_storage_type(SimParticles.GroupMarker, UInt) : UInt
     has_host_ghosts = hasproperty(SimParticles, :GhostPoints) && hasproperty(SimParticles, :GhostNormals)
@@ -199,8 +244,9 @@ function upload_particles(SimParticles::StructArray;
     end
     scratch = (
         Position      = similar(Position),
-        Velocity      = CuVector{SVector{D, T}}(undef, n),
-        Density       = CuVector{T}(undef, n),
+        Velocity      = scratch_velocity,
+        Density       = scratch_density,
+        VelRho        = vel_rho_scratch,
         ID            = CuVector{I}(undef, n),
         Type          = CuVector{ParticleType}(undef, n),
         GroupMarker   = CuVector{G}(undef, n),
@@ -212,8 +258,9 @@ function upload_particles(SimParticles::StructArray;
 
     return GPUParticles{D, T, TP, typeof(scratch)}(
         Position,
-        CuArray(SimParticles.Velocity),
-        CuArray(SimParticles.Density),
+        Velocity,
+        Density,
+        vel_rho_dev,
         _upload(I, SimParticles.ID),
         CuArray(SimParticles.Type),
         _upload(G, SimParticles.GroupMarker),
@@ -231,16 +278,18 @@ function upload_particles(SimParticles::StructArray;
     )
 end
 
-function upload_particles(SimParticles::StructArray, meta::SimulationMetaData{D, T, S, K, B}) where {D, T, S, K, B}
+function upload_particles(SimParticles::StructArray, meta::SimulationMetaData{D, T, S, K, B};
+                          pack_vel_rho::Bool = canonical_vel_rho_enabled(meta)) where {D, T, S, K, B}
     compact = meta.GPUCompactBuffers
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
-        ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact, boundary_only = compact)
+        ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact, boundary_only = compact,
+        pack_vel_rho)
 end
 
 # Host copy of a device vector; converted element-wise when the host element
 # type differs (positions of a different precision than the host arrays).
-function _download!(dst::AbstractVector, src::CuVector)
+function _download!(dst::AbstractVector, src::AbstractVector)
     if eltype(dst) === eltype(src)
         copyto!(dst, src)
     else
@@ -269,9 +318,21 @@ function download_particles!(SimParticles::StructArray, gpu::GPUParticles{D, T},
     _download!(SimParticles.Position, gpu.Position)
     owners = gpu.BoundarySlot !== nothing && any(f -> f in (:GhostPoints, :GhostNormals), fields) ?
         Array(gpu.GhostIndex) : nothing
+    vr_host = has_canonical_vel_rho(gpu) && any(f -> f in (:Velocity, :Density), fields) ?
+        Array(gpu.VelRho) : nothing
     for f in fields
         if owners !== nothing && f in (:GhostPoints, :GhostNormals)
             expand_boundary_field!(getproperty(SimParticles, f), Array(getproperty(gpu, f)), owners)
+        elseif vr_host !== nothing && f === :Velocity
+            dst = SimParticles.Velocity
+            @inbounds for i in eachindex(vr_host)
+                dst[i] = vr_host[i].vel
+            end
+        elseif vr_host !== nothing && f === :Density
+            dst = SimParticles.Density
+            @inbounds for i in eachindex(vr_host)
+                dst[i] = vr_host[i].rho
+            end
         else
             _download!(getproperty(SimParticles, f), getproperty(gpu, f))
         end
@@ -347,7 +408,8 @@ are separate page-locked allocations; release them with `free!`.
 """
 mutable struct OutputDownload{D}
     fields::Vector{Symbol}          # `Position` and the downloaded fields, in the order of `buffers`
-    buffers::Vector{Vector}         # pinned staging buffer per field, in the device element type
+    buffers::Vector{AbstractVector} # pinned staging buffer (or VelRho component view) per field
+    vel_rho::Any                    # single pinned `Vector{VelRho{3, Float32}}` for canonical VelRho, or `nothing`
     cid::Vector{Int32}              # pinned cell ids (empty unless the cells are exported)
     ghost_index::Union{Nothing, Vector{Int32}}
     floating::Union{Nothing, NamedTuple} # body state captured with this particle frame
@@ -361,9 +423,12 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
     names = Symbol[:Position, fields...]
     length(names) <= 8 * sizeof(UInt) || throw(ArgumentError("Too many particle fields for the output download mask."))
     foreach(f -> require_particle_field(gpu, f), fields)
+    stage_vr = has_canonical_vel_rho(gpu) && any(f -> f in (:Velocity, :Density), names)
     changing_fields = UInt(0)
     for (i, f) in pairs(names)
-        f in (:ID, :Type, :GroupMarker) || (changing_fields |= UInt(1) << (i - 1))
+        if !(f in (:ID, :Type, :GroupMarker)) && !(stage_vr && f in (:Velocity, :Density))
+            changing_fields |= UInt(1) << (i - 1)
+        end
     end
     memory = CUDA.HostMemory[]
     function pinned(::Type{T}, n) where {T}
@@ -372,7 +437,17 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
         push!(memory, mem)
         return unsafe_wrap(Array, convert(Ptr{T}, mem), n)
     end
-    buffers = Vector[pinned(eltype(getproperty(gpu, f)), length(getproperty(gpu, f))) for f in names]
+    vel_rho = stage_vr ? pinned(eltype(gpu.VelRho), length(gpu.VelRho)) : nothing
+    buffers = AbstractVector[
+        if stage_vr && f === :Velocity
+            VelRhoVelView(vel_rho)
+        elseif stage_vr && f === :Density
+            VelRhoRhoView(vel_rho)
+        else
+            pinned(eltype(getproperty(gpu, f)), length(getproperty(gpu, f)))
+        end
+        for f in names
+    ]
     cid     = cells ? pinned(Int32, length(gpu)) : Int32[]
     ghost_index = gpu.BoundarySlot !== nothing && any(f -> f in (:GhostPoints, :GhostNormals), fields) ?
         pinned(Int32, length(gpu.GhostIndex)) : nothing
@@ -389,7 +464,7 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
             pinned(eltype(src), length(src))
         end)
     end
-    return OutputDownload{D}(names, buffers, cid, ghost_index, body_state, memory,
+    return OutputDownload{D}(names, buffers, vel_rho, cid, ghost_index, body_state, memory,
         CuEvent(CUDA.EVENT_DISABLE_TIMING), changing_fields, nothing)
 end
 
@@ -422,9 +497,13 @@ function enqueue_download!(dl::OutputDownload, gpu::GPUParticles; floating = not
     pending = reuse_order ? dl.changing_fields : (UInt(1) << length(dl.fields)) - UInt(1)
     while !iszero(pending)
         i = trailing_zeros(pending) + 1
-        copy_async!(dl.buffers[i], getproperty(gpu, dl.fields[i]))
+        f = dl.fields[i]
+        if dl.vel_rho === nothing || !(f in (:Velocity, :Density))
+            copy_async!(dl.buffers[i], getproperty(gpu, f))
+        end
         pending &= pending - UInt(1)
     end
+    dl.vel_rho === nothing || copy_async!(dl.vel_rho, gpu.VelRho)
     reuse_order || isempty(dl.cid) || copy_async!(dl.cid, gpu.CellID)
     dl.ghost_index === nothing || copy_async!(dl.ghost_index, gpu.GhostIndex)
     if dl.floating !== nothing
@@ -444,11 +523,24 @@ end
 # writer's slab buffer and only needs to carry auxiliary/measurement fields).
 function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where {D}
     selected = fields === nothing ? nothing : Set{Symbol}(fields)
-    buffers = Vector[selected === nothing || f in selected ? similar(buf) : similar(buf, 0)
-                     for (f, buf) in zip(prototype.fields, prototype.buffers)]
+    need_vr = prototype.vel_rho !== nothing &&
+        (selected === nothing || any(f -> f in (:Velocity, :Density), selected))
+    vel_rho = need_vr ? similar(prototype.vel_rho) : nothing
+    buffers = AbstractVector[
+        if prototype.vel_rho !== nothing && f === :Velocity
+            need_vr ? VelRhoVelView(vel_rho) : eltype(buf)[]
+        elseif prototype.vel_rho !== nothing && f === :Density
+            need_vr ? VelRhoRhoView(vel_rho) : eltype(buf)[]
+        elseif selected === nothing || f in selected
+            similar(buf)
+        else
+            similar(buf, 0)
+        end
+        for (f, buf) in zip(prototype.fields, prototype.buffers)
+    ]
     need_ghosts = prototype.ghost_index !== nothing &&
         (selected === nothing || any(f -> f in (:GhostPoints, :GhostNormals), selected))
-    return OutputDownload{D}(prototype.fields, buffers, similar(prototype.cid),
+    return OutputDownload{D}(prototype.fields, buffers, vel_rho, similar(prototype.cid),
         need_ghosts ? similar(prototype.ghost_index) : nothing,
         prototype.floating === nothing ? nothing : map(similar, prototype.floating),
         CUDA.HostMemory[], prototype.event, UInt(0), nothing)
@@ -483,9 +575,11 @@ end
 
 function collect_download!(frame::OutputDownload, staging::OutputDownload)
     CUDA.synchronize(staging.event)
-    for (dst, src) in zip(frame.buffers, staging.buffers)
+    for (f, dst, src) in zip(frame.fields, frame.buffers, staging.buffers)
+        staging.vel_rho !== nothing && f in (:Velocity, :Density) && continue
         isempty(dst) || copyto!(dst, src)
     end
+    frame.vel_rho === nothing || copyto!(frame.vel_rho, staging.vel_rho)
     copyto!(frame.cid, staging.cid)
     frame.ghost_index === nothing || copyto!(frame.ghost_index, staging.ghost_index)
     if frame.floating !== nothing
@@ -606,11 +700,11 @@ The driver instead uses the existing reorder scratch, which is idle between
 rebuilds. Fixed entries are initialized after sorting and left untouched during
 steps. Neighbor reads remain dense, without an index map or extra allocation.
 """
-struct GPUSupportArrays{D, T, TP, PC, VR, BD, IC, DS, PI, PS}
+struct GPUSupportArrays{D, T, TP, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS}
     dρdtI::CuVector{T}
-    Velocityₙ⁺::CuVector{SVector{D, T}}
+    Velocityₙ⁺::VV
     Positionₙ⁺::CuVector{SVector{D, TP}}
-    ρₙ⁺::CuVector{T}
+    ρₙ⁺::DV
     InvDensity::IC
     Pressure::IC
     InvDensityₙ⁺::IC
@@ -619,7 +713,7 @@ struct GPUSupportArrays{D, T, TP, PC, VR, BD, IC, DS, PI, PS}
     ∇◌rᵢ::CuVector{T}
     PosCells::PC
     PosCellsₙ⁺::PC
-    VelRho::VR
+    VelRho::Nothing
     VelRhoₙ⁺::VR
     boundary_data::BD
     PeriodicBounds::CuVector{SVector{6,Float64}}
@@ -690,8 +784,19 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
     pcₙ⁺ = TP === T ? nothing : (share_pos_cells && !fuse_predictor ? pc : CuVector{PosCell{D, T}}(undef, n))
     use_vr = pack_vel_rho && D == 3 && T === Float32 && !periodic && !dual_time_stepping
-    vr = use_vr ? CuVector{VelRho{D, T}}(undef, n) : nothing
-    vrₙ⁺ = !use_vr ? nothing : (share_pos_cells && !fuse_predictor ? vr : CuVector{VelRho{D, T}}(undef, n))
+    # Canonical VelRho4 lives on GPUParticles (accepted) and either gpu.scratch.VelRho
+    # (when ReusePredictors = true) or VelRhoₙ⁺ here (when ReusePredictors = false),
+    # eliminating the separate accepted/predictor VelRho shadow copies.
+    vr = nothing
+    if use_vr && !reuse_predictors
+        vrₙ⁺ = CuVector{VelRho{D, T}}(undef, n)
+        velₙ⁺ = VelRhoVelView(vrₙ⁺)
+        rhoₙ⁺ = VelRhoRhoView(vrₙ⁺)
+    else
+        vrₙ⁺ = nothing
+        velₙ⁺ = CUDA.zeros(SVector{D, T}, reuse_predictors ? 0 : n)
+        rhoₙ⁺ = CUDA.zeros(T, (use_vr && reuse_predictors) ? 0 : n)
+    end
     boundary_slots === nothing || length(boundary_slots) == n ||
         throw(DimensionMismatch("boundary slot map must have one entry per particle"))
     boundary_data = updated_mdbc ? (; active = CUDA.ones(Bool, boundary_count),
@@ -710,11 +815,11 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
         preserve_pair_order=!dual_time_stepping) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
-    return GPUSupportArrays{D, T, TP, typeof(pc), typeof(vr), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images),typeof(signal)}(
+    return GPUSupportArrays{D, T, TP, typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal)}(
         CUDA.zeros(T, n),
-        CUDA.zeros(SVector{D, T}, reuse_predictors ? 0 : n),
+        velₙ⁺,
         CUDA.zeros(SVector{D, TP}, reuse_predictors ? 0 : n),
-        CUDA.zeros(T, n),
+        rhoₙ⁺,
         inverse_density,
         pressure,
         inverse_half,
@@ -736,8 +841,11 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaData{D, T, S, K, B}; kernel=nothing,
-                              fuse_predictor::Bool = false, pack_vel_rho::Bool = meta.GPUPackVelRho) where {D, T, S, K, B}
+                              fuse_predictor::Bool = false,
+                              pack_vel_rho::Bool = has_canonical_vel_rho(gpu) && meta.GPUPackVelRho) where {D, T, S, K, B}
     !fuse_predictor || B === NoMDBC || throw(ArgumentError("Fused predictors require NoMDBC support"))
+    !pack_vel_rho || has_canonical_vel_rho(gpu) ||
+        throw(ArgumentError("Packed VelRho support arrays require GPUParticles uploaded with canonical VelRho storage"))
     position_type(gpu) === position_float_type(meta) ||
         throw(ArgumentError("GPU positions and support-array metadata must use the same precision"))
     return GPUSupportArrays{D, T}(length(gpu); position_type = position_type(gpu),
@@ -764,12 +872,28 @@ end
                                 (sup.Positionₙ⁺, sup.Velocityₙ⁺)
 end
 
-function fixed_predictors_kernel!(Positionₙ⁺, Velocityₙ⁺, Position, Velocity, types, n::Int32)
+@inline function predictor_density(sup::GPUSupportArrays, gpu::GPUParticles)
+    return sup.ReusePredictors && has_canonical_vel_rho(gpu) ? gpu.scratch.Density : sup.ρₙ⁺
+end
+
+@inline function predictor_vel_rho(sup::GPUSupportArrays, gpu::GPUParticles)
+    has_canonical_vel_rho(gpu) || return nothing
+    return sup.ReusePredictors ? gpu.scratch.VelRho : sup.VelRhoₙ⁺
+end
+
+@inline accepted_vel_rho(gpu::GPUParticles) = gpu.VelRho
+
+function fixed_predictors_kernel!(Positionₙ⁺, Velocityₙ⁺, VelRhoₙ⁺, Position, Velocity, VelRho, types, n::Int32)
     i = thread_index()
     i > n && return nothing
     @inbounds if types[i] == Fixed
         Positionₙ⁺[i] = Position[i]
-        Velocityₙ⁺[i] = Velocity[i]
+        if VelRhoₙ⁺ !== nothing && VelRho !== nothing
+            vr = load_vel_rho(VelRho, i)
+            store_vel_rho!(VelRhoₙ⁺, i, vr.vel, vr.rho)
+        else
+            Velocityₙ⁺[i] = Velocity[i]
+        end
     end
     return nothing
 end
@@ -779,8 +903,9 @@ function initialize_fixed_predictors!(sup::GPUSupportArrays, gpu::GPUParticles)
     n = length(gpu)
     n == 0 && return nothing
     position_half, velocity_half = predictor_arrays(sup, gpu)
+    vel_rho_half = predictor_vel_rho(sup, gpu)
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) fixed_predictors_kernel!(
-        position_half, velocity_half, gpu.Position, gpu.Velocity, gpu.Type, Int32(n))
+        position_half, velocity_half, vel_rho_half, gpu.Position, gpu.Velocity, accepted_vel_rho(gpu), gpu.Type, Int32(n))
     return nothing
 end
 
@@ -898,25 +1023,9 @@ function boundary_indices_kernel!(slots, owners, sorted_slots, n::Int32)
     return nothing
 end
 
-function pack_vel_rho_kernel!(vel_rho, Velocity, Density, n::Int32)
-    i = thread_index()
-    i > n && return nothing
-    @inbounds store_vel_rho!(vel_rho, i, Velocity[i], Density[i])
-    return nothing
-end
-
-function launch_pack_vel_rho!(vel_rho, Velocity, Density)
-    vel_rho === nothing && return nothing
-    n = length(Velocity)
-    n == 0 && return nothing
-    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) pack_vel_rho_kernel!(
-        vel_rho, Velocity, Density, Int32(n))
-    return nothing
-end
-
 function rebuild_epilogue_kernel!(slots, owners, sorted_slots,
-                                  Positionₙ⁺, Velocityₙ⁺, PosCells, VelRhoOut,
-                                  Position, Velocity, Density, types, CellID, gridarg, H, n::Int32)
+                                  Positionₙ⁺, Velocityₙ⁺, VelRhoₙ⁺, PosCells,
+                                  Position, Velocity, VelRho, types, CellID, gridarg, H, n::Int32)
     i = thread_index()
     i > n && return nothing
     @inbounds begin
@@ -925,14 +1034,16 @@ function rebuild_epilogue_kernel!(slots, owners, sorted_slots,
             slots[i] = slot
             slot == 0 || (owners[slot] = i)
         end
-        if VelRhoOut !== nothing
-            store_vel_rho!(VelRhoOut, i, Velocity[i], Density[i])
-        end
         if Positionₙ⁺ !== nothing || PosCells !== nothing
             x = Position[i]
             if Positionₙ⁺ !== nothing && types[i] == Fixed
                 Positionₙ⁺[i] = x
-                Velocityₙ⁺[i] = Velocity[i]
+                if VelRhoₙ⁺ !== nothing && VelRho !== nothing
+                    vr = load_vel_rho(VelRho, i)
+                    store_vel_rho!(VelRhoₙ⁺, i, vr.vel, vr.rho)
+                else
+                    Velocityₙ⁺[i] = Velocity[i]
+                end
             end
             GPUKernels.store_pos_cell!(PosCells, i, x, CellID, gridarg, H)
         end
@@ -945,14 +1056,14 @@ function launch_rebuild_epilogue!(gpu::GPUParticles, cl::CellListWorkspace, supp
     n == 0 && return nothing
     reuse_predictors = support !== nothing && support.ReusePredictors
     position_half, velocity_half = reuse_predictors ? predictor_arrays(support, gpu) : (nothing, nothing)
+    vel_rho_half = reuse_predictors ? predictor_vel_rho(support, gpu) : nothing
     pos_cells = support !== nothing && uses_pos_cells(support) ? support.PosCells : nothing
-    vel_rho = support !== nothing ? support.VelRho : nothing
-    sorted_slots === nothing && position_half === nothing && pos_cells === nothing && vel_rho === nothing && return nothing
+    sorted_slots === nothing && position_half === nothing && pos_cells === nothing && return nothing
     H = kernel === nothing ? zero(eltype(gpu.Density)) : kernel.H
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) rebuild_epilogue_kernel!(
         gpu.BoundarySlot, gpu.GhostIndex, sorted_slots,
-        position_half, velocity_half, pos_cells, vel_rho,
-        gpu.Position, gpu.Velocity, gpu.Density, gpu.Type, gpu.CellID, cl.grid_dev, H, Int32(n))
+        position_half, velocity_half, vel_rho_half, pos_cells,
+        gpu.Position, gpu.Velocity, accepted_vel_rho(gpu), gpu.Type, gpu.CellID, cl.grid_dev, H, Int32(n))
     return nothing
 end
 
@@ -1004,11 +1115,14 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
     end
     s = gpu.scratch
     reconstruct = isempty(s.Acceleration) && !isempty(gpu.Acceleration)
-    fields = filter(f -> !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
+    canonical_vr = has_canonical_vel_rho(gpu)
+    fields = filter(f -> (!canonical_vr || !(f in (:Velocity, :Density))) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
     compact_ghosts = gpu.BoundarySlot !== nothing
     srcs = (map(f -> getproperty(gpu, f), fields)...,
+        (canonical_vr ? (gpu.VelRho,) : ())...,
         (compact_ghosts ? (gpu.BoundarySlot,) : ())..., cl.CellIDScratch)
     dsts = (map(f -> getproperty(s, f), fields)...,
+        (canonical_vr ? (s.VelRho,) : ())...,
         (compact_ghosts ? (s.BoundarySlot,) : ())..., gpu.CellID)
 
     grid = update_cell_list!(cl, gpu.Position, InverseCutOff, srcs, dsts; prepared, freeze_state, sort_inactive, particle_types = gpu.Type)
@@ -1016,6 +1130,7 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
     # Swap the two sets of persistent arrays.
     gpu.scratch = (
         Position = gpu.Position, Velocity = gpu.Velocity, Density = gpu.Density,
+        VelRho = canonical_vr ? gpu.VelRho : s.VelRho,
         ID = gpu.ID, Type = gpu.Type,
         GroupMarker = gpu.GroupMarker,
         GhostPoints = compact_ghosts ? s.GhostPoints : gpu.GhostPoints,
@@ -1026,6 +1141,9 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
     gpu.Position      = s.Position
     gpu.Velocity      = s.Velocity
     gpu.Density       = s.Density
+    if canonical_vr
+        gpu.VelRho = s.VelRho
+    end
     gpu.ID            = s.ID
     gpu.Type          = s.Type
     gpu.GroupMarker   = s.GroupMarker
@@ -1133,11 +1251,14 @@ end
 function predictor_outputs(ctx)
     (; gpu, sup, cl, SimKernel) = ctx
     position, velocity = predictor_arrays(sup, gpu)
-    return (; position, velocity, density = sup.ρₙ⁺,
+    density = predictor_density(sup, gpu)
+    use_vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu))
+    return (; position, velocity, density,
         source_position = gpu.Position, source_velocity = gpu.Velocity, source_density = gpu.Density,
+        source_vel_rho = use_vel_rho ? accepted_vel_rho(gpu) : nothing,
         types = gpu.Type, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid = cl.grid_dev,
         H = SimKernel.H, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
-        vel_rho = get(ctx, :use_vel_rho, false) ? sup.VelRhoₙ⁺ : nothing,
+        vel_rho = use_vel_rho ? predictor_vel_rho(sup, gpu) : nothing,
         cell_overflow = get(ctx, :cell_overflow, nothing),
         reuse_predictors = Val(sup.ReusePredictors))
 end
@@ -1197,8 +1318,8 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
     n_fluid_dev = images === nothing && cl.partitioned ? cl.n_fluid_dev : nothing
     stationary_walls = Val(get(ctx, :stationary_walls, false))
     has_floating = Val(floating !== nothing && floating.active)
-    vel_rho = images === nothing && get(ctx, :use_vel_rho, false) ?
-        (density === gpu.Density ? sup.VelRho : sup.VelRhoₙ⁺) : nothing
+    vel_rho = images === nothing && get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu)) ?
+        vel_rho_pair(velocity, density) : nothing
     cell_overflow = images === nothing ? get(ctx, :cell_overflow, nothing) : nothing
     spherical_row_clip = images === nothing ? get(ctx, :spherical_row_clip, Val(false)) : Val(false)
     launch_interactions!(sup.dρdtI,gpu.Acceleration,gpu.Kernel,gpu.KernelGradient,sup.∇Cᵢ,sup.∇◌rᵢ,
@@ -1255,7 +1376,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
     (; gpu, sup, cl, SimKernel, SimConstants) = ctx
     threads = get(ctx, :mdbc_threads, ctx.threads)
     lanes = get(ctx, :mdbc_lanes, ctx.lanes)
-    density = half ? sup.ρₙ⁺ : gpu.Density
+    density = half ? predictor_density(sup, gpu) : gpu.Density
     position, velocity = half ? predictor_arrays(sup, gpu) : (gpu.Position, gpu.Velocity)
     pairs = half ? sup.PosCellsₙ⁺ : sup.PosCells
     prepare_periodic_bounds!(ctx, position, step)
@@ -1267,7 +1388,8 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             pressure = sup.Pressure, Density = density, ParticleType = gpu.Type,
             SimConstants = SimConstants, boundary_mode = boundary_mode)
     end
-    vel_rho = get(ctx, :use_vel_rho, false) ? (half ? sup.VelRhoₙ⁺ : sup.VelRho) : nothing
+    vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu)) ?
+        (half ? predictor_vel_rho(sup, gpu) : accepted_vel_rho(gpu)) : nothing
     cell_overflow = get(ctx, :cell_overflow, nothing)
     spherical_row_clip = get(ctx, :spherical_row_clip, Val(false))
     ghost_cache = get(ctx, :ghost_cache, nothing)
@@ -1340,7 +1462,7 @@ function enqueue_state_derivative!(ctx, step, timed::Bool, mdbc_name::AbstractSt
                 inverse_density = sup.InvDensity, pressure = sup.Pressure,
                 Density = gpu.Density, SimConstants = SimConstants,
                 boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
-                vel_rho = !UseMDBC && prepare_motion && get(ctx, :use_vel_rho, false) ? sup.VelRho : nothing,
+                vel_rho = !UseMDBC && prepare_motion && get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu)) ? accepted_vel_rho(gpu) : nothing,
                 cell_overflow = !UseMDBC && prepare_motion ? get(ctx, :cell_overflow, nothing) : nothing)
         end
         flag_shift = is_planar_shifting(FlagShift) ? Val(false) : FlagShift
@@ -1399,11 +1521,12 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     floating  = get(ctx, :floating, nothing)
     floats    = floating !== nothing && floating.active
     position_half, velocity_half = predictor_arrays(sup, gpu)
+    density_half = predictor_density(sup, gpu)
     fuse_predictor = get(ctx, :fuse_predictor, false)
     pair_signal = get(ctx, :pair_signal, sup.PairSignal)
-    use_vel_rho = get(ctx, :use_vel_rho, false)
-    vel_rho = use_vel_rho ? sup.VelRho : nothing
-    vel_rho_half = use_vel_rho ? sup.VelRhoₙ⁺ : nothing
+    use_vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu))
+    vel_rho = use_vel_rho ? accepted_vel_rho(gpu) : nothing
+    vel_rho_half = use_vel_rho ? predictor_vel_rho(sup, gpu) : nothing
     cell_overflow = get(ctx, :cell_overflow, nothing)
     rebuild_limit = get(ctx, :rebuild_limit, SimKernel.h)
     rebuild_skin = get(ctx, :rebuild_skin, zero(eltype(gpu.Density)))
@@ -1468,7 +1591,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
 
     if !fuse_predictor
         @phase HourGlass "05b Update To Half TimeStep" timed launch_half_step!(
-            position_half, velocity_half, sup.ρₙ⁺,
+            position_half, velocity_half, density_half,
             gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density, sup.dρdtI,
             gpu.Type, gpu.GroupMarker, motion, state, SimConstants;
             pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid = grid, SimKernel = SimKernel,
@@ -1485,20 +1608,20 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
         @phase HourGlass "05c Floating Half TimeStep" timed launch_floating_particles!(
             floating, position_half, velocity_half, gpu.Position, gpu.Type, gpu.GroupMarker, state, false;
             pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid = grid, H = SimKernel.H, particle_ids = gpu.ID,
-            vel_rho = vel_rho_half, Density = sup.ρₙ⁺, cell_overflow)
+            vel_rho = vel_rho_half, Density = density_half, cell_overflow)
     end
 
     launch_rotation!(rotation, position_half, velocity_half, gpu.Type, gpu.GroupMarker, gpu.ID, state;
         fraction = 0.5, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid, H = SimKernel.H,
         prepared = true, coefficient_slot = 2,
-        vel_rho = vel_rho_half, density = sup.ρₙ⁺, cell_overflow)
+        vel_rho = vel_rho_half, density = density_half, cell_overflow)
 
-    launch_open_boundary_values!(get(ctx,:open_boundary,nothing),position_half,velocity_half,sup.ρₙ⁺,
+    launch_open_boundary_values!(get(ctx,:open_boundary,nothing),position_half,velocity_half,density_half,
         gpu.Type,gpu.GroupMarker,CellStart,grid,SimKernel,SimConstants,state)
 
     if get(ctx,:open_boundary,nothing) !== nothing
         launch_prepare_interactions!(position_half,state;inverse_density = sup.InvDensity,pressure = sup.Pressure,
-            Density = sup.ρₙ⁺,SimConstants,ParticleType = gpu.Type,boundary_mode = get(ctx,:boundary_mode,NoMDBC()))
+            Density = density_half,SimConstants,ParticleType = gpu.Type,boundary_mode = get(ctx,:boundary_mode,NoMDBC()))
     end
 
     if get(ctx, :boundary_mode, SimpleMDBC()) isa ClonedPressureBoundary
@@ -1512,7 +1635,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     # Corrector: every term, including the viscosity and density diffusion
     # models, is evaluated at the predictor state.
     @phase HourGlass "08 Second NeighborLoop" timed launch_solver_interactions!(
-        ctx,position_half,sup.ρₙ⁺,velocity_half,sup.PosCellsₙ⁺,state; cleaning_half=true, pair_signal_precleared=fuse_predictor)
+        ctx,position_half,density_half,velocity_half,sup.PosCellsₙ⁺,state; cleaning_half=true, pair_signal_precleared=fuse_predictor)
 
     @phase HourGlass "09 External Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
         gpu.Acceleration, position_half, velocity_half, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
@@ -1549,7 +1672,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
 
     @phase HourGlass "11 Update To Final TimeStep" timed launch_final_step!(
         gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density,
-        sup.dρdtI, sup.ρₙ⁺, position_half, velocity_half, gpu.Type,
+        sup.dρdtI, density_half, position_half, velocity_half, gpu.Type,
         sup.∇Cᵢ, sup.∇◌rᵢ, state, SimKernel, SimConstants, red, FlagShift;
         boundary_mode = get(ctx, :boundary_mode, SimpleMDBC()),
         ghost_points = gpu.GhostPoints, ghost_normals = gpu.GhostNormals, boundary_slots = gpu.BoundarySlot,
@@ -1559,7 +1682,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
         next_pressure = get(ctx, :cache_final_state, false) ? sup.Pressure : nothing,
         diagnostics = get(ctx, :diagnostics, nothing), particle_ids = gpu.ID,
         damping = get(ctx, :damping, ()),cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
-        batch_end, vel_rho, cell_overflow)
+        batch_end, vel_rho, cell_overflow, vel_rho_half)
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
 
     # Rigid final placement reads neither time nor phase, so a one-block
@@ -1925,8 +2048,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     configuration = cleaning_configuration(configuration,divergence_cleaning)
     fuse_predictor = sup.FusePredictor && predictor_fusion_enabled(SimMetaData;
         motion, floating, external_forces, rotation, open_boundary)
-    use_vel_rho = sup.VelRho !== nothing && open_boundary === nothing &&
-        !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+    use_vel_rho = has_canonical_vel_rho(gpu) &&
         sup.PeriodicImages === nothing && cl.periodicity === nothing
     use_sph_clip = configuration.effective.spherical_row_clip && open_boundary === nothing &&
         !(floating !== nothing && hasproperty(floating, :mechanics)) &&
@@ -2017,9 +2139,6 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
         # A caller may supply an already sorted cell list with fresh support arrays.
         if ghost_cache !== nothing && cl.nrebuilds > 0
             refresh_ghost_query_cache!(ghost_cache, gpu, cl, sup, SimKernel)
-        end
-        if use_vel_rho && cl.nrebuilds > 0
-            launch_pack_vel_rho!(sup.VelRho, gpu.Velocity, gpu.Density)
         end
         if cache_final_state && cl.nrebuilds > 0
             prepare_state_caches!(ctx, HostStep(state))
@@ -2605,7 +2724,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         end
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary)
-        pack_vel_rho = SimMetaData.GPUPackVelRho && SimOpenBoundaries === nothing && SimRigidBodyDynamics === nothing
+        pack_vel_rho = has_canonical_vel_rho(gpu)
         if !workspace_reused
             sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor, pack_vel_rho)
         end
@@ -2623,8 +2742,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             particle_count = NumberOfPoints)
         state.configuration = rigid_configuration(state.configuration, floating)
         state.configuration = cleaning_configuration(state.configuration,divergence_cleaning)
-        effective_vel_rho = sup.VelRho !== nothing && open_boundary === nothing &&
-            !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+        effective_vel_rho = has_canonical_vel_rho(gpu) &&
             sup.PeriodicImages === nothing && cl.periodicity === nothing
         effective_sph_clip = state.configuration.effective.spherical_row_clip && open_boundary === nothing &&
             !(floating !== nothing && hasproperty(floating, :mechanics)) &&
@@ -2740,11 +2858,14 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     else
         copy(prototype.fields)
     end
-    pinned_frame_bytes = sum(sizeof, prototype.buffers) + sizeof(prototype.cid) +
+    _buffer_bytes(buf) = buf isa Vector ? sizeof(buf) : 0
+    pinned_frame_bytes = sum(_buffer_bytes, prototype.buffers; init = 0) +
+        (prototype.vel_rho === nothing ? 0 : sizeof(prototype.vel_rho)) + sizeof(prototype.cid) +
         (prototype.ghost_index === nothing ? 0 : sizeof(prototype.ghost_index)) +
         (prototype.floating === nothing ? 0 : sum(sizeof, prototype.floating))
-    pooled_frame_bytes = sum(sizeof(buf) for (f, buf) in zip(prototype.fields, prototype.buffers) if f in pooled_fields; init = 0) +
-        sizeof(prototype.cid) +
+    need_pooled_vr = prototype.vel_rho !== nothing && any(f -> f in (:Velocity, :Density), pooled_fields)
+    pooled_frame_bytes = sum(_buffer_bytes(buf) for (f, buf) in zip(prototype.fields, prototype.buffers) if f in pooled_fields; init = 0) +
+        (need_pooled_vr ? sizeof(prototype.vel_rho) : 0) + sizeof(prototype.cid) +
         ((!direct_writer_slabs || has_ghost_measurements) && prototype.ghost_index !== nothing ? sizeof(prototype.ghost_index) : 0) +
         (prototype.floating === nothing ? 0 : sum(sizeof, prototype.floating))
     queue_frames = if !SimMetaData.GPUAsyncOutput

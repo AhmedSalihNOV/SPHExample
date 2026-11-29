@@ -3871,14 +3871,30 @@ non-periodic, non-open-boundary, non-rigid-body, non-observer runs outside
 `DualSPHysicsSymplectic`, except 2D `NoMDBC` runs with `GPUBoundaryForces = true`
 (where neither mDBC ghost scans nor wall-pair skipping can amortize the split
 fluid/wall pass). During each cell-list rebuild, fluid particles are
-packed into indices `1:n_fluid` (indexed by `CellStart`) and all remaining
-particles (`Fixed`, `Moving`, `Floating`, `Frozen`) into `n_fluid+1:N` (indexed
-by `WallCellStart`), with `n_fluid` stored on the device (`n_fluid_dev`) so
-rebuilds add no host readback. Low-level `CellListWorkspace` constructors
-default to `partitioned = false` so existing low-level APIs and buffer layouts
-are preserved unless requested; enabling partitioning adds `WallCellStart` and
-`WallCounts` (`2 * (ncells + 1) * sizeof(Int32)` device bytes, reusing the same
-cell grid).
+packed into indices `1:n_fluid` (indexed by `CellStart[1:ncells+1]`) and all
+remaining particles (`Fixed`, `Moving`, `Floating`, `Frozen`) into `n_fluid+1:N`
+(indexed via the fixed-pointer `WallCellStartView` over
+`CellStart[ncells+1:2*ncells+1]`), with `n_fluid` published to `n_fluid_dev`
+during scatter so rebuilds add no host readback or separate shift kernel.
+Fluid and boundary histograms share one contiguous `2 * ncells` `Counts` buffer
+and a single `2 * ncells` inclusive prefix scan (producing `CellStart` and
+already-shifted `WallCellStart` in one pass with half the memsets). When
+`GPUDeterministicSort = true`, `scatter_kernel!` / `partitioned_scatter_kernel!`
+record every cell with `count >= 2` once (via warp-aggregated atomics at
+`k == 1`) into `MultiCells` (`<= cld(N, 2)` `Int32`s), and
+`compact_cell_sort_kernel!` sorts only those cells (per-thread insertion sort
+for `<= 32` particles, 32-lane warp-cooperative Batcher odd-even mergesort for
+crowded cells `> 32`), skipping all empty and single-particle cells while
+producing bit-identical `Perm`. On `NVIDIA RTX A1000 Laptop GPU` (`sm_86`,
+prepared cell-list rebuilds on cell-sorted 3D states), this speeds up rebuilds
+by **1.050×–1.207×** across `DamBreak3D_dp0.0085` (171k) and
+`Duckling3D_MDBC_dp0.005` (366k) at `R=1..2, Rx=2..4` (for example `0.374 → 0.310 ms`
+on 171k `DamBreak3D` `R=1, Rx=4` and `0.836 → 0.740 ms` on 366k `Duckling3D`
+`R=2, Rx=4`), with larger gains on sparser grids. Low-level `CellListWorkspace`
+constructors default to `partitioned = false` so existing low-level APIs and
+buffer layouts are preserved unless requested; enabling partitioning extends
+`CellStart` and `Counts` to `2 * cap + 1` and `2 * cap` `Int32`s (reusing the
+same cell grid).
 
 Because fluid particles keep their identical relative `(CellID, index)` order
 inside `1:n_fluid`, reference `LinearDensityDiffusion` preserves its exact

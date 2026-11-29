@@ -1279,10 +1279,11 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             end
 
             # (2) Fluid–Wall range: skipped immediately for all interior fluid rows!
+            WallStart = resolve_wall_cell_start(WallCellStart, grid)
             wlo, whi = use_clip ?
-                clipped_row_range(WallCellStart, rowcell, dx_lo, dx_hi) :
-                row_range(grid, WallCellStart, c, row)
-            wlo = FrozenParticles ? max(wlo, WallCellStart[Int32(2)] + Int32(1)) : wlo
+                clipped_row_range(WallStart, rowcell, dx_lo, dx_hi) :
+                row_range(grid, WallStart, c, row)
+            wlo = FrozenParticles ? max(wlo, WallStart[Int32(2)] + Int32(1)) : wlo
             if wlo <= whi
                 walk_bits_w = ShortRowBitWalk && K <= 32 && 32 % K == 0 && whi - wlo < 32
                 pending_w = UInt32(0)
@@ -1482,7 +1483,8 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                 end
             else
                 # Full wall target (BoundaryForces, Floating, FlagKernel, FlagShift, or moving walls):
-                # pass 0 scans FluidCellStart, pass 1 scans WallCellStart (one shared loop body).
+                # pass 0 scans FluidCellStart, pass 1 scans WallStart (one shared loop body).
+                WallStart = resolve_wall_cell_start(WallCellStart, grid)
                 offsets = contact_offsets(boundary_data)
                 ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
                 wallᵢ = is_wall(typeᵢ)
@@ -1490,8 +1492,8 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                 forces = BoundaryForces | (MLᵢ != zero(T)) | (typeᵢ == Floating)
                 Pᵢ = forces ? interaction_pressure(Pressure, i, ρᵢ, typeᵢ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure) : zero(T)
                 psi_i = cleaning_psi(cleaning, i, typeᵢ, T)
-                own_lo = WallCellStart[c] + Int32(1)
-                own_hi = WallCellStart[c + Int32(1)]
+                own_lo = WallStart[c] + Int32(1)
+                own_hi = WallStart[c + Int32(1)]
 
                 for row in interaction_rows(grid)
                     rowcell = c + row.off
@@ -1506,14 +1508,14 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                         jlo, jhi = if use_clip
                             is_fluid_pass ?
                                 clipped_row_range(FluidCellStart, rowcell, dx_lo, dx_hi) :
-                                clipped_row_range(WallCellStart, rowcell, dx_lo, dx_hi)
+                                clipped_row_range(WallStart, rowcell, dx_lo, dx_hi)
                         else
                             is_fluid_pass ?
                                 row_range(grid, FluidCellStart, c, row) :
-                                row_range(grid, WallCellStart, c, row)
+                                row_range(grid, WallStart, c, row)
                         end
                         if !is_fluid_pass && FrozenParticles
-                            jlo = max(jlo, WallCellStart[Int32(2)] + Int32(1))
+                            jlo = max(jlo, WallStart[Int32(2)] + Int32(1))
                         end
                         jlo <= jhi || continue
                         j = jlo + lane

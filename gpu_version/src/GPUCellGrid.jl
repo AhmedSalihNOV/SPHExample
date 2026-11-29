@@ -50,6 +50,7 @@ export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
        PosCell, VelRho, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
+       OffsetCellStart, WallCellStartView, resolve_wall_cell_start,
        CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
        load_vel_rho, store_vel_rho!, spherical_row_xbounds, clipped_row_range,
        cell_overflow_distance, overflow_bits, load_cell_overflow, load_cell_overflow_accepted,
@@ -985,6 +986,60 @@ end
 end
 
 """
+Zero-overhead shifted view of the boundary partition inside a unified
+`CellStart` buffer (`offset == grid.ncells`), keeping `ncells` in a register
+inside interaction kernels.
+"""
+struct OffsetCellStart{A <: AbstractVector{Int32}} <: AbstractVector{Int32}
+    data::A
+    offset::Int32
+end
+
+Base.parent(o::OffsetCellStart) = o.data
+Base.size(o::OffsetCellStart) = (max(0, length(o.data) - Int(o.offset)),)
+Base.IndexStyle(::Type{<:OffsetCellStart}) = IndexLinear()
+Base.@propagate_inbounds @inline Base.getindex(o::OffsetCellStart, i::Integer) =
+    @inbounds o.data[o.offset + Int32(i)]
+
+"""
+Fixed-pointer view of the boundary-cell prefix sums (`CellStart[ncells+1 : 2*ncells+1]`)
+inside a unified partitioned `CellStart` buffer. Because both `data` and
+`grid_dev` pointers remain invariant across dynamic `ncells` changes, captured
+CUDA graphs never need invalidation unless cell capacity grows.
+"""
+struct WallCellStartView{A <: AbstractVector{Int32}, G <: AbstractVector} <: AbstractVector{Int32}
+    data::A
+    grid_dev::G
+    len::Int
+end
+
+Adapt.adapt_structure(to, w::WallCellStartView) =
+    WallCellStartView(Adapt.adapt(to, w.data), Adapt.adapt(to, w.grid_dev), w.len)
+
+Base.parent(w::WallCellStartView) = w.data
+Base.size(w::WallCellStartView) = (w.len,)
+Base.IndexStyle(::Type{<:WallCellStartView}) = IndexLinear()
+Base.@propagate_inbounds @inline Base.getindex(w::WallCellStartView, i::Integer) =
+    @inbounds w.data[w.grid_dev[1].ncells + Int32(i)]
+
+function Base.Array(w::WallCellStartView{<:CuVector{Int32}})
+    w.len == 0 && return Int32[]
+    nc = Int(only(Array(w.grid_dev)).ncells)
+    return Array(view(w.data, (nc + 1):(nc + w.len)))
+end
+
+function Base.Array(v::SubArray{Int32, 1, <:WallCellStartView{<:CuVector{Int32}}, Tuple{UnitRange{Int}}})
+    w = parent(v)
+    r = first(parentindices(v))
+    isempty(r) && return Int32[]
+    nc = Int(only(Array(w.grid_dev)).ncells)
+    return Array(view(w.data, (nc + first(r)):(nc + last(r))))
+end
+
+@inline resolve_wall_cell_start(w::WallCellStartView, grid::CellGrid) = OffsetCellStart(w.data, grid.ncells)
+@inline resolve_wall_cell_start(w, grid::CellGrid) = w
+
+"""
 Device side buffers of the cell list. Capacities grow on demand when the
 bounding box of the particles grows; `generation` counts those
 reallocations so that holders of raw device pointers (captured graphs) can
@@ -1012,16 +1067,18 @@ mutable struct CellListWorkspace{D, T, R, Rx}
     newly_frozen::Int
     frozen_total::Int
     generation::Int
-    CellStart::CuVector{Int32}       # capacity >= ncells + 1 (FluidCellStart when partitioned)
-    Counts::CuVector{Int32}          # capacity >= ncells
+    cell_capacity::Int               # max ncells before reallocation
+    CellStart::CuVector{Int32}       # capacity >= ncells + 1 (or 2*ncells + 1 when partitioned)
+    Counts::CuVector{Int32}          # capacity >= ncells (or 2*ncells when partitioned)
     partitioned::Bool
-    WallCellStart::CuVector{Int32}   # capacity >= ncells + 1 when partitioned, else empty
-    WallCounts::CuVector{Int32}      # capacity >= ncells when partitioned, else empty
+    WallCellStart::WallCellStartView{<:CuVector{Int32}, <:CuVector{CellGrid{D, R, Rx}}}
     n_fluid_dev::CuVector{Int32}     # 1-element live fluid count when partitioned, else empty
     n_fluid::Int
     cell_overflow::CuVector{UInt32}  # 2-element live monotonic max cell overflow (slot 1: accepted, slot 2: fused predictor)
     Perm::CuVector{Int32}            # length n, new index -> old index
     CellIDScratch::CuVector{Int32}   # length n, cell of particle (old order)
+    MultiCells::CuVector{Int32}      # compact list of cells with count >= 2 (length <= cld(n, 2))
+    MultiCellCount::CuVector{Int32}  # 1-element device count of cells in MultiCells
     bbox_ws::BoundingBoxWorkspace{D, T}
     scan_ws::IntScanWorkspace
     max_cells::Int
@@ -1065,11 +1122,15 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     Rx = Int(x_reach)
     bbox_ws = BoundingBoxWorkspace{D, T}(n)
     grid = CellGrid{D, R, Rx}()
+    grid_dev = CuArray([grid])
     counts_capacity = 1024
+    cell_start = CuVector{Int32}(undef, (partitioned ? 2 * counts_capacity : counts_capacity) + 1)
+    counts = CuVector{Int32}(undef, partitioned ? 2 * counts_capacity : counts_capacity)
+    wall_start = WallCellStartView(cell_start, grid_dev, partitioned ? counts_capacity + 1 : 0)
     grid_state = GridBuildState{D, R, Rx}(grid, GRID_NOT_NEEDED)
     return CellListWorkspace{D, T, R, Rx}(
         grid,
-        CuArray([grid]),
+        grid_dev,
         CuArray([grid_state]),
         [grid_state],
         false,
@@ -1081,18 +1142,20 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         0,
         0,
         0,
-        CuVector{Int32}(undef, counts_capacity + 1),
-        CuVector{Int32}(undef, counts_capacity),
+        counts_capacity,
+        cell_start,
+        counts,
         partitioned,
-        CuVector{Int32}(undef, partitioned ? counts_capacity + 1 : 0),
-        CuVector{Int32}(undef, partitioned ? counts_capacity : 0),
+        wall_start,
         partitioned ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         -1,
         CUDA.zeros(UInt32, 2),
         CuVector{Int32}(undef, n),
         CuVector{Int32}(undef, n),
+        deterministic ? CuVector{Int32}(undef, max(1, cld(n, 2))) : CuVector{Int32}(undef, 0),
+        deterministic ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         bbox_ws,
-        IntScanWorkspace(max(n, counts_capacity)),
+        IntScanWorkspace(max(n, partitioned ? 2 * counts_capacity : counts_capacity)),
         Int(max_cells),
         deterministic,
         0,
@@ -1657,23 +1720,49 @@ function cellid_hist_kernel!(CellIDScratch, Counts, Position, types, InverseCutO
     return nothing
 end
 
-# Counting sort scatter: every particle claims a slot inside its cell range.
-function scatter_kernel!(Perm, Counts, CellStart, CellIDScratch, n::Int32)
-    i = thread_index()
-    i > n && return nothing
-    @inbounds begin
-        c    = CellIDScratch[i]
-        k    = CUDA.atomic_add!(pointer(Counts, c), Int32(1))
-        slot = CellStart[c] + k + Int32(1)
-        Perm[slot] = i
+@inline function warp_emit_multi_cell!(MultiCells, MultiCellCount, emit::Bool, cell_idx::Int32)
+    mask = CUDA.vote_ballot_sync(UInt32(0xffffffff), emit)
+    if mask != UInt32(0)
+        lane = (threadIdx().x - Int32(1)) & Int32(31)
+        leader = Int32(trailing_zeros(mask))
+        base = lane == leader ? CUDA.atomic_add!(pointer(MultiCellCount, 1), Int32(count_ones(mask))) : Int32(0)
+        base = CUDA.shfl_sync(UInt32(0xffffffff), base, leader + Int32(1))
+        if emit
+            rank = Int32(count_ones(mask & ((UInt32(1) << lane) - UInt32(1))))
+            @inbounds MultiCells[base + rank + Int32(1)] = cell_idx
+        end
     end
     return nothing
 end
 
-# Partitioned cell histogram: Fluid particles bin into `FluidCounts` (`1:n_fluid`)
-# and non-Fluid particles (Fixed/Moving/Floating/Frozen) bin into `WallCounts`
-# (`n_fluid+1:n`). Frozen particles always occupy cell 1 of the wall partition.
-function partitioned_cellid_hist_kernel!(CellIDScratch, FluidCounts, WallCounts,
+# Counting sort scatter: every particle claims a slot inside its cell range.
+# When `MultiCells !== nothing`, the unique particle that claims slot `k == 1`
+# (the second particle in its cell) appends that cell index to `MultiCells`
+# via warp-aggregated atomics, building a compact list of `count >= 2` cells
+# with zero extra grid passes and up to 32x less atomic contention.
+function scatter_kernel!(Perm, Counts, CellStart, CellIDScratch, MultiCells, MultiCellCount,
+                         ::Val{SortInactive}, n::Int32) where {SortInactive}
+    i = thread_index()
+    emit = false
+    c = Int32(0)
+    if i <= n
+        @inbounds begin
+            c    = CellIDScratch[i]
+            k    = CUDA.atomic_add!(pointer(Counts, c), Int32(1))
+            slot = CellStart[c] + k + Int32(1)
+            Perm[slot] = i
+            emit = (MultiCells !== nothing) & (k == Int32(1)) & (SortInactive || c != Int32(1))
+        end
+    end
+    MultiCells === nothing || warp_emit_multi_cell!(MultiCells, MultiCellCount, emit, c)
+    return nothing
+end
+
+# Partitioned cell histogram into unified `Counts[1 : 2*ncells]`: Fluid
+# particles bin into `1:ncells` and non-Fluid particles (Fixed/Moving/Floating/
+# Frozen) bin into `(ncells+1):(2*ncells)`. Frozen particles always occupy cell 1
+# of the wall partition.
+function partitioned_cellid_hist_kernel!(CellIDScratch, Counts,
                                          Position, particle_types, freeze_types,
                                          InverseCutOff, gridarg, n::Int32)
     i = thread_index()
@@ -1683,56 +1772,42 @@ function partitioned_cellid_hist_kernel!(CellIDScratch, FluidCounts, WallCounts,
         t = particle_types[i]
         c = live_particle(freeze_types, i) ? linear_cell(grid, cell_coords(Position[i], InverseCutOff)) : Int32(1)
         CellIDScratch[i] = c
-        if t == Fluid
-            CUDA.atomic_add!(pointer(FluidCounts, c), Int32(1))
-        else
-            CUDA.atomic_add!(pointer(WallCounts, c), Int32(1))
-        end
+        idx = t == Fluid ? c : grid.ncells + c
+        CUDA.atomic_add!(pointer(Counts, idx), Int32(1))
     end
     return nothing
 end
 
-# Shift every boundary cell offset by `n_fluid = FluidCellStart[ncells + 1]`
-# and publish `n_fluid` on the device without a host readback.
-function shift_wall_cell_start_kernel!(WallCellStart, FluidCellStart, n_fluid_dev, ncells::Int32)
-    k = thread_index()
-    limit = ncells + Int32(1)
-    k > limit && return nothing
-    @inbounds begin
-        nf = FluidCellStart[limit]
-        WallCellStart[k] += nf
-        k == Int32(1) && (n_fluid_dev[1] = nf)
-    end
-    return nothing
-end
-
-function partitioned_scatter_kernel!(Perm, FluidCounts, WallCounts, FluidCellStart, WallCellStart,
-                                     CellIDScratch, particle_types, n::Int32)
+# Partitioned scatter into unified `CellStart[1 : 2*ncells + 1]` (already
+# shifted by `n_fluid = CellStart[ncells + 1]` via the single `2*ncells` prefix
+# scan). Thread 1 also publishes `n_fluid_dev[1]`, eliminating a separate shift
+# kernel. When `MultiCells !== nothing`, every fluid or wall cell with
+# `count >= 2` appends its unified index `idx` once (`k == 1`) using warp-
+# aggregated atomics.
+function partitioned_scatter_kernel!(Perm, Counts, CellStart,
+                                     CellIDScratch, particle_types, n_fluid_dev, gridarg,
+                                     MultiCells, MultiCellCount, ::Val{SortInactive}, n::Int32) where {SortInactive}
     i = thread_index()
-    i > n && return nothing
-    @inbounds begin
-        c = CellIDScratch[i]
-        if particle_types[i] == Fluid
-            k = CUDA.atomic_add!(pointer(FluidCounts, c), Int32(1))
-            Perm[FluidCellStart[c] + k + Int32(1)] = i
-        else
-            k = CUDA.atomic_add!(pointer(WallCounts, c), Int32(1))
-            Perm[WallCellStart[c] + k + Int32(1)] = i
+    emit = false
+    idx = Int32(0)
+    if i <= n
+        @inbounds begin
+            ncells = load_grid(gridarg).ncells
+            i == Int32(1) && (n_fluid_dev[1] = CellStart[ncells + Int32(1)])
+            c = CellIDScratch[i]
+            is_fluid = particle_types[i] == Fluid
+            idx = is_fluid ? c : ncells + c
+            k = CUDA.atomic_add!(pointer(Counts, idx), Int32(1))
+            Perm[CellStart[idx] + k + Int32(1)] = i
+            emit = (MultiCells !== nothing) & (k == Int32(1)) & (is_fluid || SortInactive || c != Int32(1))
         end
     end
+    MultiCells === nothing || warp_emit_multi_cell!(MultiCells, MultiCellCount, emit, idx)
     return nothing
 end
 
-# Insertion sort of the particle indices inside every cell. This makes the
-# ordering independent of the (non deterministic) order in which atomics
-# were served, so repeated runs produce bit identical results.
-function cell_sort_kernel!(Perm, CellStart, gridarg, first_cell::Int32 = Int32(1))
-    grid = load_grid(gridarg)
-    c = thread_index()
-    (c < first_cell || c > grid.ncells) && return nothing
+@inline function insertion_sort_range!(Perm, lo::Int32, hi::Int32)
     @inbounds begin
-        lo = CellStart[c] + Int32(1)
-        hi = CellStart[c + Int32(1)]
         k = lo + Int32(1)
         while k <= hi
             v = Perm[k]
@@ -1744,6 +1819,99 @@ function cell_sort_kernel!(Perm, CellStart, gridarg, first_cell::Int32 = Int32(1
             Perm[m + Int32(1)] = v
             k += Int32(1)
         end
+    end
+    return nothing
+end
+
+# In-place 32-lane warp-cooperative Batcher odd-even mergesort for crowded cells
+# (`len > 32`). Every comparator sorts ascending, so out-of-range virtual
+# sentinels are guaranteed no-ops and arbitrary non-power-of-two lengths sort
+# in place without shared memory or integer division.
+@inline function warp_oddeven_sort_range!(Perm, lo::Int32, hi::Int32, lane::Int32)
+    n = hi - lo + Int32(1)
+    p = Int32(1)
+    sp = Int32(0)
+    while p < n
+        k = p
+        sk = sp
+        mask_2p = ~((p << Int32(1)) - Int32(1))
+        while k >= Int32(1)
+            j_start = k == p ? Int32(0) : k
+            k_mask = k - Int32(1)
+            sk1 = sk + Int32(1)
+            idx = lane
+            while true
+                a = j_start + ((idx >> sk) << sk1) + (idx & k_mask)
+                b = a + k
+                b >= n && break
+                if (a & mask_2p) == (b & mask_2p)
+                    @inbounds begin
+                        va = Perm[lo + a]
+                        vb = Perm[lo + b]
+                        if va > vb
+                            Perm[lo + a] = vb
+                            Perm[lo + b] = va
+                        end
+                    end
+                end
+                idx += Int32(32)
+            end
+            CUDA.sync_warp()
+            k >>= Int32(1)
+            sk -= Int32(1)
+        end
+        p <<= Int32(1)
+        sp += Int32(1)
+    end
+    return nothing
+end
+
+# Sort only the compact list of cells with `count >= 2` (skipping empty and
+# 1-particle cells completely). Small cells (`<= 32` particles) use fast per-
+# thread insertion sort; crowded cells (`> 32` particles) are detected via
+# `vote_ballot_sync` and sorted cooperatively by all 32 warp lanes.
+function compact_cell_sort_kernel!(Perm, CellStart, MultiCells, MultiCellCount)
+    t = thread_index()
+    m = @inbounds MultiCellCount[1]
+    valid = t <= m
+    lo = Int32(1)
+    hi = Int32(0)
+    if valid
+        @inbounds begin
+            c = MultiCells[t]
+            lo = CellStart[c] + Int32(1)
+            hi = CellStart[c + Int32(1)]
+        end
+    end
+    len = hi - lo + Int32(1)
+    if valid && len >= Int32(2) && len <= Int32(32)
+        insertion_sort_range!(Perm, lo, hi)
+    end
+    crowded = valid && len > Int32(32)
+    mask = CUDA.vote_ballot_sync(UInt32(0xffffffff), crowded)
+    if mask != UInt32(0)
+        lane = (threadIdx().x - Int32(1)) & Int32(31)
+        while mask != UInt32(0)
+            owner = Int32(trailing_zeros(mask))
+            mask &= mask - UInt32(1)
+            c_lo = CUDA.shfl_sync(UInt32(0xffffffff), lo, owner + Int32(1))
+            c_hi = CUDA.shfl_sync(UInt32(0xffffffff), hi, owner + Int32(1))
+            warp_oddeven_sort_range!(Perm, c_lo, c_hi, lane)
+        end
+    end
+    return nothing
+end
+
+# Insertion sort of the particle indices inside every cell. Retained for
+# external callers (`GPUVariableResolutionDriver`).
+function cell_sort_kernel!(Perm, CellStart, gridarg, first_cell::Int32 = Int32(1))
+    grid = load_grid(gridarg)
+    c = thread_index()
+    (c < first_cell || c > grid.ncells) && return nothing
+    @inbounds begin
+        lo = CellStart[c] + Int32(1)
+        hi = CellStart[c + Int32(1)]
+        insertion_sort_range!(Perm, lo, hi)
     end
     return nothing
 end
@@ -1801,32 +1969,26 @@ end
 #---------------------------------------------------------------
 
 function ensure_capacity!(ws::CellListWorkspace, ncells::Integer)
-    1 <= ncells <= min(ws.max_cells, CELL_INDEX_LIMIT) ||
-        throw(ArgumentError("cell capacity must be between 1 and $(min(ws.max_cells, CELL_INDEX_LIMIT)), got $ncells"))
-    if length(ws.Counts) < ncells
-        old_capacity = length(ws.Counts)
-        new_capacity = min(CELL_INDEX_LIMIT, max(Int(ncells), max(old_capacity + 1, (3 * old_capacity) ÷ 2)))
+    index_limit = ws.partitioned ? (CELL_INDEX_LIMIT ÷ 2) : CELL_INDEX_LIMIT
+    1 <= ncells <= min(ws.max_cells, index_limit) ||
+        throw(ArgumentError("cell capacity must be between 1 and $(min(ws.max_cells, index_limit)), got $ncells"))
+    if ws.cell_capacity < ncells
+        old_capacity = ws.cell_capacity
+        new_capacity = min(index_limit, max(Int(ncells), max(old_capacity + 1, (3 * old_capacity) ÷ 2)))
+        total_cells = ws.partitioned ? 2 * new_capacity : new_capacity
         # The caller has synchronized the previous users. Allocate replacements
         # before releasing the current buffers so allocation failure is safe.
-        cell_start = CuVector{Int32}(undef, new_capacity + 1)
-        counts = CuVector{Int32}(undef, new_capacity)
-        wall_start = ws.partitioned ? CuVector{Int32}(undef, new_capacity + 1) : ws.WallCellStart
-        wall_counts = ws.partitioned ? CuVector{Int32}(undef, new_capacity) : ws.WallCounts
-        ensure_scan_capacity!(ws.scan_ws, max(length(ws.Perm), new_capacity))
+        cell_start = CuVector{Int32}(undef, total_cells + 1)
+        counts = CuVector{Int32}(undef, total_cells)
+        ensure_scan_capacity!(ws.scan_ws, max(length(ws.Perm), total_cells))
         old_start, old_counts = ws.CellStart, ws.Counts
-        old_wall_start, old_wall_counts = ws.WallCellStart, ws.WallCounts
+        ws.cell_capacity = new_capacity
         ws.CellStart, ws.Counts = cell_start, counts
-        if ws.partitioned
-            ws.WallCellStart, ws.WallCounts = wall_start, wall_counts
-        end
+        ws.WallCellStart = WallCellStartView(cell_start, ws.grid_dev, ws.partitioned ? new_capacity + 1 : 0)
         ws.generation += 1
         ws.capacity_growths += 1
         CUDA.unsafe_free!(old_start)
         CUDA.unsafe_free!(old_counts)
-        if ws.partitioned
-            CUDA.unsafe_free!(old_wall_start)
-            CUDA.unsafe_free!(old_wall_counts)
-        end
     end
     return nothing
 end
@@ -1904,8 +2066,9 @@ function prepare_cell_grid!(ws::CellListWorkspace{D, T, R, Rx},
         ws.bbox_ws.partial, ws.bbox_ws.invalid, PositionScalar, types, Int32(n), lo, hi, step, Val(D))
     @cuda threads=256 blocks=1 finish_grid_metadata_kernel!(
         ws.grid_dev, ws.grid_state_dev, ws.bbox_ws.partial, ws.bbox_ws.invalid,
-        Int32(ws.bbox_ws.nblocks), lo, hi, inv_cell, Int64(ws.max_cells),
-        Int64(length(ws.Counts)), ws.fixed_grid, ws.expansion, ws.grid_initialized, ws.freeze_count, step, Val(D), Val(R), Val(Rx))
+        Int32(ws.bbox_ws.nblocks), lo, hi, inv_cell,
+        Int64(ws.partitioned ? min(ws.max_cells, CELL_INDEX_LIMIT ÷ 2) : ws.max_cells),
+        Int64(ws.cell_capacity), ws.fixed_grid, ws.expansion, ws.grid_initialized, ws.freeze_count, step, Val(D), Val(R), Val(Rx))
     return nothing
 end
 
@@ -1932,7 +2095,7 @@ function consume_cell_grid!(ws::CellListWorkspace, state::GridBuildState)
         1 <= Int(state.grid.ncells) <= min(ws.max_cells, CELL_INDEX_LIMIT) ||
             error("The prepared cell grid has an invalid cell count.")
         status == GRID_CAPACITY && ensure_capacity!(ws, Int(state.grid.ncells))
-        Int(state.grid.ncells) <= length(ws.Counts) || error("The prepared cell grid exceeds the allocated capacity.")
+        Int(state.grid.ncells) <= ws.cell_capacity || error("The prepared cell grid exceeds the allocated capacity.")
         ws.grid = state.grid
         ws.grid_initialized = true
         ws.newly_frozen = Int(state.nfrozen)
@@ -2002,38 +2165,39 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R}, Position::CuVector{SV
     ncells = grid.ncells
     ncells > Int32(0) || error("The device returned an empty cell grid.")
     inv_cell = bin_scale(grid, InverseCutOff)
-    Counts    = view(ws.Counts, 1:ncells)
 
     threads = SORT_THREADS
     blocks  = cld(n, threads)
     types = freeze_state === nothing ? nothing : freeze_state.types
+    multi_cells = ws.deterministic ? ws.MultiCells : nothing
+    multi_count = ws.deterministic ? ws.MultiCellCount : nothing
+    max_multi = n ÷ 2
 
     if ws.partitioned
-        WallCounts = view(ws.WallCounts, 1:ncells)
-        fill!(Counts, Int32(0))
-        fill!(WallCounts, Int32(0))
+        total_cells = 2 * Int(ncells)
+        all_counts = view(ws.Counts, 1:total_cells)
+        fill!(all_counts, Int32(0))
         @cuda threads=threads blocks=blocks partitioned_cellid_hist_kernel!(
-            ws.CellIDScratch, ws.Counts, ws.WallCounts, Position, particle_types, types,
+            ws.CellIDScratch, ws.Counts, Position, particle_types, types,
             inv_cell, ws.grid_dev, Int32(n))
 
+        # Single inclusive prefix scan over `2 * ncells`: produces `FluidCellStart`
+        # in `1:(ncells+1)` and already-shifted `WallCellStart` in `(ncells+1):(2*ncells+1)`
+        # with `n_fluid = CellStart[ncells + 1]`.
         fill!(view(ws.CellStart, 1:1), Int32(0))
-        scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(ncells + 1)), Counts; inclusive = true)
-        fill!(view(ws.WallCellStart, 1:1), Int32(0))
-        scan_int32!(ws.scan_ws, view(ws.WallCellStart, 2:(ncells + 1)), WallCounts; inclusive = true)
-        @cuda threads=threads blocks=cld(ncells + Int32(1), threads) shift_wall_cell_start_kernel!(
-            ws.WallCellStart, ws.CellStart, ws.n_fluid_dev, ncells)
+        scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(total_cells + 1)), all_counts; inclusive = true)
 
-        fill!(Counts, Int32(0))
-        fill!(WallCounts, Int32(0))
+        fill!(all_counts, Int32(0))
+        ws.deterministic && fill!(ws.MultiCellCount, Int32(0))
         @cuda threads=threads blocks=blocks partitioned_scatter_kernel!(
-            ws.Perm, ws.Counts, ws.WallCounts, ws.CellStart, ws.WallCellStart,
-            ws.CellIDScratch, particle_types, Int32(n))
+            ws.Perm, ws.Counts, ws.CellStart,
+            ws.CellIDScratch, particle_types, ws.n_fluid_dev, ws.grid_dev,
+            multi_cells, multi_count, Val(sort_inactive), Int32(n))
 
-        if ws.deterministic
-            @cuda threads=threads blocks=cld(ncells, threads) cell_sort_kernel!(ws.Perm, ws.CellStart,
-                ws.grid_dev, Int32(1))
-            @cuda threads=threads blocks=cld(ncells, threads) cell_sort_kernel!(ws.Perm, ws.WallCellStart,
-                ws.grid_dev, sort_inactive ? Int32(1) : Int32(2))
+        if ws.deterministic && max_multi > 0
+            sort_blocks = cld(min(total_cells, max_multi), threads)
+            @cuda threads=threads blocks=sort_blocks compact_cell_sort_kernel!(
+                ws.Perm, ws.CellStart, ws.MultiCells, ws.MultiCellCount)
         end
 
         # Refresh host-side fluid count only when unknown (standalone rebuilds)
@@ -2047,6 +2211,7 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R}, Position::CuVector{SV
             ws.n_fluid = new_nf
         end
     else
+        Counts = view(ws.Counts, 1:ncells)
         fill!(Counts, Int32(0))
         @cuda threads=threads blocks=blocks cellid_hist_kernel!(ws.CellIDScratch, ws.Counts, Position, types,
                                                                  inv_cell, ws.grid_dev, Int32(n))
@@ -2056,12 +2221,15 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R}, Position::CuVector{SV
         scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(ncells + 1)), Counts; inclusive = true)
 
         fill!(Counts, Int32(0))
+        ws.deterministic && fill!(ws.MultiCellCount, Int32(0))
         @cuda threads=threads blocks=blocks scatter_kernel!(ws.Perm, ws.Counts, ws.CellStart,
-                                                             ws.CellIDScratch, Int32(n))
+                                                             ws.CellIDScratch, multi_cells, multi_count,
+                                                             Val(sort_inactive), Int32(n))
 
-        if ws.deterministic
-            @cuda threads=threads blocks=cld(ncells, threads) cell_sort_kernel!(ws.Perm, ws.CellStart,
-                ws.grid_dev, sort_inactive ? Int32(1) : Int32(2))
+        if ws.deterministic && max_multi > 0
+            sort_blocks = cld(min(Int(ncells), max_multi), threads)
+            @cuda threads=threads blocks=sort_blocks compact_cell_sort_kernel!(
+                ws.Perm, ws.CellStart, ws.MultiCells, ws.MultiCellCount)
         end
     end
 

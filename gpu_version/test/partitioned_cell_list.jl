@@ -76,12 +76,59 @@ const DRIVER = SPHExampleGPU.SPHCellList
                 end
             end
 
-            # Capacity growth keeps WallCellStart and WallCounts consistent
+            # Capacity growth keeps unified CellStart/Counts and WallCellStartView consistent
             old_gen = cl.generation
-            G.ensure_capacity!(cl, length(cl.Counts) + 500)
+            G.ensure_capacity!(cl, cl.cell_capacity + 500)
             @test cl.generation == old_gen + 1
-            @test length(cl.WallCellStart) == length(cl.CellStart)
-            @test length(cl.WallCounts) == length(cl.Counts)
+            @test length(cl.WallCellStart) == cl.cell_capacity + 1
+            @test length(cl.CellStart) == 2 * cl.cell_capacity + 1
+            @test length(cl.Counts) == 2 * cl.cell_capacity
+        end
+    end
+
+    @testset "compact multi-particle cell sort matches full cell sort including crowded cells (>32)" begin
+        # Include cells of sizes 0, 1, 2, 17, 32, 33, 64, 97, 257 to exercise both
+        # insertion sort (<=32) and 32-lane warp odd-even mergesort (>32).
+        for partitioned in (false, true)
+            pts = SVector{3, Float32}[]
+            types = ParticleType[]
+            counts = (1, 2, 17, 32, 33, 64, 97, 257)
+            for (ci, cnt) in enumerate(counts)
+                base = SVector{3, Float32}(Float32(ci * 2), 0f0, 0f0)
+                for k in 1:cnt
+                    push!(pts, base + SVector{3, Float32}(1f-5 * Float32(k % 7), 0f0, 0f0))
+                    push!(types, (partitioned && iseven(ci)) ? Fixed : Fluid)
+                end
+            end
+            n = length(pts)
+            geom = [SPHGeometry{3, Float32}(pts; Density = 1000.0f0, GroupMarker = 1, Type = Fluid)]
+            meta = SimulationMetaData{3, Float32}(SimulationName = "CompactSort", SaveLocation = tempdir(),
+                VisualizeInParaview = false, OpenLogFile = false)
+            host = AllocateDataStructures(geom, meta)
+            host.Type .= types
+            gpu = upload_particles(host, meta)
+            cl = CellListWorkspace{3, Float32}(n; reach = 1, x_reach = 1, partitioned, deterministic = true)
+            DRIVER.rebuild_cell_list!(gpu, cl, 1.0f0)
+            CUDA.synchronize()
+
+            # Verify every fluid and wall cell is strictly sorted by original particle ID
+            ids = Array(gpu.ID)
+            nc = Int(cl.grid.ncells)
+            fs = Array(view(cl.CellStart, 1:(nc + 1)))
+            for c in 1:nc
+                lo, hi = fs[c] + 1, fs[c + 1]
+                lo <= hi && @test issorted(ids[lo:hi])
+            end
+            if partitioned
+                ws = Array(view(cl.WallCellStart, 1:(nc + 1)))
+                for c in 1:nc
+                    lo, hi = ws[c] + 1, ws[c + 1]
+                    lo <= hi && @test issorted(ids[lo:hi])
+                end
+            end
+            # MultiCellCount must equal the exact number of cells with count >= 2
+            mc = Int(only(Array(cl.MultiCellCount)))
+            @test mc == count(>(1), counts)
         end
     end
 end

@@ -96,6 +96,7 @@ function workspace_signature(host, meta::SimulationMetaData{D,T,S,K,B}, kernel, 
         pack_vel_rho = meta.GPUPackVelRho,
         spherical_row_clip = meta.GPUSphericalRowClip,
         rebuild_skin = meta.GPURebuildSkin,
+        net_displacement_rebuild = meta.GPUNetDisplacementRebuild,
         fixed_grid = meta.GPUFixedGrid, expansion = meta.GPUGridExpansion,
         deterministic = meta.GPUDeterministicSort, max_cells = meta.GPUMaxCells)
 end

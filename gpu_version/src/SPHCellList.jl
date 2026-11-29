@@ -1616,6 +1616,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     cell_overflow = get(ctx, :cell_overflow, nothing)
     rebuild_limit = get(ctx, :rebuild_limit, SimKernel.h)
     rebuild_skin = get(ctx, :rebuild_skin, zero(eltype(gpu.Density)))
+    net_disp_rebuild = get(ctx, :net_disp_rebuild, false)
 
     # dt of this step from the reduction of the previous one; also decides
     # whether the step may run at all (cell list rebuild, output time).
@@ -1627,7 +1628,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
             dt_limit=floats ? floating.spring_dt : Inf,
             cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
             timestep_controller = floats ? rigid_timestep_controller(floating, SimConstants) : nothing,
-            rebuild_limit, cell_overflow, rebuild_skin)
+            rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild)
     end
 
     launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
@@ -1754,7 +1755,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
             diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit = Inf,
             cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)), pair_signal, commit_previous = true,
-            rebuild_limit, cell_overflow, rebuild_skin))
+            rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild))
 
     @phase HourGlass "11 Update To Final TimeStep" timed launch_final_step!(
         gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density,
@@ -1791,7 +1792,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
                 dt_limit = floats ? floating.spring_dt : Inf,
                 cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
                 timestep_controller = floats ? rigid_timestep_controller(floating, SimConstants) : nothing,
-                commit_previous = true, rebuild_limit, cell_overflow, rebuild_skin)
+                commit_previous = true, rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild)
         else
             @phase HourGlass "12 Update MetaData" timed launch_commit!(state)
         end
@@ -1990,8 +1991,10 @@ function queued_batch_size(start, deadline, dt, dx, d4, h, kmax::Int)
     return clamp(floor(Int, est) + 1, 1, kmax)
 end
 
-@inline function needs_batch_grid_prepare(cl, open_boundary, dx_curr, K::Int, d4, rebuild_limit, rebuild_skin)
-    (cl.fixed_grid || cl.periodicity !== nothing || open_boundary !== nothing || !cl.grid_initialized || rebuild_skin > 0) && return true
+@inline function needs_batch_grid_prepare(cl, open_boundary, dx_curr, K::Int, d4, rebuild_limit, rebuild_skin,
+                                          net_disp_rebuild::Bool = false)
+    (cl.fixed_grid || cl.periodicity !== nothing || open_boundary !== nothing || !cl.grid_initialized ||
+        (rebuild_skin > 0 && !net_disp_rebuild)) && return true
     # Conservative 2x displacement margin keeps predictable rebuilds on the
     # zero-extra-sync path while skipping both guarded bbox kernels on batches
     # far from a rebuild. Non-finite inputs safely fall back to preparing.
@@ -2140,10 +2143,15 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
         !(floating !== nothing && hasproperty(floating, :mechanics)) &&
         sup.PeriodicImages === nothing && cl.periodicity === nothing &&
         density_observer === nothing
+    use_net_disp_rebuild = configuration.effective.net_displacement_rebuild && open_boundary === nothing &&
+        !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+        sup.PeriodicImages === nothing && cl.periodicity === nothing &&
+        density_observer === nothing
     configuration = merge(configuration, (; effective = merge(configuration.effective,
         (; fuse_predictor, partitioned_cell_list = cl.partitioned,
            pack_vel_rho = use_vel_rho, spherical_row_clip = use_sph_clip,
-           rebuild_skin = use_sph_clip ? configuration.effective.rebuild_skin : 0.0))))
+           net_displacement_rebuild = use_net_disp_rebuild,
+           rebuild_skin = (use_sph_clip || use_net_disp_rebuild) ? configuration.effective.rebuild_skin : 0.0))))
     if state.configuration != configuration
         if state.configuration !== nothing && state.configuration.effective != configuration.effective
             invalidate_graphs!(state)
@@ -2184,11 +2192,12 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     kmax      = effective.max_steps_per_sync
     cache_final_state = open_boundary === nothing && !UseMDBC && !motion.active && (floating === nothing || !floating.active) &&
         sup.InvDensity !== nothing && sup.Pressure !== nothing
-    rebuild_skin = use_sph_clip && effective.rebuild_skin > 0 ?
+    rebuild_skin = (use_sph_clip || use_net_disp_rebuild) && effective.rebuild_skin > 0 ?
         FloatType(effective.rebuild_skin) * SimKernel.H : zero(FloatType)
     rebuild_limit = h
-    batch_rebuild_limit = rebuild_skin > zero(FloatType) ? min(h, FloatType(4) * rebuild_skin) : h
-    cell_overflow = use_sph_clip ? cl.cell_overflow : nothing
+    batch_rebuild_limit = rebuild_skin > zero(FloatType) ?
+        min(h, (use_net_disp_rebuild ? FloatType(2) : FloatType(4)) * rebuild_skin) : h
+    cell_overflow = (use_sph_clip || use_net_disp_rebuild) ? cl.cell_overflow : nothing
     spherical_row_clip = Val(use_sph_clip)
 
     ctx = (; gpu, cl, sup, red, motion, floating, external_forces, damping, divergence_cleaning, rotation, open_boundary,state, SimKernel, SimConstants, SimDensityDiffusion,
@@ -2201,7 +2210,8 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
              logger = LMode === StoreLog ? logger : nothing,
              density_observer, pair_signal, stationary_walls, ghost_cache,
              wall_dispatch = timed ? nothing : wall_dispatch,
-             use_vel_rho, cell_overflow, spherical_row_clip, rebuild_skin, rebuild_limit)
+             use_vel_rho, cell_overflow, spherical_row_clip, rebuild_skin, rebuild_limit,
+             net_disp_rebuild = use_net_disp_rebuild)
 
     frame_time = next_output_time(SimMetaData)
     t_out = min(frame_time, sample_deadline)
@@ -2263,7 +2273,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
         batch_prepared = true
         if pipeline === nothing
             K = batch_size(state, batch_rebuild_limit, t_out, kmax)
-            batch_prepared = needs_batch_grid_prepare(cl, open_boundary, state.fh[F_DX], K, state.fh[F_DISP], batch_rebuild_limit, rebuild_skin)
+            batch_prepared = needs_batch_grid_prepare(cl, open_boundary, state.fh[F_DX], K, state.fh[F_DISP], batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
             launch_step_batch!(ctx, K, use_graph, timed; prepare_grid = batch_prepared)
             @timeit HourGlass "13 Read Back State" begin
                 readback!(state)
@@ -2282,7 +2292,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                 pipeline.queued = 0
             else
                 K = batch_size(state, batch_rebuild_limit, t_out, kmax)
-                batch_prepared = needs_batch_grid_prepare(cl, open_boundary, state.fh[F_DX], K, d4, batch_rebuild_limit, rebuild_skin)
+                batch_prepared = needs_batch_grid_prepare(cl, open_boundary, state.fh[F_DX], K, d4, batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
                 launch_step_batch!(ctx, K, use_graph, timed; prepare_grid = batch_prepared)
                 slot = queue_readback!(pipeline, state)
             end
@@ -2305,7 +2315,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                 end
                 if queue_next
                     pipeline.queued_next = reaches
-                    pipeline.queued_prepared = needs_batch_grid_prepare(cl, open_boundary, dx_end, pipeline.queued_steps, d4, batch_rebuild_limit, rebuild_skin)
+                    pipeline.queued_prepared = needs_batch_grid_prepare(cl, open_boundary, dx_end, pipeline.queued_steps, d4, batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
                     launch_step_batch!(ctx, pipeline.queued_steps, use_graph, timed; prepare_grid = pipeline.queued_prepared)
                     pipeline.queued = queue_readback!(pipeline, state)
                 end
@@ -2885,11 +2895,16 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             !(floating !== nothing && hasproperty(floating, :mechanics)) &&
             sup.PeriodicImages === nothing && cl.periodicity === nothing &&
             SimDensityObserver === nothing
+        effective_net_disp_rebuild = state.configuration.effective.net_displacement_rebuild && open_boundary === nothing &&
+            !(floating !== nothing && hasproperty(floating, :mechanics)) &&
+            sup.PeriodicImages === nothing && cl.periodicity === nothing &&
+            SimDensityObserver === nothing
         state.configuration = merge(state.configuration,
             (; effective = merge(state.configuration.effective,
                 (; fuse_predictor, partitioned_cell_list = cl.partitioned,
                    pack_vel_rho = effective_vel_rho, spherical_row_clip = effective_sph_clip,
-                   rebuild_skin = effective_sph_clip ? state.configuration.effective.rebuild_skin : 0.0))))
+                   net_displacement_rebuild = effective_net_disp_rebuild,
+                   rebuild_skin = (effective_sph_clip || effective_net_disp_rebuild) ? state.configuration.effective.rebuild_skin : 0.0))))
         stationary_walls = !motion.active && rotation === nothing && !floating.active &&
             all(i -> SimParticles.Type[i] == Fluid || (SimParticles.Type[i] == Fixed && iszero(SimParticles.Velocity[i])),
                 eachindex(SimParticles.Type))

@@ -2889,7 +2889,8 @@ end
 function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c₀::T, h::T,
                         diagnostic_partial, diagnostic_result, stage_sampler,dt_limit, timestep_controller = nothing,
                         ::Val{CommitPrevious} = Val(false), cleaning = nothing, pair_signal = nothing,
-                        rebuild_limit::T = h, cell_overflow = nothing, rebuild_skin::T = zero(T)) where {T, CommitPrevious}
+                        rebuild_limit::T = h, cell_overflow = nothing, rebuild_skin::T = zero(T),
+                        ::Val{NetDispRebuild} = Val(false)) where {T, CommitPrevious, NetDispRebuild}
     if CommitPrevious
         threadIdx().x == Int32(1) && commit_kernel!(step)
         # The preceding step's particle writes completed in earlier kernels.
@@ -2934,14 +2935,21 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
                 dt = min(dt, f[F_TCLIP] - f[F_TIME])
             end
             d4   = 4 * r[3]
-            dx   = T(f[F_DX]) + d4
+            ov   = cell_overflow !== nothing ? load_cell_overflow_coherent(cell_overflow, T) : zero(T)
+            prev_dx = T(f[F_DX])
+            if NetDispRebuild && cell_overflow !== nothing
+                dx = prev_dx >= rebuild_limit ? prev_dx : T(2) * ov
+                step_disp = prev_dx >= rebuild_limit ? d4 : max(dx - prev_dx, r[3])
+            else
+                dx = prev_dx + d4
+                step_disp = d4
+            end
             f[F_DT]   = dt
             record_diagnostic!(diagnostic_result, limit, step, dt, CFL * dt1, CFL * acoustic, dt1 <= acoustic)
-            f[F_DISP] = d4
+            f[F_DISP] = step_disp
             f[F_DX]   = dx
             s[I_PHASE] = PHASE_DT_READY
-            skin_exceeded = cell_overflow !== nothing && rebuild_skin > zero(T) &&
-                load_cell_overflow_coherent(cell_overflow, T) >= rebuild_skin
+            skin_exceeded = cell_overflow !== nothing && rebuild_skin > zero(T) && ov >= rebuild_skin
             if dx >= rebuild_limit || skin_exceeded
                 s[I_STOP] = STOP_REBUILD
             else
@@ -2970,10 +2978,11 @@ body and open-boundary updates have completed, in place of `launch_commit!`.
 function launch_finish!(state::StepState{T}, red::ReductionWorkspace{SVector{3, T}}, SimKernel,
                         SimConstants; diagnostics = nothing, stage_sampler = nothing,dt_limit=Inf, timestep_controller=nothing,
                         commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing,
-                        rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T)) where {T}
+                        rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T),
+                        net_disp_rebuild::Bool = false) where {T}
     @cuda threads=REDUCE_THREADS blocks=1 finish_kernel!(state, finish_arguments(red, SimKernel, SimConstants;
         diagnostics, stage_sampler, dt_limit, timestep_controller, commit_previous, cleaning, pair_signal,
-        rebuild_limit, cell_overflow, rebuild_skin)...)
+        rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild)...)
     return nothing
 end
 
@@ -2986,12 +2995,14 @@ and the batch-end completion of `launch_final_step!`.
 function finish_arguments(red::ReductionWorkspace{SVector{3, T}}, SimKernel, SimConstants;
                           diagnostics = nothing, stage_sampler = nothing, dt_limit = Inf, timestep_controller = nothing,
                           commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing,
-                          rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T)) where {T}
+                          rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T),
+                          net_disp_rebuild::Bool = false) where {T}
     diagnostic_partial = diagnostics === nothing ? nothing : diagnostics.reduction.partial
     diagnostic_result = diagnostics === nothing ? nothing : diagnostics.result
     return (red.partial, Int32(red.nblocks), T(SimConstants.CFL), T(SimConstants.c₀), T(SimKernel.h),
             diagnostic_partial, diagnostic_result, stage_sampler, Float64(dt_limit), timestep_controller,
-            Val(commit_previous), cleaning, pair_signal, T(rebuild_limit), cell_overflow, T(rebuild_skin))
+            Val(commit_previous), cleaning, pair_signal, T(rebuild_limit), cell_overflow, T(rebuild_skin),
+            Val(net_disp_rebuild))
 end
 
 # Single thread. Advances the time and the iteration counter after a step ran.

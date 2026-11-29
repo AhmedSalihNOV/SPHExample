@@ -351,10 +351,22 @@ against the support sphere of radius `H` using its cell-relative offset and a
 live device-side conservative cell-overflow bound `δ`, preserving every accepted
 neighbor. `GPURebuildSkin = 0.0` (in units of `H`, default `0.0` = disabled)
 optionally triggers a cell-list rebuild once actual particle overflow reaches
-`GPURebuildSkin * H` while spherical row clipping is active (for example
-`GPURebuildSkin = 0.04` on large 3D runs to keep `δ <= 0.04H` across long
-simulations); `0.0` retains the standard `h` rebuild threshold with unchanged
-rebuild cadence. At `GPUCellSubdivision = 1` both options are inactive.
+`GPURebuildSkin * H` while spherical row clipping or net-displacement rebuild
+is active (for example `GPURebuildSkin = 0.04` on large 3D runs to keep
+`δ <= 0.04H` across long simulations); `0.0` retains the standard `h` rebuild
+threshold.
+
+`GPUNetDisplacementRebuild = true` (default) replaces the loose cumulative
+`F_DX += 4 * max_i ‖xₙ⁺ - xₙ‖` cell-list rebuild trigger with the live
+device-side maximum cell-face overflow bound `2 * δ >= h` (computed in the
+existing 8-byte `CellListWorkspace.cell_overflow` buffer across fluid, moving
+and floating particles at both predictor and accepted states), avoiding
+unnecessary rebuilds in oscillatory, sloshing, wave-tank and long 3D flows
+while keeping `δ` bounded for `GPUSphericalRowClip`. Automatically disabled
+when `GPULegacyTimestep = true` (preserving exact legacy CPU rebuild cadence),
+or for periodic, open-boundary, native rigid-body, `DualSPHysicsSymplectic`,
+variable-resolution, or density-observer runs. Set `false` to restore the
+legacy cumulative `4 * maxdisp` trigger.
 """
 mutable struct SimulationMetaData{Dimensions,
                                   FloatType <: AbstractFloat,
@@ -406,7 +418,8 @@ mutable struct SimulationMetaData{Dimensions,
     GPUPartitionedCellList::Bool # partition reordered particles into fluid and boundary cell-sorted blocks
     GPUPackVelRho::Bool          # pack 3D Float32 (vx, vy, vz, ρ) into 16-byte VelRho for 128-bit gather loads
     GPUSphericalRowClip::Bool    # particle-local spherical row-range clipping when GPUCellSubdivision >= 2
-    GPURebuildSkin::Float64      # overflow skin (in units of H) triggering rebuild when spherical clipping is active (0 disables)
+    GPURebuildSkin::Float64      # overflow skin (in units of H) triggering rebuild when spherical clipping or net-displacement rebuild is active (0 disables)
+    GPUNetDisplacementRebuild::Bool # trigger cell-list rebuilds from live max cell-face overflow (2*δ) instead of cumulative 4*maxdisp
     GPUFixedGrid::Bool           # retain initial grid bounds, growing only on explicitly allowed sides
     GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} # (negative, positive) growth per axis
     Periodicity::Union{Nothing, PeriodicBoundary{Dimensions, Float64}}
@@ -556,6 +569,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUPackVelRho::Bool                     = true,
         GPUSphericalRowClip::Bool               = true,
         GPURebuildSkin::Real                    = 0.0,
+        GPUNetDisplacementRebuild::Bool         = true,
         GPUFixedGrid::Bool                      = false,
         GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), Dimensions),
         Periodicity::Union{Nothing, PeriodicBoundary{Dimensions}} = nothing,
@@ -596,7 +610,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUBoundaryForces, GPUAsyncOutput, GPUMaxStepsPerSync, GPUUseGraph, GPUClipTimeStepToOutput,
         GPULegacyTimestep,
         GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
-        GPUPackVelRho, GPUSphericalRowClip, rebuild_skin,
+        GPUPackVelRho, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
         GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery,

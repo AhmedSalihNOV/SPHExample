@@ -75,6 +75,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         pack_vel_rho = meta.GPUPackVelRho,
         spherical_row_clip = meta.GPUSphericalRowClip,
         rebuild_skin = meta.GPURebuildSkin,
+        net_displacement_rebuild = meta.GPUNetDisplacementRebuild,
         periodic_cell_coordinates = meta.GPUPeriodicCellCoordinates, periodic_images=meta.GPUPeriodicImages)
     capabilities = (; radial_interactions = options.radial_supported,
         scalar_sps_viscosity = options.scalar_sps_supported, preload_interaction_types = options.preload_types_supported)
@@ -131,7 +132,11 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         spherical_row_clip = meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
             meta.Periodicity === nothing,
-        rebuild_skin = (meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
+        net_displacement_rebuild = meta.GPUNetDisplacementRebuild && !meta.GPULegacyTimestep &&
+            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
+            meta.Periodicity === nothing,
+        rebuild_skin = (((meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2) ||
+            (meta.GPUNetDisplacementRebuild && !meta.GPULegacyTimestep)) &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
             meta.Periodicity === nothing) ? meta.GPURebuildSkin : 0.0,
         periodicity = meta.Periodicity,

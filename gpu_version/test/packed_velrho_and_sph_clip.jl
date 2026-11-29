@@ -537,6 +537,64 @@ end
         @test maximum(abs.(tight.rho .- base.rho)) < 1e-2
     end
 
+    @testset "GPUNetDisplacementRebuild tracks live cell overflow and cuts rebuilds" begin
+        S = SPHExampleGPU.GPUStepState
+        K = SPHExampleGPU.GPUKernels
+        k2 = SPHKernelInstance{2, Float32}(WendlandC2(); dx = 0.02f0)
+        consts = SimulationConstants{Float32}(dx = 0.02f0, c₀ = 20.0f0, CFL = 0.2f0)
+        red = SPHExampleGPU.GPUReductions.ReductionWorkspace{SVector{3, Float32}}(64)
+        # Single-block reduction reporting non-zero per-step displacement r[3] = 0.4 * h
+        fill!(red.partial, SVector{3, Float32}(0.0f0, 1.0f0, 0.4f0 * k2.h))
+        ov = CUDA.zeros(UInt32, 2)
+
+        # 1. Host-forced rebuild (F_DX = 1 + h) still triggers even with ov == 0.
+        st = S.StepState{Float32}(; dt = 1f-4, time = 0.0, dx = 1.0f0 + k2.h)
+        S.set_output_time!(st, 1.0)
+        K.launch_finish!(st, red, k2, consts; cell_overflow = ov, net_disp_rebuild = true)
+        S.readback!(st)
+        @test st.ih[S.I_STOP] == S.STOP_REBUILD
+
+        # 2. After rebuild (F_DX = 0, ov = 0), repeated large per-step r[3] does NOT
+        # trigger rebuild when actual cell overflow stays 0.
+        S.resume_after_rebuild!(st)
+        S.set_slot!(st.i, st.ih, S.I_PHASE, S.PHASE_NEED_DT)
+        K.launch_finish!(st, red, k2, consts; cell_overflow = ov, net_disp_rebuild = true)
+        S.readback!(st)
+        @test st.ih[S.I_STOP] == S.STOP_NONE
+        @test st.fh[S.F_DX] == 0.0
+
+        # 3. Once cell overflow reaches 0.5 * h (2 * ov >= h), STOP_REBUILD fires.
+        copyto!(ov, UInt32[G.overflow_bits(0.5f0 * k2.h), UInt32(0)])
+        S.set_slot!(st.i, st.ih, S.I_PHASE, S.PHASE_NEED_DT)
+        K.launch_finish!(st, red, k2, consts; cell_overflow = ov, net_disp_rebuild = true)
+        S.readback!(st)
+        @test st.ih[S.I_STOP] == S.STOP_REBUILD
+        @test st.fh[S.F_DX] ≈ Float64(k2.h)
+
+        # 4. End-to-end: MovingSquare2D takes strictly fewer rebuilds with net-displacement rebuild.
+        function run_ms(net_disp::Bool; skin = 0.0)
+            dir = mktempdir()
+            kw = moving_square_2d(Float32, dir; dx = 0.04)
+            meta = kw.SimMetaData
+            meta.SimulationTime = 0.08
+            meta.OutputTimes = 0.08
+            meta.GPUDoublePosition = true
+            meta.GPUNetDisplacementRebuild = net_disp
+            meta.GPURebuildSkin = skin
+            host = AllocateDataStructures(kw.SimGeometry, meta)
+            res = RunSimulation(; kw..., SimLogger = SimulationLogger(dir), SimParticles = host)
+            rm(dir; recursive = true, force = true)
+            return res
+        end
+        r_cum = run_ms(false)
+        r_net = run_ms(true)
+        r_skin = run_ms(true; skin = 0.05)
+        @test !r_cum.configuration.effective.net_displacement_rebuild
+        @test r_net.configuration.effective.net_displacement_rebuild
+        @test r_net.diagnostics.cell_list_rebuilds < r_cum.diagnostics.cell_list_rebuilds
+        @test r_skin.diagnostics.cell_list_rebuilds > r_net.diagnostics.cell_list_rebuilds
+    end
+
     @testset "GPUWorkspace reuse with packed VelRho4 and SphClip" begin
         ws = GPUWorkspace()
         function run_ws(pack_vr, sph_clip, skin)

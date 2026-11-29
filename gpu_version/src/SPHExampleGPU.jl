@@ -132,7 +132,7 @@ module SPHExampleGPU
            MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance,
            LogMode, NoLog, StoreLog,
            TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, DualSPHysicsSymplectic,
-           OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
+           OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, SLIM_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
 
     using .SimulationConstantsConfiguration
     export SimulationConstants
@@ -144,7 +144,8 @@ module SPHExampleGPU
     export StepState, HostStep, readback!
 
     using .GPUCellGrid
-    export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, map_floor,
+    export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
+           OccupiedCellsWorkspace, occupied_cells_gpu!, map_floor,
            reach, x_reach, PosCell, CellRow, cell_rows, cell_size, pos_cell, pair_vector
 
     using .GPUKernels

@@ -47,6 +47,7 @@ using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC
                       I_GRID_STATUS, I_GRID_ORIGIN, I_GRID_DIMS, I_GRID_NCELLS, I_GRID_FROZEN
 
 export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
+       OccupiedCellsWorkspace, export_grid_box, enqueue_occupied_cells_gpu!, decode_occupied_cells!, occupied_cells_gpu!,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
        PosCell, VelRho, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
@@ -2363,7 +2364,7 @@ end
 
 """
     occupied_cells_host(positions, inverse_cell, scratch = CartesianIndex{D}[],
-                        seen = Set{CartesianIndex{D}}()) -> Vector{CartesianIndex{D}}
+                        seen = Set{CartesianIndex{D}}(); origin = nothing) -> Vector{CartesianIndex{D}}
 
 Occupied cells at the downloaded frame's positions, in ascending cell order.
 Unlike `unique_cells_host`, this does not use potentially stale cell-list bins.
@@ -2394,6 +2395,282 @@ function occupied_cells_host(positions::AbstractVector{<:SVector{D}}, inverse_ce
         end
     end
     return sort!(scratch; alg = QuickSort)
+end
+
+#---------------------------------------------------------------
+# GPU-side bitmask occupied-cell extraction for VTKHDF grid export
+#---------------------------------------------------------------
+
+const MAX_GPU_OCCUPIED_CELLS = 16_000_000
+
+"""
+    OccupiedCellsWorkspace(n)
+
+Reusable GPU scratch buffers for computing the exact occupied cubic export cells
+of the current frame's positions on the device (`1` bit per candidate grid cell,
+compacted into ascending linear indices without host hashing or sorting).
+Capacity grows on demand up to `MAX_GPU_OCCUPIED_CELLS` (`6 MiB` max device scratch).
+"""
+mutable struct OccupiedCellsWorkspace
+    word_capacity::Int
+    bitmask::CuVector{UInt32}
+    word_counts::CuVector{Int32}
+    word_offsets::CuVector{Int32}
+    cells_dev::CuVector{Int32}
+    header_dev::CuVector{Int32}
+    overflow_flag::CuVector{Int32}
+    scan_ws::IntScanWorkspace
+end
+
+function OccupiedCellsWorkspace(n::Integer; initial_words::Integer = 4096)
+    wcap = max(1, Int(initial_words))
+    ncap = max(1, Int(n))
+    return OccupiedCellsWorkspace(
+        wcap,
+        CuVector{UInt32}(undef, wcap),
+        CuVector{Int32}(undef, wcap),
+        CuVector{Int32}(undef, wcap),
+        CuVector{Int32}(undef, ncap),
+        CUDA.zeros(Int32, 2),
+        CUDA.zeros(Int32, 1),
+        IntScanWorkspace(wcap),
+    )
+end
+
+function ensure_occupied_capacity!(ws::OccupiedCellsWorkspace, nwords::Int, nparticles::Int)
+    if nwords > ws.word_capacity
+        new_wcap = max(nwords, max(ws.word_capacity + 1, (3 * ws.word_capacity) ÷ 2))
+        bitmask = CuVector{UInt32}(undef, new_wcap)
+        counts  = CuVector{Int32}(undef, new_wcap)
+        offsets = CuVector{Int32}(undef, new_wcap)
+        ensure_scan_capacity!(ws.scan_ws, new_wcap)
+        old_bm, old_c, old_o = ws.bitmask, ws.word_counts, ws.word_offsets
+        ws.word_capacity = new_wcap
+        ws.bitmask, ws.word_counts, ws.word_offsets = bitmask, counts, offsets
+        CUDA.unsafe_free!(old_bm)
+        CUDA.unsafe_free!(old_c)
+        CUDA.unsafe_free!(old_o)
+    end
+    if nparticles > length(ws.cells_dev)
+        old_cells = ws.cells_dev
+        ws.cells_dev = CuVector{Int32}(undef, nparticles)
+        CUDA.unsafe_free!(old_cells)
+    end
+    return nothing
+end
+
+"""
+    export_grid_box(grid, H, origin, export_scale) -> (box_origin, box_dims, ncells)
+
+Conservative world-space bounding box of cubic export cells (`edge = H / R`)
+estimated on the host from the current neighbor `grid` and `origin` with a
+`±2` cell safety pad (zero GPU synchronization). Returns `ncells = 0` when the
+estimated box exceeds `MAX_GPU_OCCUPIED_CELLS` or has non-finite coordinates,
+signalling the caller to fall back to `occupied_cells_host`.
+"""
+function export_grid_box(grid::CellGrid{D, R, Rx}, H, origin::SVector{D, Float64}, export_scale) where {D, R, Rx}
+    zero_t = ntuple(_ -> Int32(0), Val(D))
+    scale_valid(export_scale) || return zero_t, zero_t, Int64(0)
+    box_origin = Vector{Int32}(undef, D)
+    box_dims = Vector{Int32}(undef, D)
+    ncells = Int64(1)
+    for d in 1:D
+        s_d = Float64(H) / (d == 1 ? Rx : R)
+        x_lo = (Float64(grid.origin[d]) - 0.5) * s_d + origin[d]
+        x_hi = (Float64(grid.origin[d] + grid.dims[d]) - 0.5) * s_d + origin[d]
+        (isfinite(x_lo) && isfinite(x_hi) &&
+            rounded_coordinate_valid(x_lo, export_scale) &&
+            rounded_coordinate_valid(x_hi, export_scale)) || return zero_t, zero_t, Int64(0)
+        pad = Int64(max(2, R))
+        c_lo = Int64(map_floor(x_lo, export_scale)) - pad
+        c_hi = Int64(map_floor(x_hi, export_scale)) + pad
+        (c_lo >= Int64(typemin(Int32)) && c_hi <= Int64(typemax(Int32))) || return zero_t, zero_t, Int64(0)
+        dim_d = c_hi - c_lo + Int64(1)
+        (dim_d >= 1 && dim_d <= MAX_GPU_OCCUPIED_CELLS && ncells <= MAX_GPU_OCCUPIED_CELLS ÷ dim_d) ||
+            return zero_t, zero_t, Int64(0)
+        box_origin[d] = Int32(c_lo)
+        box_dims[d] = Int32(dim_d)
+        ncells *= dim_d
+    end
+    return ntuple(d -> box_origin[d], Val(D)), ntuple(d -> box_dims[d], Val(D)), ncells
+end
+
+function mark_occupied_bitmask_kernel!(bitmask, overflow_flag, Position::AbstractVector{SVector{D, TP}},
+                                       origin::SVector{D, Float64}, export_scale,
+                                       box_origin::NTuple{D, Int32}, box_dims::NTuple{D, Int32},
+                                       ::Val{Shifted}, n::Int32) where {D, TP, Shifted}
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        x = Position[i]
+        pos = Shifted ? (SVector{D, Float64}(x) + origin) : x
+        if !all(isfinite, pos)
+            overflow_flag[1] = Int32(1)
+            return nothing
+        end
+        c = cell_coords(pos, export_scale)
+        l1 = c[1] - box_origin[1]
+        l2 = c[2] - box_origin[2]
+        in_box = (l1 >= Int32(0)) & (l1 < box_dims[1]) & (l2 >= Int32(0)) & (l2 < box_dims[2])
+        idx0 = if D == 2
+            l1 + box_dims[1] * l2
+        else
+            l3 = c[3] - box_origin[3]
+            in_box &= (l3 >= Int32(0)) & (l3 < box_dims[3])
+            l1 + box_dims[1] * (l2 + box_dims[2] * l3)
+        end
+        if !in_box
+            overflow_flag[1] = Int32(1)
+            return nothing
+        end
+        w = (idx0 >> Int32(5)) + Int32(1)
+        bit = UInt32(1) << (idx0 & Int32(31))
+        if (bitmask[w] & bit) == UInt32(0)
+            CUDA.atomic_or!(pointer(bitmask, w), bit)
+        end
+    end
+    return nothing
+end
+
+function bitmask_popcount_kernel!(word_counts, bitmask, nwords::Int32)
+    w = thread_index()
+    w > nwords && return nothing
+    @inbounds word_counts[w] = Int32(count_ones(bitmask[w]))
+    return nothing
+end
+
+function compact_occupied_bitmask_kernel!(cells_out, header_out, bitmask, word_offsets,
+                                          overflow_flag, nwords::Int32, max_out::Int32)
+    w = thread_index()
+    w > nwords && return nothing
+    @inbounds begin
+        bits = bitmask[w]
+        base = word_offsets[w]
+        if w == nwords
+            total = base + Int32(count_ones(bits))
+            header_out[1] = min(total, max_out)
+            header_out[2] = overflow_flag[1] | Int32(total > max_out)
+        end
+        bits == UInt32(0) && return nothing
+        word_base = (w - Int32(1)) << Int32(5)
+        k = Int32(1)
+        while bits != UInt32(0)
+            b = Int32(trailing_zeros(bits))
+            bits &= bits - UInt32(1)
+            slot = base + k
+            slot <= max_out && (cells_out[slot] = word_base + b + Int32(1))
+            k += Int32(1)
+        end
+    end
+    return nothing
+end
+
+"""
+    enqueue_occupied_cells_gpu!(ws, linear_host, header_host, Position, origin, export_scale,
+                                box_origin, box_dims, box_ncells) -> Bool
+
+Launch the GPU bitmask occupancy + prefix-scan compaction kernels and enqueue
+asynchronous D2H copies into pinned `linear_host` and `header_host` on the
+current stream (zero host synchronization). Returns `true` if the GPU path was
+enqueued, or `false` if `box_ncells` is invalid / exceeds `MAX_GPU_OCCUPIED_CELLS`.
+"""
+function enqueue_occupied_cells_gpu!(ws::OccupiedCellsWorkspace,
+                                     linear_host::Vector{Int32}, header_host::Vector{Int32},
+                                     Position::CuVector{SVector{D, TP}},
+                                     origin::SVector{D, Float64}, export_scale,
+                                     box_origin::NTuple{D, Int32}, box_dims::NTuple{D, Int32},
+                                     box_ncells::Int64) where {D, TP}
+    n = length(Position)
+    (n > 0 && 1 <= box_ncells <= MAX_GPU_OCCUPIED_CELLS) || return false
+    nwords = cld(Int(box_ncells), 32)
+    ensure_occupied_capacity!(ws, nwords, n)
+    threads = SORT_THREADS
+
+    fill!(view(ws.bitmask, 1:nwords), UInt32(0))
+    fill!(ws.overflow_flag, Int32(0))
+    shifted = !iszero(origin)
+    @cuda threads=threads blocks=cld(n, threads) mark_occupied_bitmask_kernel!(
+        ws.bitmask, ws.overflow_flag, Position, origin, export_scale,
+        box_origin, box_dims, Val(shifted), Int32(n))
+    @cuda threads=threads blocks=cld(nwords, threads) bitmask_popcount_kernel!(
+        ws.word_counts, ws.bitmask, Int32(nwords))
+    scan_int32!(ws.scan_ws, view(ws.word_offsets, 1:nwords), view(ws.word_counts, 1:nwords); inclusive = false)
+    max_out = min(n, Int(box_ncells))
+    @cuda threads=threads blocks=cld(nwords, threads) compact_occupied_bitmask_kernel!(
+        ws.cells_dev, ws.header_dev, ws.bitmask, ws.word_offsets, ws.overflow_flag,
+        Int32(nwords), Int32(max_out))
+
+    GC.@preserve header_host ws begin
+        unsafe_copyto!(pointer(header_host), pointer(ws.header_dev), 2; async = true)
+    end
+    GC.@preserve linear_host ws begin
+        unsafe_copyto!(pointer(linear_host), pointer(ws.cells_dev), max_out; async = true)
+    end
+    return true
+end
+
+"""
+    decode_occupied_cells!(scratch, linear_cells, count, box_origin, box_dims) -> scratch
+
+Decode `count` ascending 1-based linear cell indices produced by
+`enqueue_occupied_cells_gpu!` into ascending `CartesianIndex{D}` coordinates
+in `scratch` without hashing or sorting.
+"""
+function decode_occupied_cells!(scratch::Vector{CartesianIndex{2}}, linear_cells::AbstractVector{Int32},
+                                count::Int, box_origin::NTuple{2, Int32}, box_dims::NTuple{2, Int32})
+    resize!(scratch, count)
+    o1, o2 = Int(box_origin[1]), Int(box_origin[2])
+    n1 = Int(box_dims[1])
+    @inbounds for k in 1:count
+        c0 = Int(linear_cells[k]) - 1
+        l1 = c0 % n1
+        l2 = c0 ÷ n1
+        scratch[k] = CartesianIndex(o1 + l1, o2 + l2)
+    end
+    return scratch
+end
+
+function decode_occupied_cells!(scratch::Vector{CartesianIndex{3}}, linear_cells::AbstractVector{Int32},
+                                count::Int, box_origin::NTuple{3, Int32}, box_dims::NTuple{3, Int32})
+    resize!(scratch, count)
+    o1, o2, o3 = Int(box_origin[1]), Int(box_origin[2]), Int(box_origin[3])
+    n1, n2 = Int(box_dims[1]), Int(box_dims[2])
+    @inbounds for k in 1:count
+        c0 = Int(linear_cells[k]) - 1
+        l1 = c0 % n1
+        t  = c0 ÷ n1
+        l2 = t % n2
+        l3 = t ÷ n2
+        scratch[k] = CartesianIndex(o1 + l1, o2 + l2, o3 + l3)
+    end
+    return scratch
+end
+
+"""
+    occupied_cells_gpu!(ws, Position, export_scale; grid, H, origin = zero(SVector{D, Float64})) -> Vector{CartesianIndex{D}}
+
+Synchronous convenience wrapper around `enqueue_occupied_cells_gpu!` with
+automatic host fallback for outlier boxes exceeding `MAX_GPU_OCCUPIED_CELLS`.
+Produces the exact same ascending `CartesianIndex{D}` vector as `occupied_cells_host`.
+"""
+function occupied_cells_gpu!(ws::OccupiedCellsWorkspace, Position::CuVector{SVector{D, TP}},
+                             export_scale; grid::CellGrid{D}, H,
+                             origin::SVector{D, Float64} = zero(SVector{D, Float64}),
+                             scratch::Vector{CartesianIndex{D}} = CartesianIndex{D}[]) where {D, TP}
+    n = length(Position)
+    n == 0 && (empty!(scratch); return scratch)
+    box_origin, box_dims, box_ncells = export_grid_box(grid, H, origin, export_scale)
+    if 1 <= box_ncells <= MAX_GPU_OCCUPIED_CELLS
+        header = Vector{Int32}(undef, 2)
+        linear = Vector{Int32}(undef, min(n, Int(box_ncells)))
+        if enqueue_occupied_cells_gpu!(ws, linear, header, Position, origin, export_scale, box_origin, box_dims, box_ncells)
+            CUDA.synchronize()
+            if header[2] == Int32(0)
+                return decode_occupied_cells!(scratch, linear, Int(header[1]), box_origin, box_dims)
+            end
+        end
+    end
+    return occupied_cells_host(Array(Position), export_scale, scratch; origin)
 end
 
 end # module

@@ -361,4 +361,126 @@ end
     end
 end
 
+@testset "GPU-side occupied_cells_gpu!, GridOutputTimes cadence, and SLIM_OUTPUT_VARIABLES" begin
+    @test_throws ArgumentError SimulationMetaData{3, Float32}(SimulationName = "g", SaveLocation = tempdir(), GridOutputTimes = 0.0)
+    @test_throws ArgumentError SimulationMetaData{3, Float32}(SimulationName = "g", SaveLocation = tempdir(), GridOutputTimes = -0.1)
+    @test_throws ArgumentError SimulationMetaData{3, Float32}(SimulationName = "g", SaveLocation = tempdir(), GridOutputTimes = NaN)
+    @test_throws ArgumentError SimulationMetaData{3, Float32}(SimulationName = "g", SaveLocation = tempdir(), GridOutputTimes = [0.2, 0.1])
+    @test_throws ArgumentError SimulationMetaData{3, Float32}(SimulationName = "g", SaveLocation = tempdir(), GridOutputTimes = [0.1, 0.1])
+    @test SLIM_OUTPUT_VARIABLES == ["Velocity", "Pressure", "Type"]
+
+    if !CUDA.functional()
+        @test_skip false
+    else
+        # 1. Exact agreement between occupied_cells_gpu! and occupied_cells_host across 2D/3D, R, Rx, origin shift, and outlier fallback.
+        for D in (2, 3), (R, Rx) in ((1, 4), (2, 4), (8, 8)), T in (Float32, Float64)
+            H = T(0.08)
+            inv_cut = inv(H)
+            export_scale = T(R) * inv_cut
+            pts_world = [SVector{D, Float64}(ntuple(d -> 0.015 * ((i * (3d + 1)) % 19) - 0.12, D)) for i in 1:250]
+            for shifted in (false, true)
+                origin = shifted ? SVector{D, Float64}(ntuple(d -> 50_000.0 * d, D)) : zero(SVector{D, Float64})
+                pts_dev_host = [SVector{D, T}(p) for p in pts_world]
+                pts_dev = CuArray(pts_dev_host)
+                cl = CellListWorkspace{D, T}(length(pts_dev_host); reach = R, x_reach = Rx)
+                GRID.prepare_cell_grid!(cl, pts_dev, inv_cut)
+                GRID.sync_cell_grid!(cl)
+                ws = OccupiedCellsWorkspace(length(pts_dev_host))
+                gpu_cells = occupied_cells_gpu!(ws, pts_dev, export_scale; grid = cl.grid, H, origin)
+                host_cells = GRID.occupied_cells_host(pts_dev_host, export_scale; origin)
+                @test gpu_cells == host_cells
+            end
+        end
+
+        # Outlier exceeding conservative box falls back cleanly to exact host result.
+        pts3 = [SVector{3, Float32}(0.01f0 * i, 0f0, 0f0) for i in 1:64]
+        pts3_dev = CuArray(pts3)
+        cl3 = CellListWorkspace{3, Float32}(length(pts3); reach = 1, x_reach = 4)
+        GRID.prepare_cell_grid!(cl3, pts3_dev, inv(0.08f0))
+        GRID.sync_cell_grid!(cl3)
+        # Move particle 1 far outside the previously computed grid without rebuilding
+        pts3[1] = SVector{3, Float32}(10.0f0, 0f0, 0f0)
+        copyto!(pts3_dev, pts3)
+        ws3 = OccupiedCellsWorkspace(length(pts3))
+        @test occupied_cells_gpu!(ws3, pts3_dev, inv(0.08f0); grid = cl3.grid, H = 0.08f0) ==
+              GRID.occupied_cells_host(pts3, inv(0.08f0))
+
+        # 2. Independent GridOutputTimes cadence (scalar, vector, empty) + SLIM_OUTPUT_VARIABLES.
+        function run_cadence(dir; grid_times, single_file, async, output_vars = copy(SLIM_OUTPUT_VARIABLES))
+            D = 3; T = Float32; R = 2
+            constants = SimulationConstants{T}(dx = 0.02, c₀ = 20, g = 0, CFL = 0.2)
+            kernel = SPHKernelInstance{D, T}(WendlandC2(); dx = constants.dx)
+            edge = kernel.H / R
+            positions = [SVector{D, Float64}(Tuple(c) .* (2.1 * Float64(edge)))
+                         for c in vec(CartesianIndices(ntuple(_ -> -1:2:1, D)))]
+            geometry = [SPHGeometry{D, T}(positions; Density = 1000, Type = Moving, GroupMarker = 1,
+                Motion = MotionDetails{D, T}(Velocity = 1, StartTime = -1, Duration = 2,
+                    Direction = SVector{D, T}(1, 0, 0)))]
+            meta = SimulationMetaData{D, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "cadence", SaveLocation = dir, SimulationTime = 0.016,
+                OutputTimes = 0.004, GridOutputTimes = grid_times, OutputVariables = output_vars,
+                ExportGridCells = true, ExportSingleVTKHDF = single_file,
+                GPUCellSubdivision = R, GPUXCellSubdivision = 4, GPUDoublePosition = true,
+                GPUAsyncOutput = async, GPUUseGraph = false,
+                VisualizeInParaview = false, OpenLogFile = false)
+            particles = AllocateDataStructures(geometry, meta)
+            logger = SimulationLogger(dir)
+            try
+                redirect_stdout(devnull) do
+                    RunSimulation(; SimGeometry = geometry, SimMetaData = meta, SimConstants = constants,
+                        SimKernel = kernel, SimParticles = particles, SimLogger = logger,
+                        SimViscosity = ArtificialViscosity(), SimDensityDiffusion = ZeroDensityDiffusion(),
+                        SimTimeStepping = SymplecticTimeStepping())
+                end
+            finally
+                close(logger.LoggerIo)
+            end
+            return (; particles, meta, kernel)
+        end
+
+        mktempdir() do dir
+            for async in (false, true)
+                # Scalar GridOutputTimes = 0.008 (2x coarser than OutputTimes = 0.004 -> 2 grid frames vs 4 particle frames)
+                d_scalar = mkpath(joinpath(dir, "scalar_$(async)"))
+                r_s = run_cadence(d_scalar; grid_times = 0.008, single_file = true, async)
+                h5open(joinpath(d_scalar, "cadence.vtkhdf"), "r") do f
+                    @test length(read(f["VTKHDF/Steps/Values"])) == 5 # t=0 + 4 output frames
+                    @test sort(collect(keys(f["VTKHDF/PointData"]))) == sort(SLIM_OUTPUT_VARIABLES)
+                end
+                h5open(joinpath(d_scalar, "cadence_GridCells.vtkhdf"), "r") do f
+                    gtimes = read(f["VTKHDF/Steps/Values"])
+                    @test length(gtimes) == 2
+                    @test gtimes[1] >= 0.008 && gtimes[2] >= 0.016
+                end
+
+                # Explicit vector GridOutputTimes = [0.004, 0.012]
+                d_vec = mkpath(joinpath(dir, "vec_$(async)"))
+                run_cadence(d_vec; grid_times = [0.004, 0.012], single_file = true, async)
+                h5open(joinpath(d_vec, "cadence_GridCells.vtkhdf"), "r") do f
+                    gtimes = read(f["VTKHDF/Steps/Values"])
+                    @test length(gtimes) == 2
+                    @test 0.004 <= gtimes[1] < 0.008
+                    @test 0.012 <= gtimes[2] < 0.016
+                end
+
+                # Empty vector GridOutputTimes = Float64[] -> 0 grid frames
+                d_empty = mkpath(joinpath(dir, "empty_$(async)"))
+                run_cadence(d_empty; grid_times = Float64[], single_file = true, async, output_vars = String[])
+                h5open(joinpath(d_empty, "cadence.vtkhdf"), "r") do f
+                    @test isempty(keys(f["VTKHDF/PointData"]))
+                end
+                h5open(joinpath(d_empty, "cadence_GridCells.vtkhdf"), "r") do f
+                    @test isempty(read(f["VTKHDF/Steps/Values"]))
+                end
+
+                # Multi-file with scalar GridOutputTimes = 0.008 -> only 2 CellGrid files
+                d_multi = mkpath(joinpath(dir, "multi_$(async)"))
+                run_cadence(d_multi; grid_times = 0.008, single_file = false, async)
+                grid_files = filter(f -> startswith(f, "CellGrid_cadence_") && endswith(f, ".vtkhdf"), readdir(d_multi))
+                @test length(grid_files) == 2
+            end
+        end
+    end
+end
+
 end

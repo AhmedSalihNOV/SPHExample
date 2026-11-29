@@ -492,9 +492,25 @@ mutable struct OutputDownload{D}
     changing_fields::UInt           # one bit per field to refresh between rebuilds
     rebuild_count::Union{Nothing, Int}
     origin::SVector{D, Float64}     # world-space origin subtracted on GPU upload
+    grid_linear::Vector{Int32}      # pinned/pooled ascending occupied linear cell indices
+    grid_header::Vector{Int32}      # 2-element [count, overflow_flag] from GPU occupied-cell pass
+    grid_box_origin::NTuple{D, Int32}
+    grid_box_dims::NTuple{D, Int32}
+    grid_gpu_used::Bool
+    grid_due::Bool
+    grid_fallback::Vector{CartesianIndex{D}}
 end
 
-function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = nothing) where {D}
+function OutputDownload{D}(fields, buffers, cid, ghost_index, floating, memory, event,
+                           changing_fields, rebuild_count) where {D}
+    zero_t = ntuple(_ -> Int32(0), Val(D))
+    return OutputDownload{D}(fields, buffers, nothing, cid, ghost_index, floating, memory, event,
+        changing_fields, rebuild_count, zero(SVector{D, Float64}),
+        Int32[], Int32[], zero_t, zero_t, false, false, CartesianIndex{D}[])
+end
+
+function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = nothing,
+                        gpu_grid::Bool = false) where {D}
     names = Symbol[:Position, fields...]
     length(names) <= 8 * sizeof(UInt) || throw(ArgumentError("Too many particle fields for the output download mask."))
     foreach(f -> require_particle_field(gpu, f), fields)
@@ -524,6 +540,9 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
         for f in names
     ]
     cid     = cells ? pinned(Int32, length(gpu)) : Int32[]
+    grid_linear = gpu_grid ? pinned(Int32, length(gpu)) : Int32[]
+    grid_header = gpu_grid ? pinned(Int32, 2) : Int32[]
+    zero_t = ntuple(_ -> Int32(0), Val(D))
     ghost_index = gpu.BoundarySlot !== nothing && any(f -> f in (:GhostPoints, :GhostNormals), fields) ?
         pinned(Int32, length(gpu.GhostIndex)) : nothing
     body_fields = D == 2 ? (:center, :velocity, :angle, :omega, :load_force, :load_torque) :
@@ -540,7 +559,8 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
         end)
     end
     return OutputDownload{D}(names, buffers, vel_rho, cid, ghost_index, body_state, memory,
-        CuEvent(CUDA.EVENT_DISABLE_TIMING), changing_fields, nothing, gpu.origin)
+        CuEvent(CUDA.EVENT_DISABLE_TIMING), changing_fields, nothing, gpu.origin,
+        grid_linear, grid_header, zero_t, zero_t, false, false, CartesianIndex{D}[])
 end
 
 # Asynchronous device to host copy into page-locked memory on the current stream.
@@ -563,8 +583,12 @@ group markers and cell IDs cannot change between rebuilds. After the first
 download for that count, the same staging slot reuses those fields. The
 default downloads every field.
 """
-function enqueue_download!(dl::OutputDownload, gpu::GPUParticles; floating = nothing,
-                           rebuild_count::Union{Nothing, Int} = nothing)
+function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating = nothing,
+                           rebuild_count::Union{Nothing, Int} = nothing,
+                           occ_ws::Union{Nothing, OccupiedCellsWorkspace} = nothing,
+                           grid::Union{Nothing, CellGrid{D}} = nothing,
+                           H = nothing, export_scale = nothing,
+                           export_grid::Bool = false) where {D}
     dl.floating !== nothing && floating === nothing &&
         throw(ArgumentError("This output frame requires floating-body state when enqueuing its download."))
     reuse_order = rebuild_count !== nothing && dl.rebuild_count === rebuild_count
@@ -584,6 +608,17 @@ function enqueue_download!(dl::OutputDownload, gpu::GPUParticles; floating = not
     if dl.floating !== nothing
         for (name, buf) in pairs(dl.floating)
             copy_async!(buf, getproperty(floating, name))
+        end
+    end
+    dl.grid_due = export_grid
+    dl.grid_gpu_used = false
+    if export_grid && occ_ws !== nothing && grid !== nothing && !isempty(dl.grid_linear) && !isempty(dl.grid_header)
+        box_origin, box_dims, box_ncells = export_grid_box(grid, H, gpu.origin, export_scale)
+        if enqueue_occupied_cells_gpu!(occ_ws, dl.grid_linear, dl.grid_header,
+                gpu.Position, gpu.origin, export_scale, box_origin, box_dims, box_ncells)
+            dl.grid_box_origin = box_origin
+            dl.grid_box_dims = box_dims
+            dl.grid_gpu_used = true
         end
     end
     CUDA.record(dl.event)
@@ -615,10 +650,13 @@ function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where
     ]
     need_ghosts = prototype.ghost_index !== nothing &&
         (selected === nothing || any(f -> f in (:GhostPoints, :GhostNormals), selected))
+    zero_t = ntuple(_ -> Int32(0), Val(D))
     return OutputDownload{D}(prototype.fields, buffers, vel_rho, similar(prototype.cid),
         need_ghosts ? similar(prototype.ghost_index) : nothing,
         prototype.floating === nothing ? nothing : map(similar, prototype.floating),
-        CUDA.HostMemory[], prototype.event, UInt(0), nothing, prototype.origin)
+        CUDA.HostMemory[], prototype.event, UInt(0), nothing, prototype.origin,
+        similar(prototype.grid_linear), similar(prototype.grid_header),
+        zero_t, zero_t, false, false, CartesianIndex{D}[])
 end
 
 # Only the collector acquires frames and updates `allocated`; the writer returns
@@ -648,7 +686,8 @@ function acquire_output_frame!(pool::OutputFramePool)
     return frame
 end
 
-function collect_download!(frame::OutputDownload, staging::OutputDownload)
+function collect_download!(frame::OutputDownload{D}, staging::OutputDownload{D};
+                           export_scale = nothing) where {D}
     CUDA.synchronize(staging.event)
     for (f, dst, src) in zip(frame.fields, frame.buffers, staging.buffers)
         staging.vel_rho !== nothing && f in (:Velocity, :Density) && continue
@@ -660,6 +699,24 @@ function collect_download!(frame::OutputDownload, staging::OutputDownload)
     if frame.floating !== nothing
         for (dst, src) in zip(frame.floating, staging.floating)
             copyto!(dst, src)
+        end
+    end
+    frame.grid_due = staging.grid_due
+    frame.grid_gpu_used = false
+    empty!(frame.grid_fallback)
+    if staging.grid_due
+        if staging.grid_gpu_used && !isempty(staging.grid_header) && staging.grid_header[2] == Int32(0)
+            m = Int(staging.grid_header[1])
+            frame.grid_header[1] = Int32(m)
+            frame.grid_header[2] = Int32(0)
+            m > 0 && copyto!(frame.grid_linear, 1, staging.grid_linear, 1, m)
+            frame.grid_box_origin = staging.grid_box_origin
+            frame.grid_box_dims = staging.grid_box_dims
+            frame.grid_gpu_used = true
+        elseif export_scale !== nothing
+            # Rare outlier fallback or unplanned overshoot: compute from staging Position
+            # before the staging buffer returns to the producer.
+            occupied_cells_host(first(staging.buffers), export_scale, frame.grid_fallback; origin = staging.origin)
         end
     end
     return frame
@@ -708,6 +765,59 @@ Release the page-locked staging buffers; the download must not be used afterward
 function free!(dl::OutputDownload)
     foreach(CUDA.free, dl.memory)
     empty!(dl.memory)
+    return nothing
+end
+
+mutable struct GridExportSchedule
+    mode::Union{Nothing, Float64, Vector{Float64}}
+    initial_time::Float64
+    sim_time::Float64
+    index::Int
+    next_time::Float64
+end
+
+function GridExportSchedule(mode::Union{Nothing, Float64, Vector{Float64}}, initial_time::Float64, sim_time::Float64)
+    if mode === nothing
+        return GridExportSchedule(nothing, initial_time, sim_time, 1, -Inf)
+    elseif mode isa Float64
+        return GridExportSchedule(mode, initial_time, sim_time, 1, min(initial_time + mode, sim_time))
+    else
+        idx = searchsortedfirst(mode, initial_time + 1e-12 * max(1.0, abs(initial_time)))
+        nxt = idx <= length(mode) ? mode[idx] : Inf
+        return GridExportSchedule(mode, initial_time, sim_time, idx, nxt)
+    end
+end
+
+@inline function grid_export_due(s::GridExportSchedule, t::Float64)
+    s.mode === nothing && return true
+    isfinite(s.next_time) || return false
+    return t >= s.next_time - 1e-12 * max(1.0, abs(s.next_time))
+end
+
+function advance_grid_export!(s::GridExportSchedule, t::Float64)
+    s.mode === nothing && return nothing
+    tol = 1e-12 * max(1.0, abs(t))
+    if s.mode isa Float64
+        if s.next_time >= s.sim_time - tol && t >= s.sim_time - tol
+            s.next_time = Inf
+            return nothing
+        end
+        while s.next_time <= t + tol
+            s.index += 1
+            candidate = s.initial_time + s.index * s.mode
+            if candidate >= s.sim_time - tol
+                s.next_time = s.next_time < s.sim_time - tol ? s.sim_time : Inf
+                break
+            else
+                s.next_time = candidate
+            end
+        end
+    else
+        while s.index <= length(s.mode) && s.mode[s.index] <= t + tol
+            s.index += 1
+        end
+        s.next_time = s.index <= length(s.mode) ? s.mode[s.index] : Inf
+    end
     return nothing
 end
 
@@ -2921,12 +3031,13 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
 
     pair_signal = workspace_reused ? SimWorkspace.buffers.pair_signal :
         simulation_pair_signal(sup.PairSignal, NumberOfPoints, state.configuration.effective, red.nblocks)
+    occ_ws = SimMetaData.ExportGridCells ? OccupiedCellsWorkspace(NumberOfPoints) : nothing
     if SimWorkspace !== nothing
         SimWorkspace.signature = workspace_signature_value
         SimWorkspace.buffers = (; gpu, red, cl, sup, state, pair_signal)
     end
     gpu_buffers = (; particles = gpu, support = sup, cells = cl,
-        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning,red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache))
+        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning,red.partial, state.raw_dev, state.blocks_done, diagnostics, pair_signal, ghost_cache, occ_ws))
 
     initial_floating = floating.active ? floating_state(floating) : nothing
     floating_markers = [geom.GroupMarker for geom in SimGeometry if geom.Type == Floating]
@@ -2994,7 +3105,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     # frames into a reusable, memory-budgeted host queue. The disk writer owns
     # SimParticles and consumes queued frames in order. Staging buffers return
     # before any HDF5 work; backpressure occurs only when the host queue fills.
-    staging = OutputDownload{Dimensions}[OutputDownload(gpu, download_fields; cells = SimMetaData.ExportGridCells, floating)
+    staging = OutputDownload{Dimensions}[OutputDownload(gpu, download_fields; cells = false,
+                                         gpu_grid = SimMetaData.ExportGridCells, floating)
                                          for _ in 1:(SimMetaData.GPUAsyncOutput ? OUTPUT_STAGING_FRAMES : 1)]
     prototype = first(staging)
     measurement_fields = isempty(measurement_raw) ?
@@ -3004,7 +3116,6 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         any(f -> f in (:GhostPoints, :GhostNormals), measurement_fields)
     pooled_fields = if direct_writer_slabs
         needed = Symbol[]
-        SimMetaData.ExportGridCells && push!(needed, :Position)
         measurement_fields === nothing || append!(needed, measurement_fields)
         unique!(needed)
     else
@@ -3013,11 +3124,13 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     _buffer_bytes(buf) = buf isa Vector ? sizeof(buf) : 0
     pinned_frame_bytes = sum(_buffer_bytes, prototype.buffers; init = 0) +
         (prototype.vel_rho === nothing ? 0 : sizeof(prototype.vel_rho)) + sizeof(prototype.cid) +
+        sizeof(prototype.grid_linear) + sizeof(prototype.grid_header) +
         (prototype.ghost_index === nothing ? 0 : sizeof(prototype.ghost_index)) +
         (prototype.floating === nothing ? 0 : sum(sizeof, prototype.floating))
     need_pooled_vr = prototype.vel_rho !== nothing && any(f -> f in (:Velocity, :Density), pooled_fields)
     pooled_frame_bytes = sum(_buffer_bytes(buf) for (f, buf) in zip(prototype.fields, prototype.buffers) if f in pooled_fields; init = 0) +
         (need_pooled_vr ? sizeof(prototype.vel_rho) : 0) + sizeof(prototype.cid) +
+        sizeof(prototype.grid_linear) + sizeof(prototype.grid_header) +
         ((!direct_writer_slabs || has_ghost_measurements) && prototype.ghost_index !== nothing ? sizeof(prototype.ghost_index) : 0) +
         (prototype.floating === nothing ? 0 : sum(sizeof, prototype.floating))
     queue_frames = if !SimMetaData.GPUAsyncOutput
@@ -3055,8 +3168,13 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     # These modes can change particle types or expose device arrays between rebuilds.
     reuse_output_order = !cl.fixed_grid && open_boundary === nothing &&
         !(SimTimeStepping isa DualSPHysicsSymplectic) && SimStateSampling === nothing && SimDensityObserver === nothing
+    export_scale = typeof(SimKernel.H⁻¹)(SimMetaData.GPUCellSubdivision) * SimKernel.H⁻¹
+    grid_schedule = GridExportSchedule(SimMetaData.GridOutputTimes, Float64(initial_time), Float64(SimMetaData.SimulationTime))
+    current_grid_due = Ref(false)
     enqueue_frame!(dl) = enqueue_download!(dl, gpu; floating,
-        rebuild_count = reuse_output_order ? cl.nrebuilds : nothing)
+        rebuild_count = reuse_output_order ? cl.nrebuilds : nothing,
+        occ_ws, grid = cl.grid, H = SimKernel.H, export_scale,
+        export_grid = current_grid_due[])
     # Queue each next batch of steps before waiting for the current one when
     # the device makes every timestep and output decision of a batch. Sampled
     # or clipped schedules, timestep diagnostics, stage observers, synchronized
@@ -3097,12 +3215,19 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             merge(dl.floating, (; center = [SVector{Dimensions, Float64}(c) + dl.origin for c in dl.floating.center])))
         SimMetaData.IndexCounter = length(UniqueCells)
         output.save_particles(job.counter, job.time; download = dl, staged_slot = direct_writer_slabs)
-        if SimMetaData.ExportGridCells
-            # Bin the downloaded positions into cubic export cells of edge H / GPUCellSubdivision,
-            # not the cells from the last neighbor rebuild or anisotropic x-subcells.
-            export_scale = typeof(SimKernel.H⁻¹)(reach(job.grid)) * SimKernel.H⁻¹
-            grid_cells = occupied_cells_host(first(dl.buffers), export_scale,
-                grid_cells_scratch, grid_cells_seen; origin = dl.origin)
+        if SimMetaData.ExportGridCells && dl.grid_due
+            # Decode GPU-extracted occupied cubic export cells (edge H / GPUCellSubdivision),
+            # falling back to host binning only if the conservative device box overflowed.
+            grid_cells = if dl.grid_gpu_used && !isempty(dl.grid_header) && dl.grid_header[2] == Int32(0)
+                decode_occupied_cells!(grid_cells_scratch, dl.grid_linear, Int(dl.grid_header[1]),
+                    dl.grid_box_origin, dl.grid_box_dims)
+            elseif !isempty(dl.grid_fallback)
+                dl.grid_fallback
+            else
+                occupied_cells_host(first(dl.buffers), export_scale,
+                    grid_cells_scratch, grid_cells_seen; origin = dl.origin)
+            end
+            SimMetaData.IndexCounter = length(grid_cells)
             output.save_grid(job.counter, grid_cells, SimParticles, job.time)
         end
         if !SimMetaData.GPUAsyncOutput
@@ -3130,7 +3255,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             try
                 for job in jobs
                     frame = acquire_output_frame!(host_frames)
-                    collect_download!(frame, job.download)
+                    collect_download!(frame, job.download; export_scale)
                     direct_writer_slabs && output.stage_particles(job.download)
                     put!(free, job.download)
                     put!(ready, OutputFrameJob{Dimensions}(frame, job.counter,
@@ -3270,6 +3395,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         while true
             frame_deadline = next_output_time(SimMetaData)
             sample_deadline = sample_index <= length(sample_times) ? sample_times[sample_index] : Inf
+            current_grid_due[] = SimMetaData.ExportGridCells && grid_export_due(grid_schedule, Float64(frame_deadline))
             if pipeline !== nothing
                 # The interval after this one, if the run continues past this frame.
                 pipeline.deadline = frame_deadline < SimMetaData.SimulationTime ?
@@ -3314,16 +3440,26 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             end
 
             @timeit HourGlass "13 Output Frame" begin
+                grid_due_now = SimMetaData.ExportGridCells && grid_export_due(grid_schedule, Float64(t_out))
                 dl = if pipeline !== nothing && pipeline.download !== nothing
                     # Already copied behind the batch that reached this frame.
                     queued = pipeline.download
                     pipeline.download = nothing
                     pipeline.frames += 1
+                    if grid_due_now && !queued.grid_due
+                        queued.grid_due = true
+                        queued.grid_gpu_used = false
+                    elseif !grid_due_now && queued.grid_due
+                        queued.grid_due = false
+                        queued.grid_gpu_used = false
+                    end
                     queued
                 else
                     staged = @timeit HourGlass "13a Wait For Staging Buffers" take!(free)
+                    current_grid_due[] = grid_due_now
                     enqueue_frame!(staged)
                 end
+                grid_due_now && advance_grid_export!(grid_schedule, Float64(t_out))
                 job = OutputFrameJob{Dimensions}(dl, counter, Float64(t_out), grid)
                 if SimMetaData.GPUAsyncOutput
                     put!(jobs, job)

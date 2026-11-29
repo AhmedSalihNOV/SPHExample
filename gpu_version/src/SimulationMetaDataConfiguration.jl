@@ -9,7 +9,7 @@ export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShif
        MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, ClonedPressureBoundary,
        LogMode, NoLog, StoreLog,
        TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, DualSPHysicsSymplectic,
-       OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
+       OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, SLIM_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
 
 # CPU-compatible mode types mirror the CPU package. They select code paths at compile
 # time (as type parameters of `SimulationMetaData`) instead of run time flags,
@@ -389,6 +389,7 @@ mutable struct SimulationMetaData{Dimensions,
     VisualizeInParaview::Bool
     ExportSingleVTKHDF::Bool
     ExportGridCells::Bool
+    GridOutputTimes::Union{Nothing, Float64, Vector{Float64}}
     OutputVariables::Vector{String}
     OpenLogFile::Bool
     TimeSteppingMode::TimeSteppingMode
@@ -486,6 +487,14 @@ const DEFAULT_OUTPUT_VARIABLES = [
     "GroupMarker",
 ]
 
+# Compact production preset: omits `Density`, `ID`, and `GroupMarker` (~38% less
+# PointData per frame while retaining velocity, pressure, and particle type).
+const SLIM_OUTPUT_VARIABLES = [
+    "Velocity",
+    "Pressure",
+    "Type",
+]
+
 """
     resolve_output_variables!(SimMetaData) -> Vector{String}
 
@@ -523,6 +532,18 @@ end
 
 _output_times(::Type{T}, x::Real) where {T} = T(x)
 _output_times(::Type{T}, x::AbstractVector) where {T} = Vector{T}(x)
+_grid_output_times(::Nothing) = nothing
+function _grid_output_times(x::Real)
+    v = Float64(x)
+    (isfinite(v) && v > 0.0) || throw(ArgumentError("GridOutputTimes interval must be finite and positive, got $x"))
+    return v
+end
+function _grid_output_times(x::AbstractVector)
+    v = Vector{Float64}(x)
+    all(isfinite, v) || throw(ArgumentError("GridOutputTimes timestamps must be finite"))
+    all(>(0.0), diff(v)) || throw(ArgumentError("GridOutputTimes timestamps must be strictly increasing"))
+    return v
+end
 
 function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         SimulationName::String,
@@ -540,6 +561,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         VisualizeInParaview::Bool               = true,
         ExportSingleVTKHDF::Bool                = true,
         ExportGridCells::Bool                   = false,
+        GridOutputTimes                         = nothing,
         OutputVariables::Vector{String}         = copy(DEFAULT_OUTPUT_VARIABLES),
         OpenLogFile::Bool                       = true,
         TimeSteppingMode::TimeSteppingMode      = SingleNeighborTimeStepping(),
@@ -602,6 +624,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         OutputIterationCounter, StepsTakenForLastOutput,
         FloatType(CurrentTimeStep), Float64(TotalTime), Float64(SimulationTime),
         IndexCounter, VisualizeInParaview, ExportSingleVTKHDF, ExportGridCells,
+        _grid_output_times(GridOutputTimes),
         OutputVariables, OpenLogFile, TimeSteppingMode, VariableResolution,
         GPUSyncTimers, GPUDeterministicSort, GPUMaxCells, GPUInteractionThreads, GPULanesPerParticle,
         GPUMDBCThreads, GPUMDBCLanesPerGhost, GPUShortRowBitWalk,
@@ -640,6 +663,8 @@ SimulationMetaData{D,T}(; kwargs...) where {D,T} =
 function Base.setproperty!(m::SimulationMetaData{D, T}, name::Symbol, x) where {D, T}
     if name === :OutputTimes
         return setfield!(m, name, _output_times(Float64, x))
+    elseif name === :GridOutputTimes
+        return setfield!(m, name, _grid_output_times(x))
     elseif name === :GPUCellSubdivision
         v = convert(Int, x)
         v >= 1 || throw(ArgumentError("GPUCellSubdivision must be at least 1, got $v"))

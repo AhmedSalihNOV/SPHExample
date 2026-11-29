@@ -292,6 +292,67 @@ if CUDA.functional()
             @test eval_drho(true, fm) == eval_drho(false, fm)
         end
     end
+
+    @testset "stationary mDBC GhostQueryCache matches uncached across modes" begin
+        for (D, T, B, R, part, dp) in (
+            (2, Float32, SimpleMDBC,  1, true,  true),
+            (2, Float32, UpdatedMDBC, 1, true,  true),
+            (2, Float64, SimpleMDBC,  2, false, false),
+            (3, Float32, SimpleMDBC,  1, true,  true),
+            (3, Float32, SimpleMDBC,  2, true,  true),
+            (3, Float32, UpdatedMDBC, 2, true,  true),
+        )
+            mktempdir() do save
+                kw = build_tank_case(T, D, B, save; boundary_forces = false,
+                    double_position = dp, partitioned = part, sim_time = T(0.004))
+                meta = kw.SimMetaData
+                meta.GPUCellSubdivision = R
+                meta.GPUXCellSubdivision = 4
+                meta.OutputIterationCounter = 1
+                host = AllocateDataStructures(kw.SimGeometry, meta)
+                # Add a distant dry fixed wall particle to verify row_mask == 0 handling.
+                dx = kw.SimConstants.dx
+                V = SVector{D, T}
+                dry_w = V(ntuple(d -> T(20) * dx, D))
+                dry_n = V(ntuple(d -> d == D ? T(2) * dx : zero(T), D))
+                push!(kw.SimGeometry, SPHGeometry{D, T}(
+                    Particles = particle_struct_array([dry_w], T(1000); GhostPoints = [dry_w + dry_n], GhostNormals = [dry_n]),
+                    GroupMarker = 9, Type = Fixed))
+                host = AllocateDataStructures(kw.SimGeometry, meta)
+
+                function eval_cached(use_cache::Bool)
+                    gpu = upload_particles(host, meta)
+                    cl = CellListWorkspace{D, position_float_type(meta)}(length(host); reach = R, x_reach = 4, partitioned = part)
+                    sup = GPUSupportArrays{D, T}(gpu, meta)
+                    red = SPHExampleGPU.GPUReductions.ReductionWorkspace{SVector{3, T}}(length(host))
+                    motion = DRIVER.MotionArrays(kw.SimGeometry, host)
+                    m_local = deepcopy(meta)
+                    m_local.OutputIterationCounter = 1
+                    state = SPHExampleGPU.GPUStepState.StepState{T}(; time = 0.0, iteration = 0, dx = one(T) + kw.SimKernel.h)
+                    cfg = effective_configuration(m_local, kw.SimKernel, kw.SimDensityDiffusion, kw.SimViscosity; particle_count = length(host))
+                    ps = DRIVER.simulation_pair_signal(sup.PairSignal, length(host), cfg.effective, red.nblocks)
+                    gc = use_cache ? K.GhostQueryCache{D, T}(length(gpu.GhostIndex); pos_cells = uses_pos_cells(sup)) : nothing
+                    DRIVER.SimulationLoop(kw.SimDensityDiffusion, kw.SimViscosity, kw.SimKernel, m_local,
+                        kw.SimConstants, gpu, cl, sup, red, motion, state;
+                        pair_signal = ps, stationary_walls = true, ghost_cache = gc)
+                    CUDA.synchronize()
+                    ord = sortperm(Array(gpu.ID))
+                    dry_count = gc === nothing ? 0 : count(m -> m.row_mask == UInt32(0), Array(gc.meta))
+                    return (; steps = m_local.Iteration, rebuilds = cl.nrebuilds, dry_count,
+                              pos = Array(gpu.Position)[ord], vel = Array(gpu.Velocity)[ord], rho = Array(gpu.Density)[ord])
+                end
+
+                ref = eval_cached(false)
+                cached = eval_cached(true)
+                @test cached.steps == ref.steps > 1
+                @test cached.rebuilds == ref.rebuilds
+                @test cached.dry_count >= 1
+                @test cached.pos == ref.pos
+                @test cached.vel == ref.vel
+                @test cached.rho == ref.rho
+            end
+        end
+    end
 end
 
 end

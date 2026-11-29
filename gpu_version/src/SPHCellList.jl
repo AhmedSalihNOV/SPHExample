@@ -1240,6 +1240,17 @@ function floating_mdbc_state(ctx, half::Bool)
         f.pause, fraction = half ? 0.5 : 0.0)
 end
 
+refresh_ghost_query_cache!(::Nothing, gpu, cl, sup, SimKernel) = nothing
+function refresh_ghost_query_cache!(cache, gpu, cl, sup, SimKernel)
+    GPUKernels.launch_refresh_ghost_query_cache!(
+        cache, gpu.Position, gpu.GhostPoints, gpu.GhostIndex,
+        gpu.Type, cl.CellStart, cl.grid_dev, SimKernel;
+        pos_cells = sup.PosCells,
+        compact_ghosts = Val(gpu.BoundarySlot !== nothing),
+        fluid_only = Val(cl.partitioned))
+    return nothing
+end
+
 function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = false)
     (; gpu, sup, cl, SimKernel, SimConstants) = ctx
     threads = get(ctx, :mdbc_threads, ctx.threads)
@@ -1259,6 +1270,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
     vel_rho = get(ctx, :use_vel_rho, false) ? (half ? sup.VelRhoₙ⁺ : sup.VelRho) : nothing
     cell_overflow = get(ctx, :cell_overflow, nothing)
     spherical_row_clip = get(ctx, :spherical_row_clip, Val(false))
+    ghost_cache = get(ctx, :ghost_cache, nothing)
     if boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, cl.grid_dev,
@@ -1270,7 +1282,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
-            fluid_only = Val(cl.partitioned), vel_rho, cell_overflow, spherical_row_clip)
+            fluid_only = Val(cl.partitioned), vel_rho, cell_overflow, spherical_row_clip, ghost_cache)
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
             cl.CellStart, cl.grid_dev, step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
@@ -1279,7 +1291,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = sup.InvDensity,
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
-            fluid_only = Val(cl.partitioned), vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip)
+            fluid_only = Val(cl.partitioned), vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache)
     end
     return nothing
 end
@@ -1851,7 +1863,8 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                         floating = nothing, external_forces = (), damping = (), rotation = nothing, open_boundary = nothing,logger = nothing, diagnostics = nothing,
                         divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
                         sample_deadline = Inf, clip_to_sample = false, pair_signal = sup.PairSignal,
-                        pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false) where {Dimensions, FloatType, SMode, KMode, BMode, LMode,
+                        pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false,
+                        ghost_cache = nothing) where {Dimensions, FloatType, SMode, KMode, BMode, LMode,
                                                    SDD <: SPHDensityDiffusion, SV <: SPHViscosity}
     validate_shifting(SMode, SimMetaData.TimeSteppingMode, SimMetaData.VariableResolution)
     if divergence_cleaning !== nothing
@@ -1969,7 +1982,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
              frozen_particles = Val(open_boundary !== nothing || cl.frozen_total > 0), cache_final_state, fuse_predictor, diagnostics,
              periodic_cell_coordinates = SimMetaData.GPUPeriodicCellCoordinates,
              logger = LMode === StoreLog ? logger : nothing,
-             density_observer, pair_signal, stationary_walls,
+             density_observer, pair_signal, stationary_walls, ghost_cache,
              use_vel_rho, cell_overflow, spherical_row_clip, rebuild_skin, rebuild_limit)
 
     frame_time = next_output_time(SimMetaData)
@@ -1993,6 +2006,9 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     initialize_external_forces = !state.primed && (!isempty(external_forces) || sup.PairSignal !== nothing)
     if !state.primed
         # A caller may supply an already sorted cell list with fresh support arrays.
+        if ghost_cache !== nothing && cl.nrebuilds > 0
+            refresh_ghost_query_cache!(ghost_cache, gpu, cl, sup, SimKernel)
+        end
         if use_vel_rho && cl.nrebuilds > 0
             launch_pack_vel_rho!(sup.VelRho, gpu.Velocity, gpu.Density)
         end
@@ -2107,6 +2123,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                     preserve_pressure = cl.nrebuilds == 0, kernel = SimKernel,
                     logger, time = SimMetaData.TotalTime, iteration = SimMetaData.Iteration,
                     inactive_particles = open_boundary !== nothing, sort_inactive = open_boundary === nothing)
+                refresh_ghost_query_cache!(ghost_cache, gpu, cl, sup, SimKernel)
                 if sup.PeriodicImages !== nothing
                     configure_periodic_images!(sup.PeriodicImages,cl.periodicity,cl.grid,SimKernel)
                     if image_generation != sup.PeriodicImages.cl.generation
@@ -2599,6 +2616,14 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         stationary_walls = !motion.active && rotation === nothing && !floating.active &&
             all(i -> SimParticles.Type[i] == Fluid || (SimParticles.Type[i] == Fixed && iszero(SimParticles.Velocity[i])),
                 eachindex(SimParticles.Type))
+        ghost_cache = if BMode !== NoMDBC && stationary_walls && SimMetaData.Periodicity === nothing &&
+                open_boundary === nothing && !isempty(gpu.GhostIndex) &&
+                !(SimTimeStepping isa DualSPHysicsSymplectic) &&
+                (2 * SimMetaData.GPUCellSubdivision + 1)^(Dimensions - 1) <= 32
+            GPUKernels.GhostQueryCache{Dimensions, FloatType}(length(gpu.GhostIndex); pos_cells = uses_pos_cells(sup))
+        else
+            nothing
+        end
         CUDA.synchronize()
     end
 
@@ -2609,7 +2634,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         SimWorkspace.buffers = (; gpu, red, cl, sup, state, pair_signal)
     end
     gpu_buffers = (; particles = gpu, support = sup, cells = cl,
-        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning,red.partial, state.f, state.i, state.blocks_done, diagnostics, pair_signal))
+        auxiliary = (motion, rotation, external_forces, floating, open_boundary,divergence_cleaning,red.partial, state.f, state.i, state.blocks_done, diagnostics, pair_signal, ghost_cache))
 
     initial_floating = floating.active ? floating_state(floating) : nothing
     floating_markers = [geom.GroupMarker for geom in SimGeometry if geom.Type == Floating]
@@ -2953,7 +2978,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
                                                                  SimConstants, gpu, cl, sup, red, motion, state;
                                                                  floating = floating, external_forces, damping, divergence_cleaning, rotation, open_boundary,logger = SimLogger, diagnostics,
                                                                  density_observer = SimDensityObserver, output_clip_times = SimOutputClipTimes,
-                                                                 sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls)
+                                                                 sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache)
             accepted_time = SimMetaData.TotalTime
             if sample_index <= length(sample_times) && accepted_time >= sample_deadline
                 if sample_floating

@@ -3968,6 +3968,29 @@ Paired alternating end-to-end `RunSimulation` timings (`NVIDIA RTX A1000 Laptop 
 density-diffusion pair orientation; keep `GPUCellSubdivision = 1` and
 `GPUXCellSubdivision = 1` for strict CPU reference comparisons.)*
 
+### Stationary mDBC ghost-query cache and precomputed Wendland C2 gradient constants
+
+- **Precomputed `WendlandC2` gradient constants:** `SPHKernelInstance` caches
+  `αD_grad = αD * (5/8) * h⁻²` and `αD_grad_fused = αD * (-5) * h⁻²`, removing
+  loop-invariant multiplications from `radial_gradient_factor` and
+  `kernel_value_and_radial_factor` (especially under strict-math mDBC kernels).
+- **Stationary mDBC `GhostQueryCache`:** For stationary nonperiodic `SimpleMDBC`
+  and `UpdatedMDBC`/`DBCPlus` runs with `(2R + 1)^(D - 1) <= 32` (covering
+  `R = 1` and `R = 2` in 3D), `RunSimulation` caches each ghost's reference
+  point (`PosCell` or `SVector`), boundary-to-ghost offset `Position[i] - gp` in
+  working precision, local grid cell `lg`, and a 32-bit non-empty fluid row
+  bitmask (`row_mask`), refreshed on each cell-list rebuild (44 bytes/ghost in
+  3D `Float32`, 0 bytes for DBC, moving, floating, or periodic runs). Each mDBC
+  step skips `Float64` `Position`/`GhostPoints` loads, skips `map_floor` and
+  `cell_anchor` arithmetic, and iterates only fluid-occupied rows (`row_mask == 0`
+  exits immediately for dry walls). Results are bit-exact (`max |Δx| = 0`,
+  `max |Δρ| = 0`). On `NVIDIA RTX A1000 Laptop GPU` (`sm_86`, `Float32` physics /
+  `Float64` positions, `Rx = 4`, CUDA graphs): isolated mDBC replay improved by
+  **+7.2%** (`R=1`) / **+9.8%** (`R=2`) on `Duckling3D` `SimpleMDBC` and
+  **+5.7%** (`R=1`) / **+10.8%** (`R=2`) on `UpdatedMDBC`, yielding **+1.8%** to
+  **+6.2%** end-to-end solver speedups (`StillWedge2D` and `Duckling3D`, 314–320
+  steps, `GPUBoundaryForces = false`).
+
 ### Reusing GPU workspaces for parameter sweeps
 
 Pass one `GPUWorkspace()` to successive same-shape runs:

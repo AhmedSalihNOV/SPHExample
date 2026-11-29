@@ -36,6 +36,8 @@ CubicSpline{T}() where {T} = CubicSpline{T}(one(T))
     H²::FloatType  = H * H
     αD::FloatType
     η²::FloatType  = (0.01 * h)^2
+    αD_grad::FloatType = αD * FloatType(5//8) * (h⁻¹ * h⁻¹)
+    αD_grad_fused::FloatType = αD * FloatType(-5) * (h⁻¹ * h⁻¹)
 end
 
 function SPHKernelInstance{D,T}(
@@ -84,13 +86,12 @@ end
 end
 
 @inline function radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC2}, q::T) where {T}
-    (; h⁻¹, αD) = kernel
     # Subhan Allah, if this math is correct, then η² can be avoided
     # denom = (q * h + η²)
     # factor = αD * 5 * (q - 2)^3 * q / (8 * h * denom)
-    # αD * 5 * (q - 2)^3 / (8 h²) written without a division: h⁻² = h⁻¹ * h⁻¹
-    qₘ₂    = q - T(2)
-    return αD * T(5//8) * qₘ₂ * qₘ₂ * qₘ₂ * (h⁻¹ * h⁻¹)
+    # αD * 5 * (q - 2)^3 / (8 h²) with precomputed `αD_grad = αD * (5/8) * h⁻²`.
+    qₘ₂ = q - T(2)
+    return kernel.αD_grad * (qₘ₂ * qₘ₂ * qₘ₂)
 end
 
 @inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC2}, q, xᵢⱼ) = radial_gradient_factor(kernel, q) * xᵢⱼ
@@ -130,11 +131,10 @@ end
 end
 
 @inline function kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandC2}, q::T) where {T}
-    (; h⁻¹, αD) = kernel
     s = muladd(-q, T(1//2), one(T))
     s² = s * s
-    value = αD * s² * s² * muladd(T(2), q, one(T))
-    factor = αD * T(-5) * s² * s * (h⁻¹ * h⁻¹)
+    value = kernel.αD * s² * s² * muladd(T(2), q, one(T))
+    factor = kernel.αD_grad_fused * (s² * s)
     return value, factor
 end
 

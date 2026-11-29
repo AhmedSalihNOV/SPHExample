@@ -19,6 +19,10 @@ using StaticArrays
                 @test isapprox(gradient[1], ∇Wᵢⱼ(kernel, q, x)[1]; rtol = 8eps(T), atol = 0)
                 @test all(iszero, gradient[2:end])
             end
+            if shape isa WendlandC2
+                @test isapprox(kernel.αD_grad, kernel.αD * T(5//8) * (kernel.h⁻¹ * kernel.h⁻¹); rtol = 4eps(T), atol = 0)
+                @test isapprox(kernel.αD_grad_fused, kernel.αD * T(-5) * (kernel.h⁻¹ * kernel.h⁻¹); rtol = 4eps(T), atol = 0)
+            end
         end
     end
 end

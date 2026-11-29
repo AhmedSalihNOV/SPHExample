@@ -151,7 +151,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
                               InvDensity, Pressure, ::Val{K}, ::Val{Compact}, nghost::Int32, periodicity, periodic_bounds,
                               ::Val{MirrorViscosity}, ::Val{NormalImpedance}, floating_state = nothing,
                               fluid_only::Val = Val(false), vel_rho = nothing,
-                              cell_overflow = nothing, sph_clip::Val = Val(false)) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
+                              cell_overflow = nothing, sph_clip::Val = Val(false), ghost_cache = nothing) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t = thread_index()
@@ -167,21 +167,30 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
     @inbounds if valid
         i = GhostIndex[owner]
         slot = Compact ? owner : i
-        gp = GhostPoints[slot]
         valid = ParticleType[i] != Frozen
-    end
-    @inbounds if valid
-        # Normals in this package store the boundary-to-ghost displacement.
-        # Reconstruct translating ghosts from the evaluated particle position.
-        if ParticleType[i] == Moving
-            gp = Position[i] + SVector{D, TP}(GhostNormals[slot])
-        elseif ParticleType[i] == Floating
-            pose = floating_state === nothing ? nothing : floating_state.pose
-            gp = Position[i] + SVector{D,TP}(floating_ghost_offset(pose, GhostNormals[slot], i))
+        if valid
+            s = cell_size(grid, SimKernel.H)
+            if ghost_cache !== nothing
+                meta = ghost_cache.meta[owner]
+                if meta.row_mask != UInt32(0)
+                    ref = load_cached_ghost_ref(ghost_cache.ref, owner)
+                    b, A = mdbc_rows_cached(b, A, ref, meta.lg, meta.row_mask, grid, CellStart, Pairs, s,
+                        Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, fluid_only, vel_rho, cell_overflow, sph_clip)
+                end
+            else
+                gp = GhostPoints[slot]
+                # Normals in this package store the boundary-to-ghost displacement.
+                # Reconstruct translating ghosts from the evaluated particle position.
+                if ParticleType[i] == Moving
+                    gp = Position[i] + SVector{D, TP}(GhostNormals[slot])
+                elseif ParticleType[i] == Floating
+                    pose = floating_state === nothing ? nothing : floating_state.pose
+                    gp = Position[i] + SVector{D,TP}(floating_ghost_offset(pose, GhostNormals[slot], i))
+                end
+                b, A = mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
+                    Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, periodicity, periodic_bounds, fluid_only, vel_rho, cell_overflow, sph_clip)
+            end
         end
-        s = cell_size(grid, SimKernel.H)
-        b, A = mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
-            Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, periodicity, periodic_bounds, fluid_only, vel_rho, cell_overflow, sph_clip)
     end
     if K > 1
         b = lanes_sum(b, Val(K))
@@ -198,13 +207,15 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         state_slot = data.slots === nothing ? i : owner
         data.active[state_slot] = active
         density = updated_ghost_density(A, b[:, 1], ρ₀, SimConstants.dx)
-        normal = ParticleType[i] == Floating ? SVector{D,T}(gp - Position[i]) : GhostNormals[slot]
+        normal = ghost_cache === nothing && ParticleType[i] == Floating ? SVector{D,T}(gp - Position[i]) : GhostNormals[slot]
         offsets = contact_offsets(data)
         offsets === nothing || (offsets[state_slot] = normal)
         normal /= norm(normal)
         gravity = ConstructGravitySVector(normal, -g)
         # Interaction acceleration is not the prescribed wall acceleration.
-        acceleration = if ParticleType[i] == Moving
+        acceleration = if ghost_cache !== nothing
+            zero(normal)
+        elseif ParticleType[i] == Moving
             wall_acceleration(motion, groups, i, step, Velocity[i]) +
                 prescribed_wall_acceleration(prescribed_motion, groups === nothing ? Int32(0) : Int32(groups[i]), coefficient_slot, zero(normal))
         elseif ParticleType[i] == Floating
@@ -212,7 +223,8 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         else
             zero(normal)
         end
-        ρ, pressure = cloned_boundary_state(density, normal, SVector{D, T}(Position[i] - gp),
+        diff = ghost_cache !== nothing ? ghost_cache.diff[owner] : SVector{D, T}(Position[i] - gp)
+        ρ, pressure = cloned_boundary_state(density, normal, diff,
                                             gravity, acceleration, c₀, ρ₀)
         ghost_velocity = let rhs = b, weight = A[1, 1]
             active ? SVector{D, T}(ntuple(k -> rhs[k + 1, 2] / weight, Val(D))) : zero(normal)
@@ -229,7 +241,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         store_pressure!(Pressure, i, iszero(SimConstants.BackgroundPressure) ? p_wall : p_wall + SimConstants.BackgroundPressure)
         # With rotation, the physical surface is halfway from boundary to ghost.
         # Mirror about its velocity so a co-rotating affine fluid has no false shear.
-        surface_velocity = ParticleType[i] == Floating ?
+        surface_velocity = ghost_cache === nothing && ParticleType[i] == Floating ?
             floating_surface_velocity(floating_state, SVector{D,T}(gp - Position[i]), wall_velocity, i) : wall_velocity
         mirrored = active ? 2 * surface_velocity - ghost_velocity : wall_velocity
         # Continuity uses the physical wall velocity. Mirroring is the no-slip
@@ -239,7 +251,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         # normal wall translation stays Galilean invariant in viscosity.
         data.tangent_velocity[state_slot] = active && MirrorViscosity ?
             mirrored - dot(mirrored - wall_velocity, normal) * normal : wall_velocity
-        (ParticleType[i] == Moving || ParticleType[i] == Floating) && (GhostPoints[slot] = gp)
+        ghost_cache === nothing && (ParticleType[i] == Moving || ParticleType[i] == Floating) && (GhostPoints[slot] = gp)
     end
     return nothing
 end
@@ -252,7 +264,8 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing,
                                periodicity = nothing, periodic_bounds = nothing, mirror_viscosity::Bool = true,
                                normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false),
-                               vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false))
+                               vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false),
+                               ghost_cache = nothing)
     n = length(GhostIndex)
     n == 0 && return nothing
     if !prepared && prescribed_motion !== nothing
@@ -265,6 +278,6 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
         Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
         CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
         inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
-        Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip)
+        Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache)
     return nothing
 end

@@ -1811,6 +1811,217 @@ end
     return offset + q[1] * turn + cross(axis, turn)
 end
 
+#---------------------------------------------------------------
+# Cached stationary mDBC ghost query geometry (refreshed on rebuild)
+#---------------------------------------------------------------
+
+struct GhostQueryMeta{D}
+    lg::NTuple{D, Int32}
+    row_mask::UInt32
+end
+
+struct GhostQueryCache{D, T, RefV, DiffV, MetaV}
+    ref::RefV
+    diff::DiffV
+    meta::MetaV
+end
+GhostQueryCache{D, T}(ref::RefV, diff::DiffV, meta::MetaV) where {D, T, RefV, DiffV, MetaV} =
+    GhostQueryCache{D, T, RefV, DiffV, MetaV}(ref, diff, meta)
+Adapt.adapt_structure(to, c::GhostQueryCache{D, T}) where {D, T} =
+    GhostQueryCache{D, T}(Adapt.adapt(to, c.ref), Adapt.adapt(to, c.diff), Adapt.adapt(to, c.meta))
+
+function GhostQueryCache{D, T}(nghost::Integer; pos_cells::Bool = false) where {D, T}
+    RefT = pos_cells ? PosCell{D, T} : SVector{D, T}
+    return GhostQueryCache{D, T, CuVector{RefT}, CuVector{SVector{D, T}}, CuVector{GhostQueryMeta{D}}}(
+        CuVector{RefT}(undef, nghost),
+        CuVector{SVector{D, T}}(undef, nghost),
+        CuVector{GhostQueryMeta{D}}(undef, nghost),
+    )
+end
+
+@inline load_cached_ghost_ref(refs::AbstractVector{<:PosCell}, g::Integer) = load_pos_cell(refs, g)
+@inline load_cached_ghost_ref(refs::AbstractVector, g::Integer) = @inbounds refs[g]
+
+@inline cached_ghost_rel(ref::PosCell, lg, grid, s, ::Type{T}) where {T} = ref.rel
+@inline function cached_ghost_rel(ref::SVector{D, T}, lg::NTuple{D, Int32}, grid::CellGrid{D}, s, ::Type{T}) where {D, T}
+    cg = ntuple(d -> lg[d] + grid.origin[d], Val(D))
+    return SVector{D, T}(ref - cell_anchor(cg, s, T))
+end
+
+@inline function row_has_fluid(CellStart, ParticleType, row0::Int32, span::Int32, ::Val{FluidOnly}) where {FluidOnly}
+    @inbounds begin
+        jlo = CellStart[row0] + Int32(1)
+        jhi = CellStart[row0 + span + Int32(1)]
+        jlo <= jhi || return false
+        FluidOnly && return true
+        for j in jlo:jhi
+            ParticleType[j] == Fluid && return true
+        end
+    end
+    return false
+end
+
+function refresh_ghost_query_cache_kernel!(cache::GhostQueryCache{D, T}, Position, Pairs,
+                                           GhostPoints, GhostIndex, ParticleType, CellStart, gridarg,
+                                           SimKernel, ::Val{Compact}, ::Val{FluidOnly}, nghost::Int32) where {D, T, Compact, FluidOnly}
+    g = thread_index()
+    g > nghost && return nothing
+    grid = load_grid(gridarg)
+    @inbounds begin
+        i = GhostIndex[g]
+        if ParticleType[i] == Frozen
+            cache.meta[g] = GhostQueryMeta{D}(ntuple(_ -> Int32(0), Val(D)), UInt32(0))
+            cache.diff[g] = zero(SVector{D, T})
+            return nothing
+        end
+        slot = Compact ? g : i
+        gp = GhostPoints[slot]
+        s = cell_size(grid, SimKernel.H)
+        cg = cell_coords(gp, bin_scale(grid, SimKernel.H⁻¹))
+        lg = ntuple(d -> cg[d] - grid.origin[d], Val(D))
+        cache.ref[g] = mdbc_reference(Pairs, gp, cg, s)
+        cache.diff[g] = SVector{D, T}(Position[i] - gp)
+
+        mask = UInt32(0)
+        R = reach(grid)
+        Rx = x_reach(grid)
+        W = Int32(2) * R + Int32(1)
+        n1 = grid.dims[1]
+        xlo = max(lg[1] - Rx, Int32(0))
+        xhi = min(lg[1] + Rx, n1 - Int32(1))
+        if xlo <= xhi
+            span = xhi - xlo
+            if D == 2
+                n2 = grid.dims[2]
+                for dy in -R:R
+                    ly = lg[2] + dy
+                    if (ly >= Int32(0)) & (ly < n2)
+                        row0 = Int32(1) + xlo + n1 * ly
+                        if row_has_fluid(CellStart, ParticleType, row0, span, Val(FluidOnly))
+                            mask |= UInt32(1) << (dy + R)
+                        end
+                    end
+                end
+            else
+                n2, n3 = grid.dims[2], grid.dims[3]
+                for dz in -R:R
+                    lz = lg[3] + dz
+                    if (lz >= Int32(0)) & (lz < n3)
+                        for dy in -R:R
+                            ly = lg[2] + dy
+                            if (ly >= Int32(0)) & (ly < n2)
+                                row0 = Int32(1) + xlo + n1 * (ly + n2 * lz)
+                                if row_has_fluid(CellStart, ParticleType, row0, span, Val(FluidOnly))
+                                    mask |= UInt32(1) << ((dy + R) + W * (dz + R))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        cache.meta[g] = GhostQueryMeta{D}(lg, mask)
+    end
+    return nothing
+end
+
+function launch_refresh_ghost_query_cache!(cache::GhostQueryCache{D, T}, Position, GhostPoints, GhostIndex,
+                                           ParticleType, CellStart, grid, SimKernel;
+                                           pos_cells = nothing, compact_ghosts::Val = Val(false),
+                                           fluid_only::Val = Val(false)) where {D, T}
+    n = length(GhostIndex)
+    n == 0 && return nothing
+    length(cache.meta) == n || throw(DimensionMismatch("GhostQueryCache length does not match GhostIndex"))
+    Pairs = pos_cells === nothing ? Position : pos_cells
+    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) refresh_ghost_query_cache_kernel!(
+        cache, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid,
+        SimKernel, compact_ghosts, fluid_only, Int32(n))
+    return nothing
+end
+
+@inline function mdbc_rows_cached(b, A, ref, lg::NTuple{2, Int32}, row_mask::UInt32,
+                                  grid::CellGrid{2, R, Rx}, CellStart, Pairs, s,
+                                  Density, ParticleType, SimKernel, m₀, lane, lanes::Val,
+                                  Velocity = nothing, InvDensity = nothing,
+                                  fluid_only::Val = Val(false), vel_rho = nothing,
+                                  cell_overflow = nothing, ::Val{SphClip} = Val(false)) where {R, Rx, SphClip}
+    T = eltype(Density)
+    n1 = grid.dims[1]
+    use_clip = SphClip && cell_overflow !== nothing
+    rel = use_clip ? cached_ghost_rel(ref, lg, grid, s, T) : zero(SVector{2, T})
+    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    xlo_box = max(lg[1] - Int32(Rx), Int32(0))
+    xhi_box = min(lg[1] + Int32(Rx), n1 - Int32(1))
+    mask = row_mask
+    @inbounds while mask != UInt32(0)
+        bit = Int32(trailing_zeros(mask))
+        mask &= mask - UInt32(1)
+        dy = bit - Int32(R)
+        ly = lg[2] + dy
+        xlo = xlo_box
+        xhi = xhi_box
+        if use_clip
+            dx_lo, dx_hi = spherical_row_xbounds(grid, CellRow(Int32(0), dy, Int32(0)), rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_ov)
+            dx_lo > dx_hi && continue
+            xlo = max(lg[1] + dx_lo, Int32(0))
+            xhi = min(lg[1] + dx_hi, n1 - Int32(1))
+            xlo <= xhi || continue
+        end
+        row0 = Int32(1) + xlo + n1 * ly
+        jlo = CellStart[row0] + Int32(1)
+        jhi = CellStart[row0 + (xhi - xlo) + Int32(1)]
+        if jlo <= jhi
+            rowcell = row0 + (lg[1] - xlo)
+            b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, ref, Pairs, rowcell, CellRow(Int32(0), dy, Int32(0)),
+                              s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
+        end
+    end
+    return b, A
+end
+
+@inline function mdbc_rows_cached(b, A, ref, lg::NTuple{3, Int32}, row_mask::UInt32,
+                                  grid::CellGrid{3, R, Rx}, CellStart, Pairs, s,
+                                  Density, ParticleType, SimKernel, m₀, lane, lanes::Val,
+                                  Velocity = nothing, InvDensity = nothing,
+                                  fluid_only::Val = Val(false), vel_rho = nothing,
+                                  cell_overflow = nothing, ::Val{SphClip} = Val(false)) where {R, Rx, SphClip}
+    T = eltype(Density)
+    n1, n2 = grid.dims[1], grid.dims[2]
+    W = Int32(2 * R + 1)
+    use_clip = SphClip && cell_overflow !== nothing
+    rel = use_clip ? cached_ghost_rel(ref, lg, grid, s, T) : zero(SVector{3, T})
+    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
+    xlo_box = max(lg[1] - Int32(Rx), Int32(0))
+    xhi_box = min(lg[1] + Int32(Rx), n1 - Int32(1))
+    mask = row_mask
+    @inbounds while mask != UInt32(0)
+        bit = Int32(trailing_zeros(mask))
+        mask &= mask - UInt32(1)
+        dz = bit ÷ W - Int32(R)
+        dy = bit % W - Int32(R)
+        ly = lg[2] + dy
+        lz = lg[3] + dz
+        xlo = xlo_box
+        xhi = xhi_box
+        if use_clip
+            dx_lo, dx_hi = spherical_row_xbounds(grid, CellRow(Int32(0), dy, dz), rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_ov)
+            dx_lo > dx_hi && continue
+            xlo = max(lg[1] + dx_lo, Int32(0))
+            xhi = min(lg[1] + dx_hi, n1 - Int32(1))
+            xlo <= xhi || continue
+        end
+        row0 = Int32(1) + xlo + n1 * (ly + n2 * lz)
+        jlo = CellStart[row0] + Int32(1)
+        jhi = CellStart[row0 + (xhi - xlo) + Int32(1)]
+        if jlo <= jhi
+            rowcell = row0 + (lg[1] - xlo)
+            b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, ref, Pairs, rowcell, CellRow(Int32(0), dy, dz),
+                              s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
+        end
+    end
+    return b, A
+end
+
 # Thread group `g` (its `K` lanes) handles the `g`-th ghost node owner of
 # `GhostIndex`, so the launch covers only boundary particles with a ghost
 # node, contiguously: no half empty warps from the fluid particles that are
@@ -1820,7 +2031,7 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
                       GhostPoints, GhostIndex, ParticleType, CellStart, gridarg, step,
                       SimKernel, SimConstants, InvDensity, Pressure, ::Val{K}, ::Val{Compact}, nghost::Int32, periodicity, GhostNormals, periodic_bounds, ::Val{ResetDry}, floating_pose = nothing,
                       fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
-                      cell_overflow = nothing, sph_clip::Val = Val(false)) where {D, T, TP, K, Compact, ResetDry}
+                      cell_overflow = nothing, sph_clip::Val = Val(false), ghost_cache = nothing) where {D, T, TP, K, Compact, ResetDry}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1838,20 +2049,31 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
     gp    = zero(SVector{D, TP})
     valid = g <= nghost
     @inbounds if valid
-        i  = GhostIndex[g]
-        gp = GhostPoints[Compact ? g : i]
-        # A translating mDBC wall keeps its ghost offset in the wall frame.
-        if GhostNormals !== nothing && ParticleType[i] == Moving
-            gp = Position[i] + SVector{D, TP}(GhostNormals[Compact ? g : i])
-        elseif GhostNormals !== nothing && ParticleType[i] == Floating
-            gp = Position[i] + SVector{D,TP}(floating_ghost_offset(floating_pose,GhostNormals[Compact ? g : i],i))
+        i = GhostIndex[g]
+        if ghost_cache !== nothing
+            valid = ParticleType[i] != Frozen
+            if valid
+                meta = ghost_cache.meta[g]
+                if meta.row_mask != UInt32(0)
+                    ref = load_cached_ghost_ref(ghost_cache.ref, g)
+                    b, A = mdbc_rows_cached(b, A, ref, meta.lg, meta.row_mask, grid, CellStart, Pairs, s,
+                        Density, ParticleType, SimKernel, m₀, lane, Val(K), nothing, InvDensity, fluid_only, nothing, cell_overflow, sph_clip)
+                end
+            end
+        else
+            gp = GhostPoints[Compact ? g : i]
+            # A translating mDBC wall keeps its ghost offset in the wall frame.
+            if GhostNormals !== nothing && ParticleType[i] == Moving
+                gp = Position[i] + SVector{D, TP}(GhostNormals[Compact ? g : i])
+            elseif GhostNormals !== nothing && ParticleType[i] == Floating
+                gp = Position[i] + SVector{D,TP}(floating_ghost_offset(floating_pose,GhostNormals[Compact ? g : i],i))
+            end
+            valid = ParticleType[i] != Frozen
+            if valid
+                b, A = mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
+                    Density, ParticleType, SimKernel, m₀, lane, Val(K), nothing, InvDensity, periodicity, periodic_bounds, fluid_only, nothing, cell_overflow, sph_clip)
+            end
         end
-        valid = ParticleType[i] != Frozen
-    end
-
-    @inbounds if valid
-        b, A = mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
-            Density, ParticleType, SimKernel, m₀, lane, Val(K), nothing, InvDensity, periodicity, periodic_bounds, fluid_only, nothing, cell_overflow, sph_clip)
     end
 
     if K > 1
@@ -1866,7 +2088,7 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
         if abs(det(A)) >= 1e-3
             sol  = A \ b
             # in the position precision, then rounded: the two points are close
-            diff = SVector{D, T}(Position[i] - gp)
+            diff = ghost_cache !== nothing ? ghost_cache.diff[g] : SVector{D, T}(Position[i] - gp)
             grad = SVector{D, T}(ntuple(k -> sol[k + 1], Val(D)))
             v1   = sol[1] + dot(grad, diff)
             ρ    = isnan(v1) ? ρ₀ : v1
@@ -1878,7 +2100,7 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
         if vel_rho !== nothing
             store_vel_rho!(vel_rho, i, Velocity[i], ρ)
         end
-        if GhostNormals !== nothing && (ParticleType[i] == Moving || ParticleType[i] == Floating)
+        if ghost_cache === nothing && GhostNormals !== nothing && (ParticleType[i] == Moving || ParticleType[i] == Floating)
             GhostPoints[Compact ? g : i] = gp
         end
         store_inverse_density!(InvDensity, i, ρ)
@@ -1916,7 +2138,7 @@ function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, 
                       compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing, periodicity = nothing,
                       ghost_normals = nothing, periodic_bounds = nothing, reset_dry::Val = Val(false), floating_pose = nothing,
                       fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
-                      cell_overflow = nothing, spherical_row_clip::Val = Val(false))
+                      cell_overflow = nothing, spherical_row_clip::Val = Val(false), ghost_cache = nothing)
     n = length(GhostIndex)
     n == 0 && return nothing
     vel_rho === nothing || Velocity !== nothing ||
@@ -1925,7 +2147,7 @@ function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, 
     Pairs = pos_cells === nothing ? Position : pos_cells
     @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
         Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
-        SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip)
+        SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache)
     return nothing
 end
 

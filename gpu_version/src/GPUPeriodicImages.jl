@@ -1,5 +1,5 @@
 # Dense, cell-sorted periodic sources. Only the original targets are integrated.
-mutable struct PeriodicImageWorkspace{A,C,P,O,IC}
+mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV}
     raw::A
     sorted::A
     tags::CuVector{Int32}
@@ -12,24 +12,36 @@ mutable struct PeriodicImageWorkspace{A,C,P,O,IC}
     order::O
     inverse_density::IC
     pressure::IC
+    zero_overflow::OV
     cl::C
     initialized::Bool
 end
 
 function PeriodicImageWorkspace{D,T,TP}(n; reach=1, x_reach=reach, max_cells=50_000_000, deterministic=true,
-        preserve_pair_order=false, cache_fields=false) where {D,T,TP}
+        preserve_pair_order=false, cache_fields=false, partitioned=false, pack_vel_rho=false) where {D,T,TP}
     0 < n <= GPUCellGrid.CELL_INDEX_LIMIT ÷ 2 || throw(ArgumentError("Periodic source capacity exceeds Int32 indexing"))
-    arrays() = (; Position=CuVector{SVector{D,TP}}(undef,2n),
-        Velocity=CuVector{SVector{D,T}}(undef,2n), Density=CuVector{T}(undef,2n),
-        Type=CuVector{ParticleType}(undef,2n))
+    use_vr = pack_vel_rho && D == 3 && T === Float32
+    function arrays()
+        if use_vr
+            vr = CuVector{VelRho{D,T}}(undef, 2n)
+            return (; Position=CuVector{SVector{D,TP}}(undef, 2n),
+                Velocity=VelRhoVelView(vr), Density=VelRhoRhoView(vr),
+                VelRho=vr, Type=CuVector{ParticleType}(undef, 2n))
+        end
+        return (; Position=CuVector{SVector{D,TP}}(undef, 2n),
+            Velocity=CuVector{SVector{D,T}}(undef, 2n), Density=CuVector{T}(undef, 2n),
+            VelRho=nothing, Type=CuVector{ParticleType}(undef, 2n))
+    end
     raw, sorted = arrays(), arrays()
-    cl = CellListWorkspace{D,TP}(2n; reach, x_reach, max_cells, deterministic)
+    cl = CellListWorkspace{D,TP}(2n; reach, x_reach, max_cells, deterministic, partitioned)
+    pairs = TP === T ? nothing : CuVector{PosCell{D,T}}(undef, 2n)
     return PeriodicImageWorkspace(raw,sorted,CuVector{Int32}(undef,2n),CuVector{Int32}(undef,n),
-        CuVector{Int32}(undef,2n),CuVector{PosCell{D,T}}(undef,2n),
+        CuVector{Int32}(undef,2n),pairs,
         CuArray(Int32[n]),CUDA.zeros(Int32,1),CUDA.zeros(Int32,1),
         preserve_pair_order ? (; owners=CuVector{Int32}(undef,2n), cells=CuVector{Int32}(undef,2n)) : nothing,
         cache_fields ? CuVector{T}(undef,2n) : nothing,
-        cache_fields ? CuVector{T}(undef,2n) : nothing,cl,false)
+        cache_fields ? CuVector{T}(undef,2n) : nothing,
+        CUDA.zeros(UInt32,2),cl,false)
 end
 
 # Grow outside graph capture. Retaining an enclosing grid keeps graph launch
@@ -60,7 +72,8 @@ function configure_periodic_images!(images,periodicity,original_grid,kernel)
         max(grid.origin[d]+grid.dims[d]-Int32(1),GPUCellGrid.map_floor(bounds.domain_max[d]+abs(periodicity.translation[d]),Float64(GPUCellGrid.axis_scale(scale, d)))+(GPUCellGrid.axis_reach(grid, d)+Int32(1))),D)
     dims64 = ntuple(d -> Int64(hi[d])-Int64(lo[d])+1,D)
     ncells = prod(Float64.(dims64))
-    0 < ncells <= min(images.cl.max_cells,GPUCellGrid.CELL_INDEX_LIMIT) ||
+    index_limit = images.cl.partitioned ? (GPUCellGrid.CELL_INDEX_LIMIT ÷ 2) : GPUCellGrid.CELL_INDEX_LIMIT
+    0 < ncells <= min(images.cl.max_cells,index_limit) ||
         throw(ArgumentError("Periodic force-source grid exceeds GPUMaxCells"))
     fresh = typeof(grid)(lo,Int32.(dims64),Int32(ncells))
     if fresh != grid
@@ -102,7 +115,8 @@ function initialize_periodic_images!(images, periodicity, scheme, kernel)
     lo = ntuple(d -> GPUCellGrid.map_floor(lower[d],Float64(GPUCellGrid.axis_scale(scale, d))) - (GPUCellGrid.axis_reach(grid0, d)+Int32(1)),D)
     hi = ntuple(d -> GPUCellGrid.map_floor(upper[d],Float64(GPUCellGrid.axis_scale(scale, d))) + (GPUCellGrid.axis_reach(grid0, d)+Int32(1)),D)
     dims64 = ntuple(d -> Int64(hi[d]) - Int64(lo[d]) + 1,D)
-    limit = min(images.cl.max_cells,GPUCellGrid.CELL_INDEX_LIMIT)
+    index_limit = images.cl.partitioned ? (GPUCellGrid.CELL_INDEX_LIMIT ÷ 2) : GPUCellGrid.CELL_INDEX_LIMIT
+    limit = min(images.cl.max_cells,index_limit)
     ncells = prod(Float64.(dims64))
     all(>(0),dims64) && 0 < ncells <= limit ||
         throw(ArgumentError("Periodic source grid requires $ncells cells; increase GPUMaxCells or narrow the domain bounds"))
@@ -146,7 +160,7 @@ function publish_periodic_status!(invalid,step::StepState)
     return nothing
 end
 
-function periodic_sources_kernel!(raw,tags,count,invalid,x,v,rho,types,periodicity,H,grid,scale,n,step)
+function periodic_sources_kernel!(raw,tags,count,invalid,x,v,rho,src_vr,types,periodicity,H,grid,scale,n,step)
     step_active(step) || return nothing
     i = thread_index()
     i > n && return nothing
@@ -157,7 +171,18 @@ function periodic_sources_kernel!(raw,tags,count,invalid,x,v,rho,types,periodici
             CUDA.atomic_xchg!(pointer(invalid),Int32(1))
             kind = Frozen
         end
-        raw.Position[i],raw.Velocity[i],raw.Density[i],raw.Type[i] = point,v[i],rho[i],kind
+        if src_vr !== nothing
+            vr = GPUCellGrid.load_vel_rho(src_vr, i)
+            vi, ri = vr.vel, vr.rho
+        else
+            vi, ri = v[i], rho[i]
+        end
+        raw.Position[i], raw.Type[i] = point, kind
+        if raw.VelRho !== nothing
+            GPUCellGrid.store_vel_rho!(raw.VelRho, i, vi, ri)
+        else
+            raw.Velocity[i], raw.Density[i] = vi, ri
+        end
         tags[i] = i
         if kind != Frozen
             axial = point[periodicity.axis]
@@ -170,7 +195,12 @@ function periodic_sources_kernel!(raw,tags,count,invalid,x,v,rho,types,periodici
                     CUDA.atomic_xchg!(pointer(invalid),Int32(1))
                     copy_kind = Frozen
                 end
-                raw.Position[slot],raw.Velocity[slot],raw.Density[slot],raw.Type[slot] = copy_point,v[i],rho[i],copy_kind
+                raw.Position[slot], raw.Type[slot] = copy_point, copy_kind
+                if raw.VelRho !== nothing
+                    GPUCellGrid.store_vel_rho!(raw.VelRho, slot, vi, ri)
+                else
+                    raw.Velocity[slot], raw.Density[slot] = vi, ri
+                end
                 tags[slot] = n+i
             end
         end
@@ -189,6 +219,19 @@ function periodic_hist_kernel!(ids,counts,raw,count,scale,grid,capacity,step)
     return nothing
 end
 
+function periodic_partitioned_hist_kernel!(ids,counts,raw,count,scale,grid,capacity,step)
+    step_active(step) || return nothing
+    i = thread_index()
+    @inbounds if i <= capacity && i <= count[1]
+        t = raw.Type[i]
+        c = t == Frozen ? Int32(1) : GPUCellGrid.linear_cell(grid,GPUCellGrid.cell_coords(raw.Position[i],scale))
+        ids[i] = c
+        idx = t == Fluid ? c : grid.ncells + c
+        CUDA.atomic_add!(pointer(counts,idx),Int32(1))
+    end
+    return nothing
+end
+
 function periodic_scatter_kernel!(perm,counts,starts,ids,count,capacity,step)
     step_active(step) || return nothing
     i = thread_index()
@@ -196,6 +239,109 @@ function periodic_scatter_kernel!(perm,counts,starts,ids,count,capacity,step)
         c = ids[i]
         slot = starts[c] + CUDA.atomic_add!(pointer(counts,c),Int32(1)) + Int32(1)
         perm[slot] = i
+    end
+    return nothing
+end
+
+function periodic_partitioned_scatter_kernel!(perm,counts,starts,ids,types,n_fluid_dev,count,grid,
+        multi_cells,multi_count,capacity,step)
+    step_active(step) || return nothing
+    i = thread_index()
+    emit = false
+    idx = Int32(0)
+    @inbounds if i <= capacity && i <= count[1]
+        i == Int32(1) && (n_fluid_dev[1] = starts[grid.ncells + Int32(1)])
+        c = ids[i]
+        idx = types[i] == Fluid ? c : grid.ncells + c
+        k = CUDA.atomic_add!(pointer(counts,idx),Int32(1))
+        perm[starts[idx] + k + Int32(1)] = i
+        emit = (multi_cells !== nothing) & (k == Int32(1)) & (c != Int32(1))
+    end
+    multi_cells === nothing || GPUCellGrid.warp_emit_multi_cell!(multi_cells,multi_count,emit,idx)
+    return nothing
+end
+
+@inline function warp_oddeven_sort_tags_range!(perm, tags, lo::Int32, hi::Int32, lane::Int32)
+    n = hi - lo + Int32(1)
+    p = Int32(1)
+    sp = Int32(0)
+    while p < n
+        k = p
+        sk = sp
+        mask_2p = ~((p << Int32(1)) - Int32(1))
+        while k >= Int32(1)
+            j_start = k == p ? Int32(0) : k
+            k_mask = k - Int32(1)
+            sk1 = sk + Int32(1)
+            idx = lane
+            while true
+                a = j_start + ((idx >> sk) << sk1) + (idx & k_mask)
+                b = a + k
+                b >= n && break
+                if (a & mask_2p) == (b & mask_2p)
+                    @inbounds begin
+                        va = perm[lo + a]
+                        vb = perm[lo + b]
+                        if tags[va] > tags[vb]
+                            perm[lo + a] = vb
+                            perm[lo + b] = va
+                        end
+                    end
+                end
+                idx += Int32(32)
+            end
+            CUDA.sync_warp()
+            k >>= Int32(1)
+            sk -= Int32(1)
+        end
+        p <<= Int32(1)
+        sp += Int32(1)
+    end
+    return nothing
+end
+
+function compact_periodic_sort_kernel!(perm,starts,tags,multi_cells,multi_count,step)
+    step_active(step) || return nothing
+    t = thread_index()
+    m = @inbounds multi_count[1]
+    valid = t <= m
+    lo = Int32(1)
+    hi = Int32(0)
+    if valid
+        @inbounds begin
+            c = multi_cells[t]
+            lo = starts[c] + Int32(1)
+            hi = starts[c + Int32(1)]
+        end
+    end
+    len = hi - lo + Int32(1)
+    if valid && len >= Int32(2) && len <= Int32(32)
+        @inbounds begin
+            k = lo + Int32(1)
+            while k <= hi
+                value = perm[k]
+                tval = tags[value]
+                j = k - Int32(1)
+                while j >= lo && tags[perm[j]] > tval
+                    perm[j + Int32(1)] = perm[j]
+                    j -= Int32(1)
+                end
+                perm[j + Int32(1)] = value
+                k += Int32(1)
+            end
+        end
+    end
+    crowded = valid && len > Int32(32)
+    mask = CUDA.vote_ballot_sync(UInt32(0xffffffff), crowded)
+    if mask != UInt32(0)
+        lane = (threadIdx().x - Int32(1)) & Int32(31)
+        while mask != UInt32(0)
+            owner = Int32(trailing_zeros(mask))
+            mask &= mask - UInt32(1)
+            c_lo = CUDA.shfl_sync(UInt32(0xffffffff), lo, owner + Int32(1))
+            c_hi = CUDA.shfl_sync(UInt32(0xffffffff), hi, owner + Int32(1))
+            warp_oddeven_sort_tags_range!(perm, tags, c_lo, c_hi, lane)
+        end
     end
     return nothing
 end
@@ -228,10 +374,14 @@ function periodic_gather_kernel!(sorted,pairs,cells,targets,raw,tags,perm,ids,co
     i = thread_index()
     @inbounds if i <= capacity && i <= count[1]
         old = perm[i]
-        GPUCellGrid.gather_fields!(i,old,Tuple(raw),Tuple(sorted))
+        if raw.VelRho !== nothing
+            GPUCellGrid.gather_fields!(i,old,(raw.Position,raw.VelRho,raw.Type),(sorted.Position,sorted.VelRho,sorted.Type))
+        else
+            GPUCellGrid.gather_fields!(i,old,(raw.Position,raw.Velocity,raw.Density,raw.Type),(sorted.Position,sorted.Velocity,sorted.Density,sorted.Type))
+        end
         c = ids[old]
         cells[i] = c
-        pairs[i] = pos_cell(raw.Position[old],c,grid,s)
+        pairs === nothing || (pairs[i] = pos_cell(raw.Position[old],c,grid,s))
         tag = tags[old]
         tag <= n && (targets[tag] = i)
         if order !== nothing
@@ -261,21 +411,44 @@ function build_periodic_images!(images,x,v,rho,types,periodicity,scheme,kernel;
     grid = cl.grid
     scale = GPUCellGrid.bin_scale(grid,kernel.H⁻¹)
     threads = 256
+    src_vr = vel_rho_pair(v, rho)
     @cuda threads=1 blocks=1 periodic_reset_kernel!(images.count,images.invalid,images.builds,Int32(n),step)
     @cuda threads=threads blocks=cld(n,threads) periodic_sources_kernel!(images.raw,images.tags,
-        images.count,images.invalid,x,v,rho,types,periodicity,kernel.H,grid,scale,Int32(n),step)
+        images.count,images.invalid,x,v,rho,src_vr,types,periodicity,kernel.H,grid,scale,Int32(n),step)
     publish_periodic_status!(images.invalid,step)
-    counts = view(cl.Counts,1:grid.ncells)
-    fill!(counts,Int32(0))
-    @cuda threads=threads blocks=cld(capacity,threads) periodic_hist_kernel!(cl.CellIDScratch,cl.Counts,
-        images.raw,images.count,scale,grid,Int32(capacity),step)
-    fill!(view(cl.CellStart,1:1),Int32(0))
-    GPUCellGrid.scan_int32!(cl.scan_ws,view(cl.CellStart,2:grid.ncells+1),counts;inclusive=true)
-    fill!(counts,Int32(0))
-    @cuda threads=threads blocks=cld(capacity,threads) periodic_scatter_kernel!(cl.Perm,cl.Counts,
-        cl.CellStart,cl.CellIDScratch,images.count,Int32(capacity),step)
-    if cl.deterministic
-        @cuda threads=threads blocks=cld(grid.ncells,threads) periodic_sort_kernel!(cl.Perm,cl.CellStart,images.tags,grid,step)
+    if cl.partitioned
+        total_cells = 2 * Int(grid.ncells)
+        counts = view(cl.Counts, 1:total_cells)
+        fill!(counts, Int32(0))
+        @cuda threads=threads blocks=cld(capacity,threads) periodic_partitioned_hist_kernel!(cl.CellIDScratch,cl.Counts,
+            images.raw,images.count,scale,grid,Int32(capacity),step)
+        fill!(view(cl.CellStart, 1:1), Int32(0))
+        GPUCellGrid.scan_int32!(cl.scan_ws, view(cl.CellStart, 2:(total_cells + 1)), counts; inclusive=true)
+        fill!(counts, Int32(0))
+        multi_cells = cl.deterministic ? cl.MultiCells : nothing
+        multi_count = cl.deterministic ? cl.MultiCellCount : nothing
+        cl.deterministic && fill!(cl.MultiCellCount, Int32(0))
+        @cuda threads=threads blocks=cld(capacity,threads) periodic_partitioned_scatter_kernel!(cl.Perm,cl.Counts,
+            cl.CellStart,cl.CellIDScratch,images.raw.Type,cl.n_fluid_dev,images.count,grid,
+            multi_cells,multi_count,Int32(capacity),step)
+        if cl.deterministic && capacity >= 2
+            sort_blocks = cld(min(total_cells, capacity ÷ 2), threads)
+            @cuda threads=threads blocks=sort_blocks compact_periodic_sort_kernel!(
+                cl.Perm,cl.CellStart,images.tags,cl.MultiCells,cl.MultiCellCount,step)
+        end
+    else
+        counts = view(cl.Counts,1:grid.ncells)
+        fill!(counts,Int32(0))
+        @cuda threads=threads blocks=cld(capacity,threads) periodic_hist_kernel!(cl.CellIDScratch,cl.Counts,
+            images.raw,images.count,scale,grid,Int32(capacity),step)
+        fill!(view(cl.CellStart,1:1),Int32(0))
+        GPUCellGrid.scan_int32!(cl.scan_ws,view(cl.CellStart,2:grid.ncells+1),counts;inclusive=true)
+        fill!(counts,Int32(0))
+        @cuda threads=threads blocks=cld(capacity,threads) periodic_scatter_kernel!(cl.Perm,cl.Counts,
+            cl.CellStart,cl.CellIDScratch,images.count,Int32(capacity),step)
+        if cl.deterministic
+            @cuda threads=threads blocks=cld(grid.ncells,threads) periodic_sort_kernel!(cl.Perm,cl.CellStart,images.tags,grid,step)
+        end
     end
     @cuda threads=threads blocks=cld(capacity,threads) periodic_gather_kernel!(images.sorted,images.pairs,
         images.cells,images.targets,images.raw,images.tags,cl.Perm,cl.CellIDScratch,images.count,

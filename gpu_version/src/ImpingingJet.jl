@@ -30,7 +30,7 @@ function ImpingingJet{T}(;Spacing,Duration,Velocity,Inlet,Outlets,OutletHeight,L
     return ImpingingJet(Float64(Spacing),Float64(Duration),T(Velocity),inlet,outlets,Float64(OutletHeight),Int32(Layers),limits,Int32(5))
 end
 
-function prepare_open_boundary(flow::ImpingingJet{T},particles,constants,kernel,metadata) where T
+function prepare_open_boundary(flow::ImpingingJet{T},particles,constants,kernel,metadata;origin = nothing) where T
     flow.duration >= metadata.SimulationTime || throw(ArgumentError("jet reserve duration is shorter than SimulationTime"))
     T(flow.spacing) == constants.dx || throw(ArgumentError("jet spacing differs from dx"))
     (flow.layers-1)*flow.spacing >= kernel.H || throw(ArgumentError("jet buffer layers must cover kernel support"))
@@ -39,13 +39,22 @@ function prepare_open_boundary(flow::ImpingingJet{T},particles,constants,kernel,
     events = ceil(Int,flow.duration*flow.velocity/flow.spacing)+1
     rows = round(Int,(flow.inlet[2]-flow.inlet[1])/flow.spacing)+1
     length(reserve) == events*rows && all(i -> particles.Type[i] == Frozen,reserve) || throw(ArgumentError("jet geometry must contain the complete inactive inlet reserve"))
+    pos_origin = origin === nothing ? zero(SVector{2,Float64}) : SVector{2,Float64}(origin)
+    shifted_flow = iszero(pos_origin) ? flow : ImpingingJet(
+        flow.spacing, flow.duration, flow.velocity,
+        SVector(flow.inlet[1] - pos_origin[1], flow.inlet[2] - pos_origin[1], flow.inlet[3] - pos_origin[2]),
+        SVector(flow.outlets[1] - pos_origin[1], flow.outlets[2] - pos_origin[1]),
+        flow.outlet_height - pos_origin[2], flow.layers,
+        SVector(flow.vertical_limits[1] - pos_origin[2], flow.vertical_limits[2] - pos_origin[2]),
+        flow.reserve_marker)
     times,positions = fill(Inf,length(particles)),zeros(SVector{2,Float64},length(particles))
     for (k,i) in enumerate(reserve)
         times[particles.ID[i]] = (1+(k-1)÷rows)*flow.spacing/flow.velocity
-        positions[particles.ID[i]] = particles.Position[i]
+        positions[particles.ID[i]] = SVector{2,Float64}(particles.Position[i]) - pos_origin
     end
-    return (;configuration=flow,emission_time=CuArray(times),emission_position=CuArray(positions),
-        counters=CUDA.zeros(Int32,2),reserve_particles=length(reserve),initial_active_fluid=count(==(Fluid),particles.Type))
+    return (;configuration=shifted_flow,emission_time=CuArray(times),emission_position=CuArray(positions),
+        counters=CUDA.zeros(Int32,2),reserve_particles=length(reserve),initial_active_fluid=count(==(Fluid),particles.Type),
+        outlet_bottom = -pos_origin[2])
 end
 
 @inline function jet_ghost_velocity(point,side,previous_velocity,flow,positions,velocity,density,types,groups,starts,grid,kernel,constants)
@@ -98,6 +107,7 @@ function jet_events_kernel!(positions,velocity,density,types,groups,ids,cells,po
     i = thread_index()
     i > n && return nothing
     flow = state.configuration
+    outlet_bottom = hasproperty(state, :outlet_bottom) ? state.outlet_bottom : 0.0
     time = step_time(step)+Float64(step_dt(step))
     @inbounds begin
         id = ids[i]
@@ -110,21 +120,22 @@ function jet_events_kernel!(positions,velocity,density,types,groups,ids,cells,po
             CUDA.@atomic state.counters[1] += Int32(1)
             CUDA.@atomic step.f[F_DX] = max(step.f[F_DX],Float64(2kernel.H))
         elseif types[i] == Fluid
+            TP = eltype(eltype(positions))
             x,y = positions[i]
-            outside_domain = x < flow.outlets[1]-flow.layers*flow.spacing || x > flow.outlets[2]+flow.layers*flow.spacing ||
-                y < flow.vertical_limits[1] || y > flow.vertical_limits[2]
-            inlet_backflow = groups[i] == 1 && y >= flow.inlet[3] && flow.inlet[1] <= x <= flow.inlet[2]
+            outside_domain = x < TP(flow.outlets[1]-flow.layers*flow.spacing) || x > TP(flow.outlets[2]+flow.layers*flow.spacing) ||
+                y < TP(flow.vertical_limits[1]) || y > TP(flow.vertical_limits[2])
+            inlet_backflow = groups[i] == 1 && y >= TP(flow.inlet[3]) && TP(flow.inlet[1]) <= x <= TP(flow.inlet[2])
             if outside_domain || inlet_backflow
                 types[i] = Frozen
                 velocity[i] = zero(eltype(velocity))
                 CUDA.@atomic state.counters[2] += Int32(1)
-            elseif groups[i] == 2 && y < flow.inlet[3]
+            elseif groups[i] == 2 && y < TP(flow.inlet[3])
                 groups[i] = Int32(1)
-            elseif (groups[i] == 3 && x > flow.outlets[1]) || (groups[i] == 4 && x < flow.outlets[2])
+            elseif (groups[i] == 3 && x > TP(flow.outlets[1])) || (groups[i] == 4 && x < TP(flow.outlets[2]))
                 groups[i] = Int32(1)
-            elseif groups[i] == 1 && x <= flow.outlets[1] && 0 <= y <= flow.outlet_height
+            elseif groups[i] == 1 && x <= TP(flow.outlets[1]) && TP(outlet_bottom) <= y <= TP(flow.outlet_height)
                 groups[i] = Int32(3)
-            elseif groups[i] == 1 && x >= flow.outlets[2] && 0 <= y <= flow.outlet_height
+            elseif groups[i] == 1 && x >= TP(flow.outlets[2]) && TP(outlet_bottom) <= y <= TP(flow.outlet_height)
                 groups[i] = Int32(4)
             end
         end

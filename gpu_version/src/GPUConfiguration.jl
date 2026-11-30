@@ -109,8 +109,10 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             options.radial && !(viscosity isa LaminarSPS) ? :radial_symmetric : :reference_ordered,
         dimensions = D, float_type = T, position_type, origin_shift,
         periodic_images = periodic_images_enabled(meta,kernel),
-        pair_coordinates = periodic_images_enabled(meta,kernel) ? :periodic_images_cell_relative : meta.Periodicity !== nothing ?
-            (meta.GPUPeriodicCellCoordinates ? :periodic_cell_relative : :translated_absolute) :
+        pair_coordinates = periodic_images_enabled(meta,kernel) ?
+            (position_type === T ? (origin_shift ? :periodic_images_origin_shifted : :periodic_images_absolute) : :periodic_images_cell_relative) :
+            meta.Periodicity !== nothing ?
+                (meta.GPUPeriodicCellCoordinates ? :periodic_cell_relative : (origin_shift ? :periodic_origin_shifted : :translated_absolute)) :
             position_type === T ? (origin_shift ? :origin_shifted : :absolute) : :cell_relative,
         time_stepping = typeof(meta.TimeSteppingMode), boundary_mode = B, shifting_mode = S,
         timestep_criterion = meta.TimeSteppingMode isa DualSPHysicsSymplectic ? :reference_pairwise :
@@ -126,23 +128,22 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         kernel_output_mode = K, cell_subdivision = meta.GPUCellSubdivision,
         x_cell_subdivision = meta.GPUXCellSubdivision,
         partitioned_cell_list = meta.GPUPartitionedCellList && meta.VariableResolution === nothing &&
-            !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing &&
+            !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
             !(D == 2 && B === NoMDBC && meta.GPUBoundaryForces),
         pack_vel_rho = meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
-            !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing,
+            !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         spherical_row_clip = meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
-            meta.Periodicity === nothing,
+            (meta.Periodicity === nothing || periodic_images_enabled(meta, kernel)),
         net_displacement_rebuild = meta.GPUNetDisplacementRebuild && !meta.GPULegacyTimestep &&
-            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
-            meta.Periodicity === nothing,
+            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         sparse_grid = meta.GPUSparseGrid && D == 3 &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
             meta.Periodicity === nothing,
-        rebuild_skin = (((meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2) ||
+        rebuild_skin = (((meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
+                (meta.Periodicity === nothing || periodic_images_enabled(meta, kernel))) ||
             (meta.GPUNetDisplacementRebuild && !meta.GPULegacyTimestep)) &&
-            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
-            meta.Periodicity === nothing) ? meta.GPURebuildSkin : 0.0,
+            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)) ? meta.GPURebuildSkin : 0.0,
         periodicity = meta.Periodicity,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor = meta.GPUFusePredictor && meta.GPUInteractionFastMath && B === NoMDBC &&

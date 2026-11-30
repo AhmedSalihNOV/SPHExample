@@ -137,7 +137,7 @@ end
 
 canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
-    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && meta.Periodicity === nothing
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 origin_shift_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
@@ -963,6 +963,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               periodic_images::Bool = false, image_reach::Integer = 1,
                               image_x_reach::Integer = image_reach,
                               image_max_cells::Integer = 50_000_000, image_deterministic::Bool = true,
+                              partitioned_images::Bool = false,
                               boundary_slots = nothing, boundary_count::Integer = n) where {D, T, TP}
     !cache_periodic_queries || (periodic && dual_time_stepping) ||
         throw(ArgumentError("Cached periodic queries require periodic DualSPHysicsSymplectic support"))
@@ -972,7 +973,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
         throw(ArgumentError("Fused predictors require nonperiodic ordinary DBC support"))
     pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
     pcₙ⁺ = TP === T ? nothing : (share_pos_cells && !fuse_predictor ? pc : CuVector{PosCell{D, T}}(undef, n))
-    use_vr = pack_vel_rho && D == 3 && T === Float32 && !periodic && !dual_time_stepping
+    use_vr = pack_vel_rho && D == 3 && T === Float32 && !dual_time_stepping
     # Canonical VelRho4 lives on GPUParticles (accepted) and either gpu.scratch.VelRho
     # (when ReusePredictors = true) or VelRhoₙ⁺ here (when ReusePredictors = false),
     # eliminating the separate accepted/predictor VelRho shadow copies.
@@ -1001,7 +1002,8 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     pressure_half = cache_interaction_fields && fuse_predictor ? similar(pressure) : pressure
     images = periodic_images ? PeriodicImageWorkspace{D,T,TP}(n; reach=image_reach, x_reach=image_x_reach,
         max_cells=image_max_cells, deterministic=image_deterministic, cache_fields=cache_interaction_fields,
-        preserve_pair_order=!dual_time_stepping) : nothing
+        preserve_pair_order=!dual_time_stepping, partitioned=partitioned_images && !dual_time_stepping,
+        pack_vel_rho=use_vr) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
     return GPUSupportArrays{D, T, TP, typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal)}(
@@ -1031,7 +1033,8 @@ end
 
 function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaData{D, T, S, K, B}; kernel=nothing,
                               fuse_predictor::Bool = false,
-                              pack_vel_rho::Bool = has_canonical_vel_rho(gpu) && meta.GPUPackVelRho) where {D, T, S, K, B}
+                              pack_vel_rho::Bool = has_canonical_vel_rho(gpu) && meta.GPUPackVelRho,
+                              partitioned_images::Bool = false) where {D, T, S, K, B}
     !fuse_predictor || B === NoMDBC || throw(ArgumentError("Fused predictors require NoMDBC support"))
     !pack_vel_rho || has_canonical_vel_rho(gpu) ||
         throw(ArgumentError("Packed VelRho support arrays require GPUParticles uploaded with canonical VelRho storage"))
@@ -1051,6 +1054,7 @@ function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaDat
         periodic_images = periodic_images_enabled(meta,kernel),
         image_reach = meta.GPUCellSubdivision, image_x_reach = meta.GPUXCellSubdivision,
         image_max_cells = meta.GPUMaxCells, image_deterministic = meta.GPUDeterministicSort,
+        partitioned_images,
         reuse_predictors = meta.GPUCompactBuffers, share_pos_cells = meta.GPUCompactBuffers,
         boundary_slots = gpu.BoundarySlot,
         boundary_count = gpu.BoundarySlot === nothing ? length(gpu) : length(gpu.GhostIndex))
@@ -1452,12 +1456,13 @@ function predictor_outputs(ctx)
         reuse_predictors = Val(sup.ReusePredictors))
 end
 
-simulation_pair_signal(::Nothing, particle_count, configuration, integration_blocks) = nothing
-function simulation_pair_signal(signal, particle_count, configuration, integration_blocks)
+simulation_pair_signal(::Nothing, particle_count, configuration, integration_blocks; dynamic_partition::Bool = false) = nothing
+function simulation_pair_signal(signal, particle_count, configuration, integration_blocks; dynamic_partition::Bool = false)
     blocks = cld(particle_count * configuration.lanes_per_particle, configuration.interaction_threads)
-    # Partitioned Fluid + Wall launches can total `blocks + 1` blocks; allocate one
-    # extra slot so both kernels write disjoint slots without wrapping or races.
-    slots = configuration.partitioned_cell_list ? blocks + 1 : blocks
+    # Partitioned Fluid + Wall launches can total `blocks + 1` blocks (or `2 * blocks`
+    # when open boundaries keep full-domain launch counts so CUDA graphs survive
+    # emission/retirement without invalidation); allocate disjoint slots for both.
+    slots = configuration.partitioned_cell_list ? (dynamic_partition ? 2 * blocks : blocks + 1) : blocks
     return PairSignalPartials(CUDA.zeros(eltype(signal), slots), CUDA.zeros(eltype(signal), integration_blocks))
 end
 
@@ -1506,15 +1511,21 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
         targets,order=images.targets,images.order
         periodic_coordinates=false
     end
-    wall_cell_start_arg = images === nothing && cl.partitioned ? wall_cell_start(cl) : nothing
-    n_fluid_dev = images === nothing && cl.partitioned ? cl.n_fluid_dev : nothing
-    n_fluid = images === nothing && cl.partitioned && cl.n_fluid >= 0 ? cl.n_fluid : nothing
+    if images !== nothing && images.cl.partitioned && !cl.partitioned
+        throw(ArgumentError("Partitioned PeriodicImageWorkspace requires a partitioned CellListWorkspace"))
+    end
+    use_partitioned = cl.partitioned && (images === nothing || images.cl.partitioned)
+    wall_cell_start_arg = use_partitioned ? wall_cell_start(images === nothing ? cl : images.cl) : nothing
+    n_fluid_dev = use_partitioned ? cl.n_fluid_dev : nothing
+    open_boundary = get(ctx, :open_boundary, nothing)
+    n_fluid = use_partitioned && open_boundary === nothing && cl.n_fluid >= 0 ? cl.n_fluid : nothing
     stationary_walls = Val(get(ctx, :stationary_walls, false))
     has_floating = Val(floating !== nothing && floating.active)
-    vel_rho = images === nothing && get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu)) ?
-        vel_rho_pair(velocity, density) : nothing
-    cell_overflow = images === nothing ? get(ctx, :cell_overflow, nothing) : nothing
-    spherical_row_clip = images === nothing ? get(ctx, :spherical_row_clip, Val(false)) : Val(false)
+    vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu)) ?
+        (images === nothing ? vel_rho_pair(velocity, density) : images.sorted.VelRho) : nothing
+    spherical_row_clip = get(ctx, :spherical_row_clip, Val(false))
+    cell_overflow = images === nothing ? get(ctx, :cell_overflow, nothing) :
+        (spherical_row_clip isa Val{true} ? images.zero_overflow : nothing)
     launch_interactions!(sup.dρdtI,gpu.Acceleration,gpu.Kernel,gpu.KernelGradient,sup.∇Cᵢ,sup.∇◌rᵢ,
         source.Position,source.Density,source.Velocity,source.Type,starts,cells,grid,step,
         SimDensityDiffusion,SimViscosity,SimKernel,SimConstants,FlagKernel,flag_shift;
@@ -1526,10 +1537,10 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
         periodic_cell_coordinates=periodic_coordinates,always_inline=get(ctx,:interaction_always_inline,true),
         fastmath=get(ctx,:interaction_fastmath,true),target_indices=targets,target_count=length(gpu),pair_order=order,
         native_rigid=Val(native_rigid),interaction_mass,predictor_output,pair_signal_precleared,
-        pair_signal_trailing_zeroed = images === nothing && cl.partitioned,
+        pair_signal_trailing_zeroed = use_partitioned,
         short_row_bit_walk=get(ctx, :short_row_bit_walk, Val(false)),
         cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing),cleaning_half),pair_signal=collect_pair_signal ? get(ctx,:pair_signal,sup.PairSignal) : nothing,
-        wall_cell_start = wall_cell_start_arg, n_fluid_dev, n_fluid, wall_dispatch = images === nothing ? get(ctx, :wall_dispatch, nothing) : nothing,
+        wall_cell_start = wall_cell_start_arg, n_fluid_dev, n_fluid, wall_dispatch = use_partitioned ? get(ctx, :wall_dispatch, nothing) : nothing,
         stationary_walls, has_floating,
         vel_rho, cell_overflow, spherical_row_clip)
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
@@ -1588,6 +1599,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
     cell_overflow = get(ctx, :cell_overflow, nothing)
     spherical_row_clip = get(ctx, :spherical_row_clip, Val(false))
     ghost_cache = get(ctx, :ghost_cache, nothing)
+    fluid_only = Val(cl.partitioned && get(ctx, :open_boundary, nothing) === nothing)
     if boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
@@ -1599,7 +1611,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
-            fluid_only = Val(cl.partitioned), vel_rho, cell_overflow, spherical_row_clip, ghost_cache)
+            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache)
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
             cl.CellStart, kernel_grid(cl), step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
@@ -1608,7 +1620,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = sup.InvDensity,
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
-            fluid_only = Val(cl.partitioned), vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache)
+            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache)
     end
     return nothing
 end
@@ -2185,6 +2197,19 @@ otherwise full adaptive steps continue until strictly beyond it.
 phase so that the timer output is meaningful. `floating` is the state of the
 floating bodies (`FloatingArrays`), or `nothing` for a case without them.
 """
+@inline function resolve_pair_coordinates(base::Symbol, use_origin_shift::Bool)
+    if use_origin_shift
+        base === :absolute && return :origin_shifted
+        base === :periodic_images_absolute && return :periodic_images_origin_shifted
+        base === :translated_absolute && return :periodic_origin_shifted
+    else
+        base === :origin_shifted && return :absolute
+        base === :periodic_images_origin_shifted && return :periodic_images_absolute
+        base === :periodic_origin_shifted && return :translated_absolute
+    end
+    return base
+end
+
 function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                         SimMetaData::SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode},
                         SimConstants, gpu::GPUParticles{Dimensions, FloatType},
@@ -2247,23 +2272,20 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
     fuse_predictor = sup.FusePredictor && predictor_fusion_enabled(SimMetaData;
         motion, floating, external_forces, rotation, open_boundary)
     use_vel_rho = has_canonical_vel_rho(gpu) &&
-        sup.PeriodicImages === nothing && cl.periodicity === nothing
-    use_sph_clip = configuration.effective.spherical_row_clip && open_boundary === nothing &&
+        (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
+    use_sph_clip = configuration.effective.spherical_row_clip &&
         !(floating !== nothing && hasproperty(floating, :mechanics)) &&
-        sup.PeriodicImages === nothing && cl.periodicity === nothing &&
+        (cl.periodicity === nothing || sup.PeriodicImages !== nothing) &&
         density_observer === nothing
-    use_net_disp_rebuild = configuration.effective.net_displacement_rebuild && open_boundary === nothing &&
+    use_net_disp_rebuild = configuration.effective.net_displacement_rebuild &&
         !(floating !== nothing && hasproperty(floating, :mechanics)) &&
-        sup.PeriodicImages === nothing && cl.periodicity === nothing &&
         density_observer === nothing
-    use_origin_shift = configuration.effective.origin_shift && open_boundary === nothing &&
+    use_origin_shift = configuration.effective.origin_shift &&
         !(floating !== nothing && hasproperty(floating, :mechanics)) &&
         (!iszero(gpu.origin) || state.configuration === nothing || state.configuration.effective.origin_shift)
     configuration = merge(configuration, (; effective = merge(configuration.effective,
         (; origin_shift = use_origin_shift,
-           pair_coordinates = use_origin_shift && configuration.effective.pair_coordinates === :absolute ? :origin_shifted :
-               (!use_origin_shift && configuration.effective.pair_coordinates === :origin_shifted ? :absolute :
-                configuration.effective.pair_coordinates),
+           pair_coordinates = resolve_pair_coordinates(configuration.effective.pair_coordinates, use_origin_shift),
            fuse_predictor, partitioned_cell_list = cl.partitioned,
            pack_vel_rho = use_vel_rho, spherical_row_clip = use_sph_clip,
            net_displacement_rebuild = use_net_disp_rebuild,
@@ -2498,11 +2520,19 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                         fill!(pair_signal.values, zero(eltype(pair_signal.values)))
                     end
                 end
-                if skip_wall_outputs && (cl.nrebuilds == 1 || froze_particles) && 0 <= cl.n_fluid < length(gpu)
-                    wall_range = (cl.n_fluid + 1):length(gpu)
-                    !isempty(gpu.Acceleration) && fill!(view(gpu.Acceleration, wall_range), zero(eltype(gpu.Acceleration)))
-                    !isempty(sup.dρdtI) && fill!(view(sup.dρdtI, wall_range), zero(eltype(sup.dρdtI)))
-                    !isempty(sup.∇Cᵢ) && fill!(view(sup.∇Cᵢ, wall_range), zero(eltype(sup.∇Cᵢ)))
+                if skip_wall_outputs && (cl.nrebuilds == 1 || froze_particles || open_boundary !== nothing)
+                    if open_boundary !== nothing && cl.partitioned
+                        # Refresh host fluid count for wall-output zeroing without
+                        # bumping `cl.generation`: open boundaries keep full-domain
+                        # launch counts so cached CUDA graphs stay valid.
+                        cl.n_fluid = Int(only(Array(cl.n_fluid_dev)))
+                    end
+                    if 0 <= cl.n_fluid < length(gpu)
+                        wall_range = (cl.n_fluid + 1):length(gpu)
+                        !isempty(gpu.Acceleration) && fill!(view(gpu.Acceleration, wall_range), zero(eltype(gpu.Acceleration)))
+                        !isempty(sup.dρdtI) && fill!(view(sup.dρdtI, wall_range), zero(eltype(sup.dρdtI)))
+                        !isempty(sup.∇Cᵢ) && fill!(view(sup.∇Cᵢ, wall_range), zero(eltype(sup.∇Cᵢ)))
+                    end
                 end
                 refresh_ghost_query_cache!(ghost_cache, gpu, cl, sup, SimKernel)
                 if sup.PeriodicImages !== nothing
@@ -2761,7 +2791,6 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         validate_simple_mdbc_motion(SimMotion, BMode)
     validate_periodic_motion(SimMotion, SimMetaData.Periodicity)
     use_origin_shift = origin_shift_enabled(SimMetaData) &&
-        SimOpenBoundaries === nothing &&
         SimRigidBodyDynamics === nothing &&
         (SimStateSampling === nothing || sample_floating)
     damping = prepare_damping(SimDamping, Val(Dimensions))
@@ -2939,9 +2968,9 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             diagnostics = SimMetaData.GPUTimestepDiagnosticsEvery == 0 ? nothing :
                 GPUKernels.TimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
             partitioned = SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
-                !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.Periodicity === nothing &&
+                !(SimTimeStepping isa DualSPHysicsSymplectic) &&
                 !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces) &&
-                SimRigidBodyDynamics === nothing && SimOpenBoundaries === nothing && SimDensityObserver === nothing
+                SimRigidBodyDynamics === nothing && SimDensityObserver === nothing
             device_periodicity = if SimMetaData.Periodicity === nothing || iszero(gpu.origin)
                 SimMetaData.Periodicity
             else
@@ -2976,7 +3005,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         end
         floating = FloatingArrays(SimGeometry, SimParticles, SimConstants; position_type = PositionType,
                                   time = SimMetaData.TotalTime, origin = gpu.origin)
-        open_boundary = prepare_open_boundary(SimOpenBoundaries,SimParticles,SimConstants,SimKernel,SimMetaData)
+        open_boundary = prepare_open_boundary(SimOpenBoundaries,SimParticles,SimConstants,SimKernel,SimMetaData; origin = gpu.origin)
         if SimRigidBodyDynamics !== nothing
             floating = attach_rigid_dynamics(floating, SimRigidBodyDynamics, SimParticles, SimKernel; gravity = SimConstants.g)
             initialize_rigid_velocities!(floating, SimMetaData.TotalTime)
@@ -2989,7 +3018,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             motion, floating, external_forces, rotation, open_boundary)
         pack_vel_rho = has_canonical_vel_rho(gpu)
         if !workspace_reused
-            sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor, pack_vel_rho)
+            sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor, pack_vel_rho,
+                partitioned_images = cl.partitioned)
         end
         if sup.dual_state !== nothing && sup.dual_state.images !== nothing &&
             all(isfinite,SimTimeStepping.domain_min) && all(isfinite,SimTimeStepping.domain_max)
@@ -3006,21 +3036,18 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         state.configuration = rigid_configuration(state.configuration, floating)
         state.configuration = cleaning_configuration(state.configuration,divergence_cleaning)
         effective_vel_rho = has_canonical_vel_rho(gpu) &&
-            sup.PeriodicImages === nothing && cl.periodicity === nothing
-        effective_sph_clip = state.configuration.effective.spherical_row_clip && open_boundary === nothing &&
+            (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
+        effective_sph_clip = state.configuration.effective.spherical_row_clip &&
             !(floating !== nothing && hasproperty(floating, :mechanics)) &&
-            sup.PeriodicImages === nothing && cl.periodicity === nothing &&
+            (cl.periodicity === nothing || sup.PeriodicImages !== nothing) &&
             SimDensityObserver === nothing
-        effective_net_disp_rebuild = state.configuration.effective.net_displacement_rebuild && open_boundary === nothing &&
+        effective_net_disp_rebuild = state.configuration.effective.net_displacement_rebuild &&
             !(floating !== nothing && hasproperty(floating, :mechanics)) &&
-            sup.PeriodicImages === nothing && cl.periodicity === nothing &&
             SimDensityObserver === nothing
         state.configuration = merge(state.configuration,
             (; effective = merge(state.configuration.effective,
                 (; origin_shift = use_origin_shift,
-                   pair_coordinates = use_origin_shift && state.configuration.effective.pair_coordinates === :absolute ? :origin_shifted :
-                       (!use_origin_shift && state.configuration.effective.pair_coordinates === :origin_shifted ? :absolute :
-                        state.configuration.effective.pair_coordinates),
+                   pair_coordinates = resolve_pair_coordinates(state.configuration.effective.pair_coordinates, use_origin_shift),
                    fuse_predictor, partitioned_cell_list = cl.partitioned,
                    pack_vel_rho = effective_vel_rho, spherical_row_clip = effective_sph_clip,
                    net_displacement_rebuild = effective_net_disp_rebuild,
@@ -3041,7 +3068,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     end
 
     pair_signal = workspace_reused ? SimWorkspace.buffers.pair_signal :
-        simulation_pair_signal(sup.PairSignal, NumberOfPoints, state.configuration.effective, red.nblocks)
+        simulation_pair_signal(sup.PairSignal, NumberOfPoints, state.configuration.effective, red.nblocks;
+            dynamic_partition = open_boundary !== nothing)
     occ_ws = SimMetaData.ExportGridCells ? OccupiedCellsWorkspace(NumberOfPoints) : nothing
     if SimWorkspace !== nothing
         SimWorkspace.signature = workspace_signature_value

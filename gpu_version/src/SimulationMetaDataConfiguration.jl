@@ -208,7 +208,7 @@ wherever the local domain span fits in 24 mantissa bits; set
 required, or `GPUOriginShift = false` for unshifted `Float32` coordinates.
 Automatically inactive when `GPUDoublePosition = true`, `FloatType = Float64`,
 `GPULegacyTimestep = true`, `VariableResolution`, `DualSPHysicsSymplectic`,
-`SimOpenBoundaries`, `SimRigidBodyDynamics`, or raw device `SimStateSampling`.
+`SimRigidBodyDynamics`, or raw device `SimStateSampling`.
 
 `GPUCompactBuffers = true` omits unused ghost, kernel-output and shifting
 buffers (and omits inactive `Cells`, `Kernel`, `KernelGradient`, `GhostPoints`
@@ -324,49 +324,53 @@ reference density diffusion; exact CPU reference orientation requires
 cells continue to use cubic edge length `H / GPUCellSubdivision`.
 
 `GPUPartitionedCellList = true` (default) partitions reordered particles in
-supported uniform-grid nonperiodic simulations into two contiguous cell-sorted
-blocks: `Fluid` particles (`1:n_fluid`, indexed by `CellStart`) and boundary /
-non-fluid particles (`n_fluid+1:N`, indexed by `WallCellStart`). This allows
-mDBC ghost interpolation to scan only fluid particles, removes type checks from
+supported uniform-grid simulations (including periodic and open-boundary runs)
+into two contiguous cell-sorted blocks: `Fluid` particles (`1:n_fluid`, indexed
+by `CellStart`) and boundary / non-fluid particles (`n_fluid+1:N`, indexed by
+`WallCellStart`). This allows mDBC ghost interpolation and open-boundary ghost
+extrapolation to scan only fluid particles, removes type checks from
 fluid–fluid interactions, lets interior fluid particles skip empty wall rows,
 and avoids wall–wall or unused wall-target evaluations when `GPUBoundaryForces`
-is disabled. Set `GPUPartitionedCellList = false` to retain the single mixed
-cell-sorted array.
+is disabled. For periodic DBC runs with `GPUPeriodicImages = true`, the dense
+periodic image workspace is partitioned as well. Set
+`GPUPartitionedCellList = false` to retain the single mixed cell-sorted array.
 
 `GPUPackVelRho = true` (default) uses 16-byte packed `(vx, vy, vz, ρ)`
 (`VelRho{3, Float32}`) as canonical on-device storage for velocity and density
-in supported 3D `Float32` uniform-grid nonperiodic simulations. Interaction
-gathers and elementwise integration kernels read and write velocity and density
-in single 128-bit `LDG.E.128` / `STG.E.128` transactions instead of separate
-velocity and density accesses, while `GPUParticles.Velocity` and `.Density`
-expose zero-allocation component views over `VelRho`. With
-`GPUCompactBuffers = true`, predictor state reuses the reorder `VelRho` scratch
-(eliminating separate `ρₙ⁺` and shadow `VelRho` buffers, saving 4 bytes/particle
-relative to `GPUPackVelRho = false` and 36 bytes/particle relative to shadow
-packing on fused 3D DBC). Inactive in 2D or `Float64`. Set `GPUPackVelRho = false`
-to store separate `Velocity` and `Density` device arrays.
+in supported 3D `Float32` uniform-grid simulations (including periodic and
+open-boundary runs). Interaction gathers (and dense periodic-image builds) and
+elementwise integration kernels read and write velocity and density in single
+128-bit `LDG.E.128` / `STG.E.128` transactions instead of separate velocity and
+density accesses, while `GPUParticles.Velocity` and `.Density` expose
+zero-allocation component views over `VelRho`. With `GPUCompactBuffers = true`,
+predictor state reuses the reorder `VelRho` scratch (eliminating separate `ρₙ⁺`
+and shadow `VelRho` buffers, saving 4 bytes/particle relative to
+`GPUPackVelRho = false` and 36 bytes/particle relative to shadow packing on
+fused 3D DBC). Inactive in 2D or `Float64`. Set `GPUPackVelRho = false` to
+store separate `Velocity` and `Density` device arrays.
 
 `GPUSphericalRowClip = true` (default) enables exact particle-local spherical
 row-range clipping whenever `GPUCellSubdivision >= 2` in supported uniform-grid
-nonperiodic runs. Each target particle clips stencil rows and x-subcell ranges
-against the support sphere of radius `H` using its cell-relative offset and a
-live device-side conservative cell-overflow bound `δ`, preserving every accepted
-neighbor. `GPURebuildSkin = 0.0` (in units of `H`, default `0.0` = disabled)
-optionally triggers a cell-list rebuild once actual particle overflow reaches
-`GPURebuildSkin * H` while spherical row clipping or net-displacement rebuild
-is active (for example `GPURebuildSkin = 0.04` on large 3D runs to keep
-`δ <= 0.04H` across long simulations); `0.0` retains the standard `h` rebuild
-threshold.
+nonperiodic, open-boundary, and periodic-image (`GPUPeriodicImages = true`)
+runs. Each target particle clips stencil rows and x-subcell ranges against the
+support sphere of radius `H` using its cell-relative offset and a live
+device-side conservative cell-overflow bound `δ` (zero for freshly binned
+periodic images), preserving every accepted neighbor. `GPURebuildSkin = 0.0`
+(in units of `H`, default `0.0` = disabled) optionally triggers a cell-list
+rebuild once actual particle overflow reaches `GPURebuildSkin * H` while
+spherical row clipping or net-displacement rebuild is active (for example
+`GPURebuildSkin = 0.04` on large 3D runs to keep `δ <= 0.04H` across long
+simulations); `0.0` retains the standard `h` rebuild threshold.
 
 `GPUNetDisplacementRebuild = true` (default) replaces the loose cumulative
 `F_DX += 4 * max_i ‖xₙ⁺ - xₙ‖` cell-list rebuild trigger with the live
 device-side maximum cell-face overflow bound `2 * δ >= h` (computed in the
 existing 8-byte `CellListWorkspace.cell_overflow` buffer across fluid, moving
 and floating particles at both predictor and accepted states), avoiding
-unnecessary rebuilds in oscillatory, sloshing, wave-tank and long 3D flows
-while keeping `δ` bounded for `GPUSphericalRowClip`. Automatically disabled
-when `GPULegacyTimestep = true` (preserving exact legacy CPU rebuild cadence),
-or for periodic, open-boundary, native rigid-body, `DualSPHysicsSymplectic`,
+unnecessary rebuilds in oscillatory, sloshing, wave-tank, periodic, open-boundary
+and long 3D flows while keeping `δ` bounded for `GPUSphericalRowClip`.
+Automatically disabled when `GPULegacyTimestep = true` (preserving exact legacy
+CPU rebuild cadence), or for native rigid-body, `DualSPHysicsSymplectic`,
 variable-resolution, or density-observer runs. Set `false` to restore the
 legacy cumulative `4 * maxdisp` trigger.
 

@@ -99,8 +99,8 @@ function open_channel_geometry(geometry::Vector{SPHGeometry{D,T}},flow::OpenChan
     return result
 end
 
-prepare_open_boundary(::Nothing,particles,constants,kernel,metadata) = nothing
-function prepare_open_boundary(flow::OpenChannel{T},particles,constants,kernel,metadata) where T
+prepare_open_boundary(::Nothing,particles,constants,kernel,metadata;origin = nothing) = nothing
+function prepare_open_boundary(flow::OpenChannel{T},particles,constants,kernel,metadata;origin = nothing) where T
     flow.duration >= metadata.SimulationTime || throw(ArgumentError("inlet reserve duration is shorter than SimulationTime"))
     T(flow.spacing) == constants.dx || throw(ArgumentError("open-channel spacing differs from simulation dx"))
     T((min(flow.inlet_layers,flow.outlet_layers)-1)*flow.spacing) >= kernel.H || throw(ArgumentError("open-channel buffer thickness must cover the SPH support"))
@@ -110,14 +110,22 @@ function prepare_open_boundary(flow::OpenChannel{T},particles,constants,kernel,m
     events = ceil(Int,flow.duration*flow.velocity/flow.spacing)+1
     length(reserve)%events == 0 || throw(ArgumentError("inlet reserve layout differs from its duration"))
     rows = length(reserve)÷events
+    D = length(eltype(particles.Position))
+    pos_origin = origin === nothing ? zero(SVector{D,Float64}) : SVector{D,Float64}(origin)
+    shifted_flow = iszero(pos_origin) ? flow : OpenChannel(
+        flow.inlet - pos_origin[1], flow.outlet - pos_origin[1], flow.water_level - pos_origin[D],
+        flow.velocity, flow.spacing, flow.duration, flow.inlet_layers, flow.outlet_layers,
+        flow.fluid_marker, flow.inlet_marker, flow.outlet_marker, flow.reserve_marker,
+        flow.hydrostatic_correction)
     times = fill(Inf,length(particles))
-    positions = zeros(eltype(particles.Position),length(particles))
+    pos_type = iszero(pos_origin) ? eltype(particles.Position) : SVector{D,Float64}
+    positions = zeros(pos_type,length(particles))
     for (k,i) in enumerate(reserve)
         id = particles.ID[i]
         times[id] = (1+(k-1)÷rows)*Float64(flow.spacing)/Float64(flow.velocity)
-        positions[id] = particles.Position[i]
+        positions[id] = iszero(pos_origin) ? particles.Position[i] : SVector{D,Float64}(particles.Position[i]) - pos_origin
     end
-    return (;configuration = flow,emission_time = CuArray(times),emission_position = CuArray(positions),
+    return (;configuration = shifted_flow,emission_time = CuArray(times),emission_position = CuArray(positions),
         counters = CUDA.zeros(Int32,2),reserve_particles = length(reserve),initial_active_fluid = count(==(Fluid),particles.Type))
 end
 
@@ -169,14 +177,17 @@ function open_values_kernel!(positions,velocity,density,types,groups,starts,grid
     step_active(step) || return nothing
     i = thread_index()
     i > n && return nothing
+    TP = eltype(eltype(positions))
+    inlet_p = TP(flow.inlet)
+    outlet_p = TP(flow.outlet)
     @inbounds begin
         buffer = types[i] == Fluid && (groups[i] == flow.inlet_marker || groups[i] == flow.outlet_marker)
         # Outside the open planes the DBC floor has a truncated fluid
         # neighbourhood. Extend ghost density there instead of accumulating
         # an artificial end-wall pressure through its continuity equation.
-        wall = types[i] == Fixed && (positions[i][1] <= flow.inlet || positions[i][1] >= flow.outlet)
+        wall = types[i] == Fixed && (positions[i][1] <= inlet_p || positions[i][1] >= outlet_p)
         if buffer || wall
-            side = wall ? (positions[i][1] <= flow.inlet ? flow.inlet_marker : flow.outlet_marker) : groups[i]
+            side = wall ? (positions[i][1] <= inlet_p ? flow.inlet_marker : flow.outlet_marker) : groups[i]
             density[i] = open_ghost_density(positions[i],side,flow,positions,density,types,groups,starts,load_grid(gridarg),kernel,constants)
             buffer && (velocity[i] = channel_vector(Val(length(positions[i])),flow.velocity))
         end
@@ -210,19 +221,23 @@ function open_events_kernel!(positions,velocity,density,types,groups,ids,cells,p
             CUDA.@atomic state.counters[1] += Int32(1)
             changed = true
         elseif types[i] == Fluid
+            TP = eltype(eltype(positions))
+            inlet_p = TP(flow.inlet)
+            outlet_p = TP(flow.outlet)
+            retire_p = TP(flow.outlet + flow.outlet_layers * flow.spacing)
             x = positions[i][1]
-            if (groups[i] == flow.fluid_marker && x < flow.inlet) || x > flow.outlet+flow.outlet_layers*flow.spacing
+            if (groups[i] == flow.fluid_marker && x < inlet_p) || x > retire_p
                 types[i] = Frozen
                 velocity[i] = zero(eltype(velocity))
                 CUDA.@atomic state.counters[2] += Int32(1)
                 # Retirement only removes a source. Existing sorted ranges
                 # remain conservative and every reader skips Frozen entries.
                 # Activation below needs a rebuild; removal does not.
-            elseif groups[i] == flow.inlet_marker && x > flow.inlet
+            elseif groups[i] == flow.inlet_marker && x > inlet_p
                 groups[i] = flow.fluid_marker
-            elseif groups[i] == flow.fluid_marker && x >= flow.outlet
+            elseif groups[i] == flow.fluid_marker && x >= outlet_p
                 groups[i] = flow.outlet_marker
-            elseif groups[i] == flow.outlet_marker && x < flow.outlet
+            elseif groups[i] == flow.outlet_marker && x < outlet_p
                 groups[i] = flow.fluid_marker
             end
         end

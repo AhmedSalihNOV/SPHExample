@@ -6,6 +6,26 @@ using HDF5
 export to_3d, CloseHDFVTKManually, CleanUpSimulationFolder
 
 """
+    llvm_assume(cond::Bool)
+
+Inform LLVM that `cond` is guaranteed true at this program point via
+`@llvm.assume(i1)`. Lets LLVM eliminate dead domain/bounds/division exception
+paths in GPU kernels without changing semantics when the invariant holds.
+"""
+@inline function llvm_assume(cond::Bool)
+    Base.llvmcall(
+        ("""
+         declare void @llvm.assume(i1)
+         define void @entry(i8 %0) alwaysinline {
+             %b = trunc i8 %0 to i1
+             call void @llvm.assume(i1 %b)
+             ret void
+         }
+         """, "entry"),
+        Nothing, Tuple{Bool}, cond)
+end
+
+"""
     to_3d(vec_2d)
 
 Convert a vector of 2D `SVector`s to 3D by appending a zero z-component.

@@ -1,6 +1,7 @@
 module SPHViscosityModels
 
 using StaticArrays, LinearAlgebra
+using ..AuxiliaryFunctions: llvm_assume
 
 export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, LaminarSPS, compute_viscosity
 
@@ -142,12 +143,16 @@ end
     # Strain *rate* tensor is the gradient of velocity. The kernel's vᵢⱼ is the
     # velocity difference of the evaluated state, so vⱼ - vᵢ == -vᵢⱼ.
     Sᵢ = ∇vᵢ =  (m₀ * ρⱼ⁻¹) * (-vᵢⱼ) * ∇ᵢWᵢⱼ'
-    norm_Sᵢ  = sqrt(2 * sum(Sᵢ .^ 2))
+    s2ᵢ      = 2 * sum(Sᵢ .^ 2)
+    llvm_assume(!(s2ᵢ < zero(T)))
+    norm_Sᵢ  = sqrt(s2ᵢ)
     νtᵢ      = (SmagorinskyConstant * dx)^2 * norm_Sᵢ
     trace_Sᵢ = sum(diag(Sᵢ))
     τᶿᵢ      = 2*νtᵢ*ρᵢ * (Sᵢ - third * trace_Sᵢ * Iᴹ) - twothird * ρᵢ * BlinConstant * dx^2 * norm_Sᵢ^2 * Iᴹ
     Sⱼ = ∇vⱼ =  (m₀ * ρᵢ⁻¹) * vᵢⱼ * -∇ᵢWᵢⱼ'
-    norm_Sⱼ  = sqrt(2 * sum(Sⱼ .^ 2))
+    s2ⱼ      = 2 * sum(Sⱼ .^ 2)
+    llvm_assume(!(s2ⱼ < zero(T)))
+    norm_Sⱼ  = sqrt(s2ⱼ)
     νtⱼ      = (SmagorinskyConstant * dx)^2 * norm_Sⱼ
     trace_Sⱼ = sum(diag(Sⱼ))
     τᶿⱼ      = 2*νtⱼ*ρⱼ * (Sⱼ - third * trace_Sⱼ * Iᴹ) - twothird * ρⱼ * BlinConstant * dx^2 * norm_Sⱼ^2 * Iᴹ
@@ -170,7 +175,9 @@ end
     gg = dot(gradient, gradient)
     vg = dot(v, gradient)
     # S_i = -ci * v * gradient': factor out the shared sqrt(2 * |v|^2 * |grad|^2).
-    base_norm = sqrt(T(2) * vv * gg)
+    s2 = T(2) * vv * gg
+    llvm_assume(!(s2 < zero(T)))
+    base_norm = sqrt(s2)
     norm_i = abs(ci) * base_norm
     norm_j = abs(cj) * base_norm
     smagorinsky = (constants.SmagorinskyConstant * constants.dx)^2

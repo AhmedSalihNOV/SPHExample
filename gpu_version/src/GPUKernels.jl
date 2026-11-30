@@ -2574,7 +2574,11 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
     @inbounds if valid & (lane == Int32(0))
         ρ = ResetDry ? ρ₀ : Density[i]
         if abs(det(A)) >= T(1e-3)
-            sol  = A \ b
+            # In 3D (4×4), `A \ b` dispatches to StaticArrays partial-pivoting LU,
+            # emitting non-inlined calls, traps, and ~528-928 B of local memory per
+            # thread. Closed-form cofactor `inv(A) * b` stays in registers with zero
+            # traps or spills and already guards on `abs(det(A)) >= 1e-3`.
+            sol  = D == 3 ? inv(A) * b : A \ b
             # in the position precision, then rounded: the two points are close
             diff = ghost_cache !== nothing ? ghost_cache.diff[g] : SVector{D, T}(Position[i] - gp)
             grad = SVector{D, T}(ntuple(k -> sol[k + 1], Val(D)))

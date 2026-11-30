@@ -647,6 +647,65 @@ if CUDA.functional()
             radial = false, scalar_sps = true, graph = true, scheme = SymplecticTimeStepping(), viscosity = OrderedViscosity())
         @test result == reference
     end
+
+    @testset "LaminarSPS and 3D mDBC compile without exception calls, traps, or local spills" begin
+        GK = SPHExampleGPU.GPUKernels
+        CG = SPHExampleGPU.GPUCellGrid
+        SS = SPHExampleGPU.GPUStepState
+        T = Float32
+        D = 3
+        n = 128
+        ng = 32
+        pos = CUDA.zeros(SVector{D, T}, n)
+        vel = CUDA.zeros(SVector{D, T}, n)
+        rho = CUDA.fill(T(1000), n)
+        drho = CUDA.zeros(T, n)
+        acc = CUDA.zeros(SVector{D, T}, n)
+        kern = CUDA.zeros(T, n)
+        kgrad = CUDA.zeros(SVector{D, T}, n)
+        gC = CUDA.zeros(SVector{D, T}, n)
+        gr = CUDA.zeros(T, n)
+        pt = CUDA.fill(Fluid, n)
+        sim_p = (Position = pos, Density = rho, Velocity = vel, Type = pt)
+        cs = CUDA.zeros(Int32, 512)
+        cid = CUDA.ones(Int32, n)
+        nf_dev = CuArray([Int32(64)])
+        step = SS.StepState{T}()
+        consts = SimulationConstants{T}(D; dx = T(0.02), c₀ = T(33.14))
+        sk = SPHKernelInstance{D, T}(WendlandC2(); dx = consts.dx)
+        ws = CG.CellListWorkspace{D, T}(n; reach = 2, x_reach = 4, partitioned = true)
+        grid = CG.kernel_grid(ws)
+        wcs = CG.wall_cell_start(ws)
+        vr = CuVector{CG.VelRho{D, T}}(undef, n)
+        cov = CUDA.zeros(UInt32, 2)
+
+        for ssps in (true, false)
+            k = @cuda launch=false always_inline=true fastmath=true GK.partitioned_fluid_interaction_kernel!(
+                drho, acc, kern, kgrad, gC, gr, pos, pos, rho, vel, pt, sim_p,
+                cs, wcs, nf_dev, cid, grid, step, LinearDensityDiffusion(), LaminarSPS(), sk, consts,
+                Val(false), Val(false), Val(1), nothing, nothing, nothing,
+                Val(false), Val(ssps), Val(false), Val(true), nothing, inv(consts.ρ₀), nothing, Val(true),
+                nothing, nothing, Val(false), vr, cov, Val(false), Val(false), nothing, nothing, nothing, nothing, one(T))
+            ptx = sprint(io -> CUDA.code_ptx(io, k.f, typeof(k).parameters[2]; kernel = true, always_inline = true, fastmath = true))
+            @test CUDA.memory(k).local == 0
+            @test !occursin("trap;", ptx)
+            @test !occursin(r"\bcall\b", ptx)
+        end
+
+        gp = CUDA.zeros(SVector{D, T}, ng)
+        gi = CuArray(Int32.(1:ng))
+        gcache = GK.GhostQueryCache{D, T}(ng; pos_cells = false)
+        for gc in (nothing, gcache)
+            km = @cuda launch=false GK.mdbc_kernel!(
+                rho, pos, pos, gp, gi, pt, cs, grid, step, sk, consts, nothing, nothing,
+                Val(1), Val(true), Int32(ng), nothing, nothing, nothing, Val(false), nothing,
+                Val(true), vr, vel, cov, Val(false), gc)
+            ptxm = sprint(io -> CUDA.code_ptx(io, km.f, typeof(km).parameters[2]; kernel = true))
+            @test CUDA.memory(km).local == 0
+            @test !occursin("trap;", ptxm)
+            @test !occursin(r"\bcall\b", ptxm)
+        end
+    end
 else
     @info "CUDA unavailable; skipping radial device/integration checks."
 end

@@ -41,6 +41,7 @@ module GPUCellGrid
 using Adapt
 using CUDA
 using StaticArrays
+using ..AuxiliaryFunctions: llvm_assume
 using ..PeriodicBoundaries: PeriodicBoundary, wrap_periodic_position
 using ..SimulationGeometry: Fluid, Fixed, Moving, Frozen, Floating
 using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC_IMAGES,
@@ -77,7 +78,11 @@ abstract type AbstractCellGrid{D, R, Rx} end
 """
 Return the global 1D thread index as an `Int32`.
 """
-@inline thread_index() = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+@inline function thread_index()
+    t = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
+    llvm_assume(t >= Int32(1))
+    return t
+end
 
 """
     map_floor(x, InverseCutOff)
@@ -2399,8 +2404,10 @@ end
 Interleave the low 21 bits of nonnegative coordinates `(x, y, z)` into a 63-bit
 3D Morton (Z-order) key.
 """
+@inline morton3d_u64(x::UInt32, y::UInt32, z::UInt32) =
+    _part1by2_u64(x) | (_part1by2_u64(y) << 1) | (_part1by2_u64(z) << 2)
 @inline morton3d_u64(x::Integer, y::Integer, z::Integer) =
-    _part1by2_u64(UInt32(x)) | (_part1by2_u64(UInt32(y)) << 1) | (_part1by2_u64(UInt32(z)) << 2)
+    morton3d_u64(UInt32(x), UInt32(y), UInt32(z))
 
 function radix_hist_kernel!(block_hist, keys, shift::Int32, n::Int32, nblocks::Int32)
     tid = threadIdx().x
@@ -2409,7 +2416,7 @@ function radix_hist_kernel!(block_hist, keys, shift::Int32, n::Int32, nblocks::I
     sync_threads()
     i = (blockIdx().x - Int32(1)) * Int32(256) + tid
     if i <= n
-        @inbounds bucket = Int32((keys[i] >> shift) & UInt64(0xff))
+        @inbounds bucket = unsafe_trunc(Int32, (keys[i] >> reinterpret(UInt32, shift)) & UInt64(0xff))
         CUDA.atomic_add!(pointer(shared, bucket + Int32(1)), Int32(1))
     end
     sync_threads()
@@ -2551,11 +2558,13 @@ function compact_active_bricks_kernel!(keys_out, vals_out, dir, dir_ranks,
         flags = dir[d_idx]
         if flags != Int32(0)
             rank = dir_ranks[d_idx]
-            c0 = d_idx - Int32(1)
-            lbx = c0 % bdims[1]
-            t   = c0 ÷ bdims[1]
-            lby = t % bdims[2]
-            lbz = t ÷ bdims[2]
+            c0  = reinterpret(UInt32, d_idx - Int32(1))
+            bd1 = reinterpret(UInt32, bdims[1])
+            bd2 = reinterpret(UInt32, bdims[2])
+            t   = Base.udiv_int(c0, bd1)
+            lbx = c0 - t * bd1
+            lbz = Base.udiv_int(t, bd2)
+            lby = t - lbz * bd2
             keys_out[rank] = morton3d_u64(lbx, lby, lbz)
             vals_out[rank] = (flags << Int32(28)) | d_idx
         end
@@ -2575,12 +2584,14 @@ function assign_bricks_kernel!(dir, coords, sorted_vals, borig::NTuple{3, Int32}
             ifelse((flags & Int32(1)) != Int32(0), BRICK_FLUID_BIT, Int32(0)) |
             ifelse((flags & Int32(2)) != Int32(0), BRICK_WALL_BIT, Int32(0))
         dir[d_idx] = encoded
-        c0 = d_idx - Int32(1)
-        lbx = c0 % bdims[1]
-        t   = c0 ÷ bdims[1]
-        lby = t % bdims[2]
-        lbz = t ÷ bdims[2]
-        coords[b] = (borig[1] + lbx, borig[2] + lby, borig[3] + lbz)
+        c0  = reinterpret(UInt32, d_idx - Int32(1))
+        bd1 = reinterpret(UInt32, bdims[1])
+        bd2 = reinterpret(UInt32, bdims[2])
+        t   = Base.udiv_int(c0, bd1)
+        lbx = reinterpret(Int32, c0 - t * bd1)
+        lbz = Base.udiv_int(t, bd2)
+        lby = reinterpret(Int32, t - lbz * bd2)
+        coords[b] = (borig[1] + lbx, borig[2] + lby, borig[3] + reinterpret(Int32, lbz))
     end
     return nothing
 end

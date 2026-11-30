@@ -152,10 +152,13 @@ end
 @inline function periodic_image_limits(rows::BoundedPeriodicRows{D}, image::Int32) where {D}
     grid,s,H,p = rows.grid,rows.size,rows.radius,rows.periodicity
     @inbounds halo = rows.bounds[1]
+    if !(halo[1] <= halo[4])
+        return ntuple(_ -> Int32(1), Val(D)), ntuple(_ -> Int32(0), Val(D))
+    end
     shift = (image == 0 ? 0 : image == 1 ? 1 : -1) * p.translation
     reference = rows.reference + shift
-    lo = ntuple(d -> max(Int32(0),ceil(Int32,(reference[d]-H-halo[d+3])/GPUCellGrid.axis_scale(s, d))-grid.origin[d]),Val(D))
-    hi = ntuple(d -> min(grid.dims[d]-Int32(1),floor(Int32,(reference[d]+H-halo[d])/GPUCellGrid.axis_scale(s, d))-grid.origin[d]),Val(D))
+    lo = ntuple(d -> max(Int32(0), unsafe_trunc(Int32, ceil((reference[d] - H - halo[d+3]) / GPUCellGrid.axis_scale(s, d))) - grid.origin[d]), Val(D))
+    hi = ntuple(d -> min(grid.dims[d] - Int32(1), unsafe_trunc(Int32, floor((reference[d] + H - halo[d]) / GPUCellGrid.axis_scale(s, d))) - grid.origin[d]), Val(D))
     return lo,hi
 end
 @inline function Base.iterate(rows::Union{BoundedPeriodicRows,CachedPeriodicRows})
@@ -168,7 +171,14 @@ end
         wy = max(Int32(0),hi[2]-lo[2]+Int32(1))
         wz = D == 2 ? Int32(1) : max(Int32(0),hi[3]-lo[3]+Int32(1))
         if lo[1] <= hi[1] && offset < wy*wz
-            lower = D == 2 ? (lo[1],lo[2]+offset) : (lo[1],lo[2]+offset%wy,lo[3]+offset÷wy)
+            lower = if D == 2
+                (lo[1], lo[2] + offset)
+            else
+                # `offset >= 0` and `offset < wy * wz` guarantee `wy >= 1`.
+                q = reinterpret(Int32, Base.udiv_int(reinterpret(UInt32, offset), reinterpret(UInt32, wy)))
+                r = offset - q * wy
+                (lo[1], lo[2] + r, lo[3] + q)
+            end
             shift = (image == 0 ? 0 : image == 1 ? 1 : -1) * rows.periodicity.translation
             return PeriodicRow(lower,hi[1],shift,Int32(0)),(image,offset+Int32(1),lo,hi)
         end
@@ -182,7 +192,8 @@ end
 
 @inline neighbor_rows(p,grid,c,s,reference,bounds,i) = neighbor_rows(p,grid,c,s,reference,bounds)
 @inline function neighbor_rows(p,grid,c,s,reference,cache::PeriodicQueryCache{D},i) where {D}
-    return CachedPeriodicRows{D,typeof(cache.limits),typeof(p)}(cache.limits,Int32(i),Int32(length(cache.limits)÷3),p)
+    n_cached = unsafe_trunc(Int32, Base.udiv_int(reinterpret(UInt, length(cache.limits)), UInt(3)))
+    return CachedPeriodicRows{D,typeof(cache.limits),typeof(p)}(cache.limits,Int32(i),n_cached,p)
 end
 
 function periodic_queries_kernel!(limits,positions,cells,gridarg,H,bounds,periodicity,step,n::Int32)

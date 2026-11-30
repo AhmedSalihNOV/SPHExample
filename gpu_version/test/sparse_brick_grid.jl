@@ -490,6 +490,34 @@ end
             @test any(==(Frozen), host.Type)
         end
     end
+
+    @testset "sparse rebuild kernels compile without traps, calls, signed divisions, or local spills" begin
+        CG = SPHExampleGPU.GPUCellGrid
+        for (x, y, z) in ((0, 0, 0), (1, 2, 3), (31, 63, 127), (1023, 511, 2047))
+            @test CG.morton3d_u64(UInt32(x), UInt32(y), UInt32(z)) == CG.morton3d_u64(Int32(x), Int32(y), Int32(z))
+        end
+        n = 256
+        keys_out = CUDA.zeros(UInt64, n)
+        vals_out = CUDA.zeros(Int32, n)
+        dir = CUDA.zeros(Int32, n)
+        dir_ranks = CUDA.zeros(Int32, n)
+        coords = CuVector{NTuple{3, Int32}}(undef, n)
+        bh = CUDA.zeros(Int32, 256)
+        bdims = (Int32(8), Int32(8), Int32(8))
+        borig = (Int32(0), Int32(0), Int32(0))
+        for k in (
+            @cuda(launch=false, CG.compact_active_bricks_kernel!(keys_out, vals_out, dir, dir_ranks, bdims, Int32(n))),
+            @cuda(launch=false, CG.assign_bricks_kernel!(dir, coords, vals_out, borig, bdims, Int32(64))),
+            @cuda(launch=false, CG.radix_hist_kernel!(bh, keys_out, Int32(0), Int32(n), Int32(1))),
+        )
+            ptx = sprint(io -> CUDA.code_ptx(io, k.f, typeof(k).parameters[2]; kernel = true))
+            @test CUDA.memory(k).local == 0
+            @test !occursin("trap;", ptx)
+            @test !occursin("div.s32", ptx)
+            @test !occursin("rem.s32", ptx)
+            @test !occursin(r"\bcall\b", ptx)
+        end
+    end
 end
 
 end

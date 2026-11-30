@@ -372,6 +372,65 @@ if CUDA.functional()
             @test result.configuration.effective.density_diffusion_model === ComplexDensityDiffusion
         end
     end
+
+    @testset "periodic search avoids exception traps and handles empty halos" begin
+        GK = SPHExampleGPU.GPUKernels
+        CG = SPHExampleGPU.GPUCellGrid
+        SS = SPHExampleGPU.GPUStepState
+        grid = CG.CellGrid{3, 2, 4}((Int32(0), Int32(0), Int32(0)), (Int32(8), Int32(8), Int32(8)), Int32(512))
+        pb = PeriodicBoundary{3, Float32}(1; min = 0.0f0, max = 1.0f0)
+        empty_halo = [GK.halo_identity()]
+        rows = GK.BoundedPeriodicRows(grid, SVector(0.5, 0.5, 0.5), SVector(0.1, 0.1, 0.1), 0.2, pb, empty_halo)
+        lo, hi = GK.periodic_image_limits(rows, Int32(0))
+        @test all(lo .> hi)
+        @test iterate(rows) === nothing
+
+        n = 64
+        pos = CUDA.zeros(SVector{3, Float32}, n)
+        vel = CUDA.zeros(SVector{3, Float32}, n)
+        rho = CUDA.fill(1000.0f0, n)
+        drho = CUDA.zeros(Float32, n)
+        acc = CUDA.zeros(SVector{3, Float32}, n)
+        kern = CUDA.zeros(Float32, n)
+        kgrad = CUDA.zeros(SVector{3, Float32}, n)
+        gC = CUDA.zeros(SVector{3, Float32}, n)
+        gr = CUDA.zeros(Float32, n)
+        pt = CUDA.fill(Fluid, n)
+        sim_p = (Position = pos, Density = rho, Velocity = vel, Type = pt)
+        cs = CUDA.zeros(Int32, 512)
+        cid = CUDA.ones(Int32, n)
+        nf_dev = CuArray([Int32(32)])
+        step = SS.StepState{Float32}()
+        consts = SimulationConstants{Float32}(3; dx = 0.02f0, c₀ = 20.0f0)
+        sk = SPHKernelInstance{3, Float32}(WendlandC2(); dx = consts.dx)
+        ws = CG.CellListWorkspace{3, Float32}(n; reach = 2, x_reach = 4, partitioned = true)
+        gdev = CG.kernel_grid(ws)
+        wcs = CG.wall_cell_start(ws)
+        vr = CuVector{CG.VelRho{3, Float32}}(undef, n)
+        cov = CUDA.zeros(UInt32, 2)
+        ppairs = GK.PeriodicPairSource(Float32, pos)
+        pbounds = CUDA.zeros(SVector{6, Float64}, 4)
+        pcache = GK.PeriodicQueryCache(CUDA.zeros(SVector{6, Int32}, 3n))
+
+        for bnd in (pbounds, pcache)
+            k = @cuda launch=false always_inline=true fastmath=true GK.partitioned_fluid_interaction_kernel!(
+                drho, acc, kern, kgrad, gC, gr, ppairs, pos, rho, vel, pt, sim_p,
+                cs, wcs, nf_dev, cid, gdev, step, LinearDensityDiffusion(), ArtificialViscosity(), sk, consts,
+                Val(false), Val(false), Val(1), nothing, nothing, nothing,
+                Val(true), Val(false), Val(false), Val(true), nothing, inv(consts.ρ₀), nothing, Val(true),
+                nothing, nothing, Val(false), vr, cov, Val(false), Val(false), pb, bnd, nothing, nothing, 1.0f0)
+            ptx = sprint(io -> CUDA.code_ptx(io, k.f, typeof(k).parameters[2]; kernel = true, always_inline = true, fastmath = true))
+            @test CUDA.memory(k).local == 0
+            @test !occursin("trap;", ptx)
+            @test !occursin("div.s32", ptx)
+            @test !occursin(r"\bcall\b", ptx)
+        end
+        kq = @cuda launch=false GK.periodic_queries_kernel!(pcache.limits, pos, cid, gdev, sk.H, pbounds, pb, step, Int32(n))
+        ptxq = sprint(io -> CUDA.code_ptx(io, kq.f, typeof(kq).parameters[2]; kernel = true))
+        @test CUDA.memory(kq).local == 0
+        @test !occursin("trap;", ptxq)
+        @test !occursin(r"\bcall\b", ptxq)
+    end
 end
 
 end

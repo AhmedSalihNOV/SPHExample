@@ -561,15 +561,22 @@ Linear index from local (0-based, unclamped) coordinates.
 Local (0-based) coordinates of linear cell index `c`.
 """
 @inline function local_coords(grid::CellGrid{2}, c::Int32)
-    c0 = c - Int32(1)
-    return (c0 % grid.dims[1], c0 ÷ grid.dims[1])
+    c0 = reinterpret(UInt32, c - Int32(1))
+    n1 = reinterpret(UInt32, grid.dims[1])
+    l2 = Base.udiv_int(c0, n1)
+    l1 = c0 - l2 * n1
+    return (reinterpret(Int32, l1), reinterpret(Int32, l2))
 end
 
 @inline function local_coords(grid::CellGrid{3}, c::Int32)
-    c0 = c - Int32(1)
-    l1 = c0 % grid.dims[1]
-    t  = c0 ÷ grid.dims[1]
-    return (l1, t % grid.dims[2], t ÷ grid.dims[2])
+    c0 = reinterpret(UInt32, c - Int32(1))
+    n1 = reinterpret(UInt32, grid.dims[1])
+    n2 = reinterpret(UInt32, grid.dims[2])
+    t  = Base.udiv_int(c0, n1)
+    l1 = c0 - t * n1
+    l3 = Base.udiv_int(t, n2)
+    l2 = t - l3 * n2
+    return (reinterpret(Int32, l1), reinterpret(Int32, l2), reinterpret(Int32, l3))
 end
 
 """
@@ -2023,9 +2030,10 @@ function finish_grid_metadata_kernel!(grid_dev, state_dev, partial, invalid, nbl
     return nothing
 end
 
-# One block scans 256 values, stores the block totals, and writes either the
-# exclusive or inclusive result.  A second scan over the block totals supplies
-# the offsets for all following blocks.
+# One block scans 256 values (8 warps of 32 lanes) via intra-warp shuffles and
+# an 8-element shared-memory warp-total scan (2 barriers, 32 B shared memory),
+# stores the block totals, and writes either the exclusive or inclusive result.
+# A second scan over the block totals supplies the offsets for all following blocks.
 function scan_block_kernel!(out, input, sums, n::Int32, inclusive::Bool)
     tid = threadIdx().x
     i = (blockIdx().x - Int32(1)) * blockDim().x + tid
@@ -2033,31 +2041,51 @@ function scan_block_kernel!(out, input, sums, n::Int32, inclusive::Bool)
     if i <= n
         @inbounds value = input[i]
     end
-    shared = CuStaticSharedArray(Int32, SCAN_THREADS)
-    @inbounds shared[tid] = value
+    tid0 = tid - Int32(1)
+    lane = tid0 & Int32(31)
+    warp = (tid0 >> Int32(5)) + Int32(1)
+    mask = UInt32(0xffffffff)
+
+    val = value
+    up = CUDA.shfl_up_sync(mask, val, Int32(1))
+    val = ifelse(lane >= Int32(1), val + up, val)
+    up = CUDA.shfl_up_sync(mask, val, Int32(2))
+    val = ifelse(lane >= Int32(2), val + up, val)
+    up = CUDA.shfl_up_sync(mask, val, Int32(4))
+    val = ifelse(lane >= Int32(4), val + up, val)
+    up = CUDA.shfl_up_sync(mask, val, Int32(8))
+    val = ifelse(lane >= Int32(8), val + up, val)
+    up = CUDA.shfl_up_sync(mask, val, Int32(16))
+    val = ifelse(lane >= Int32(16), val + up, val)
+
+    nwarps = Int32(SCAN_THREADS ÷ 32)
+    warp_sums = CuStaticSharedArray(Int32, SCAN_THREADS ÷ 32)
+    if lane == Int32(31)
+        @inbounds warp_sums[warp] = val
+    end
     sync_threads()
 
-    offset = Int32(1)
-    while offset < Int32(SCAN_THREADS)
-        add = Int32(0)
-        if tid > offset
-            @inbounds add = shared[tid - offset]
+    if warp == Int32(1)
+        wval = lane < nwarps ? (@inbounds warp_sums[lane + Int32(1)]) : Int32(0)
+        wsum = wval
+        up = CUDA.shfl_up_sync(mask, wsum, Int32(1))
+        wsum = ifelse(lane >= Int32(1), wsum + up, wsum)
+        up = CUDA.shfl_up_sync(mask, wsum, Int32(2))
+        wsum = ifelse(lane >= Int32(2), wsum + up, wsum)
+        up = CUDA.shfl_up_sync(mask, wsum, Int32(4))
+        wsum = ifelse(lane >= Int32(4), wsum + up, wsum)
+        if lane < nwarps
+            @inbounds warp_sums[lane + Int32(1)] = wsum - wval
         end
-        sync_threads()
-        @inbounds shared[tid] += add
-        sync_threads()
-        offset <<= Int32(1)
+        if lane == nwarps - Int32(1)
+            @inbounds sums[blockIdx().x] = wsum
+        end
     end
+    sync_threads()
 
+    total = val + (@inbounds warp_sums[warp])
     if i <= n
-        if inclusive
-            @inbounds out[i] = shared[tid]
-        else
-            @inbounds out[i] = shared[tid] - value
-        end
-    end
-    if tid == Int32(SCAN_THREADS)
-        @inbounds sums[blockIdx().x] = shared[tid]
+        @inbounds out[i] = inclusive ? total : (total - value)
     end
     return nothing
 end
@@ -2065,8 +2093,7 @@ end
 function scan_add_offsets_kernel!(out, offsets, n::Int32)
     i = thread_index()
     i > n && return nothing
-    block = (i - Int32(1)) ÷ Int32(SCAN_THREADS) + Int32(1)
-    @inbounds out[i] += offsets[block]
+    @inbounds out[i] += offsets[blockIdx().x]
     return nothing
 end
 

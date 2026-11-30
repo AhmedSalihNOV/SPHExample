@@ -466,7 +466,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                              ::Val{PreloadTypes}=Val(false), ρ₀⁻¹ = inv(SimConstants.ρ₀), predictor_output = nothing,
                              ::Val{FuseReferenceForces} = Val(false), cleaning = nothing, pair_signal = nothing, density_budget = nothing,
                              ::Val{ShortRowBitWalk} = Val(false), ::Val{SkipDBCWallPairs} = Val(false),
-                             vel_rho = nothing, cell_overflow = nothing, ::Val{SphClip} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip}
+                             vel_rho = nothing, cell_overflow = nothing, ::Val{SphClip} = Val(false),
+                             boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -608,9 +609,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
                             inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
                         elseif FlagKernel
-                            kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ)
+                            kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
                         else
-                            ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ)
+                            ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
                         end
 
                         if vel_rho !== nothing && boundary_data === nothing
@@ -743,7 +744,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             end
 
                             if SimViscosity isa ArtificialViscosity && (is_wall(typeᵢ) || is_wall(ParticleType[j]))
-                                visc *= T(SimViscosity.boundary_factor)
+                                visc *= boundary_visc_factor
                             end
                             interaction_mass === nothing || (visc *= mass_j/m₀)
                             Pⱼ = viscous_dt === nothing ? interaction_pressure(Pressure,j,ρⱼ,ParticleType[j],c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
@@ -947,9 +948,9 @@ preserving reference pair orientation after sorting periodic sources.
         ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
         inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
     elseif FlagKernel
-        kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ)
+        kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
     else
-        ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ)
+        ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
     end
 
     @inbounds begin
@@ -1056,7 +1057,8 @@ end
         ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{Radial}, ::Val{ScalarSPS},
         ::Val{FuseReferenceForces}, boundary_data, offsets, InvDensity, Pressure,
         interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho = nothing,
-        owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces}
+        owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
+        boundary_visc_factor = SimViscosity isa ArtificialViscosity ? typeof(ρᵢ)(SimViscosity.boundary_factor) : one(typeof(ρᵢ))) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1071,9 +1073,9 @@ end
         ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
         inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
     elseif FlagKernel
-        kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ)
+        kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
     else
-        ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ)
+        ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
     end
 
     @inbounds begin
@@ -1184,7 +1186,7 @@ end
         end
 
         if SimViscosity isa ArtificialViscosity && (wallᵢ || wallⱼ)
-            visc *= T(SimViscosity.boundary_factor)
+            visc *= boundary_visc_factor
         end
         interaction_mass === nothing || (visc *= mass_j / m₀)
         Pⱼ = interaction_pressure(Pressure, j, ρⱼ, typeⱼ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure)
@@ -1228,7 +1230,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                ::Val{SphClip} = Val(false),
                                                ::Val{FastMath} = Val(false),
                                                periodicity = nothing, periodic_bounds = nothing,
-                                               target_indices = nothing, pair_order = nothing) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath}
+                                               target_indices = nothing, pair_order = nothing,
+                                               boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T)) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1410,7 +1413,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                                 Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
                                                 interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho,
-                                                owner_i, anchor_i, pair_order)
+                                                owner_i, anchor_i, pair_order, boundary_visc_factor)
                                     end
                                 end
                             end
@@ -1503,7 +1506,8 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                               vel_rho = nothing, cell_overflow = nothing,
                                               ::Val{SphClip} = Val(false),
                                               periodicity = nothing, periodic_bounds = nothing,
-                                              target_indices = nothing, pair_order = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, SkipWallWall, SphClip}
+                                              target_indices = nothing, pair_order = nothing,
+                                              boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, SkipWallWall, SphClip}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1605,7 +1609,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                         radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q)
                                         dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * (radial_factor * dot(vᵢⱼ, xᵢⱼ))
                                     else
-                                        ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ)
+                                        ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
                                         dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * dot(vᵢⱼ, ∇ᵢWᵢⱼ)
                                     end
                                 end
@@ -1711,7 +1715,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                                     Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                                     Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
                                                     interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho,
-                                                    owner_i, anchor_i, pair_order)
+                                                    owner_i, anchor_i, pair_order, boundary_visc_factor)
                                         end
                                     end
                                 end
@@ -1882,6 +1886,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     end
     use_radial = Val(options.radial)
     use_scalar_sps = Val(options.scalar_sps)
+    T_work = typeof(SimConstants.ρ₀)
+    boundary_visc_factor = SimViscosity isa ArtificialViscosity ? T_work(SimViscosity.boundary_factor) : one(T_work)
     if pair_signal isa PairSignalPartials
         base_blocks = cld(n * K, threads)
         valid_len = wall_cell_start === nothing ?
@@ -1959,7 +1965,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                 cleaning, pair_signal, short_row_bit_walk,
                 vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                periodicity, periodic_bounds, target_indices, pair_order)
+                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
             # Convert on s1 (current owner) so launching on s2 never triggers
             # CUDA.jl's stream-ownership synchronization during graph capture.
             wall_raw_args = (dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
@@ -1971,7 +1977,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
                 cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                 vel_rho, cell_overflow, spherical_row_clip,
-                periodicity, periodic_bounds, target_indices, pair_order)
+                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
             wall_dev_args = map(CUDA.cudaconvert, wall_raw_args)
             k_wall = @cuda launch=false always_inline=always_inline fastmath=fastmath partitioned_wall_interaction_kernel!(wall_dev_args...)
             GC.@preserve wall_raw_args k_wall(wall_dev_args...; threads = threads, blocks = wall_blocks, stream = s2)
@@ -1991,7 +1997,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                 cleaning, pair_signal, short_row_bit_walk,
                 vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                periodicity, periodic_bounds, target_indices, pair_order)
+                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
         end
         if need_trailing_clear
             clear_pair_signal_partials!(pair_signal, step, fluid_blocks)
@@ -2008,7 +2014,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
                 cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                 vel_rho, cell_overflow, spherical_row_clip,
-                periodicity, periodic_bounds, target_indices, pair_order)
+                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
         end
         return nothing
     end
@@ -2023,7 +2029,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         CellStart, CellID, grid, step,
         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
         FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
-        vel_rho, cell_overflow, spherical_row_clip)
+        vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor)
     return nothing
 end
 
@@ -2063,7 +2069,7 @@ end
                     ρⱼ = Density[j]
                 end
 
-                Wᵢⱼ, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ)
+                Wᵢⱼ, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
 
                 Vⱼ    = divide_by_density(m₀, InvDensity, j, ρⱼ)
                 VⱼWᵢⱼ = Vⱼ * Wᵢⱼ
@@ -2567,7 +2573,7 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
     # https://github.com/DualSPHysics/DualSPHysics/blob/f4fa76ad5083873fa1c6dd3b26cdce89c55a9aeb/src/source/JSphCpu_mdbc.cpp#L347
     @inbounds if valid & (lane == Int32(0))
         ρ = ResetDry ? ρ₀ : Density[i]
-        if abs(det(A)) >= 1e-3
+        if abs(det(A)) >= T(1e-3)
             sol  = A \ b
             # in the position precision, then rounded: the two points are close
             diff = ghost_cache !== nothing ? ghost_cache.diff[g] : SVector{D, T}(Position[i] - gp)

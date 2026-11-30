@@ -237,12 +237,12 @@ end
 FourtakasDensityDiffusion(; full = false) = FourtakasDensityDiffusion(full)
 
 @inline function fourtakas_diffusion(kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, ::Val{Fast}=Val(false), inv_distance = one(density_i) / (distance_squared + kernel.η²)) where {Fast}
-    base = one(density_i) + (constants.ρ₀ * constants.g / constants.Cb) * x[end]
-    root = Fast ? Base.FastMath.pow_fast(base,constants.γ⁻¹) : base^constants.γ⁻¹
+    base = muladd((constants.ρ₀ * constants.g) * constants.Cb⁻¹, x[end], one(density_i))
+    root = Fast ? Base.FastMath.pow_fast(base, constants.γ⁻¹) : base^constants.γ⁻¹
     hydrostatic = constants.ρ₀ * root - constants.ρ₀
     coefficient = constants.δᵩ * kernel.H * constants.c₀ *
         ((density_j - density_i) - hydrostatic) * inv_distance
-    return -coefficient * dot(x, gradient) * constants.m₀ / density_j
+    return -coefficient * dot(x, gradient) * (constants.m₀ * inverse_j)
 end
 
 Base.@propagate_inbounds function compute_density_diffusion(::FourtakasDensityDiffusion, kernel, constants, particles,

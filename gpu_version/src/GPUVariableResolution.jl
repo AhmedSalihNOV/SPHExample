@@ -47,8 +47,9 @@ end
             displacement = query - position[j]
             distance_squared = dot(displacement, displacement)
             distance_squared <= kernel.H² || continue
-            q = eltype(density)(sqrt(distance_squared) * kernel.h⁻¹)
-            gradient = ∇Wᵢⱼ(kernel, q, SVector{D,eltype(density)}(displacement))
+            d = eltype(density)(sqrt(distance_squared))
+            q = d * kernel.h⁻¹
+            gradient = ∇Wᵢⱼ(kernel, q, SVector{D,eltype(density)}(displacement), d)
             if is_wall(kind) || kind == Floating
                 saturation -= Float64(constants.m₀ / constants.ρ₀) * dot(displacement, gradient)
             elseif kind == Fluid && !buffer_particle(position[j], limits, fine)

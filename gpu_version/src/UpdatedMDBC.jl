@@ -41,14 +41,16 @@ end
     if !(zero(T) < length_squared < (T(1.75)*dx)^2 && distance_squared < (T(1.25)*dx)^2)
         return zero(offset)
     end
-    length_offset = sqrt(length_squared)
-    normal = offset / length_offset
-    depth = dot(separation, normal) / length_offset
+    inv_length = inv(sqrt(length_squared))
+    length_offset = length_squared * inv_length
+    normal = offset * inv_length
+    depth = dot(separation, normal) * inv_length
     depth < T(0.75) || return zero(offset)
     ramp = clamp(T(3) - T(4)*depth, zero(T), one(T))
     inward_speed = max(zero(T), -dot(relative_velocity, normal))
-    overlap = clamp((T(0.5) - depth)*length_offset/dx, zero(T), T(0.25))
-    return (sound_speed/dx * ramp * (inward_speed + sound_speed*overlap)) * normal
+    inv_dx = inv(dx)
+    overlap = clamp((T(0.5) - depth)*length_offset*inv_dx, zero(T), T(0.25))
+    return (sound_speed*inv_dx * ramp * (inward_speed + sound_speed*overlap)) * normal
 end
 
 # An infinity-norm condition estimate uses only fixed-size arithmetic, including

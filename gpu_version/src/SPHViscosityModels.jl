@@ -169,9 +169,10 @@ end
     vv = dot(v, v)
     gg = dot(gradient, gradient)
     vg = dot(v, gradient)
-    # S_i = -ci * v * gradient': use its Frobenius norm and action on gradient.
-    norm_i = sqrt(T(2) * (ci * ci) * vv * gg)
-    norm_j = sqrt(T(2) * (cj * cj) * vv * gg)
+    # S_i = -ci * v * gradient': factor out the shared sqrt(2 * |v|^2 * |grad|^2).
+    base_norm = sqrt(T(2) * vv * gg)
+    norm_i = abs(ci) * base_norm
+    norm_j = abs(cj) * base_norm
     smagorinsky = (constants.SmagorinskyConstant * constants.dx)^2
     νti = smagorinsky * norm_i
     νtj = smagorinsky * norm_j

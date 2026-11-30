@@ -209,7 +209,7 @@ if CUDA.functional()
         @testset "preallocated hierarchical scans" begin
             scan = CELL_GRID.IntScanWorkspace(65_537)
             pointers = UInt.(pointer.(vcat(scan.sums, scan.offsets)))
-            for n in (0, 1, 255, 256, 257, 65_537), inclusive in (false, true)
+            for n in (0, 1, 31, 32, 33, 64, 127, 255, 256, 257, 65_537), inclusive in (false, true)
                 values = Int32[mod(i, 7) for i in 1:n]
                 expected = inclusive ? cumsum(values) : vcat(Int32(0), cumsum(values))[1:n]
                 input = CuArray(values)

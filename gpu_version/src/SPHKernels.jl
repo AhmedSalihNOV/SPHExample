@@ -98,37 +98,32 @@ end
 
 @inline function Wᵢⱼ(kernel::SPHKernelInstance{<:CubicSpline}, q::T) where {T}
     (; αD) = kernel
-    if 0 <= q <= 1
-        # 1 - 3/2 q² + 3/4 q³ in Horner form
-        q² = q * q
-        return αD * muladd(muladd(T(3//4), q, T(-3//2)), q², one(T))
-    elseif 1 < q <= 2
-        q₂ = T(2) - q
-        return αD * T(1//4) * q₂ * q₂ * q₂
-    else
-        return zero(T)
-    end
+    q² = q * q
+    w_in = αD * muladd(muladd(T(3//4), q, T(-3//2)), q², one(T))
+    q₂ = T(2) - q
+    w_out = αD * T(1//4) * q₂ * q₂ * q₂
+    in_inner = (zero(T) <= q) & (q <= one(T))
+    in_outer = (one(T) < q) & (q <= T(2))
+    return ifelse(in_inner, w_in, ifelse(in_outer, w_out, zero(T)))
 end
 
-@inline function ∇Wᵢⱼ(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ) where {T}
+@inline function ∇Wᵢⱼ(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ, dᵢⱼ) where {T}
     (; h⁻¹, αD, η²) = kernel
-    # r = norm(xᵢⱼ)
-    # inv_r_h = 1/(r + η²)  # η² is a small regularization to avoid division by zero
-
-    if 0 <= q <= 1
-        # -3q + 9/4 q² = q * (9/4 q - 3)
-        dWdq = αD * q * muladd(T(9//4), q, T(-3))
-    elseif 1 < q <= 2
-        q₂   = T(2) - q
-        dWdq = αD * T(-3//4) * q₂ * q₂
-    else
-        dWdq = zero(T)
-    end
-
-    # Chain rule: ∇W = (dW/dq) * (∇q)
-    # Where ∇q = xᵢⱼ/(r*h)
-    return dWdq * h⁻¹ * xᵢⱼ / (norm(xᵢⱼ) + η²)
+    dWdq_in = αD * q * muladd(T(9//4), q, T(-3))
+    q₂ = T(2) - q
+    dWdq_out = αD * T(-3//4) * (q₂ * q₂)
+    in_inner = (zero(T) <= q) & (q <= one(T))
+    in_outer = (one(T) < q) & (q <= T(2))
+    dWdq = ifelse(in_inner, dWdq_in, ifelse(in_outer, dWdq_out, zero(T)))
+    # Chain rule: ∇W = (dW/dq) * (∇q), where ∇q = xᵢⱼ / ((r + η²) * h).
+    # Divide once in scalar form before scaling the displacement vector.
+    return (dWdq * h⁻¹ / (dᵢⱼ + η²)) * xᵢⱼ
 end
+
+@inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ) where {T} =
+    ∇Wᵢⱼ(kernel, q, xᵢⱼ, norm(xᵢⱼ))
+
+@inline ∇Wᵢⱼ(kernel, q, xᵢⱼ, dᵢⱼ) = ∇Wᵢⱼ(kernel, q, xᵢⱼ)
 
 @inline function kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandC2}, q::T) where {T}
     s = muladd(-q, T(1//2), one(T))
@@ -143,23 +138,27 @@ end
     return value, factor * xᵢⱼ
 end
 
-@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ) where {T}
+@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ, dᵢⱼ) where {T}
     (; h⁻¹, αD, η²) = kernel
-    if 0 <= q <= 1
-        q² = q * q
-        value = αD * muladd(muladd(T(3//4), q, T(-3//2)), q², one(T))
-        dWdq = αD * q * muladd(T(9//4), q, T(-3))
-    elseif 1 < q <= 2
-        q₂ = T(2) - q
-        value = αD * T(1//4) * q₂ * q₂ * q₂
-        dWdq = αD * T(-3//4) * q₂ * q₂
-    else
-        value = dWdq = zero(T)
-    end
-    return value, dWdq * h⁻¹ * xᵢⱼ / (norm(xᵢⱼ) + η²)
+    q² = q * q
+    w_in = αD * muladd(muladd(T(3//4), q, T(-3//2)), q², one(T))
+    dWdq_in = αD * q * muladd(T(9//4), q, T(-3))
+    q₂ = T(2) - q
+    q₂² = q₂ * q₂
+    w_out = αD * T(1//4) * q₂² * q₂
+    dWdq_out = αD * T(-3//4) * q₂²
+    in_inner = (zero(T) <= q) & (q <= one(T))
+    in_outer = (one(T) < q) & (q <= T(2))
+    value = ifelse(in_inner, w_in, ifelse(in_outer, w_out, zero(T)))
+    dWdq = ifelse(in_inner, dWdq_in, ifelse(in_outer, dWdq_out, zero(T)))
+    return value, (dWdq * h⁻¹ / (dᵢⱼ + η²)) * xᵢⱼ
 end
 
+@inline kernel_value_and_gradient(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ) where {T} =
+    kernel_value_and_gradient(kernel, q, xᵢⱼ, norm(xᵢⱼ))
+
 @inline kernel_value_and_gradient(kernel, q, xᵢⱼ) = (Wᵢⱼ(kernel, q), ∇Wᵢⱼ(kernel, q, xᵢⱼ))
+@inline kernel_value_and_gradient(kernel, q, xᵢⱼ, dᵢⱼ) = kernel_value_and_gradient(kernel, q, xᵢⱼ)
 
 #---------------------------------------------------------------
 # Tensile Corrections for specific kernels

@@ -131,8 +131,12 @@ end
 
 @inline function scan_pair_maxima(values, first, stride)
     value = zero(eltype(values))
-    @inbounds for i in first:stride:length(values)
-        value = max(value, values[i])
+    i = Int32(first)
+    step = Int32(stride)
+    n = Int32(length(values))
+    while i <= n
+        @inbounds value = max(value, values[i])
+        i += step
     end
     return value
 end

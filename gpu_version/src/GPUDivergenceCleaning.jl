@@ -154,7 +154,7 @@ end
 @inline reduce_cleaning_speed(speed::T) where {T} = block_reduce(SVector{1,T}(speed),signal_max)[1]
 
 function reorder_kernel!(destination,source,permutation,types,n)
-    i = (blockIdx().x-1)*blockDim().x+threadIdx().x
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     @inbounds if i <= n
         destination[i] = types[i] == Fluid ? source[permutation[i]] : zero(eltype(source))
     end

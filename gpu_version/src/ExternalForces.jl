@@ -228,7 +228,7 @@ end
 
 function external_force_kernel!(acceleration, position, velocity, types, groups, force, step, g, half_time, n)
     step_active(step) || return nothing
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     if i <= n
         @inbounds if types[i] == Fluid && groups[i] == force.group_marker
             time = step_time(step) + (half_time ? step_dt(step) / 2 : zero(step_time(step)))
@@ -247,7 +247,7 @@ end
 
 function sampled_force_kernel!(acceleration, position, velocity, types, groups, force, sample, step, g, sample_slot, n)
     step_active(step) || return nothing
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     @inbounds if i <= n && types[i] == Fluid && groups[i] == force.group_marker
         acceleration[i] += sampled_acceleration(force, position[i], velocity[i], sample[sample_slot], g)
     end

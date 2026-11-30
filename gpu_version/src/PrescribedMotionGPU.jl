@@ -89,7 +89,7 @@ function prescribed_motion_kernel!(position, velocity, types, groups, motion, st
         pos_cells, cell_ids, grid, H, coefficient_slot, n,
         vel_rho = nothing, density = nothing, cell_overflow = nothing)
     step_active(step) || return nothing
-    slot = (blockIdx().x - 1)*blockDim().x + threadIdx().x
+    slot = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     @inbounds if slot <= n
         i = motion.indices[slot]
         if types[i] == Moving && groups[i] == motion.markers[slot]

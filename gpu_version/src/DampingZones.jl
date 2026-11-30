@@ -257,7 +257,7 @@ end
 function damping_kernel!(zones, position, velocity, types, step, n)
     step_active(step) || return nothing
     n = step_particle_count(step,n)
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    i = (blockIdx().x - Int32(1)) * blockDim().x + threadIdx().x
     if i <= n
         @inbounds velocity[i] = damped_velocity(zones, position[i], velocity[i], types[i], step_dt(step), step_time(step) + step_dt(step))
     end

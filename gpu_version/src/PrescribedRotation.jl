@@ -4,7 +4,7 @@ using CUDA
 using StaticArrays
 using ..SimulationGeometry: Moving
 using ..GPUStepState: step_active, step_time, step_dt
-using ..GPUCellGrid: store_vel_rho!, update_cell_overflow!, VelRhoVelView
+using ..GPUCellGrid: thread_index, store_vel_rho!, update_cell_overflow!, VelRhoVelView
 using ..GPUKernels: store_pos_cell!, store_pos_cell_overflow!
 
 export RotationMotion, rotation_state, rotation_position
@@ -106,7 +106,7 @@ function prepare_rotation(motion::RotationMotion, geometry, particles;
 end
 
 function inverse_permutation_kernel!(inverse, permutation, n)
-    i = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    i = thread_index()
     @inbounds if i <= n
         inverse[permutation[i]] = i
     end
@@ -114,7 +114,7 @@ function inverse_permutation_kernel!(inverse, permutation, n)
 end
 
 function rotation_indices_kernel!(indices, inverse, n)
-    slot = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    slot = thread_index()
     @inbounds if slot <= n
         indices[slot] = inverse[indices[slot]]
     end
@@ -151,7 +151,7 @@ function rotation_kernel!(position, velocity, types, groups, motion, step,
                           pos_cells, cell_ids, grid, H, coefficient_slot, n,
                           vel_rho = nothing, density = nothing, cell_overflow = nothing)
     step_active(step) || return nothing
-    slot = (blockIdx().x - 1) * blockDim().x + threadIdx().x
+    slot = thread_index()
     @inbounds if slot <= n
         i = motion.indices[slot]
         if types[i] == Moving && groups[i] == motion.group_marker

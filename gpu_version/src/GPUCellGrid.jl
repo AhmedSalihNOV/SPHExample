@@ -46,10 +46,16 @@ using ..SimulationGeometry: Fluid, Fixed, Moving, Frozen, Floating
 using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC_IMAGES,
                       I_GRID_STATUS, I_GRID_ORIGIN, I_GRID_DIMS, I_GRID_NCELLS, I_GRID_FROZEN
 
-export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
+export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGrid, SparseHostGrid, BrickNeighborhood,
+       CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
        OccupiedCellsWorkspace, export_grid_box, enqueue_occupied_cells_gpu!, decode_occupied_cells!, occupied_cells_gpu!,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
+       kernel_grid, wall_cell_start, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
+       row_neighborhood, max_row_piece, row_active_bricks, row_piece_range,
+       row_has_fluid_bricks, row_has_wall_bricks,
+       ghost_brick_neighborhood, brick_row_bricks, brick_piece_range,
+       morton3d_u64, morton_radix_sort!,
        PosCell, VelRho, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
        OffsetCellStart, WallCellStartView, resolve_wall_cell_start,
        CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
@@ -62,6 +68,11 @@ export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_
 const SORT_THREADS = 256
 # Padded launch indices and the final, one-based cell boundary must fit Int32.
 const CELL_INDEX_LIMIT = Int(typemax(Int32)) - SORT_THREADS
+# Default upper bound on coarse Level-1 brick-directory entries (16M bricks = 64 MiB;
+# at R=2, Rx=4 with 128 subcells/brick this covers > 2 billion dense fine cells).
+const MAX_SPARSE_DIR_ENTRIES = 16_000_000
+
+abstract type AbstractCellGrid{D, R, Rx} end
 
 """
 Return the global 1D thread index as an `Int32`.
@@ -88,7 +99,7 @@ type parameter `R` is the reach of the neighbour stencil in cells along axes
 (edge `H / Rx`, see the module documentation); `CellGrid{D, R}` defaults to
 `Rx = R` and `CellGrid{D}` is `R = Rx = 1`.
 """
-struct CellGrid{D, R, Rx}
+struct CellGrid{D, R, Rx} <: AbstractCellGrid{D, R, Rx}
     origin::NTuple{D, Int32}
     dims::NTuple{D, Int32}
     ncells::Int32
@@ -142,7 +153,7 @@ CellGrid{D}() where {D} = CellGrid{D, 1, 1}()
 Number of cells the neighbour stencil extends from a particle's own cell along
 axes `2..D` (`R`, matching `GPUCellSubdivision`).
 """
-@inline reach(::CellGrid{D, R}) where {D, R} = Int32(R)
+@inline reach(::AbstractCellGrid{D, R}) where {D, R} = Int32(R)
 
 """
     x_reach(grid) -> Int32
@@ -150,9 +161,9 @@ axes `2..D` (`R`, matching `GPUCellSubdivision`).
 Number of cells the neighbour stencil extends from a particle's own cell along
 the contiguous `x` axis (`Rx`, matching `GPUXCellSubdivision`).
 """
-@inline x_reach(::CellGrid{D, R, Rx}) where {D, R, Rx} = Int32(Rx)
+@inline x_reach(::AbstractCellGrid{D, R, Rx}) where {D, R, Rx} = Int32(Rx)
 
-@inline axis_reach(::CellGrid{D, R, Rx}, d::Integer) where {D, R, Rx} = d == 1 ? Int32(Rx) : Int32(R)
+@inline axis_reach(::AbstractCellGrid{D, R, Rx}, d::Integer) where {D, R, Rx} = d == 1 ? Int32(Rx) : Int32(R)
 @inline axis_reach(::Val{R}, ::Val{Rx}, d::Integer) where {R, Rx} = d == 1 ? Int32(Rx) : Int32(R)
 @inline axis_scale(s::Real, d::Integer) = s
 @inline axis_scale(s::Union{Tuple, StaticVector}, d::Integer) = @inbounds s[d]
@@ -166,20 +177,293 @@ Factor that converts a position into cell coordinates of `grid`: scalar `R / H`
 when `Rx == R`, or `SVector{D, T}((Rx / H, R / H, ...))` when `Rx != R`.
 `R` and `Rx` are small integers, so the scaled values are exact for `1, 2, 4`.
 """
-@inline bin_scale(::CellGrid{D, R, R}, InverseCutOff::T) where {D, R, T} = T(R) * InverseCutOff
-@inline bin_scale(::CellGrid{D, R, Rx}, InverseCutOff::T) where {D, R, Rx, T} =
+@inline bin_scale(::AbstractCellGrid{D, R, R}, InverseCutOff::T) where {D, R, T} = T(R) * InverseCutOff
+@inline bin_scale(::AbstractCellGrid{D, R, Rx}, InverseCutOff::T) where {D, R, Rx, T} =
     SVector{D, T}(ntuple(d -> (d == 1 ? T(Rx) : T(R)) * InverseCutOff, Val(D)))
 
 """
-    load_grid(g) -> CellGrid
+    load_grid(g) -> AbstractCellGrid
 
-Grid description for a kernel: either a `CellGrid` passed by value or the
-single element of a device vector (`CellListWorkspace.grid_dev`), which lets
-a kernel pick up the grid of the latest cell list rebuild without a change
-of its launch arguments.
+Grid description for a kernel: either a `CellGrid` passed by value, the single
+element of a device vector (`CellListWorkspace.grid_dev`), or a
+`SparseBrickGrid` (loaded into a `LoadedBrickGrid`), which lets kernels pick up
+the grid of the latest cell list rebuild without changing launch arguments.
 """
-@inline load_grid(g::CellGrid) = g
+@inline load_grid(g::AbstractCellGrid) = g
 @inline load_grid(v::AbstractVector{<:CellGrid}) = @inbounds v[1]
+
+#---------------------------------------------------------------
+# Sparse 2-Level Brick Grid (3D coarse directory + compact Morton-ordered bricks)
+#---------------------------------------------------------------
+
+# Power-of-two brick dimensions chosen so `Bx >= 4*Rx` (at least half of all
+# subcells in x are strictly interior with zero x-brick splits, e.g. `16 x 4 x 4
+# = 256` subcells = `4H x 2H x 2H` at `R=2, Rx=4`) and `By = Bz >= 2*R`.
+# Every particle's `±H` stencil touches at most 2 bricks per axis (<= 8 bricks total).
+const BRICK_ID_MASK   = Int32(0x3fffffff)
+const BRICK_FLUID_BIT = Int32(0x40000000)
+const BRICK_WALL_BIT  = reinterpret(Int32, UInt32(0x80000000))
+
+@inline brick_dim_x(::Val{Rx}) where {Rx} = Int32(nextpow(2, 4 * Rx))
+@inline brick_dim_yz(::Val{R}) where {R} = Int32(nextpow(2, 2 * R))
+@inline brick_shift_x(::Val{Rx}) where {Rx} = Int32(trailing_zeros(nextpow(2, 4 * Rx)))
+@inline brick_shift_yz(::Val{R}) where {R} = Int32(trailing_zeros(nextpow(2, 2 * R)))
+@inline brick_axis_shift(::Val{R}, ::Val{Rx}, d::Integer) where {R, Rx} =
+    d == 1 ? brick_shift_x(Val(Rx)) : brick_shift_yz(Val(R))
+@inline brick_vol_shift(::Val{R}, ::Val{Rx}) where {R, Rx} =
+    brick_shift_x(Val(Rx)) + Int32(2) * brick_shift_yz(Val(R))
+@inline brick_vol(::Val{R}, ::Val{Rx}) where {R, Rx} =
+    Int32(1) << brick_vol_shift(Val(R), Val(Rx))
+
+"""
+Device-resident metadata for a 3D sparse 2-level brick grid.
+`origin` and `dims` retain the fine-cell bounding box for fixed-grid checks and
+export; `brick_origin` and `brick_dims` describe the coarse Level-1 directory
+(including a 1-brick empty margin on all 6 faces); `n_bricks` is the active
+brick count `M`; `ncells = 1 + M * BVol` is the active slot count (slot 1 is
+reserved for inactive/frozen particles; active bricks occupy slots `2:ncells`).
+"""
+struct BrickGridMeta{D, R, Rx}
+    origin::NTuple{D, Int32}
+    dims::NTuple{D, Int32}
+    brick_origin::NTuple{D, Int32}
+    brick_dims::NTuple{D, Int32}
+    n_bricks::Int32
+    ncells::Int32
+end
+
+function BrickGridMeta{D, R, Rx}() where {D, R, Rx}
+    z = ntuple(_ -> Int32(0), Val(D))
+    o = ntuple(_ -> Int32(1), Val(D))
+    return BrickGridMeta{D, R, Rx}(z, o, z, o, Int32(0), Int32(1))
+end
+
+"""
+Fixed-pointer handle to a sparse 2-level brick grid passed to GPU kernels.
+Adapts cleanly to device pointers without per-rebuild launch argument changes
+unless directory or brick capacity grows (`generation` increments).
+"""
+struct SparseBrickGrid{D, R, Rx, MetaV <: AbstractVector{BrickGridMeta{D, R, Rx}},
+                       DirV <: AbstractVector{Int32}, CoordV <: AbstractVector{NTuple{D, Int32}}}
+    meta::MetaV
+    dir::DirV
+    coords::CoordV
+end
+
+Adapt.adapt_structure(to, g::SparseBrickGrid{D, R, Rx}) where {D, R, Rx} =
+    SparseBrickGrid{D, R, Rx, typeof(Adapt.adapt(to, g.meta)), typeof(Adapt.adapt(to, g.dir)), typeof(Adapt.adapt(to, g.coords))}(
+        Adapt.adapt(to, g.meta), Adapt.adapt(to, g.dir), Adapt.adapt(to, g.coords))
+
+"""
+Kernel-loaded sparse brick grid (holds the scalar `BrickGridMeta` in registers
+alongside the Level-1 directory and Level-2 brick coordinate pointers).
+"""
+struct LoadedBrickGrid{D, R, Rx, DirV <: AbstractVector{Int32}, CoordV <: AbstractVector{NTuple{D, Int32}}} <: AbstractCellGrid{D, R, Rx}
+    meta::BrickGridMeta{D, R, Rx}
+    dir::DirV
+    coords::CoordV
+end
+
+@inline load_grid(g::SparseBrickGrid{D, R, Rx}) where {D, R, Rx} =
+    LoadedBrickGrid{D, R, Rx, typeof(g.dir), typeof(g.coords)}(@inbounds(g.meta[1]), g.dir, g.coords)
+@inline load_grid(v::AbstractVector{<:BrickGridMeta}) = @inbounds v[1]
+
+"""
+Host-side snapshot of a sparse brick grid for decoding `CellID` slots into
+global fine-cell `CartesianIndex` coordinates on download.
+"""
+struct SparseHostGrid{D, R, Rx}
+    meta::BrickGridMeta{D, R, Rx}
+    coords::Vector{NTuple{D, Int32}}
+end
+
+@inline function global_coords(grid::Union{LoadedBrickGrid{3, R, Rx}, SparseHostGrid{3, R, Rx}}, slot::Int32) where {R, Rx}
+    slot <= Int32(1) && return grid.meta.origin
+    Sx = brick_shift_x(Val(Rx))
+    Sy = brick_shift_yz(Val(R))
+    SVol = brick_vol_shift(Val(R), Val(Rx))
+    Bx = brick_dim_x(Val(Rx))
+    By = brick_dim_yz(Val(R))
+    BVol = brick_vol(Val(R), Val(Rx))
+    slot0 = slot - Int32(2)
+    b = (slot0 >> SVol) + Int32(1)
+    loc = slot0 & (BVol - Int32(1))
+    lx = loc & (Bx - Int32(1))
+    ly = (loc >> Sx) & (By - Int32(1))
+    lz = loc >> (Sx + Sy)
+    bx, by, bz = @inbounds grid.coords[b]
+    return ((bx << Sx) + lx, (by << Sy) + ly, (bz << Sy) + lz)
+end
+
+"""
+Compact 2-register brick anchor for a particle in a 3D sparse 2-level brick grid:
+`d_self` is the 1-based Level-1 directory index of the particle's own brick and
+`loc` packs `(lx, ly, lz)` as `lx + ((ly + By * lz) << Sx)`. Every row lookup
+visits the center brick (`bx`, shared by all threads in the same brick for warp
+coherence) before the optional side neighbor (`bx - 1` or `bx + 1`).
+"""
+struct BrickNeighborhood{R, Rx}
+    d_self::Int32
+    loc::Int32
+end
+
+"""
+Bounds-checked brick anchor for mDBC ghost nodes, which may lie outside the
+particle brick bounding box.
+"""
+struct GhostBrickNeighborhood{R, Rx}
+    lbx::Int32
+    lby::Int32
+    lbz::Int32
+    loc::Int32
+end
+
+@inline function brick_neighborhood(grid::LoadedBrickGrid{3, R, Rx}, slot::Int32) where {R, Rx}
+    SVol = brick_vol_shift(Val(R), Val(Rx))
+    BVol = brick_vol(Val(R), Val(Rx))
+    slot0 = slot - Int32(2)
+    b_self = (slot0 >> SVol) + Int32(1)
+    loc = slot0 & (BVol - Int32(1))
+    bx, by, bz = @inbounds grid.coords[b_self]
+    bo = grid.meta.brick_origin
+    bd = grid.meta.brick_dims
+    d_self = Int32(1) + (bx - bo[1]) + bd[1] * ((by - bo[2]) + bd[2] * (bz - bo[3]))
+    return BrickNeighborhood{R, Rx}(d_self, loc)
+end
+
+@inline function _lookup_brick_checked(dir, lbx::Int32, lby::Int32, lbz::Int32, bd::NTuple{3, Int32})
+    if (lbx >= Int32(0)) & (lbx < bd[1]) & (lby >= Int32(0)) & (lby < bd[2]) & (lbz >= Int32(0)) & (lbz < bd[3])
+        return @inbounds dir[Int32(1) + lbx + bd[1] * (lby + bd[2] * lbz)]
+    end
+    return Int32(0)
+end
+
+@inline function ghost_brick_neighborhood(grid::LoadedBrickGrid{3, R, Rx}, cg::NTuple{3, Int32}) where {R, Rx}
+    Sx = brick_shift_x(Val(Rx))
+    Sy = brick_shift_yz(Val(R))
+    Bx = brick_dim_x(Val(Rx))
+    By = brick_dim_yz(Val(R))
+    bx = cg[1] >> Sx; lx = cg[1] & (Bx - Int32(1))
+    by = cg[2] >> Sy; ly = cg[2] & (By - Int32(1))
+    bz = cg[3] >> Sy; lz = cg[3] & (By - Int32(1))
+    bo = grid.meta.brick_origin
+    loc = lx + ((ly + By * lz) << Sx)
+    return GhostBrickNeighborhood{R, Rx}(bx - bo[1], by - bo[2], bz - bo[3], loc)
+end
+
+@inline function brick_row_bricks(grid::LoadedBrickGrid{3, R, Rx}, nb::BrickNeighborhood{R, Rx},
+                                  dy::Int32, dz::Int32) where {R, Rx}
+    Sx = brick_shift_x(Val(Rx))
+    Sy = brick_shift_yz(Val(R))
+    Bx = brick_dim_x(Val(Rx))
+    By = brick_dim_yz(Val(R))
+    lx = nb.loc & (Bx - Int32(1))
+    ly = (nb.loc >> Sx) & (By - Int32(1))
+    lz = nb.loc >> (Sx + Sy)
+    ny = ly + dy
+    nz = lz + dz
+    db_y = ny >> Sy
+    db_z = nz >> Sy
+    ly_n = ny & (By - Int32(1))
+    lz_n = nz & (By - Int32(1))
+    bd = grid.meta.brick_dims
+    n1 = bd[1]
+    d_center = nb.d_self + db_y * n1 + db_z * (n1 * bd[2])
+    side_dx = ifelse(lx < (Bx >> Int32(1)), Int32(-1), Int32(1))
+    b_center = @inbounds grid.dir[d_center]
+    b_side   = @inbounds grid.dir[d_center + side_dx]
+    row_local_off = (ly_n + By * lz_n) << Sx
+    return b_center, b_side, row_local_off
+end
+
+@inline function brick_row_bricks(grid::LoadedBrickGrid{3, R, Rx}, nb::GhostBrickNeighborhood{R, Rx},
+                                  dy::Int32, dz::Int32) where {R, Rx}
+    Sx = brick_shift_x(Val(Rx))
+    Sy = brick_shift_yz(Val(R))
+    Bx = brick_dim_x(Val(Rx))
+    By = brick_dim_yz(Val(R))
+    lx = nb.loc & (Bx - Int32(1))
+    ly = (nb.loc >> Sx) & (By - Int32(1))
+    lz = nb.loc >> (Sx + Sy)
+    ny = ly + dy
+    nz = lz + dz
+    db_y = ny >> Sy
+    db_z = nz >> Sy
+    ly_n = ny & (By - Int32(1))
+    lz_n = nz & (By - Int32(1))
+    bd = grid.meta.brick_dims
+    side_dx = ifelse(lx < (Bx >> Int32(1)), Int32(-1), Int32(1))
+    b_center = _lookup_brick_checked(grid.dir, nb.lbx,           nb.lby + db_y, nb.lbz + db_z, bd)
+    b_side   = _lookup_brick_checked(grid.dir, nb.lbx + side_dx, nb.lby + db_y, nb.lbz + db_z, bd)
+    row_local_off = (ly_n + By * lz_n) << Sx
+    return b_center, b_side, row_local_off
+end
+
+@inline brick_row_bricks(grid::LoadedBrickGrid{3, R, Rx}, nb::Union{BrickNeighborhood{R, Rx}, GhostBrickNeighborhood{R, Rx}}, row) where {R, Rx} =
+    brick_row_bricks(grid, nb, row.dy, row.dz)
+
+@inline function brick_piece_range(::LoadedBrickGrid{3, R, Rx}, CellStart,
+                                   nb::Union{BrickNeighborhood{R, Rx}, GhostBrickNeighborhood{R, Rx}},
+                                   b_center::Int32, b_side::Int32, row_local_off::Int32,
+                                   dx_lo::Int32, dx_hi::Int32, piece::Int32,
+                                   ::Val{PartKind} = Val(0)) where {R, Rx, PartKind}
+    Bx = brick_dim_x(Val(Rx))
+    SVol = brick_vol_shift(Val(R), Val(Rx))
+    lx = nb.loc & (Bx - Int32(1))
+    side_shift = ifelse(lx < (Bx >> Int32(1)), Bx, -Bx)
+    b_raw = ifelse(piece == Int32(0), b_center, b_side)
+    # PartKind: 0 = any occupied brick, 1 = brick has fluid (bit 30), 2 = brick has wall (sign bit 31).
+    present = if PartKind == 1
+        (b_raw & BRICK_FLUID_BIT) != Int32(0)
+    elseif PartKind == 2
+        b_raw < Int32(0)
+    else
+        b_raw != Int32(0)
+    end
+    shift_x = ifelse(piece == Int32(0), Int32(0), side_shift)
+    s_lo = max(lx + dx_lo + shift_x, Int32(0))
+    s_hi = min(lx + dx_hi + shift_x, Bx - Int32(1))
+    if !present || s_lo > s_hi
+        return Int32(1), Int32(0), Int32(0)
+    end
+    b = b_raw & BRICK_ID_MASK
+    base = Int32(1) + ((b - Int32(1)) << SVol) + row_local_off
+    @inbounds jlo = CellStart[base + s_lo + Int32(1)] + Int32(1)
+    @inbounds jhi = CellStart[base + s_hi + Int32(2)]
+    rowcell = base + lx + shift_x + Int32(1)
+    return jlo, jhi, rowcell
+end
+
+# Unified row-piece dispatch so dense `CellGrid` compiles with zero loop overhead
+# while `LoadedBrickGrid` shares the exact same inner pair-loop body.
+@inline row_neighborhood(::CellGrid, ::Int32) = nothing
+@inline row_neighborhood(grid::LoadedBrickGrid{3}, c::Int32) = brick_neighborhood(grid, c)
+@inline max_row_piece(::CellGrid) = Int32(0)
+@inline max_row_piece(::LoadedBrickGrid) = Int32(1)
+# For dense `CellGrid`, `-1` has both BRICK_FLUID_BIT and BRICK_WALL_BIT set so
+# partition-presence checks constant-fold to `true` with zero emitted instructions.
+@inline row_active_bricks(::CellGrid, nb, row) = (Int32(-1), Int32(0), Int32(0))
+@inline row_active_bricks(grid::LoadedBrickGrid{3}, nb, row) = brick_row_bricks(grid, nb, row)
+@inline row_has_fluid_bricks(b0::Int32, b1::Int32) = ((b0 | b1) & BRICK_FLUID_BIT) != Int32(0)
+@inline row_has_wall_bricks(b0::Int32, b1::Int32) = (b0 | b1) < Int32(0)
+
+@inline function row_piece_range(grid::CellGrid, CellStart, c::Int32, nb, row,
+                                 b0::Int32, b1::Int32, row_local_off::Int32,
+                                 dx_lo::Int32, dx_hi::Int32, piece::Int32, ::Val{UseClip},
+                                 ::Val{PartKind} = Val(0)) where {UseClip, PartKind}
+    rowcell = c + row.off
+    jlo, jhi = UseClip ?
+        clipped_row_range(CellStart, rowcell, dx_lo, dx_hi) :
+        row_range(grid, CellStart, c, row)
+    return jlo, jhi, rowcell
+end
+
+@inline function row_piece_range(grid::LoadedBrickGrid{3}, CellStart, c::Int32, nb, row,
+                                 b0::Int32, b1::Int32, row_local_off::Int32,
+                                 dx_lo::Int32, dx_hi::Int32, piece::Int32, ::Val{UseClip},
+                                 ::Val{PartKind} = Val(0)) where {UseClip, PartKind}
+    return brick_piece_range(grid, CellStart, nb, b0, b1, row_local_off, dx_lo, dx_hi, piece, Val(PartKind))
+end
 
 #---------------------------------------------------------------
 # Preallocated Int32 prefix scan
@@ -416,7 +700,7 @@ radius `H`. Every candidate particle with `‖xᵢ - xⱼ‖ <= H` is guaranteed
 in `dx_lo:dx_hi`. Non-finite inputs fall back to the full `[-Rx, Rx]` range so
 `clipped_row_range` can never index `CellStart` out of bounds.
 """
-@inline function spherical_row_xbounds(grid::CellGrid{2, R, Rx}, row::CellRow,
+@inline function spherical_row_xbounds(grid::AbstractCellGrid{2, R, Rx}, row::CellRow,
                                        rel::SVector{2, T}, s, H::T, H²::T, H⁻¹::T, δ::T) where {R, Rx, T}
     rx_i = Int32(Rx)
     (_is_finite_bits(rel[1]) & _is_finite_bits(rel[2]) & _is_finite_bits(δ)) || return -rx_i, rx_i
@@ -441,7 +725,7 @@ in `dx_lo:dx_hi`. Non-finite inputs fall back to the full `[-Rx, Rx]` range so
     return dx_lo, dx_hi
 end
 
-@inline function spherical_row_xbounds(grid::CellGrid{3, R, Rx}, row::CellRow,
+@inline function spherical_row_xbounds(grid::AbstractCellGrid{3, R, Rx}, row::CellRow,
                                        rel::SVector{3, T}, s, H::T, H²::T, H⁻¹::T, δ::T) where {R, Rx, T}
     rx_i = Int32(Rx)
     (_is_finite_bits(rel[1]) & _is_finite_bits(rel[2]) & _is_finite_bits(rel[3]) & _is_finite_bits(δ)) || return -rx_i, rx_i
@@ -610,8 +894,8 @@ exact for `R, Rx in (1, 2, 4)`): scalar `H / R` when `Rx == R`, or
 `PosCell`s are formed with this value, so it must be the same in `pos_cell`
 and `pair_vector`.
 """
-@inline cell_size(::CellGrid{D, R, R}, H::T) where {D, R, T} = H / T(R)
-@inline cell_size(::CellGrid{D, R, Rx}, H::T) where {D, R, Rx, T} =
+@inline cell_size(::AbstractCellGrid{D, R, R}, H::T) where {D, R, T} = H / T(R)
+@inline cell_size(::AbstractCellGrid{D, R, Rx}, H::T) where {D, R, Rx, T} =
     SVector{D, T}(ntuple(d -> H / (d == 1 ? T(Rx) : T(R)), Val(D)))
 
 """
@@ -635,7 +919,7 @@ Cell relative form of the position `x` for the linear cell `c` of `grid`
 that is not a particle (a ghost node), for the global cell coordinates `cg`
 (the stored cell index is then meaningless and set to zero).
 """
-@inline function pos_cell(x::SVector{D, TP}, c::Int32, grid::CellGrid{D}, s::Union{T, NTuple{D, T}, StaticVector{D, T}}) where {D, TP, T <: Real}
+@inline function pos_cell(x::SVector{D, TP}, c::Int32, grid::AbstractCellGrid{D}, s::Union{T, NTuple{D, T}, StaticVector{D, T}}) where {D, TP, T <: Real}
     return PosCell{D, T}(SVector{D, T}(x - cell_anchor(global_coords(grid, c), s, TP)), c)
 end
 
@@ -1038,7 +1322,62 @@ function Base.Array(v::SubArray{Int32, 1, <:WallCellStartView{<:CuVector{Int32}}
 end
 
 @inline resolve_wall_cell_start(w::WallCellStartView, grid::CellGrid) = OffsetCellStart(w.data, grid.ncells)
-@inline resolve_wall_cell_start(w, grid::CellGrid) = w
+@inline resolve_wall_cell_start(w::WallCellStartView, grid::LoadedBrickGrid) = OffsetCellStart(w.data, grid.meta.ncells)
+@inline resolve_wall_cell_start(w, grid::AbstractCellGrid) = w
+
+"""
+Device-side Level-1 brick directory and Morton-ordering buffers for a sparse
+2-level brick `CellListWorkspace`.
+"""
+mutable struct SparseBrickWorkspace{D, R, Rx}
+    meta::BrickGridMeta{D, R, Rx}
+    meta_dev::CuVector{BrickGridMeta{D, R, Rx}}
+    dir_capacity::Int
+    dir::CuVector{Int32}
+    dir_ranks::CuVector{Int32}
+    brick_capacity::Int
+    coords::CuVector{NTuple{D, Int32}}
+    morton_keys_a::CuVector{UInt64}
+    morton_keys_b::CuVector{UInt64}
+    morton_vals_a::CuVector{Int32}
+    morton_vals_b::CuVector{Int32}
+    radix_hist::CuVector{Int32}
+    radix_offsets::CuVector{Int32}
+    WallCellStart::WallCellStartView{<:CuVector{Int32}, <:CuVector{BrickGridMeta{D, R, Rx}}}
+    active_bricks_host::Vector{Int32}
+end
+
+function SparseBrickWorkspace{D, R, Rx}(cell_start::CuVector{Int32}, cell_capacity::Int,
+                                        partitioned::Bool;
+                                        initial_dir::Int = 4096, initial_bricks::Int = 1024) where {D, R, Rx}
+    meta = BrickGridMeta{D, R, Rx}()
+    meta_dev = CuArray([meta])
+    dcap = max(1, initial_dir)
+    bcap = max(1, initial_bricks)
+    rblocks = max(1, cld(bcap, SORT_THREADS))
+    wall_start = WallCellStartView(cell_start, meta_dev, partitioned ? cell_capacity + 1 : 0)
+    host_buf = zeros(Int32, 1)
+    return SparseBrickWorkspace{D, R, Rx}(
+        meta,
+        meta_dev,
+        dcap,
+        CUDA.zeros(Int32, dcap),
+        CuVector{Int32}(undef, dcap),
+        bcap,
+        CuVector{NTuple{D, Int32}}(undef, bcap),
+        CuVector{UInt64}(undef, bcap),
+        CuVector{UInt64}(undef, bcap),
+        CuVector{Int32}(undef, bcap),
+        CuVector{Int32}(undef, bcap),
+        CuVector{Int32}(undef, 256 * rblocks),
+        CuVector{Int32}(undef, 256 * rblocks),
+        wall_start,
+        host_buf,
+    )
+end
+
+@inline sparse_grid_view(sp::SparseBrickWorkspace{D, R, Rx}) where {D, R, Rx} =
+    SparseBrickGrid{D, R, Rx, typeof(sp.meta_dev), typeof(sp.dir), typeof(sp.coords)}(sp.meta_dev, sp.dir, sp.coords)
 
 """
 Device side buffers of the cell list. Capacities grow on demand when the
@@ -1084,19 +1423,40 @@ mutable struct CellListWorkspace{D, T, R, Rx}
     scan_ws::IntScanWorkspace
     max_cells::Int
     deterministic::Bool
+    sparse::Union{Nothing, SparseBrickWorkspace{D, R, Rx}}
     nrebuilds::Int
     grid_status_readbacks::Int
     capacity_growths::Int
     bbox_host_readbacks::Int
 end
 
+@inline is_sparse(ws::CellListWorkspace) = ws.sparse !== nothing
+@inline kernel_grid(ws::CellListWorkspace) = ws.sparse === nothing ? ws.grid_dev : sparse_grid_view(ws.sparse)
+@inline wall_cell_start(ws::CellListWorkspace) = ws.sparse === nothing ? ws.WallCellStart : ws.sparse.WallCellStart
+@inline active_brick_count(ws::CellListWorkspace) = ws.sparse === nothing ? 0 : Int(ws.sparse.meta.n_bricks)
+@inline active_cell_count(ws::CellListWorkspace) = ws.sparse === nothing ? Int(ws.grid.ncells) : Int(ws.sparse.meta.ncells)
+
+function host_cell_grid(ws::CellListWorkspace{D, T, R, Rx}) where {D, T, R, Rx}
+    ws.sparse === nothing && return ws.grid
+    sp = ws.sparse
+    nb = Int(sp.meta.n_bricks)
+    coords = nb == 0 ? NTuple{D, Int32}[] : Array(view(sp.coords, 1:nb))
+    return SparseHostGrid{D, R, Rx}(sp.meta, coords)
+end
+
+@inline sparse_max_dir_entries(ws::CellListWorkspace) = min(Int(0x0fffffff), max(MAX_SPARSE_DIR_ENTRIES, ws.max_cells))
+
 """
-    CellListWorkspace{D, T}(n; reach = 1, x_reach = reach, max_cells, deterministic, fixed_grid = false, expansion)
+    CellListWorkspace{D, T}(n; reach = 1, x_reach = reach, max_cells, deterministic, fixed_grid = false, expansion, sparse = false)
 
 Cell list buffers for `n` particles whose positions are `SVector{D, T}`.
 `reach` selects the grid along axes `2..D` and `x_reach` along the contiguous
 `x` axis: cells of edges `(H / x_reach, H / reach, ...)` and a
 `(2 x_reach + 1) * (2 reach + 1)^(D-1)` stencil (see the module documentation).
+With `sparse = true` (3D only), Level 1 stores a coarse brick directory of
+power-of-two `~2H` bricks (e.g. `8 x 4 x 4 = 128` fine subcells for
+`R = 2, Rx = 4`) and Level 2 allocates `CellStart`/`Counts` only for occupied
+bricks ordered along a 3D Morton (Z-order) curve.
 With `fixed_grid = true`, the first successfully consumed preparation sets the
 initial bounds. Subsequent rebuilds retain them and grow only on sides enabled
 by `expansion`, a tuple of `(negative, positive)` Boolean pairs in axis order.
@@ -1110,7 +1470,8 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
                                  deterministic::Bool = true, fixed_grid::Bool = false,
                                  expansion::NTuple{D, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), D),
                                  periodicity::Union{Nothing, PeriodicBoundary{D}} = nothing,
-                                 partitioned::Bool = false) where {D, T}
+                                 partitioned::Bool = false,
+                                 sparse::Bool = false) where {D, T}
     reach >= 1 || throw(ArgumentError("the cell list reach must be at least 1, got $reach"))
     reach <= typemax(Int32) || throw(ArgumentError("the cell list reach is too large: $reach"))
     x_reach >= 1 || throw(ArgumentError("the cell list x_reach must be at least 1, got $x_reach"))
@@ -1119,6 +1480,8 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     max_cells >= 1 || throw(ArgumentError("GPUMaxCells must be at least 1, got $max_cells"))
     fixed_grid || !any(sides -> any(sides), expansion) ||
         throw(ArgumentError("grid expansion requires fixed_grid = true"))
+    !sparse || (D == 3 && periodicity === nothing) ||
+        throw(ArgumentError("sparse 2-level brick cell lists require nonperiodic 3D domains"))
     R = Int(reach)
     Rx = Int(x_reach)
     bbox_ws = BoundingBoxWorkspace{D, T}(n)
@@ -1128,6 +1491,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     cell_start = CuVector{Int32}(undef, (partitioned ? 2 * counts_capacity : counts_capacity) + 1)
     counts = CuVector{Int32}(undef, partitioned ? 2 * counts_capacity : counts_capacity)
     wall_start = WallCellStartView(cell_start, grid_dev, partitioned ? counts_capacity + 1 : 0)
+    sparse_ws = sparse ? SparseBrickWorkspace{D, R, Rx}(cell_start, counts_capacity, partitioned) : nothing
     grid_state = GridBuildState{D, R, Rx}(grid, GRID_NOT_NEEDED)
     return CellListWorkspace{D, T, R, Rx}(
         grid,
@@ -1159,6 +1523,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         IntScanWorkspace(max(n, partitioned ? 2 * counts_capacity : counts_capacity)),
         Int(max_cells),
         deterministic,
+        sparse_ws,
         0,
         0,
         0,
@@ -1268,7 +1633,8 @@ end
 @inline function write_grid_result!(grid_dev, state_dev, bbox,
                                     inv_cell, max_cells::Int64, capacity::Int64,
                                     fixed_grid::Bool, expansion, initialized::Bool,
-                                    step, ::Val{D}, ::Val{R}, nfrozen::Int32, ::Val{Rx} = Val(R)) where {D, R, Rx}
+                                    step, ::Val{D}, ::Val{R}, nfrozen::Int32, ::Val{Rx} = Val(R),
+                                    ::Val{Sparse} = Val(false)) where {D, R, Rx, Sparse}
     old_grid = load_grid(grid_dev)
     status = GRID_OK
 
@@ -1333,12 +1699,31 @@ end
     ncells64 = Int64(1)
     overflow = false
     int32_limit = Int64(CELL_INDEX_LIMIT)
-    for d in 1:D
-        dim = dims64[d]
-        if dim <= Int64(0) || dim > int32_limit || ncells64 > int32_limit ÷ dim
-            overflow = true
-        else
-            ncells64 *= dim
+    if Sparse && D == 3
+        for d in 1:3
+            dim = dims64[d]
+            if dim <= Int64(0) || dim > int32_limit
+                overflow = true
+            else
+                sh = Int64(brick_axis_shift(Val(R), Val(Rx), d))
+                bmin = (cmin[d] >> sh) - Int64(1)
+                bmax = (cmax[d] >> sh) + Int64(1)
+                bdim = bmax - bmin + Int64(1)
+                if bdim <= Int64(0) || bdim > int32_limit || ncells64 > int32_limit ÷ bdim
+                    overflow = true
+                else
+                    ncells64 *= bdim
+                end
+            end
+        end
+    else
+        for d in 1:D
+            dim = dims64[d]
+            if dim <= Int64(0) || dim > int32_limit || ncells64 > int32_limit ÷ dim
+                overflow = true
+            else
+                ncells64 *= dim
+            end
         end
     end
     if overflow
@@ -1530,7 +1915,8 @@ function finish_grid_metadata_kernel!(grid_dev, state_dev, partial, invalid, nbl
                                       lo_init::T, hi_init::T, inv_cell,
                                       max_cells::Int64, capacity::Int64,
                                       fixed_grid::Bool, expansion, initialized::Bool, freeze_count,
-                                      step, ::Val{2}, ::Val{R}, ::Val{Rx} = Val(R)) where {T, R, Rx}
+                                      step, ::Val{2}, ::Val{R}, ::Val{Rx} = Val(R),
+                                      ::Val{Sparse} = Val(false)) where {T, R, Rx, Sparse}
     tid = threadIdx().x
     if !grid_build_needed(step)
         if tid == Int32(1)
@@ -1583,7 +1969,8 @@ function finish_grid_metadata_kernel!(grid_dev, state_dev, partial, invalid, nbl
                                       lo_init::T, hi_init::T, inv_cell,
                                       max_cells::Int64, capacity::Int64,
                                       fixed_grid::Bool, expansion, initialized::Bool, freeze_count,
-                                      step, ::Val{3}, ::Val{R}, ::Val{Rx} = Val(R)) where {T, R, Rx}
+                                      step, ::Val{3}, ::Val{R}, ::Val{Rx} = Val(R),
+                                      ::Val{Sparse} = Val(false)) where {T, R, Rx, Sparse}
     tid = threadIdx().x
     if !grid_build_needed(step)
         if tid == Int32(1)
@@ -1632,7 +2019,7 @@ function finish_grid_metadata_kernel!(grid_dev, state_dev, partial, invalid, nbl
     bbox = (shared[1], shared[B + 1], shared[2B + 1], shared[3B + 1],
             shared[4B + 1], shared[5B + 1])
     write_grid_result!(grid_dev, state_dev, bbox, inv_cell, max_cells,
-                       capacity, fixed_grid, expansion, initialized, step, Val(3), Val(R), frozen_count(freeze_count), Val(Rx))
+                       capacity, fixed_grid, expansion, initialized, step, Val(3), Val(R), frozen_count(freeze_count), Val(Rx), Val(Sparse))
     return nothing
 end
 
@@ -1966,6 +2353,301 @@ function compact_kernel!(out, flags, ranks, n::Int32)
 end
 
 #---------------------------------------------------------------
+# 3D Morton encoding, GPU 8-bit LSB radix sort & sparse brick rebuild kernels
+#---------------------------------------------------------------
+
+@inline function _part1by2_u64(n::UInt32)
+    x = UInt64(n) & UInt64(0x001fffff)
+    x = (x | (x << 32)) & UInt64(0x001f00000000ffff)
+    x = (x | (x << 16)) & UInt64(0x001f0000ff0000ff)
+    x = (x | (x << 8))  & UInt64(0x100f00f00f00f00f)
+    x = (x | (x << 4))  & UInt64(0x10c30c30c30c30c3)
+    x = (x | (x << 2))  & UInt64(0x1249249249249249)
+    return x
+end
+
+"""
+    morton3d_u64(x, y, z) -> UInt64
+
+Interleave the low 21 bits of nonnegative coordinates `(x, y, z)` into a 63-bit
+3D Morton (Z-order) key.
+"""
+@inline morton3d_u64(x::Integer, y::Integer, z::Integer) =
+    _part1by2_u64(UInt32(x)) | (_part1by2_u64(UInt32(y)) << 1) | (_part1by2_u64(UInt32(z)) << 2)
+
+function radix_hist_kernel!(block_hist, keys, shift::Int32, n::Int32, nblocks::Int32)
+    tid = threadIdx().x
+    shared = CuStaticSharedArray(Int32, 256)
+    @inbounds shared[tid] = Int32(0)
+    sync_threads()
+    i = (blockIdx().x - Int32(1)) * Int32(256) + tid
+    if i <= n
+        @inbounds bucket = Int32((keys[i] >> shift) & UInt64(0xff))
+        CUDA.atomic_add!(pointer(shared, bucket + Int32(1)), Int32(1))
+    end
+    sync_threads()
+    @inbounds block_hist[(tid - Int32(1)) * nblocks + blockIdx().x] = shared[tid]
+    return nothing
+end
+
+function radix_scatter_kernel!(keys_out, vals_out, keys_in, vals_in, block_offsets,
+                               shift::Int32, n::Int32, nblocks::Int32)
+    tid = threadIdx().x
+    lane = (tid - Int32(1)) & Int32(31)
+    warp = (tid - Int32(1)) >> Int32(5)
+    warp_counts = CuStaticSharedArray(UInt8, 8 * 256)
+    @inbounds for k in Int32(0):Int32(7)
+        warp_counts[tid + k * Int32(256)] = UInt8(0)
+    end
+    sync_threads()
+
+    i = (blockIdx().x - Int32(1)) * Int32(256) + tid
+    valid = i <= n
+    key = valid ? (@inbounds keys_in[i]) : UInt64(0)
+    val = valid ? (@inbounds vals_in[i]) : Int32(0)
+    bucket = valid ? UInt32((key >> shift) & UInt64(0xff)) : UInt32(0)
+
+    # All 32 warp lanes participate unconditionally in 8-bit ballot matching to
+    # compute exact intra-warp bucket membership and stable rank without atomics.
+    same = CUDA.vote_ballot_sync(UInt32(0xffffffff), valid)
+    for b in Int32(0):Int32(7)
+        bit_set = ((bucket >> b) & UInt32(1)) != UInt32(0)
+        ballot = CUDA.vote_ballot_sync(UInt32(0xffffffff), bit_set)
+        same &= ifelse(bit_set, ballot, ~ballot)
+    end
+    lane_rank = Int32(0)
+    if valid
+        lane_rank = Int32(count_ones(same & ((UInt32(1) << lane) - UInt32(1))))
+        if lane_rank == Int32(0)
+            @inbounds warp_counts[warp * Int32(256) + Int32(bucket) + Int32(1)] = UInt8(count_ones(same))
+        end
+    end
+    sync_threads()
+
+    if valid
+        b_idx = Int32(bucket) + Int32(1)
+        prefix = Int32(0)
+        @inbounds for w in Int32(0):(warp - Int32(1))
+            prefix += Int32(warp_counts[w * Int32(256) + b_idx])
+        end
+        @inbounds dst = block_offsets[Int32(bucket) * nblocks + blockIdx().x] + prefix + lane_rank + Int32(1)
+        @inbounds keys_out[dst] = key
+        @inbounds vals_out[dst] = val
+    end
+    return nothing
+end
+
+"""
+    morton_radix_sort!(keys_a, vals_a, keys_b, vals_b, block_hist, block_offsets, scan_ws, n, max_dim) -> (keys, vals)
+
+Stable GPU 8-bit LSB radix sort of `n` `(UInt64, Int32)` pairs keyed by 3D
+Morton codes whose axis coordinates lie in `0:(max_dim - 1)`. Returns the pair
+of buffers holding the sorted output (`(keys_a, vals_a)` or `(keys_b, vals_b)`).
+"""
+function morton_radix_sort!(keys_a::CuVector{UInt64}, vals_a::CuVector{Int32},
+                            keys_b::CuVector{UInt64}, vals_b::CuVector{Int32},
+                            block_hist::CuVector{Int32}, block_offsets::CuVector{Int32},
+                            scan_ws::IntScanWorkspace, n::Int, max_dim::Int)
+    n <= 1 && return keys_a, vals_a
+    axis_bits = max_dim <= 1 ? 1 : (32 - leading_zeros(UInt32(max_dim - 1)))
+    total_bits = min(63, 3 * axis_bits)
+    n_passes = cld(total_bits, 8)
+    nblocks = cld(n, SORT_THREADS)
+    hist_len = 256 * nblocks
+    ensure_scan_capacity!(scan_ws, hist_len)
+
+    ka, va, kb, vb = keys_a, vals_a, keys_b, vals_b
+    for pass in 0:(n_passes - 1)
+        shift = Int32(8 * pass)
+        @cuda threads=SORT_THREADS blocks=nblocks radix_hist_kernel!(
+            block_hist, ka, shift, Int32(n), Int32(nblocks))
+        scan_int32!(scan_ws, view(block_offsets, 1:hist_len), view(block_hist, 1:hist_len); inclusive = false)
+        @cuda threads=SORT_THREADS blocks=nblocks radix_scatter_kernel!(
+            kb, vb, ka, va, block_offsets, shift, Int32(n), Int32(nblocks))
+        ka, kb = kb, ka
+        va, vb = vb, va
+    end
+    return ka, va
+end
+
+function mark_bricks_kernel!(dir, Perm, CellIDScratch, Position, types, particle_types, inv_cell,
+                             borig::NTuple{3, Int32}, bdims::NTuple{3, Int32},
+                             ::Val{R}, ::Val{Rx}, n::Int32) where {R, Rx}
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        if !live_particle(types, i)
+            Perm[i] = Int32(0)
+            CellIDScratch[i] = Int32(0)
+            return nothing
+        end
+        Sx = brick_shift_x(Val(Rx))
+        Sy = brick_shift_yz(Val(R))
+        Bx = brick_dim_x(Val(Rx))
+        By = brick_dim_yz(Val(R))
+        cg = cell_coords(Position[i], inv_cell)
+        bx = cg[1] >> Sx; lx = cg[1] & (Bx - Int32(1))
+        by = cg[2] >> Sy; ly = cg[2] & (By - Int32(1))
+        bz = cg[3] >> Sy; lz = cg[3] & (By - Int32(1))
+        lbx = clamp(bx - borig[1], Int32(1), bdims[1] - Int32(2))
+        lby = clamp(by - borig[2], Int32(1), bdims[2] - Int32(2))
+        lbz = clamp(bz - borig[3], Int32(1), bdims[3] - Int32(2))
+        d_idx = Int32(1) + lbx + bdims[1] * (lby + bdims[2] * lbz)
+        Perm[i] = d_idx
+        CellIDScratch[i] = lx + ((ly + By * lz) << Sx)
+        if particle_types === nothing
+            if dir[d_idx] == Int32(0)
+                dir[d_idx] = Int32(3)
+            end
+        else
+            bit = particle_types[i] == Fluid ? Int32(1) : Int32(2)
+            if (dir[d_idx] & bit) == Int32(0)
+                CUDA.atomic_or!(pointer(dir, d_idx), bit)
+            end
+        end
+    end
+    return nothing
+end
+
+function dir_occupied_flags_kernel!(dir_ranks, dir, n_dir::Int32)
+    d_idx = thread_index()
+    d_idx > n_dir && return nothing
+    @inbounds dir_ranks[d_idx] = Int32(dir[d_idx] != Int32(0))
+    return nothing
+end
+
+function compact_active_bricks_kernel!(keys_out, vals_out, dir, dir_ranks,
+                                       bdims::NTuple{3, Int32}, n_dir::Int32)
+    d_idx = thread_index()
+    d_idx > n_dir && return nothing
+    @inbounds begin
+        flags = dir[d_idx]
+        if flags != Int32(0)
+            rank = dir_ranks[d_idx]
+            c0 = d_idx - Int32(1)
+            lbx = c0 % bdims[1]
+            t   = c0 ÷ bdims[1]
+            lby = t % bdims[2]
+            lbz = t ÷ bdims[2]
+            keys_out[rank] = morton3d_u64(lbx, lby, lbz)
+            vals_out[rank] = (flags << Int32(28)) | d_idx
+        end
+    end
+    return nothing
+end
+
+function assign_bricks_kernel!(dir, coords, sorted_vals, borig::NTuple{3, Int32},
+                               bdims::NTuple{3, Int32}, n_bricks::Int32)
+    b = thread_index()
+    b > n_bricks && return nothing
+    @inbounds begin
+        packed = sorted_vals[b]
+        d_idx = packed & Int32(0x0fffffff)
+        flags = packed >> Int32(28)
+        encoded = b |
+            ifelse((flags & Int32(1)) != Int32(0), BRICK_FLUID_BIT, Int32(0)) |
+            ifelse((flags & Int32(2)) != Int32(0), BRICK_WALL_BIT, Int32(0))
+        dir[d_idx] = encoded
+        c0 = d_idx - Int32(1)
+        lbx = c0 % bdims[1]
+        t   = c0 ÷ bdims[1]
+        lby = t % bdims[2]
+        lbz = t ÷ bdims[2]
+        coords[b] = (borig[1] + lbx, borig[2] + lby, borig[3] + lbz)
+    end
+    return nothing
+end
+
+function sparse_hist_kernel!(CellIDScratch, Counts, Perm, dir, ::Val{R}, ::Val{Rx}, n::Int32) where {R, Rx}
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        d_idx = Perm[i]
+        slot = if d_idx == Int32(0)
+            Int32(1)
+        else
+            b = dir[d_idx] & BRICK_ID_MASK
+            Int32(2) + ((b - Int32(1)) << brick_vol_shift(Val(R), Val(Rx))) + CellIDScratch[i]
+        end
+        CellIDScratch[i] = slot
+        CUDA.atomic_add!(pointer(Counts, slot), Int32(1))
+    end
+    return nothing
+end
+
+function sparse_partitioned_hist_kernel!(CellIDScratch, Counts, Perm, dir, particle_types,
+                                         n_slots::Int32, ::Val{R}, ::Val{Rx}, n::Int32) where {R, Rx}
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        d_idx = Perm[i]
+        slot = if d_idx == Int32(0)
+            Int32(1)
+        else
+            b = dir[d_idx] & BRICK_ID_MASK
+            Int32(2) + ((b - Int32(1)) << brick_vol_shift(Val(R), Val(Rx))) + CellIDScratch[i]
+        end
+        CellIDScratch[i] = slot
+        idx = particle_types[i] == Fluid ? slot : n_slots + slot
+        CUDA.atomic_add!(pointer(Counts, idx), Int32(1))
+    end
+    return nothing
+end
+
+function ensure_brick_dir_capacity!(ws::CellListWorkspace, n_dir::Integer)
+    sp = ws.sparse
+    sp === nothing && return nothing
+    limit = sparse_max_dir_entries(ws)
+    1 <= n_dir <= limit ||
+        throw(ArgumentError("sparse brick directory size must be between 1 and $limit, got $n_dir"))
+    if sp.dir_capacity < n_dir
+        old_cap = sp.dir_capacity
+        new_cap = min(limit, max(Int(n_dir), max(old_cap + 1, (3 * old_cap) ÷ 2)))
+        dir = CuVector{Int32}(undef, new_cap)
+        ranks = CuVector{Int32}(undef, new_cap)
+        ensure_scan_capacity!(ws.scan_ws, new_cap)
+        old_dir, old_ranks = sp.dir, sp.dir_ranks
+        sp.dir_capacity = new_cap
+        sp.dir, sp.dir_ranks = dir, ranks
+        ws.generation += 1
+        ws.capacity_growths += 1
+        CUDA.unsafe_free!(old_dir)
+        CUDA.unsafe_free!(old_ranks)
+    end
+    return nothing
+end
+
+function ensure_brick_pool_capacity!(ws::CellListWorkspace{D, T, R, Rx}, n_bricks::Integer) where {D, T, R, Rx}
+    sp = ws.sparse
+    sp === nothing && return nothing
+    n_bricks <= 0 && return nothing
+    if sp.brick_capacity < n_bricks
+        old_cap = sp.brick_capacity
+        new_cap = max(Int(n_bricks), max(old_cap + 1, (3 * old_cap) ÷ 2))
+        rblocks = max(1, cld(new_cap, SORT_THREADS))
+        coords = CuVector{NTuple{D, Int32}}(undef, new_cap)
+        ka = CuVector{UInt64}(undef, new_cap)
+        kb = CuVector{UInt64}(undef, new_cap)
+        va = CuVector{Int32}(undef, new_cap)
+        vb = CuVector{Int32}(undef, new_cap)
+        rh = CuVector{Int32}(undef, 256 * rblocks)
+        ro = CuVector{Int32}(undef, 256 * rblocks)
+        ensure_scan_capacity!(ws.scan_ws, 256 * rblocks)
+        old = (sp.coords, sp.morton_keys_a, sp.morton_keys_b, sp.morton_vals_a, sp.morton_vals_b,
+               sp.radix_hist, sp.radix_offsets)
+        sp.brick_capacity = new_cap
+        sp.coords = coords
+        sp.morton_keys_a, sp.morton_keys_b = ka, kb
+        sp.morton_vals_a, sp.morton_vals_b = va, vb
+        sp.radix_hist, sp.radix_offsets = rh, ro
+        ws.generation += 1
+        ws.capacity_growths += 1
+        foreach(CUDA.unsafe_free!, old)
+    end
+    return nothing
+end
+
+#---------------------------------------------------------------
 # Host driver
 #---------------------------------------------------------------
 
@@ -1986,6 +2668,9 @@ function ensure_capacity!(ws::CellListWorkspace, ncells::Integer)
         ws.cell_capacity = new_capacity
         ws.CellStart, ws.Counts = cell_start, counts
         ws.WallCellStart = WallCellStartView(cell_start, ws.grid_dev, ws.partitioned ? new_capacity + 1 : 0)
+        if ws.sparse !== nothing
+            ws.sparse.WallCellStart = WallCellStartView(cell_start, ws.sparse.meta_dev, ws.partitioned ? new_capacity + 1 : 0)
+        end
         ws.generation += 1
         ws.capacity_growths += 1
         CUDA.unsafe_free!(old_start)
@@ -2065,11 +2750,14 @@ function prepare_cell_grid!(ws::CellListWorkspace{D, T, R, Rx},
     hi = T(-Inf)
     @cuda threads=256 blocks=ws.bbox_ws.nblocks bbox_reduce_scalar_kernel!(
         ws.bbox_ws.partial, ws.bbox_ws.invalid, PositionScalar, types, Int32(n), lo, hi, step, Val(D))
+    sparse_flag = ws.sparse !== nothing
+    max_limit = sparse_flag ? Int64(sparse_max_dir_entries(ws)) :
+        Int64(ws.partitioned ? min(ws.max_cells, CELL_INDEX_LIMIT ÷ 2) : ws.max_cells)
+    cap_limit = sparse_flag ? Int64(ws.sparse.dir_capacity) : Int64(ws.cell_capacity)
     @cuda threads=256 blocks=1 finish_grid_metadata_kernel!(
         ws.grid_dev, ws.grid_state_dev, ws.bbox_ws.partial, ws.bbox_ws.invalid,
         Int32(ws.bbox_ws.nblocks), lo, hi, inv_cell,
-        Int64(ws.partitioned ? min(ws.max_cells, CELL_INDEX_LIMIT ÷ 2) : ws.max_cells),
-        Int64(ws.cell_capacity), ws.fixed_grid, ws.expansion, ws.grid_initialized, ws.freeze_count, step, Val(D), Val(R), Val(Rx))
+        max_limit, cap_limit, ws.fixed_grid, ws.expansion, ws.grid_initialized, ws.freeze_count, step, Val(D), Val(R), Val(Rx), Val(sparse_flag))
     return nothing
 end
 
@@ -2093,10 +2781,18 @@ function consume_cell_grid!(ws::CellListWorkspace, state::GridBuildState)
     status = state.status
     status == GRID_NOT_NEEDED && return false
     if status == GRID_OK || status == GRID_CAPACITY
-        1 <= Int(state.grid.ncells) <= min(ws.max_cells, CELL_INDEX_LIMIT) ||
-            error("The prepared cell grid has an invalid cell count.")
-        status == GRID_CAPACITY && ensure_capacity!(ws, Int(state.grid.ncells))
-        Int(state.grid.ncells) <= ws.cell_capacity || error("The prepared cell grid exceeds the allocated capacity.")
+        if ws.sparse !== nothing
+            n_dir = Int(state.grid.ncells)
+            1 <= n_dir <= sparse_max_dir_entries(ws) ||
+                error("The prepared sparse brick directory has an invalid entry count.")
+            (status == GRID_CAPACITY || n_dir > ws.sparse.dir_capacity) && ensure_brick_dir_capacity!(ws, n_dir)
+            n_dir <= ws.sparse.dir_capacity || error("The prepared sparse brick directory exceeds the allocated capacity.")
+        else
+            1 <= Int(state.grid.ncells) <= min(ws.max_cells, CELL_INDEX_LIMIT) ||
+                error("The prepared cell grid has an invalid cell count.")
+            status == GRID_CAPACITY && ensure_capacity!(ws, Int(state.grid.ncells))
+            Int(state.grid.ncells) <= ws.cell_capacity || error("The prepared cell grid exceeds the allocated capacity.")
+        end
         ws.grid = state.grid
         ws.grid_initialized = true
         ws.newly_frozen = Int(state.nfrozen)
@@ -2145,9 +2841,14 @@ cell one. Only inactive particles occupy that margin cell; their order becomes
 unspecified while every active cell retains its deterministic sort. This is
 useful for drivers with a large dormant particle pool. The default is `true`.
 """
-function update_cell_list!(ws::CellListWorkspace{D, T, R}, Position::CuVector{SVector{D, T}},
+function store_brick_meta_kernel!(meta_dev, meta)
+    @inbounds meta_dev[1] = meta
+    return nothing
+end
+
+function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::CuVector{SVector{D, T}},
                            InverseCutOff, srcs::Tuple, dsts::Tuple; prepared::Bool = false, freeze_state = nothing,
-                           sort_inactive::Bool = true, particle_types = nothing) where {D, T, R}
+                           sort_inactive::Bool = true, particle_types = nothing) where {D, T, R, Rx}
     n = length(Position)
     n == length(ws.Perm) || throw(DimensionMismatch("positions and cell-list workspace particle counts differ"))
     ws.frozen_total == 0 || freeze_state !== nothing ||
@@ -2174,7 +2875,112 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R}, Position::CuVector{SV
     multi_count = ws.deterministic ? ws.MultiCellCount : nothing
     max_multi = n ÷ 2
 
-    if ws.partitioned
+    if ws.sparse !== nothing
+        sp = ws.sparse
+        Sx = brick_shift_x(Val(Rx))
+        Sy = brick_shift_yz(Val(R))
+        brick_origin = (
+            (grid.origin[1] >> Sx) - Int32(1),
+            (grid.origin[2] >> Sy) - Int32(1),
+            (grid.origin[3] >> Sy) - Int32(1),
+        )
+        brick_max = (
+            ((grid.origin[1] + grid.dims[1] - Int32(1)) >> Sx) + Int32(1),
+            ((grid.origin[2] + grid.dims[2] - Int32(1)) >> Sy) + Int32(1),
+            ((grid.origin[3] + grid.dims[3] - Int32(1)) >> Sy) + Int32(1),
+        )
+        brick_dims = (
+            brick_max[1] - brick_origin[1] + Int32(1),
+            brick_max[2] - brick_origin[2] + Int32(1),
+            brick_max[3] - brick_origin[3] + Int32(1),
+        )
+        n_dir = Int(brick_dims[1]) * Int(brick_dims[2]) * Int(brick_dims[3])
+        ensure_brick_dir_capacity!(ws, n_dir)
+
+        dir_view = view(sp.dir, 1:n_dir)
+        ranks_view = view(sp.dir_ranks, 1:n_dir)
+        fill!(dir_view, Int32(0))
+        mark_types = ws.partitioned ? particle_types : nothing
+        @cuda threads=threads blocks=blocks mark_bricks_kernel!(
+            sp.dir, ws.Perm, ws.CellIDScratch, Position, types, mark_types, inv_cell,
+            brick_origin, brick_dims, Val(R), Val(Rx), Int32(n))
+        @cuda threads=threads blocks=cld(n_dir, threads) dir_occupied_flags_kernel!(
+            sp.dir_ranks, sp.dir, Int32(n_dir))
+        scan_int32!(ws.scan_ws, ranks_view, ranks_view; inclusive = true)
+        copyto!(sp.active_bricks_host, 1, sp.dir_ranks, n_dir, 1)
+        n_bricks = Int(sp.active_bricks_host[1])
+
+        bvol = Int(brick_vol(Val(R), Val(Rx)))
+        n_slots = 1 + n_bricks * bvol
+        slot_limit = min(ws.max_cells, ws.partitioned ? (CELL_INDEX_LIMIT ÷ 2) : CELL_INDEX_LIMIT)
+        n_slots <= slot_limit || error(
+            "Sparse cell grid requires $n_slots active subcells ($n_bricks bricks), exceeding the allowed $(ws.max_cells) cells. " *
+            "Increase `GPUMaxCells` if this is expected.")
+
+        ensure_brick_pool_capacity!(ws, n_bricks)
+        ensure_capacity!(ws, n_slots)
+
+        if n_bricks > 0
+            @cuda threads=threads blocks=cld(n_dir, threads) compact_active_bricks_kernel!(
+                sp.morton_keys_a, sp.morton_vals_a, sp.dir, sp.dir_ranks, brick_dims, Int32(n_dir))
+            max_bdim = Int(max(brick_dims[1], brick_dims[2], brick_dims[3]))
+            _, sorted_vals = morton_radix_sort!(
+                sp.morton_keys_a, sp.morton_vals_a, sp.morton_keys_b, sp.morton_vals_b,
+                sp.radix_hist, sp.radix_offsets, ws.scan_ws, n_bricks, max_bdim)
+            @cuda threads=threads blocks=cld(n_bricks, threads) assign_bricks_kernel!(
+                sp.dir, sp.coords, sorted_vals, brick_origin, brick_dims, Int32(n_bricks))
+        end
+
+        meta = BrickGridMeta{3, R, Rx}(grid.origin, grid.dims, brick_origin, brick_dims, Int32(n_bricks), Int32(n_slots))
+        sp.meta = meta
+        @cuda threads=1 blocks=1 store_brick_meta_kernel!(sp.meta_dev, meta)
+
+        if ws.partitioned
+            total_cells = 2 * n_slots
+            all_counts = view(ws.Counts, 1:total_cells)
+            fill!(all_counts, Int32(0))
+            @cuda threads=threads blocks=blocks sparse_partitioned_hist_kernel!(
+                ws.CellIDScratch, ws.Counts, ws.Perm, sp.dir, particle_types,
+                Int32(n_slots), Val(R), Val(Rx), Int32(n))
+            fill!(view(ws.CellStart, 1:1), Int32(0))
+            scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(total_cells + 1)), all_counts; inclusive = true)
+            fill!(all_counts, Int32(0))
+            ws.deterministic && fill!(ws.MultiCellCount, Int32(0))
+            @cuda threads=threads blocks=blocks partitioned_scatter_kernel!(
+                ws.Perm, ws.Counts, ws.CellStart,
+                ws.CellIDScratch, particle_types, ws.n_fluid_dev, sp.meta_dev,
+                multi_cells, multi_count, Val(sort_inactive), Int32(n))
+            if ws.deterministic && max_multi > 0
+                sort_blocks = cld(min(total_cells, max_multi), threads)
+                @cuda threads=threads blocks=sort_blocks compact_cell_sort_kernel!(
+                    ws.Perm, ws.CellStart, ws.MultiCells, ws.MultiCellCount)
+            end
+            if ws.newly_frozen > 0 || ws.n_fluid < 0
+                new_nf = Int(only(Array(ws.n_fluid_dev)))
+                if ws.n_fluid >= 0 && new_nf != ws.n_fluid
+                    ws.generation += 1
+                end
+                ws.n_fluid = new_nf
+            end
+        else
+            Counts = view(ws.Counts, 1:n_slots)
+            fill!(Counts, Int32(0))
+            @cuda threads=threads blocks=blocks sparse_hist_kernel!(
+                ws.CellIDScratch, ws.Counts, ws.Perm, sp.dir, Val(R), Val(Rx), Int32(n))
+            fill!(view(ws.CellStart, 1:1), Int32(0))
+            scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(n_slots + 1)), Counts; inclusive = true)
+            fill!(Counts, Int32(0))
+            ws.deterministic && fill!(ws.MultiCellCount, Int32(0))
+            @cuda threads=threads blocks=blocks scatter_kernel!(
+                ws.Perm, ws.Counts, ws.CellStart, ws.CellIDScratch, multi_cells, multi_count,
+                Val(sort_inactive), Int32(n))
+            if ws.deterministic && max_multi > 0
+                sort_blocks = cld(min(n_slots, max_multi), threads)
+                @cuda threads=threads blocks=sort_blocks compact_cell_sort_kernel!(
+                    ws.Perm, ws.CellStart, ws.MultiCells, ws.MultiCellCount)
+            end
+        end
+    elseif ws.partitioned
         total_cells = 2 * Int(ncells)
         all_counts = view(ws.Counts, 1:total_cells)
         fill!(all_counts, Int32(0))
@@ -2360,6 +3166,20 @@ function unique_cells_host(grid::CellGrid{D}, CellID_host::AbstractVector{Int32}
         push!(cells, cell_coord(c))
     end
     return cells
+end
+
+function unique_cells_host(grid::SparseHostGrid{3}, CellID_host::AbstractVector{Int32})
+    isempty(CellID_host) && return CartesianIndex{3}[]
+    seen = Set{Int32}()
+    cells = CartesianIndex{3}[]
+    @inbounds for c in CellID_host
+        if !(c in seen)
+            push!(seen, c)
+            cg = global_coords(grid, c)
+            push!(cells, CartesianIndex(Int(cg[1]), Int(cg[2]), Int(cg[3])))
+        end
+    end
+    return sort!(cells; alg = QuickSort)
 end
 
 """

@@ -146,7 +146,8 @@ module SPHExampleGPU
     using .GPUCellGrid
     export CellGrid, CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
            OccupiedCellsWorkspace, occupied_cells_gpu!, map_floor,
-           reach, x_reach, PosCell, CellRow, cell_rows, cell_size, pos_cell, pair_vector
+           reach, x_reach, is_sparse, active_brick_count, active_cell_count,
+           PosCell, CellRow, cell_rows, cell_size, pos_cell, pair_vector
 
     using .GPUKernels
     export launch_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,

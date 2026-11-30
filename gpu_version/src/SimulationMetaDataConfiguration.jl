@@ -369,6 +369,19 @@ when `GPULegacyTimestep = true` (preserving exact legacy CPU rebuild cadence),
 or for periodic, open-boundary, native rigid-body, `DualSPHysicsSymplectic`,
 variable-resolution, or density-observer runs. Set `false` to restore the
 legacy cumulative `4 * maxdisp` trigger.
+
+`GPUSparseGrid = true` enables a **Sparse 2-Level Brick Grid** with 3D Morton
+(Z-order) brick ordering for 3D uniform-grid nonperiodic simulations. Level 1
+stores a coarse brick directory of power-of-two `~2H × 2H × 2H` bricks (for
+example `8 × 4 × 4 = 128` fine subcells at `R = 2, Rx = 4`, compressing the
+directory `128×` so it fits in GPU L2 cache); Level 2 allocates `CellStart` and
+`Counts` only for occupied bricks, ordered along a 3D Morton curve for L2
+spatial locality while keeping x-subcells contiguous inside each brick. This
+eliminates dense empty-air VRAM overhead on sparse 3D domains and splash-prone
+flows and pairs directly with `GPUCellSubdivision = 2, GPUXCellSubdivision = 4`
+and `GPUSphericalRowClip = true`. Defaults to `false` (dense uniform grid);
+inactive in 2D, periodic, variable-resolution, open-boundary, native rigid-body,
+`DualSPHysicsSymplectic`, or density-observer runs.
 """
 mutable struct SimulationMetaData{Dimensions,
                                   FloatType <: AbstractFloat,
@@ -423,6 +436,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUSphericalRowClip::Bool    # particle-local spherical row-range clipping when GPUCellSubdivision >= 2
     GPURebuildSkin::Float64      # overflow skin (in units of H) triggering rebuild when spherical clipping or net-displacement rebuild is active (0 disables)
     GPUNetDisplacementRebuild::Bool # trigger cell-list rebuilds from live max cell-face overflow (2*δ) instead of cumulative 4*maxdisp
+    GPUSparseGrid::Bool          # sparse 2-level Morton-ordered brick grid for 3D uniform-grid nonperiodic runs
     GPUFixedGrid::Bool           # retain initial grid bounds, growing only on explicitly allowed sides
     GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} # (negative, positive) growth per axis
     Periodicity::Union{Nothing, PeriodicBoundary{Dimensions, Float64}}
@@ -594,6 +608,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUSphericalRowClip::Bool               = true,
         GPURebuildSkin::Real                    = 0.0,
         GPUNetDisplacementRebuild::Bool         = true,
+        GPUSparseGrid::Bool                     = false,
         GPUFixedGrid::Bool                      = false,
         GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), Dimensions),
         Periodicity::Union{Nothing, PeriodicBoundary{Dimensions}} = nothing,
@@ -635,7 +650,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUBoundaryForces, GPUAsyncOutput, GPUMaxStepsPerSync, GPUUseGraph, GPUClipTimeStepToOutput,
         GPULegacyTimestep,
         GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
-        GPUPackVelRho, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild,
+        GPUPackVelRho, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild, GPUSparseGrid,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
         GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery,

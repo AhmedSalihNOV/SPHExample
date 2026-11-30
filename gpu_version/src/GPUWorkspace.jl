@@ -97,6 +97,7 @@ function workspace_signature(host, meta::SimulationMetaData{D,T,S,K,B}, kernel, 
         spherical_row_clip = meta.GPUSphericalRowClip,
         rebuild_skin = meta.GPURebuildSkin,
         net_displacement_rebuild = meta.GPUNetDisplacementRebuild,
+        sparse_grid = config.effective.sparse_grid,
         fixed_grid = meta.GPUFixedGrid, expansion = meta.GPUGridExpansion,
         deterministic = meta.GPUDeterministicSort, max_cells = meta.GPUMaxCells)
 end
@@ -174,6 +175,13 @@ function reset_workspace!(buffers, host, meta, kernel)
     cl.grid_state_host[1] = header
     copyto!(cl.grid_dev, [cl.grid])
     copyto!(cl.grid_state_dev, [header])
+    if cl.sparse !== nothing
+        sp = cl.sparse
+        sp.meta = typeof(sp.meta)()
+        copyto!(sp.meta_dev, [sp.meta])
+        fill!(sp.dir, Int32(0))
+        sp.active_bricks_host[1] = Int32(0)
+    end
     cl.grid_prepared = cl.grid_initialized = false
     cl.newly_frozen = cl.frozen_total = 0
     cl.nrebuilds = cl.grid_status_readbacks = cl.capacity_growths = cl.bbox_host_readbacks = 0

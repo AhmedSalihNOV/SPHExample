@@ -220,10 +220,10 @@ function launch_periodic_queries!(cache::PeriodicQueryCache{D},positions,cells,g
     return nothing
 end
 
-@inline neighbor_rows(p, grid::CellGrid{D}, c, s, reference, ::Nothing) where {D} = neighbor_rows(p, grid, c, s)
-@inline neighbor_rows(::Nothing, grid::CellGrid{D}, c, s, reference, bounds) where {D} = interaction_rows(grid)
-@inline neighbor_rows(::Nothing, grid::CellGrid{D}, c, s, reference, ::Nothing) where {D} = interaction_rows(grid)
-@inline function neighbor_rows(p, grid::CellGrid{D}, c, s, reference, bounds) where {D}
+@inline neighbor_rows(p::PeriodicBoundary, grid::CellGrid{D}, c, s, reference, ::Nothing) where {D} = neighbor_rows(p, grid, c, s)
+@inline neighbor_rows(::Nothing, grid::AbstractCellGrid{D}, c, s, reference, bounds) where {D} = interaction_rows(grid)
+@inline neighbor_rows(::Nothing, grid::AbstractCellGrid{D}, c, s, reference, ::Nothing) where {D} = interaction_rows(grid)
+@inline function neighbor_rows(p::PeriodicBoundary, grid::CellGrid{D}, c, s, reference, bounds) where {D}
     # The distance check uses working-precision subtraction and a rounded pair
     # vector. Widen geometric bounds to include its rounding at large offsets.
     padding = 16max(eps(eltype(reference)), eps(eltype(s))) * max(1.0, maximum(abs, reference), maximum(abs, p.translation))
@@ -232,7 +232,7 @@ end
 end
 
 @inline neighbor_rows(::Nothing, grid, c, s) = interaction_rows(grid)
-@inline neighbor_rows(p, grid, c, s) = PeriodicRows(grid, global_coords(grid, c), typeof(p.lower).(s), p)
+@inline neighbor_rows(p::PeriodicBoundary, grid, c, s) = PeriodicRows(grid, global_coords(grid, c), typeof(p.lower).(s), p)
 
 @inline GPUCellGrid.row_range(grid::CellGrid{D}, starts, c, row::PeriodicRow{D}) where {D} = periodic_row_range(grid, starts, row)
 @inline function periodic_row_range(grid::CellGrid{D}, starts, row::PeriodicRow{D}) where {D}
@@ -267,13 +267,17 @@ end
     return local_difference + anchor_difference
 end
 
+@inline _grid_origin(g::CellGrid) = g.origin
+@inline _grid_origin(g::LoadedBrickGrid) = g.meta.origin
+
 @inline function mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
                                    Density, ParticleType, SimKernel, m₀, lane, lanes,
                                    Velocity, InvDensity, ::Nothing, periodic_bounds = nothing,
                                    fluid_only::Val = Val(false), vel_rho = nothing,
                                    cell_overflow = nothing, sph_clip::Val = Val(false))
     cg = cell_coords(gp, bin_scale(grid, SimKernel.H⁻¹))
-    lg = ntuple(d -> cg[d] - grid.origin[d], length(cg))
+    orig = _grid_origin(grid)
+    lg = ntuple(d -> cg[d] - orig[d], length(cg))
     ref = mdbc_reference(Pairs, gp, cg, s)
     return mdbc_rows(b, A, ref, gp, cg, lg, grid, CellStart, Pairs, s, Density, ParticleType,
         SimKernel, m₀, lane, lanes, Velocity, InvDensity, fluid_only, vel_rho, cell_overflow, sph_clip)

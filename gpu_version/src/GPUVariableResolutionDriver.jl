@@ -94,7 +94,7 @@ function resolution_scan!(ws, out, input, n, step, level = 1; inclusive = true)
     @cuda threads=256 blocks=blocks resolution_scan_block_kernel!(out,input,sums,Int32(n),inclusive,step)
     if blocks > 1
         resolution_scan!(ws, offsets, sums, blocks, step, level + 1; inclusive = false)
-        @cuda threads=256 blocks=blocks resolution_scan_offsets_kernel!(out,offsets,Int32(n),step)
+        @cuda threads=GPUCellGrid.SCAN_OFFSET_THREADS blocks=blocks resolution_scan_offsets_kernel!(out,offsets,Int32(n),step)
     end
 end
 

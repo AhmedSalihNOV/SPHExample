@@ -179,7 +179,8 @@ end
                 sizeof(T) + sizeof(SVector{D, T}) + sizeof(T) + sizeof(SVector{D, T}) +
                 2 * (sizeof(Int) - sizeof(Int32)) + 2 * (sizeof(UInt) - sizeof(UInt8)) +
                 sizeof(SVector{D, T}) +
-                (uses_pos_cells(support) ? sizeof(PosCell{D, T}) : 0)) - pair_signal_bytes
+                (uses_pos_cells(support) ? sizeof(PosCell{D, T}) : 0) -
+                (vel_rho_active ? sizeof(T) : 0)) - pair_signal_bytes
             full_bytes = GPUMemoryBenchmark.device_buffer_bytes((full, full_support))
             compact_bytes = GPUMemoryBenchmark.device_buffer_bytes((compact, support))
             @test full_bytes - compact_bytes == expected
@@ -205,7 +206,7 @@ end
             @test legacy_support.VelRho === nothing
             @test (legacy_support.VelRhoₙ⁺ !== nothing) == vel_rho_active
             @test GPUMemoryBenchmark.device_buffer_bytes((legacy, legacy_support)) ==
-                full_bytes + pair_signal_bytes
+                full_bytes + pair_signal_bytes + (vel_rho_active ? 2 * n * sizeof(T) : 0)
             HTP = host_position_float_type(f.metadata)
             @test !hasproperty(f.host, :Cells)
             @test !hasproperty(f.host, :Kernel) && !hasproperty(f.host, :KernelGradient)

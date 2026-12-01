@@ -86,7 +86,9 @@ retain their original types.
 mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
                             VV <: AbstractVector{SVector{D, T}},
                             DV <: AbstractVector{T},
-                            VR <: Union{Nothing, CuVector{VelRho{D, T}}}}
+                            VR <: Union{Nothing, CuVector{VelRho{D, T}}},
+                            AV <: AbstractVector{SVector{D, T}},
+                            AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
     Position::CuVector{SVector{D, TP}}
     Velocity::VV
     Density::DV
@@ -96,7 +98,8 @@ mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
     GroupMarker::CuVector{G}
     GhostPoints::CuVector{SVector{D, TP}}
     GhostNormals::CuVector{SVector{D, T}}
-    Acceleration::CuVector{SVector{D, T}}
+    Acceleration::AV
+    AccRate::AR
     CellID::CuVector{Int32}
     GhostIndex::CuVector{Int32}
     BoundarySlot::Union{Nothing, CuVector{Int32}}
@@ -110,6 +113,22 @@ end
 
 function GPUParticles{D, T, TP, S}(Position, Velocity::VV, Density::DV, VelRho::VR,
                                   ID::CuVector{I}, Type, GroupMarker::CuVector{G},
+                                  GhostPoints, GhostNormals, Acceleration::AV, AccRate::AR, CellID,
+                                  GhostIndex, BoundarySlot, Kernel, KernelGradient,
+                                  scratch::S,
+                                  origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned,
+                                                     VV <: AbstractVector{SVector{D, T}},
+                                                     DV <: AbstractVector{T},
+                                                     VR <: Union{Nothing, CuVector{VelRho{D, T}}},
+                                                     AV <: AbstractVector{SVector{D, T}},
+                                                     AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
+    return GPUParticles{D, T, TP, S, I, G, VV, DV, VR, AV, AR}(Position, Velocity, Density, VelRho,
+        ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, AccRate, CellID,
+        GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
+end
+
+function GPUParticles{D, T, TP, S}(Position, Velocity::VV, Density::DV, VelRho::VR,
+                                  ID::CuVector{I}, Type, GroupMarker::CuVector{G},
                                   GhostPoints, GhostNormals, Acceleration, CellID,
                                   GhostIndex, BoundarySlot, Kernel, KernelGradient,
                                   scratch::S,
@@ -117,8 +136,8 @@ function GPUParticles{D, T, TP, S}(Position, Velocity::VV, Density::DV, VelRho::
                                                      VV <: AbstractVector{SVector{D, T}},
                                                      DV <: AbstractVector{T},
                                                      VR <: Union{Nothing, CuVector{VelRho{D, T}}}}
-    return GPUParticles{D, T, TP, S, I, G, VV, DV, VR}(Position, Velocity, Density, VelRho,
-        ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, CellID,
+    return GPUParticles{D, T, TP, S}(Position, Velocity, Density, VelRho,
+        ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, nothing, CellID,
         GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
 end
 
@@ -129,11 +148,12 @@ function GPUParticles{D, T, TP, S}(Position, Velocity::CuVector{SVector{D, T}}, 
                                   scratch::S,
                                   origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned}
     return GPUParticles{D, T, TP, S}(Position, Velocity, Density, nothing,
-        ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, CellID,
+        ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, nothing, CellID,
         GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
 end
 
 @inline has_canonical_vel_rho(gpu::GPUParticles) = gpu.VelRho !== nothing
+@inline has_canonical_acc_rate(gpu::GPUParticles) = gpu.AccRate !== nothing
 
 canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
@@ -257,6 +277,15 @@ function upload_particles(SimParticles::StructArray;
         Density = VelRhoRhoView(vel_rho_dev)
         scratch_velocity = VelRhoVelView(vel_rho_scratch)
         scratch_density = VelRhoRhoView(vel_rho_scratch)
+        ar_host = Vector{AccRate{D, T}}(undef, n)
+        a_host = SimParticles.Acceleration
+        @inbounds for i in 1:n
+            ar_host[i] = AccRate{D, T}(SVector{D, T}(a_host[i]), zero(T))
+        end
+        acc_rate_dev = CuArray(ar_host)
+        acc_rate_scratch = CuVector{AccRate{D, T}}(undef, reconstruct_fields ? 0 : n)
+        Acceleration = AccRateAccView(acc_rate_dev)
+        scratch_acceleration = AccRateAccView(acc_rate_scratch)
     else
         vel_rho_dev = nothing
         vel_rho_scratch = CuVector{VelRho{D, T}}(undef, 0)
@@ -264,6 +293,10 @@ function upload_particles(SimParticles::StructArray;
         Density = CuArray(SimParticles.Density)
         scratch_velocity = CuVector{SVector{D, T}}(undef, n)
         scratch_density = CuVector{T}(undef, n)
+        acc_rate_dev = nothing
+        acc_rate_scratch = CuVector{AccRate{D, T}}(undef, 0)
+        Acceleration = CuArray(SimParticles.Acceleration)
+        scratch_acceleration = CuVector{SVector{D, T}}(undef, reconstruct_fields ? 0 : n)
     end
     I = compact_metadata ? metadata_storage_type(Int32, Int, SimParticles.ID) : Int
     G = compact_metadata ? group_marker_storage_type(SimParticles.GroupMarker, UInt) : UInt
@@ -302,7 +335,8 @@ function upload_particles(SimParticles::StructArray;
         GhostPoints   = similar(GhostPoints, compact_ghosts ? 0 : length(GhostPoints)),
         GhostNormals  = similar(GhostNormals, compact_ghosts ? 0 : length(GhostNormals)),
         BoundarySlot  = CuVector{Int32}(undef, compact_ghosts ? n : 0),
-        Acceleration  = CuVector{SVector{D, T}}(undef, reconstruct_fields ? 0 : n),
+        Acceleration  = scratch_acceleration,
+        AccRate       = acc_rate_scratch,
     )
 
     return GPUParticles{D, T, TP, typeof(scratch)}(
@@ -315,7 +349,8 @@ function upload_particles(SimParticles::StructArray;
         _upload(G, SimParticles.GroupMarker),
         GhostPoints,
         GhostNormals,
-        CuArray(SimParticles.Acceleration),
+        Acceleration,
+        acc_rate_dev,
         CUDA.zeros(Int32, n),
         GhostIndex,
         BoundarySlot,
@@ -483,6 +518,7 @@ mutable struct OutputDownload{D}
     fields::Vector{Symbol}          # `Position` and the downloaded fields, in the order of `buffers`
     buffers::Vector{AbstractVector} # pinned staging buffer (or VelRho component view) per field
     vel_rho::Any                    # single pinned `Vector{VelRho{3, Float32}}` for canonical VelRho, or `nothing`
+    acc_rate::Any                   # single pinned `Vector{AccRate{3, Float32}}` for canonical AccRate, or `nothing`
     cid::Vector{Int32}              # pinned cell ids (empty unless the cells are exported)
     ghost_index::Union{Nothing, Vector{Int32}}
     floating::Union{Nothing, NamedTuple} # body state captured with this particle frame
@@ -503,7 +539,7 @@ end
 function OutputDownload{D}(fields, buffers, cid, ghost_index, floating, memory, event,
                            changing_fields, rebuild_count) where {D}
     zero_t = ntuple(_ -> Int32(0), Val(D))
-    return OutputDownload{D}(fields, buffers, nothing, cid, ghost_index, floating, memory, event,
+    return OutputDownload{D}(fields, buffers, nothing, nothing, cid, ghost_index, floating, memory, event,
         changing_fields, rebuild_count, zero(SVector{D, Float64}),
         Int32[], Int32[], zero_t, zero_t, false, false, CartesianIndex{D}[])
 end
@@ -514,9 +550,10 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
     length(names) <= 8 * sizeof(UInt) || throw(ArgumentError("Too many particle fields for the output download mask."))
     foreach(f -> require_particle_field(gpu, f), fields)
     stage_vr = has_canonical_vel_rho(gpu) && any(f -> f in (:Velocity, :Density), names)
+    stage_ar = has_canonical_acc_rate(gpu) && (:Acceleration in names)
     changing_fields = UInt(0)
     for (i, f) in pairs(names)
-        if !(f in (:ID, :Type, :GroupMarker)) && !(stage_vr && f in (:Velocity, :Density))
+        if !(f in (:ID, :Type, :GroupMarker)) && !(stage_vr && f in (:Velocity, :Density)) && !(stage_ar && f === :Acceleration)
             changing_fields |= UInt(1) << (i - 1)
         end
     end
@@ -528,11 +565,14 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
         return unsafe_wrap(Array, convert(Ptr{T}, mem), n)
     end
     vel_rho = stage_vr ? pinned(eltype(gpu.VelRho), length(gpu.VelRho)) : nothing
+    acc_rate = stage_ar ? pinned(eltype(gpu.AccRate), length(gpu.AccRate)) : nothing
     buffers = AbstractVector[
         if stage_vr && f === :Velocity
             VelRhoVelView(vel_rho)
         elseif stage_vr && f === :Density
             VelRhoRhoView(vel_rho)
+        elseif stage_ar && f === :Acceleration
+            AccRateAccView(acc_rate)
         else
             pinned(eltype(getproperty(gpu, f)), length(getproperty(gpu, f)))
         end
@@ -557,7 +597,7 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
             pinned(eltype(src), length(src))
         end)
     end
-    return OutputDownload{D}(names, buffers, vel_rho, cid, ghost_index, body_state, memory,
+    return OutputDownload{D}(names, buffers, vel_rho, acc_rate, cid, ghost_index, body_state, memory,
         CuEvent(CUDA.EVENT_DISABLE_TIMING), changing_fields, nothing, gpu.origin,
         grid_linear, grid_header, zero_t, zero_t, false, false, CartesianIndex{D}[])
 end
@@ -596,12 +636,13 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
     while !iszero(pending)
         i = trailing_zeros(pending) + 1
         f = dl.fields[i]
-        if dl.vel_rho === nothing || !(f in (:Velocity, :Density))
+        if (dl.vel_rho === nothing || !(f in (:Velocity, :Density))) && (dl.acc_rate === nothing || f !== :Acceleration)
             copy_async!(dl.buffers[i], getproperty(gpu, f))
         end
         pending &= pending - UInt(1)
     end
     dl.vel_rho === nothing || copy_async!(dl.vel_rho, gpu.VelRho)
+    dl.acc_rate === nothing || copy_async!(dl.acc_rate, gpu.AccRate)
     reuse_order || isempty(dl.cid) || copy_async!(dl.cid, gpu.CellID)
     dl.ghost_index === nothing || copy_async!(dl.ghost_index, gpu.GhostIndex)
     if dl.floating !== nothing
@@ -635,11 +676,16 @@ function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where
     need_vr = prototype.vel_rho !== nothing &&
         (selected === nothing || any(f -> f in (:Velocity, :Density), selected))
     vel_rho = need_vr ? similar(prototype.vel_rho) : nothing
+    need_ar = prototype.acc_rate !== nothing &&
+        (selected === nothing || (:Acceleration in selected))
+    acc_rate = need_ar ? similar(prototype.acc_rate) : nothing
     buffers = AbstractVector[
         if prototype.vel_rho !== nothing && f === :Velocity
             need_vr ? VelRhoVelView(vel_rho) : eltype(buf)[]
         elseif prototype.vel_rho !== nothing && f === :Density
             need_vr ? VelRhoRhoView(vel_rho) : eltype(buf)[]
+        elseif prototype.acc_rate !== nothing && f === :Acceleration
+            need_ar ? AccRateAccView(acc_rate) : eltype(buf)[]
         elseif selected === nothing || f in selected
             similar(buf)
         else
@@ -650,7 +696,7 @@ function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where
     need_ghosts = prototype.ghost_index !== nothing &&
         (selected === nothing || any(f -> f in (:GhostPoints, :GhostNormals), selected))
     zero_t = ntuple(_ -> Int32(0), Val(D))
-    return OutputDownload{D}(prototype.fields, buffers, vel_rho, similar(prototype.cid),
+    return OutputDownload{D}(prototype.fields, buffers, vel_rho, acc_rate, similar(prototype.cid),
         need_ghosts ? similar(prototype.ghost_index) : nothing,
         prototype.floating === nothing ? nothing : map(similar, prototype.floating),
         CUDA.HostMemory[], prototype.event, UInt(0), nothing, prototype.origin,
@@ -690,9 +736,11 @@ function collect_download!(frame::OutputDownload{D}, staging::OutputDownload{D};
     CUDA.synchronize(staging.event)
     for (f, dst, src) in zip(frame.fields, frame.buffers, staging.buffers)
         staging.vel_rho !== nothing && f in (:Velocity, :Density) && continue
+        staging.acc_rate !== nothing && f === :Acceleration && continue
         isempty(dst) || copyto!(dst, src)
     end
     frame.vel_rho === nothing || copyto!(frame.vel_rho, staging.vel_rho)
+    frame.acc_rate === nothing || copyto!(frame.acc_rate, staging.acc_rate)
     copyto!(frame.cid, staging.cid)
     frame.ghost_index === nothing || copyto!(frame.ghost_index, staging.ghost_index)
     if frame.floating !== nothing
@@ -889,8 +937,8 @@ The driver instead uses the existing reorder scratch, which is idle between
 rebuilds. Fixed entries are initialized after sorting and left untouched during
 steps. Neighbor reads remain dense, without an index map or extra allocation.
 """
-struct GPUSupportArrays{D, T, TP, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS}
-    dρdtI::CuVector{T}
+struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS}
+    dρdtI::DR
     Velocityₙ⁺::VV
     Positionₙ⁺::CuVector{SVector{D, TP}}
     ρₙ⁺::DV
@@ -955,6 +1003,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               shifting::Bool = true, shifting_metric::Bool = shifting, reuse_predictors::Bool = false,
                               share_pos_cells::Bool = reuse_predictors,
                               pack_vel_rho::Bool = false,
+                              acc_rate = nothing,
                               cache_interaction_fields::Bool = false,
                               fuse_predictor::Bool = false, pairwise_timestep::Bool = false,
                               periodic::Bool = false,
@@ -1006,8 +1055,9 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
         pack_vel_rho=use_vr) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
-    return GPUSupportArrays{D, T, TP, typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal)}(
-        CUDA.zeros(T, n),
+    rate_buf = acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate)
+    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal)}(
+        rate_buf,
         velₙ⁺,
         CUDA.zeros(SVector{D, TP}, reuse_predictors ? 0 : n),
         rhoₙ⁺,
@@ -1047,6 +1097,7 @@ function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaDat
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor,
         pack_vel_rho = pack_vel_rho && meta.VariableResolution === nothing,
+        acc_rate = gpu.AccRate,
         periodic = meta.Periodicity !== nothing,
         dual_time_stepping = meta.TimeSteppingMode isa DualSPHysicsSymplectic,
         pairwise_timestep = !meta.GPULegacyTimestep && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
@@ -1080,7 +1131,7 @@ function fixed_predictors_kernel!(Positionₙ⁺, Velocityₙ⁺, VelRhoₙ⁺, 
     i = thread_index()
     i > n && return nothing
     @inbounds if types[i] == Fixed
-        Positionₙ⁺[i] = Position[i]
+        store_vec!(Positionₙ⁺, i, load_vec(Position, i))
         if VelRhoₙ⁺ !== nothing && VelRho !== nothing
             vr = load_vel_rho(VelRho, i)
             store_vel_rho!(VelRhoₙ⁺, i, vr.vel, vr.rho)
@@ -1309,13 +1360,16 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
     s = gpu.scratch
     reconstruct = isempty(s.Acceleration) && !isempty(gpu.Acceleration)
     canonical_vr = has_canonical_vel_rho(gpu)
-    fields = filter(f -> (!canonical_vr || !(f in (:Velocity, :Density))) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
+    canonical_ar = has_canonical_acc_rate(gpu) && !reconstruct
+    fields = filter(f -> (!canonical_vr || !(f in (:Velocity, :Density))) && (!canonical_ar || f !== :Acceleration) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
     compact_ghosts = gpu.BoundarySlot !== nothing
     srcs = (map(f -> getproperty(gpu, f), fields)...,
         (canonical_vr ? (gpu.VelRho,) : ())...,
+        (canonical_ar ? (gpu.AccRate,) : ())...,
         (compact_ghosts ? (gpu.BoundarySlot,) : ())..., cl.CellIDScratch)
     dsts = (map(f -> getproperty(s, f), fields)...,
         (canonical_vr ? (s.VelRho,) : ())...,
+        (canonical_ar ? (s.AccRate,) : ())...,
         (compact_ghosts ? (s.BoundarySlot,) : ())..., gpu.CellID)
 
     grid = update_cell_list!(cl, gpu.Position, InverseCutOff, srcs, dsts; prepared, freeze_state, sort_inactive, particle_types = gpu.Type)
@@ -1330,12 +1384,16 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
         GhostNormals = compact_ghosts ? s.GhostNormals : gpu.GhostNormals,
         BoundarySlot = s.BoundarySlot,
         Acceleration = reconstruct ? s.Acceleration : gpu.Acceleration,
+        AccRate = canonical_ar ? gpu.AccRate : s.AccRate,
     )
     gpu.Position      = s.Position
     gpu.Velocity      = s.Velocity
     gpu.Density       = s.Density
     if canonical_vr
         gpu.VelRho = s.VelRho
+    end
+    if canonical_ar
+        gpu.AccRate = s.AccRate
     end
     gpu.ID            = s.ID
     gpu.Type          = s.Type

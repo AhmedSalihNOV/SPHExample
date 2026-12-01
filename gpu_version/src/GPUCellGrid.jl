@@ -58,6 +58,8 @@ export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGr
        ghost_brick_neighborhood, brick_row_bricks, brick_piece_range,
        morton3d_u64, morton_radix_sort!,
        PosCell, VelRho, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
+       AccRate, AccRateAccView, AccRateRateView, load_acc_rate, store_acc_rate!, store_acc!,
+       load_vec, store_vec!, SCAN_OFFSET_THREADS,
        OffsetCellStart, WallCellStartView, resolve_wall_cell_start,
        CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
        load_vel_rho, store_vel_rho!, spherical_row_xbounds, clipped_row_range,
@@ -954,9 +956,38 @@ positions this is `pᵢ - pos[j]` (`rowcell`, `row` and `s` are ignored). With
 `(rowcell - cellⱼ, -row.dy, -row.dz)`, at most `(Rx, R, R)` per axis, so the
 whole computation stays in the working precision.
 """
+@inline load_vec(arr::AbstractVector, j::Integer) = @inbounds arr[j]
+@inline function load_vec(arr::CuDeviceArray{SVector{2, Float32}, N, AS}, j::Integer) where {N, AS}
+    V = NTuple{2, VecElement{UInt32}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(arr)), j, Val(8))
+    return SVector{2, Float32}(reinterpret(Float32, v[1].value), reinterpret(Float32, v[2].value))
+end
+@inline function load_vec(arr::CuDeviceArray{SVector{2, Float64}, N, AS}, j::Integer) where {N, AS}
+    V = NTuple{2, VecElement{UInt64}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(arr)), j, Val(16))
+    return SVector{2, Float64}(reinterpret(Float64, v[1].value), reinterpret(Float64, v[2].value))
+end
+
+@inline function store_vec!(arr::AbstractVector, i::Integer, val)
+    @inbounds arr[i] = val
+    return nothing
+end
+@inline function store_vec!(arr::CuDeviceArray{SVector{2, Float32}, N, AS}, i::Integer, val::SVector{2, Float32}) where {N, AS}
+    V = NTuple{2, VecElement{UInt32}}
+    packed = (VecElement(reinterpret(UInt32, val[1])), VecElement(reinterpret(UInt32, val[2])))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(arr)), packed, i, Val(8))
+    return nothing
+end
+@inline function store_vec!(arr::CuDeviceArray{SVector{2, Float64}, N, AS}, i::Integer, val::SVector{2, Float64}) where {N, AS}
+    V = NTuple{2, VecElement{UInt64}}
+    packed = (VecElement(reinterpret(UInt64, val[1])), VecElement(reinterpret(UInt64, val[2])))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(arr)), packed, i, Val(16))
+    return nothing
+end
+
 @inline function pair_vector(Position::AbstractVector{<:SVector}, xᵢ::SVector, j::Int32, rowcell::Int32,
                              row::CellRow, s)
-    @inbounds return xᵢ - Position[j]
+    return xᵢ - load_vec(Position, j)
 end
 
 @inline load_pos_cell(PosCells::AbstractVector{<:PosCell}, j::Integer) = @inbounds PosCells[j]
@@ -1017,6 +1048,212 @@ end
               VecElement(reinterpret(UInt32, ρ)))
     unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr)), packed, i, Val(16))
     return nothing
+end
+
+"""
+    AccRate{D, T}
+
+Packed `(acceleration, dρdt)` pair for a particle's interaction derivatives.
+In 3D `Float32` the struct is 16 bytes, allowing a single 128-bit `LDG.E.128` /
+`STG.E.128` transaction (`v4.b32`) per particle instead of separate 12-byte
+acceleration and 4-byte density-rate accesses across two arrays.
+"""
+struct AccRate{D, T}
+    acc::SVector{D, T}
+    rate::T
+end
+
+struct AccRateAccView{D, T, A <: AbstractVector{AccRate{D, T}}} <: AbstractVector{SVector{D, T}}
+    data::A
+end
+
+struct AccRateRateView{D, T, A <: AbstractVector{AccRate{D, T}}} <: AbstractVector{T}
+    data::A
+end
+
+Adapt.adapt_structure(to, v::AccRateAccView{D, T}) where {D, T} = AccRateAccView(Adapt.adapt(to, v.data))
+Adapt.adapt_structure(to, v::AccRateRateView{D, T}) where {D, T} = AccRateRateView(Adapt.adapt(to, v.data))
+
+Base.parent(v::AccRateAccView) = v.data
+Base.parent(v::AccRateRateView) = v.data
+Base.size(v::AccRateAccView) = size(v.data)
+Base.size(v::AccRateRateView) = size(v.data)
+Base.IndexStyle(::Type{<:AccRateAccView}) = IndexLinear()
+Base.IndexStyle(::Type{<:AccRateRateView}) = IndexLinear()
+
+Base.similar(v::AccRateAccView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+Base.similar(v::AccRateRateView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRateAccView{3, Float32, <:CuDeviceArray{AccRate{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    return SVector{3, Float32}(unsafe_load(ptr, 1, Val(4)), unsafe_load(ptr, 2, Val(4)), unsafe_load(ptr, 3, Val(4)))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRateAccView{3, Float32, <:CuDeviceArray{AccRate{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{3, Float32}(val)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, sv[1], 1, Val(4))
+    unsafe_store!(ptr, sv[2], 2, Val(4))
+    unsafe_store!(ptr, sv[3], 3, Val(4))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRateRateView{3, Float32, <:CuDeviceArray{AccRate{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    return unsafe_load(ptr, 4, Val(4))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRateRateView{3, Float32, <:CuDeviceArray{AccRate{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, Float32(val), 4, Val(4))
+    return v
+end
+
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRateAccView{D, T}, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    return @inbounds v.data[i].acc
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRateAccView{D, T}, val, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    @inbounds v.data[i] = AccRate{D, T}(SVector{D, T}(val), v.data[i].rate)
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::AccRateRateView{D, T}, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    return @inbounds v.data[i].rate
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::AccRateRateView{D, T}, val, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    @inbounds v.data[i] = AccRate{D, T}(v.data[i].acc, T(val))
+    return v
+end
+
+const CuAccRateAccView{D, T} = AccRateAccView{D, T, <:CuVector}
+const CuAccRateRateView{D, T} = AccRateRateView{D, T, <:CuVector}
+
+function Base.Array(v::CuAccRateAccView{D, T}) where {D, T}
+    h = Array(v.data)
+    out = Vector{SVector{D, T}}(undef, length(h))
+    @inbounds for i in eachindex(h)
+        out[i] = h[i].acc
+    end
+    return out
+end
+function Base.Array(v::CuAccRateRateView{D, T}) where {D, T}
+    h = Array(v.data)
+    out = Vector{T}(undef, length(h))
+    @inbounds for i in eachindex(h)
+        out[i] = h[i].rate
+    end
+    return out
+end
+Base.collect(v::CuAccRateAccView) = Array(v)
+Base.collect(v::CuAccRateRateView) = Array(v)
+
+function Base.fill!(v::CuAccRateAccView{D, T}, val) where {D, T}
+    n = length(v)
+    n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, SVector{D, T}(val), Int32(n))
+    return v
+end
+function Base.fill!(v::CuAccRateRateView{D, T}, val) where {D, T}
+    n = length(v)
+    n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, T(val), Int32(n))
+    return v
+end
+function Base.fill!(v::SubArray{SVector{D, T}, 1, <:CuAccRateAccView{D, T}}, val) where {D, T}
+    n = length(v)
+    n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, SVector{D, T}(val), Int32(n))
+    return v
+end
+function Base.fill!(v::SubArray{T, 1, <:CuAccRateRateView{D, T}}, val) where {D, T}
+    n = length(v)
+    n == 0 && return v
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _fill_vel_rho_view_kernel!(v, T(val), Int32(n))
+    return v
+end
+function Base.copyto!(dst::Vector{SVector{D, T}}, src::CuAccRateAccView{D, T}) where {D, T}
+    length(dst) == length(src) || throw(DimensionMismatch("destination and source lengths differ"))
+    h = Array(src.data)
+    @inbounds for i in eachindex(h)
+        dst[i] = h[i].acc
+    end
+    return dst
+end
+function Base.copyto!(dst::Vector{T}, src::CuAccRateRateView{D, T}) where {D, T}
+    length(dst) == length(src) || throw(DimensionMismatch("destination and source lengths differ"))
+    h = Array(src.data)
+    @inbounds for i in eachindex(h)
+        dst[i] = h[i].rate
+    end
+    return dst
+end
+function Base.copyto!(dst::CuAccRateAccView{D, T}, src::AbstractVector) where {D, T}
+    length(dst) == length(src) || throw(DimensionMismatch("destination and source lengths differ"))
+    n = length(dst)
+    n == 0 && return dst
+    src_dev = src isa Union{CuArray, CuVelRhoVelView, CuAccRateAccView} ? src : CuArray(src)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src_dev, Int32(n))
+    return dst
+end
+function Base.copyto!(dst::CuAccRateRateView{D, T}, src::AbstractVector) where {D, T}
+    length(dst) == length(src) || throw(DimensionMismatch("destination and source lengths differ"))
+    n = length(dst)
+    n == 0 && return dst
+    src_dev = src isa Union{CuArray, CuVelRhoRhoView, CuAccRateRateView} ? src : CuArray(src)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src_dev, Int32(n))
+    return dst
+end
+
+@inline function load_acc_rate(Acceleration, dρdtI, i::Integer)
+    return @inbounds (load_vec(Acceleration, i), dρdtI[i])
+end
+@inline function load_acc_rate(Acceleration::AccRateAccView{3, Float32, CuDeviceArray{AccRate{3, Float32}, N, AS}},
+                               dρdtI::AccRateRateView{3, Float32, CuDeviceArray{AccRate{3, Float32}, N, AS}},
+                               i::Integer) where {N, AS}
+    if pointer(Acceleration.data) == pointer(dρdtI.data)
+        V = NTuple{4, VecElement{UInt32}}
+        v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(Acceleration.data)), i, Val(16))
+        acc = SVector{3, Float32}(reinterpret(Float32, v[1].value), reinterpret(Float32, v[2].value), reinterpret(Float32, v[3].value))
+        return (acc, reinterpret(Float32, v[4].value))
+    end
+    return @inbounds (Acceleration[i], dρdtI[i])
+end
+
+@inline function store_acc_rate!(Acceleration, dρdtI, i::Integer, acc, rate)
+    @inbounds begin
+        store_vec!(Acceleration, i, acc)
+        dρdtI[i] = rate
+    end
+    return nothing
+end
+@inline function store_acc_rate!(Acceleration::AccRateAccView{3, Float32, CuDeviceArray{AccRate{3, Float32}, N, AS}},
+                                 dρdtI::AccRateRateView{3, Float32, CuDeviceArray{AccRate{3, Float32}, N, AS}},
+                                 i::Integer, acc::SVector{3, Float32}, rate::Float32) where {N, AS}
+    if pointer(Acceleration.data) == pointer(dρdtI.data)
+        V = NTuple{4, VecElement{UInt32}}
+        packed = (VecElement(reinterpret(UInt32, acc[1])),
+                  VecElement(reinterpret(UInt32, acc[2])),
+                  VecElement(reinterpret(UInt32, acc[3])),
+                  VecElement(reinterpret(UInt32, rate)))
+        unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(Acceleration.data)), packed, i, Val(16))
+        return nothing
+    end
+    @inbounds begin
+        Acceleration[i] = acc
+        dρdtI[i] = rate
+    end
+    return nothing
+end
+
+@inline store_acc!(Acceleration, dρdtI, i::Integer, acc, rate) = store_vec!(Acceleration, i, acc)
+@inline function store_acc!(Acceleration::AccRateAccView{3, Float32, CuDeviceArray{AccRate{3, Float32}, N, AS}},
+                            dρdtI::AccRateRateView{3, Float32, CuDeviceArray{AccRate{3, Float32}, N, AS}},
+                            i::Integer, acc::SVector{3, Float32}, rate::Float32) where {N, AS}
+    return store_acc_rate!(Acceleration, dρdtI, i, acc, rate)
 end
 
 """
@@ -1101,6 +1338,14 @@ end
 
 const CuVelRhoVelView{D, T} = VelRhoVelView{D, T, <:CuVector}
 const CuVelRhoRhoView{D, T} = VelRhoRhoView{D, T, <:CuVector}
+
+function Base.copyto!(dst::CuAccRateAccView{D, T}, src::CuVelRhoVelView{D, T}) where {D, T}
+    length(dst) == length(src) || throw(DimensionMismatch("destination and source lengths differ"))
+    n = length(dst)
+    n == 0 && return dst
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _copy_vel_rho_view_kernel!(dst, src, Int32(n))
+    return dst
+end
 
 function Base.Array(v::CuVelRhoVelView{D, T}) where {D, T}
     h = Array(v.data)
@@ -2095,10 +2340,36 @@ function scan_block_kernel!(out, input, sums, n::Int32, inclusive::Bool)
     return nothing
 end
 
+const SCAN_OFFSET_THREADS = SCAN_THREADS ÷ 4
+
 function scan_add_offsets_kernel!(out, offsets, n::Int32)
-    i = thread_index()
-    i > n && return nothing
-    @inbounds out[i] += offsets[blockIdx().x]
+    base = (blockIdx().x - Int32(1)) * Int32(SCAN_THREADS) + (threadIdx().x - Int32(1)) * Int32(4) + Int32(1)
+    base > n && return nothing
+    @inbounds off = offsets[blockIdx().x]
+    @inbounds for j in base:min(base + Int32(3), n)
+        out[j] += off
+    end
+    return nothing
+end
+function scan_add_offsets_kernel!(out::CuDeviceArray{Int32, N, AS}, offsets, n::Int32) where {N, AS}
+    base = (blockIdx().x - Int32(1)) * Int32(SCAN_THREADS) + (threadIdx().x - Int32(1)) * Int32(4) + Int32(1)
+    base > n && return nothing
+    @inbounds off = offsets[blockIdx().x]
+    if base + Int32(3) <= n && (reinterpret(UInt, pointer(out)) & UInt(15)) == UInt(0)
+        V = NTuple{4, VecElement{UInt32}}
+        ptr = reinterpret(Core.LLVMPtr{V, AS}, pointer(out))
+        idx4 = (base - Int32(1)) >>> Int32(2) + Int32(1)
+        v = unsafe_load(ptr, idx4, Val(16))
+        u = (VecElement(reinterpret(UInt32, reinterpret(Int32, v[1].value) + off)),
+             VecElement(reinterpret(UInt32, reinterpret(Int32, v[2].value) + off)),
+             VecElement(reinterpret(UInt32, reinterpret(Int32, v[3].value) + off)),
+             VecElement(reinterpret(UInt32, reinterpret(Int32, v[4].value) + off)))
+        unsafe_store!(ptr, u, idx4, Val(16))
+    else
+        @inbounds for j in base:min(base + Int32(3), n)
+            out[j] += off
+        end
+    end
     return nothing
 end
 
@@ -2111,7 +2382,7 @@ function scan_level!(ws::IntScanWorkspace, out, input, n::Int, level::Int, inclu
     if blocks > 1
         offsets = ws.offsets[level]
         scan_level!(ws, offsets, sums, blocks, level + 1, false)
-        @cuda threads=SCAN_THREADS blocks=blocks scan_add_offsets_kernel!(out, offsets, Int32(n))
+        @cuda threads=SCAN_OFFSET_THREADS blocks=blocks scan_add_offsets_kernel!(out, offsets, Int32(n))
     end
     return nothing
 end
@@ -2336,11 +2607,18 @@ function cell_sort_kernel!(Perm, CellStart, gridarg, first_cell::Int32 = Int32(1
     return nothing
 end
 
-@inline _gather_copy!(dst, src, i, old) = (@inbounds dst[i] = src[old]; nothing)
+@inline _gather_copy!(dst, src, i, old) = store_vec!(dst, i, load_vec(src, old))
 @inline function _gather_copy!(dst::CuDeviceArray{VelRho{3, Float32}, N, AS},
                                src::CuDeviceArray{VelRho{3, Float32}, N, AS}, i, old) where {N, AS}
     vr = load_vel_rho(src, old)
     store_vel_rho!(dst, i, vr.vel, vr.rho)
+    return nothing
+end
+@inline function _gather_copy!(dst::CuDeviceArray{AccRate{3, Float32}, N, AS},
+                               src::CuDeviceArray{AccRate{3, Float32}, N, AS}, i, old) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(src)), old, Val(16))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(dst)), v, i, Val(16))
     return nothing
 end
 

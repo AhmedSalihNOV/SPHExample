@@ -316,7 +316,7 @@ function prepare_interactions_kernel!(Position, step, n::Int32,
             end
             store_moved_pos_cell!(PosCells, i, Position, ParticleType, CellID, grid, H, cell_overflow)
         elseif PosCells !== nothing
-            store_pos_cell!(PosCells, i, Position[i], CellID, grid, H)
+            store_pos_cell!(PosCells, i, load_vec(Position, i), CellID, grid, H)
         end
     end
     return nothing
@@ -843,8 +843,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, ParticleType[source_i]))
         end
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants)
-        dρdtI[i]        = dρdt
-        Acceleration[i] = acc
+        store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
         viscous_dt === nothing || (viscous_dt[i] = pair_rate)
         if FlagKernel
             Kernel[i]         = Wsum
@@ -1474,8 +1473,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
         end
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants, Val(Fluid))
-        dρdtI[i]        = dρdt
-        Acceleration[i] = acc
+        store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
         if FlagKernel
             Kernel[i]         = Wsum
             KernelGradient[i] = ∇Wsum
@@ -1763,8 +1761,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, ParticleType[source_i]))
         end
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants)
-        dρdtI[i]        = dρdt
-        Acceleration[i] = acc
+        store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
         if FlagKernel
             Kernel[i]         = Wsum
             KernelGradient[i] = ∇Wsum
@@ -2698,17 +2695,18 @@ end
         if type == Frozen
             ρ = vel_rho_src !== nothing ? load_vel_rho(vel_rho_src, i).rho : Density[i]
             v_zero = zero(eltype(Velocity))
-            Positionₙ⁺[i] = Position[i]
+            x_frozen = load_vec(Position, i)
+            store_vec!(Positionₙ⁺, i, x_frozen)
             if canonical_dst
                 store_vel_rho!(vel_rho_half, i, v_zero, ρ)
             else
-                Velocityₙ⁺[i] = v_zero
+                store_vec!(Velocityₙ⁺, i, v_zero)
                 ρₙ⁺[i] = ρ
                 store_vel_rho!(vel_rho_half, i, v_zero, ρ)
             end
             store_inverse_density!(InvDensity, i, ρ)
             store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure))
-            store_pos_cell!(PosCellsₙ⁺, i, Position[i], CellID, gridarg, H)
+            store_pos_cell!(PosCellsₙ⁺, i, x_frozen, CellID, gridarg, H)
             return acc, zero(T)
         end
         ML  = MotionLimiterValue(T, type)
@@ -2716,23 +2714,23 @@ end
             acc += ConstructGravitySVector(acc, g * GravityFactorValue(T, type))
         end
         # the increment is promoted to the precision of the position
-        xₙ⁺ = Position[i]
+        xₙ⁺ = load_vec(Position, i)
         vₙ⁺, ρ_old = if vel_rho_src !== nothing
             vr = load_vel_rho(vel_rho_src, i)
             vr.vel, vr.rho
         else
-            Velocity[i], Density[i]
+            load_vec(Velocity, i), Density[i]
         end
         ρ = ρ_old + rate * dt₂
         ρ = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_old : limit_density(ρ, ρ₀, ML)
         if !ReusePredictors || type != Fixed
             xₙ⁺ += vₙ⁺ * dt₂ * ML
             vₙ⁺ = vₙ⁺ + acc * dt₂ * ML
-            Positionₙ⁺[i] = xₙ⁺
+            store_vec!(Positionₙ⁺, i, xₙ⁺)
             if canonical_dst
                 store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
             else
-                Velocityₙ⁺[i] = vₙ⁺
+                store_vec!(Velocityₙ⁺, i, vₙ⁺)
                 ρₙ⁺[i] = ρ
                 store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
             end
@@ -2791,12 +2789,13 @@ function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
         @inbounds begin
             type = ParticleType[i]
             cleaning_predict!(cleaning,i,type,step_dt(step))
+            acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
             acc, ov = predict_particle!(i, Positionₙ⁺, Velocityₙ⁺, ρₙ⁺, Position, Velocity, Density,
-                ParticleType, Acceleration[i], dρdtI[i], step, SimConstants,
+                ParticleType, acc_in, rate_in, step, SimConstants,
                 PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure, reuse_predictors, carried,
                 vel_rho_half, cell_overflow, FirstMotion ? nothing : vel_rho_src)
             if type != Frozen
-                carried isa Val{false} && (Acceleration[i] = acc)
+                carried isa Val{false} && store_acc!(Acceleration, dρdtI, i, acc, rate_in)
                 if motion !== nothing && type == Moving
                     apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, dt₂, TotalTime)
                     if cell_overflow !== nothing
@@ -2960,7 +2959,8 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
 
         # DensityEpsi! followed by LimitDensityAtBoundary! (CPU order: "07
         # Final Density", "08 Final LimitDensityAtBoundary")
-        epsi = -divide_by_density(dρdtI[i], InvDensity, i, ρ_half) * dt
+        acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+        epsi = -divide_by_density(rate_in, InvDensity, i, ρ_half) * dt
         ρ   *= (2 - epsi) / (2 + epsi)
         ρ    = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_half : limit_density(ρ, ρ₀, ML)
         if !canonical_dst
@@ -2974,13 +2974,12 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         end
 
         # FullTimeStep
-        acc = Acceleration[i]
-        acc += ConstructGravitySVector(acc, g * GravityFactorValue(T, type))
-        Acceleration[i] = acc
+        acc = acc_in + ConstructGravitySVector(acc_in, g * GravityFactorValue(T, type))
+        store_acc!(Acceleration, dρdtI, i, acc, rate_in)
         v = v_old + acc * dt * ML
 
         # Symplectic corrector: the position moves with the half step velocity
-        old_x = Position[i]
+        old_x = load_vec(Position, i)
         x = old_x
         if FlagShift === true
             D     = length(v)
@@ -2996,12 +2995,12 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
                 x += planar_shifting_displacement(∇Cᵢ[i], vₙ⁺, dt, SimKernel.h, SimConstants.dx, shifting_fraction(FlagShift))
             end
         end
-        Position[i] = x
+        store_vec!(Position, i, x)
         v = damped_velocity(damping, x, v, type, dt, step_time(step) + dt)
         if canonical_dst
             store_vel_rho!(vel_rho, i, v, ρ)
         else
-            Velocity[i] = v
+            store_vec!(Velocity, i, v)
             store_vel_rho!(vel_rho, i, v, ρ)
         end
         acc_ov = max(acc_ov, store_pos_cell_overflow!(PosCells, cell_overflow, i, x, CellID, gridarg, SimKernel.H))

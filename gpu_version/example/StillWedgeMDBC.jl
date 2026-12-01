@@ -73,7 +73,7 @@ function run_still_wedge(;
         ExportSingleVTKHDF = true,
         ExportGridCells = true,
         OpenLogFile = open_log_file,
-        GPUDoublePosition = true,
+        GPUDoublePosition = false,
         GPULegacyTimestep = legacy_timestep,
         GPURadialInteractions = true,
         GPUCacheInteractionFields = false,

@@ -198,8 +198,8 @@ let
         ExportGridCells     = true,
         OpenLogFile         = true,
         Periodicity         = PeriodicBoundary{Dimensions}(2; min = y_min, max = y_max),
-        # Resolve slow particle motion several metres from the origin.
-        GPUDoublePosition   = true,
+        # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
+        GPUDoublePosition   = false,
     )
 
     # h = 1.5 √3 dx, the reference's coefh = 1.5 in 3D. Match its artificial

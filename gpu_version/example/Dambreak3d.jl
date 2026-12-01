@@ -5,9 +5,9 @@
 #
 # FloatType = Float32 is usually 2-4x faster than Float64 on consumer and
 # laptop GPUs (their double precision throughput is low); Float64 reproduces
-# the CPU results to round-off. GPUDoublePosition keeps only the positions in
-# Float64 (as DualSPHysics does), which removes the position quantisation of
-# long Float32 runs at no measurable cost.
+# the CPU results to round-off. GPUOriginShift (enabled by default for Float32
+# with GPUDoublePosition = false) preserves position precision without Float64
+# device positions or PosCell conversions.
 using SPHExampleGPU
 
 let
@@ -60,7 +60,7 @@ let
         GPUCellSubdivision = 2,
         GPUXCellSubdivision = 4,
         GPULanesPerParticle = 1,
-        GPUDoublePosition = true,
+        GPUDoublePosition = false,
     )
 
     if !isdir(SimMetaDataDambreak3D.SaveLocation)

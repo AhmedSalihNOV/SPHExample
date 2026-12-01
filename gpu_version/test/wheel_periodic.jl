@@ -22,7 +22,8 @@ const CL = SPHExampleGPU.SPHCellList
     @test case.constants.m₀ ≈ case.constants.ρ₀ * case.constants.dx^3
     @test setup.meta.Periodicity == case.periodicity
     @test setup.meta.GPUCellSubdivision == 2
-    @test setup.meta.GPUDoublePosition
+    @test !setup.meta.GPUDoublePosition
+    @test setup.meta.GPUOriginShift
     @test setup.meta.GPUClipTimeStepToOutput
     @test case.periodicity.axis == 1
     @test case.periodicity.lower == c.domain_min[1]
@@ -114,8 +115,9 @@ if CUDA.functional()
             initial_fluid_velocity = SVector(0.2, -0.03, 0.01), wheel_angular_speed = -1.5)
         setup = prepare_wheel_periodic_3d(c)
         case, host = setup.case, setup.particles
+        TP = SPHExampleGPU.position_float_type(setup.meta)
         gpu = upload_particles(host, setup.meta)
-        floating = FloatingArrays(case.geometry, host, case.constants; position_type = Float64)
+        floating = FloatingArrays(case.geometry, host, case.constants; position_type = TP)
         F.initialize_floating_velocities!(floating, gpu)
         velocity = Array(gpu.Velocity)
         omega = SVector(0f0, Float32(c.wheel_angular_speed), 0f0)
@@ -124,7 +126,7 @@ if CUDA.functional()
                 host.Type[i] == Floating ? cross(omega, SVector{3,Float32}(host.Position[i] - c.wheel_center)) : zero(omega)
             @test velocity[i] ≈ expected atol = 2e-7
         end
-        cl = CellListWorkspace{3,Float64}(length(gpu); periodicity = case.periodicity)
+        cl = CellListWorkspace{3,TP}(length(gpu); periodicity = case.periodicity)
         CL.rebuild_cell_list!(gpu, cl, case.kernel.H⁻¹; floating)
         sorted_ids = Array(gpu.ID)
         @test Array(gpu.Velocity) ≈ velocity[sorted_ids] atol = 2e-7

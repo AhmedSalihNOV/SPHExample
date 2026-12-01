@@ -50,7 +50,8 @@ using CUDA
             @test occursin("# CSVFile", source)
             if name == "StillWedgeMDBC"
                 @test inputs.SimTimeStepping isa SymplecticTimeStepping
-                @test inputs.SimMetaData.GPUDoublePosition
+                @test !inputs.SimMetaData.GPUDoublePosition
+                @test inputs.SimMetaData.GPUOriginShift
                 @test inputs.SimMetaData.OutputTimes === 0.01
                 @test inputs.SimMetaData.ExportGridCells
                 @test eltype(eltype(inputs.SimParticles.Position)) === Float64

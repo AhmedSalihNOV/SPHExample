@@ -92,8 +92,8 @@ let
         ExportSingleVTKHDF  = true,
         ExportGridCells     = true,
         OpenLogFile         = true,
-        # Float32 positions cannot resolve the small steps of slow particles six metres from the origin.
-        GPUDoublePosition   = true,
+        # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
+        GPUDoublePosition   = false,
     )
 
     SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); dx = SimConstants.dx)

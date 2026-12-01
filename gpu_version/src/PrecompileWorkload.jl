@@ -233,20 +233,20 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         ParticleNormalsPath = g2.ghost,
     )
 
-    # example/StillWedgeMDBC.jl (2D DBC with Float64 positions, both reference
-    # and radial interactions, with and without cached interaction fields)
+    # example/StillWedgeMDBC.jl (2D DBC with origin-shifted Float32 positions,
+    # both reference and radial interactions, with and without cached fields)
     dbc_2d = merge(mdbc_2d, (
         SimMetaData = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
             SimulationName = "DBC2D", SaveLocation = save("DBC2D"),
             OutputTimes = time.SimulationTime, ExportGridCells = true,
-            GPUDoublePosition = true, GPUOutputQueueBytes = 8 * 1024^2, time...),
+            GPUDoublePosition = false, GPUOutputQueueBytes = 8 * 1024^2, time...),
         ParticleNormalsPath = nothing,
     ))
     dbc_2d_radial = merge(mdbc_2d, (
         SimMetaData = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
             SimulationName = "DBC2DRadial", SaveLocation = save("DBC2DRadial"),
             OutputTimes = time.SimulationTime, ExportGridCells = true,
-            GPUDoublePosition = true, GPURadialInteractions = true,
+            GPUDoublePosition = false, GPURadialInteractions = true,
             GPUOutputQueueBytes = 8 * 1024^2, time...),
         ParticleNormalsPath = g2.ghost,
     ))
@@ -254,7 +254,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         SimMetaData = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
             SimulationName = "DBC2DRadialCached", SaveLocation = save("DBC2DRadialCached"),
             OutputTimes = time.SimulationTime, ExportGridCells = true,
-            GPUDoublePosition = true, GPURadialInteractions = true,
+            GPUDoublePosition = false, GPURadialInteractions = true,
             GPUCacheInteractionFields = true, GPUOutputQueueBytes = 8 * 1024^2, time...),
         ParticleNormalsPath = g2.ghost,
     ))
@@ -335,7 +335,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         SimMetaData  = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
                            SimulationName = "Floating2DSymp", SaveLocation = save("Floating2DSymp"),
                            OutputTimes = time.SimulationTime, ExportGridCells = true,
-                           GPUDoublePosition = true, time...),
+                           GPUDoublePosition = false, time...),
         SimConstants = c2mdbc,
         SimKernel    = SPHKernelInstance{2, T}(WendlandC2(); dx = c2mdbc.dx),
         SimViscosity = LaminarSPS(),
@@ -348,7 +348,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         SimMetaData  = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
                            SimulationName = "Floating2DSingle", SaveLocation = save("Floating2DSingle"),
                            OutputTimes = time.SimulationTime, ExportGridCells = true,
-                           GPUDoublePosition = true, GPUCacheInteractionFields = true, time...),
+                           GPUDoublePosition = false, GPUCacheInteractionFields = true, time...),
         SimConstants = c2mdbc,
         SimKernel    = SPHKernelInstance{2, T}(WendlandC2(); dx = c2mdbc.dx),
         SimViscosity = LaminarSPS(),
@@ -393,8 +393,8 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         SimMeasurements = measurements_3d,
     )
 
-    # example/Dambreak3d.jl (3D DBC with GPUDoublePosition = true, GPUCellSubdivision = 2,
-    # and GPUXCellSubdivision = 4, plus single-precision positions)
+    # example/Dambreak3d.jl (3D DBC with origin-shifted Float32 positions,
+    # GPUCellSubdivision = 2, and GPUXCellSubdivision = 4)
     c3dbc = SimulationConstants{T}(dx = dx, c₀ = 33.14, α = 0.1, m₀ = 1000 * dx^3, CFL = 0.2)
     dbc_3d = (
         SimGeometry  = [SPHGeometry{3, T}(CSVFile = g3.bound, GroupMarker = 1, Type = Fixed),
@@ -402,23 +402,17 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         SimMetaData  = SimulationMetaData{3, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
                            SimulationName = "DBC3D", SaveLocation = save("DBC3D"),
                            OutputTimes = time.SimulationTime, ExportGridCells = true,
-                           GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUDoublePosition = true, time...),
+                           GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUDoublePosition = false, time...),
         SimConstants = c3dbc,
         SimKernel    = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3 * dx^2))),
         SimViscosity = ArtificialViscosity(),
         SimDensityDiffusion = LinearDensityDiffusion(),
         ParticleNormalsPath = nothing,
     )
-    dbc_3d_single_pos = merge(dbc_3d, (
-        SimMetaData = SimulationMetaData{3, T, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(;
-            SimulationName = "DBC3DSingle", SaveLocation = save("DBC3DSingle"),
-            OutputTimes = time.SimulationTime, ExportGridCells = true,
-            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUDoublePosition = false, time...),
-    ))
 
     return (mdbc_2d, dbc_2d, dbc_2d_radial, dbc_2d_radial_cached, dbc_2d_zero_visc,
             moving_2d, cavity_2d, floating_2d_symplectic, floating_2d_single,
-            mdbc_3d, mdbc_3d_meas, dbc_3d, dbc_3d_single_pos)
+            mdbc_3d, mdbc_3d_meas, dbc_3d)
 end
 
 # Complete run on the GPU, as done by the example scripts.

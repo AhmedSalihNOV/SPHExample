@@ -99,7 +99,7 @@ let
         GPUCellSubdivision  = 1,
         GPUBoundaryForces   = false,
         GPUFixedGrid        = true,
-        GPUDoublePosition   = true,
+        GPUDoublePosition   = false,
     )
 
     # h = √2 dx, the reference's coefh = 1 in 2D. Keep its laminar + SPS

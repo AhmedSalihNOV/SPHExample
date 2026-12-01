@@ -117,7 +117,7 @@ function run_motion_example(number; dimensions = 3, FloatType = Float32, dx = no
         metadata = SimulationMetaData{3,FloatType,NoShifting,NoKernelOutput,NoMDBC,StoreLog}(
             SimulationName=name*"_Particles",SaveLocation=save_location,
             SimulationTime=duration,OutputTimes=interval,GPUUseGraph=use_graph,
-            GPUDoublePosition=true,GPUClipTimeStepToOutput=true,GPUCellSubdivision=1,
+            GPUDoublePosition=false,GPUClipTimeStepToOutput=true,GPUCellSubdivision=1,
             ExportGridCells=false,VisualizeInParaview=false,OpenLogFile=open_log_file)
         particles = AllocateDataStructures(case.geometry,metadata)
         logger = SimulationLogger(save_location)

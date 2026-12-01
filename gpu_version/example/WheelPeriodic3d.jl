@@ -206,7 +206,7 @@ function prepare_wheel_periodic_3d(c::WheelPeriodicConfig = WheelPeriodicConfig(
         SimulationName = "WheelPeriodic3D", SaveLocation = abspath(save_location),
         SimulationTime = c.simulation_time, OutputTimes = c.output_interval,
         VisualizeInParaview = visualize, OpenLogFile = open_log_file,
-        Periodicity = case.periodicity, GPUCellSubdivision = 2, GPUDoublePosition = true, GPULanesPerParticle = 1,
+        Periodicity = case.periodicity, GPUCellSubdivision = 2, GPUDoublePosition = false, GPULanesPerParticle = 1,
         GPUUseGraph = use_graph, GPUClipTimeStepToOutput = true,
         GPUFixedGrid = true, GPUGridExpansion = ((false, false), (true, true), (false, true)),
         ExportSingleVTKHDF = true, ExportGridCells = false)

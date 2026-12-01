@@ -40,7 +40,8 @@ end
         @test inputs.SimViscosity.boundary_factor == 0
         @test inputs.SimDensityDiffusion isa FourtakasDensityDiffusion
         @test inputs.SimTimeStepping isa SymplecticTimeStepping
-        @test SimMetaData.GPUDoublePosition
+        @test !SimMetaData.GPUDoublePosition
+        @test SimMetaData.GPUOriginShift
         @test !SimMetaData.GPURadialInteractions
         @test SimMetaData.GPUCellSubdivision == 1
         @test SimMetaData.SimulationTime == 20

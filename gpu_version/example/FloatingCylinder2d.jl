@@ -109,8 +109,8 @@ function run_floating_cylinder_2d()
         ExportSingleVTKHDF = true,
         ExportGridCells = true,
         OpenLogFile = true,
-        # positions up to 16 m: integrate them in Float64, the rest in Float32
-        GPUDoublePosition = true,
+        # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
+        GPUDoublePosition = false,
         # Cache inverse density per particle (4 extra device bytes with Float32).
         GPUCacheInteractionFields = true,
     )

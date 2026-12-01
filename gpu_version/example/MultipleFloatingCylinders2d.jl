@@ -43,7 +43,7 @@ function run_multiple_floating_cylinders(output_dir; simtime = 2.0, dx = 0.05)
         SimulationName = "MultipleFloatingCylinders2D", SaveLocation = abspath(output_dir),
         SimulationTime = simtime, OutputTimes = 0.04,
         ExportSingleVTKHDF = true, ExportGridCells = true,
-        GPUDoublePosition = true, VisualizeInParaview = true, OpenLogFile = false)
+        GPUDoublePosition = false, VisualizeInParaview = true, OpenLogFile = false)
     particles = AllocateDataStructures(geometry, metadata)
     @info "Four floating cylinders" particles = length(particles) relative_weights
     RunSimulation(SimGeometry = geometry, SimMetaData = metadata,

@@ -168,8 +168,8 @@ let
         ExportSingleVTKHDF  = true,
         ExportGridCells     = true,
         OpenLogFile         = true,
-        # Float32 positions cannot resolve the small steps of slow particles tens of metres from the origin.
-        GPUDoublePosition   = true,
+        # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
+        GPUDoublePosition   = false,
     )
 
     # h = 1.2 √2 dx, the reference's coefh = 1.2 in 2D.

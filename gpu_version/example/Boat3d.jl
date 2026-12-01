@@ -64,7 +64,7 @@ function boat_setup(stl_path=joinpath(@__DIR__,"data","current_hull","principal_
     metadata = SimulationMetaData{3,T,NoShifting,NoKernelOutput,NoMDBC,StoreLog}(
         SimulationName="Boat3D",SaveLocation=save_location,SimulationTime=duration,
         OutputTimes=output_interval,VisualizeInParaview=false,OpenLogFile=false,
-        ExportSingleVTKHDF=true,GPUDoublePosition=true,GPUUseGraph=use_graph,
+        ExportSingleVTKHDF=true,GPUDoublePosition=false,GPUUseGraph=use_graph,
         GPUClipTimeStepToOutput=true)
     return (;geometry,flow,constants,kernel,metadata,mesh,packing=hull.quality)
 end

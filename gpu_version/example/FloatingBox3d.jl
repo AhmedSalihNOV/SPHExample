@@ -107,8 +107,8 @@ let
         ExportGridCells     = false,
         OpenLogFile         = true,
         Periodicity         = PeriodicBoundary{Dimensions}(2; min = y_min, max = y_max),
-        # Float32 positions cannot resolve the small steps of slow particles sixteen metres from the origin.
-        GPUDoublePosition   = true,
+        # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
+        GPUDoublePosition   = false,
     )
 
     # h = √3 dx, the reference's coefh = 1 in 3D.

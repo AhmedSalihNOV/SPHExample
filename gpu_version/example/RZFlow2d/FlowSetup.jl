@@ -59,7 +59,7 @@ function rz_flow_case(; dx = 0.005, duration = 9.0, visualize = true,
         OpenLogFile = visualize,
         ExportSingleVTKHDF = true,
         GPUCellSubdivision = 1,
-        GPUDoublePosition = true,
+        GPUDoublePosition = false,
         GPUClipTimeStepToOutput = true,
     )
     smoothing_length = sqrt(2) * dx

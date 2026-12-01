@@ -18,7 +18,9 @@ function attach_body_springs(f,specification)
         length(spring.attachment) == D || throw(ArgumentError("body spring dimension must match the simulation"))
         all(g -> g <= length(body) && body[g] > 0,(spring.a,spring.b)) || throw(ArgumentError("spring markers must identify floating bodies"))
         a,b = body[spring.a],body[spring.b]
-        ra,rb = SVector{D,TP}(spring.attachment)-centres[a],SVector{D,TP}(spring.anchor)-centres[b]
+        origin = f.origin
+        shifted(p) = iszero(origin) ? SVector{D,TP}(p) : SVector{D,TP}(SVector{D,Float64}(p) - origin)
+        ra,rb = shifted(spring.attachment)-centres[a],shifted(spring.anchor)-centres[b]
         coefficients = T.((spring.stiffness,spring.damping,spring.rest_length))
         all(isfinite,coefficients) || throw(ArgumentError("body spring coefficients must be representable in $T"))
         push!(springs,DeviceBodySpring(a,b,ra,rb,coefficients...))

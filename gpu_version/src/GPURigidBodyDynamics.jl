@@ -1,6 +1,6 @@
 # Included in GPUFloating. Native 3D joint/contact projection; no host step solve.
 using ..Constraints: RigidBodyDynamics, RigidContacts
-using ..GPUCellGrid: load_grid, cell_rows, row_range
+using ..GPUCellGrid: load_grid, cell_rows, row_range, resolve_wall_cell_start, wall_cell_start
 using Adapt
 
 struct DeviceRigidJoint{T,TP}
@@ -47,6 +47,8 @@ function attach_rigid_dynamics(f, specification::RigidBodyDynamics, particles, k
     specification.max_timestep === nothing || (isfinite(T(specification.max_timestep)) && T(specification.max_timestep) > 0) ||
         throw(ArgumentError("MaxTimeStep must be positive and representable in $T"))
     centres, body = Array(f.center), Array(f.body)
+    origin = f.origin
+    shifted_point(p) = iszero(origin) ? SVector{3,TP}(p) : SVector{3,TP}(SVector{3,Float64}(p) - origin)
     sort(Int.(particles.ID)) == collect(1:length(particles)) || throw(ArgumentError("native rigid dynamics requires dense IDs 1:N"))
     joints = DeviceRigidJoint{T,TP}[]
     for joint in specification.joints
@@ -55,8 +57,8 @@ function attach_rigid_dynamics(f, specification::RigidBodyDynamics, particles, k
         b = joint.body_b == 0 ? Int32(0) : joint.body_b <= length(body) ? body[joint.body_b] : Int32(0)
         a != 0 && (joint.body_b == 0 || b != 0) || throw(ArgumentError("joint markers must identify floating groups (or zero for world)"))
         push!(joints, DeviceRigidJoint(joint.kind, a, b,
-            SVector{3,TP}(joint.attachment) - centres[a],
-            b == 0 ? SVector{3,TP}(joint.anchor) : SVector{3,TP}(joint.anchor) - centres[b],
+            shifted_point(joint.attachment) - centres[a],
+            b == 0 ? shifted_point(joint.anchor) : shifted_point(joint.anchor) - centres[b],
             SVector{3,T}(joint.axis), SVector{3,T}(joint.axis)))
     end
     joint_order, joint_starts, joint_colours = rigid_edge_colours([(Int(j.a), Int(j.b)) for j in joints])
@@ -64,7 +66,7 @@ function attach_rigid_dynamics(f, specification::RigidBodyDynamics, particles, k
     references = zeros(SVector{3,TP}, length(particles))
     for i in eachindex(particles.ID)
         b = body[particles.GroupMarker[i]]
-        b == 0 || (references[particles.ID[i]] = SVector{3,TP}(particles.Position[i]) - centres[b])
+        b == 0 || (references[particles.ID[i]] = shifted_point(particles.Position[i]) - centres[b])
     end
     pairs = SVector{2,Int32}[]
     fixed_enabled = ones(UInt8, length(body))
@@ -116,7 +118,7 @@ function attach_rigid_dynamics(f, specification::RigidBodyDynamics, particles, k
     radii = zeros(T, Int(f.nbodies))
     for i in eachindex(particles.Position)
         b = body[particles.GroupMarker[i]]
-        b == 0 || (radii[b] = max(radii[b], T(sqrt(sum(abs2, SVector{3,TP}(particles.Position[i]) - centres[b])))))
+        b == 0 || (radii[b] = max(radii[b], T(sqrt(sum(abs2, shifted_point(particles.Position[i]) - centres[b])))))
     end
     mechanics = (; joints = CuArray(joints), joint_order, joint_starts, joint_colours,
         pairs = CuArray(pairs), pair_order, pair_starts, pair_colours,
@@ -259,10 +261,11 @@ function rigid_candidates_kernel!(f, d, positions, ids, groups, types, indices, 
     @inbounds a = f.body[groups[i]]
     @inbounds d.floating_enabled[a] == 0 && return nothing
     grid = load_grid(gridarg)
+    solid_starts = resolve_wall_cell_start(starts, grid)
     xi = rigid_particle_point(f, d, positions, ids, groups, center, q, i)
     @inbounds cell = cells[i]
     for row in cell_rows(grid)
-        lo, hi = row_range(grid, starts, cell, row)
+        lo, hi = row_range(grid, solid_starts, cell, row)
         for j in lo:hi
             @inbounds kind = types[j]
             @inbounds if kind == Floating || (kind == Fixed && d.fixed_enabled[groups[j]] != 0)
@@ -312,12 +315,13 @@ function rigid_partners_kernel!(f, d, positions, ids, groups, types, cells, star
     bin = Int32((slot - 1) % 24 + 1)
     @inbounds a, b = d.pairs[pair]
     grid = load_grid(gridarg)
+    solid_starts = resolve_wall_cell_start(starts, grid)
     xi = rigid_particle_point(f, d, positions, ids, groups, center, q, i)
     best = d.parameters.search^2
     partner = Int32(0)
     @inbounds cell = cells[i]
     for row in cell_rows(grid)
-        lo, hi = row_range(grid, starts, cell, row)
+        lo, hi = row_range(grid, solid_starts, cell, row)
         for j in lo:hi
             @inbounds kind = types[j]
             @inbounds if (kind == Floating || (kind == Fixed && d.fixed_enabled[groups[j]] != 0)) && f.body[groups[j]] == b
@@ -567,34 +571,42 @@ function rigid_rotation_kernel!(f, d, q, step)
 end
 
 function native_rigid_particles_kernel!(positions, velocities, ids, types, groups, indices, body,
-        references, center, q, velocity, omega, step, pos_cells, cells, grid, support)
+        references, center, q, velocity, omega, step, pos_cells, cells, grid, support,
+        vel_rho = nothing, Density = nothing, cell_overflow = nothing)
     step_active(step) || return nothing
     t = thread_index()
-    t > length(indices) && return nothing
-    @inbounds begin
+    T = eltype(eltype(velocity))
+    ov = zero(T)
+    @inbounds if t <= length(indices)
         i = indices[t]
-        types[i] == Frozen && return nothing
-        b = body[groups[i]]
-        arm = rigid_arm(q, b, references[ids[i]])
-        x = center[b] + arm
-        positions[i] = x
-        velocities[i] = velocity[b] + cross(omega[b], arm)
-        store_pos_cell!(pos_cells, i, x, cells, grid, support)
+        if types[i] != Frozen
+            b = body[groups[i]]
+            arm = rigid_arm(q, b, references[ids[i]])
+            x = center[b] + arm
+            positions[i] = x
+            v = velocity[b] + cross(omega[b], arm)
+            velocities[i] = v
+            if vel_rho !== nothing && !(velocities isa VelRhoVelView)
+                store_vel_rho!(vel_rho, i, v, Density[i])
+            end
+            ov = store_pos_cell_overflow!(pos_cells, cell_overflow, i, x, cells, grid, support)
+        end
     end
+    block_update_cell_overflow!(cell_overflow, ov)
     return nothing
 end
 
 function place_native_rigid_particles!(floating, positions, velocities, ids, types, groups, step, final;
-        pos_cells, cells, grid, support)
+        pos_cells, cells, grid, support, vel_rho = nothing, Density = nothing, cell_overflow = nothing)
     floating_dimension(floating.center) == 2 && return place_planar_rigid_particles!(floating,positions,velocities,ids,types,groups,step,final;
-        pos_cells,cells,grid,support)
+        pos_cells,cells,grid,support,vel_rho,Density,cell_overflow)
     ids === nothing && throw(ArgumentError("native rigid particle placement requires stable particle IDs"))
     f = floating
     center, q, velocity, omega = final ? (f.center, f.orientation, f.velocity, f.omega) :
         (f.center_half, f.orientation_half, f.velocity_half, f.omega_half)
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(length(f.indices), ELEMENTWISE_THREADS) native_rigid_particles_kernel!(
         positions, velocities, ids, types, groups, f.indices, f.body, f.mechanics.references,
-        center, q, velocity, omega, step, pos_cells, cells, grid, support)
+        center, q, velocity, omega, step, pos_cells, cells, grid, support, vel_rho, Density, cell_overflow)
     return nothing
 end
 
@@ -616,10 +628,11 @@ function solve_rigid_stage!(f, gpu, cl, kernel, step, final::Bool)
     center, q, velocity, omega = final ? (f.center, f.orientation, f.velocity, f.omega) :
         (f.center_half, f.orientation_half, f.velocity_half, f.omega_half)
     if d.has_contacts
+        solid_starts = cl.partitioned ? wall_cell_start(cl) : cl.CellStart
         @cuda threads=128 blocks=cld(length(f.indices), 128) rigid_candidates_kernel!(device, d,
-            gpu.Position, gpu.ID, gpu.GroupMarker, gpu.Type, f.indices, gpu.CellID, cl.CellStart, cl.grid_dev, center, q, step)
+            gpu.Position, gpu.ID, gpu.GroupMarker, gpu.Type, f.indices, gpu.CellID, solid_starts, cl.grid_dev, center, q, step)
         @cuda threads=128 blocks=cld(length(d.winners), 128) rigid_partners_kernel!(device, d,
-            gpu.Position, gpu.ID, gpu.GroupMarker, gpu.Type, gpu.CellID, cl.CellStart, cl.grid_dev, center, q, velocity, omega, step)
+            gpu.Position, gpu.ID, gpu.GroupMarker, gpu.Type, gpu.CellID, solid_starts, cl.grid_dev, center, q, velocity, omega, step)
         @cuda threads=128 blocks=cld(length(d.pairs), 128) rigid_pack_contacts_kernel!(d, step)
     end
     # Small articulated systems fit comfortably in shared memory. Larger

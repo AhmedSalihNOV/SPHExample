@@ -208,7 +208,7 @@ wherever the local domain span fits in 24 mantissa bits; set
 required, or `GPUOriginShift = false` for unshifted `Float32` coordinates.
 Automatically inactive when `GPUDoublePosition = true`, `FloatType = Float64`,
 `GPULegacyTimestep = true`, `VariableResolution`, `DualSPHysicsSymplectic`,
-`SimRigidBodyDynamics`, or raw device `SimStateSampling`.
+or raw device `SimStateSampling`.
 
 `GPUCompactBuffers = true` omits unused ghost, kernel-output and shifting
 buffers (and omits inactive `Cells`, `Kernel`, `KernelGradient`, `GhostPoints`
@@ -349,6 +349,18 @@ and shadow `VelRho` buffers, saving 4 bytes/particle relative to
 fused 3D DBC). Inactive in 2D or `Float64`. Set `GPUPackVelRho = false` to
 store separate `Velocity` and `Density` device arrays.
 
+`GPUPackPosition = true` (opt-in, default `false`) stores 3D `Float32` device
+positions (`TP === Float32`, e.g., under `GPUOriginShift = true`) in 16-byte
+aligned `Pos4{3, Float32}` slots (`(x, y, z, 0)`) so neighbor gathers, cell-list
+reorders, and integration kernels issue single 128-bit `LDG.E.128` / `STG.E.128`
+transactions instead of three 32-bit loads/stores straddling cache lines, while
+`GPUParticles.Position` exposes a zero-allocation `Pos4PosView`. Inactive in 2D,
+`Float64`, or when `GPUDoublePosition = true` (which already uses 16-byte
+`PosCell{3, Float32}`). Defaults to `false` because the extra 4 bytes/particle
+padding trades `-67%` position load instructions for `+33%` position cache/L2
+traffic (`+1.0%` at `R = 1, Rx = 4` vs `-0.7%` to `-1.9%` at `R = 2` / mDBC on
+1.5 MiB L2 laptop GPUs); opt in to benchmark on larger-L2 desktop GPUs.
+
 `GPUSphericalRowClip = true` (default) enables exact particle-local spherical
 row-range clipping whenever `GPUCellSubdivision >= 2` in supported uniform-grid
 nonperiodic, open-boundary, and periodic-image (`GPUPeriodicImages = true`)
@@ -370,7 +382,7 @@ and floating particles at both predictor and accepted states), avoiding
 unnecessary rebuilds in oscillatory, sloshing, wave-tank, periodic, open-boundary
 and long 3D flows while keeping `δ` bounded for `GPUSphericalRowClip`.
 Automatically disabled when `GPULegacyTimestep = true` (preserving exact legacy
-CPU rebuild cadence), or for native rigid-body, `DualSPHysicsSymplectic`,
+CPU rebuild cadence), or for `DualSPHysicsSymplectic`,
 variable-resolution, or density-observer runs. Set `false` to restore the
 legacy cumulative `4 * maxdisp` trigger.
 
@@ -437,6 +449,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUXCellSubdivision::Int     # cells per support radius H along contiguous x-axis (defaults to GPUCellSubdivision)
     GPUPartitionedCellList::Bool # partition reordered particles into fluid and boundary cell-sorted blocks
     GPUPackVelRho::Bool          # pack 3D Float32 (vx, vy, vz, ρ) into 16-byte VelRho for 128-bit gather loads
+    GPUPackPosition::Bool        # pack 3D Float32 positions into 16-byte Pos4 for 128-bit LDG.E.128 / STG.E.128
     GPUSphericalRowClip::Bool    # particle-local spherical row-range clipping when GPUCellSubdivision >= 2
     GPURebuildSkin::Float64      # overflow skin (in units of H) triggering rebuild when spherical clipping or net-displacement rebuild is active (0 disables)
     GPUNetDisplacementRebuild::Bool # trigger cell-list rebuilds from live max cell-face overflow (2*δ) instead of cumulative 4*maxdisp
@@ -609,6 +622,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUXCellSubdivision::Int                = max(4, GPUCellSubdivision),
         GPUPartitionedCellList::Bool            = true,
         GPUPackVelRho::Bool                     = true,
+        GPUPackPosition::Bool                   = false,
         GPUSphericalRowClip::Bool               = true,
         GPURebuildSkin::Real                    = 0.0,
         GPUNetDisplacementRebuild::Bool         = true,
@@ -654,7 +668,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUBoundaryForces, GPUAsyncOutput, GPUMaxStepsPerSync, GPUUseGraph, GPUClipTimeStepToOutput,
         GPULegacyTimestep,
         GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
-        GPUPackVelRho, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild, GPUSparseGrid,
+        GPUPackVelRho, GPUPackPosition, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild, GPUSparseGrid,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
         GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery,

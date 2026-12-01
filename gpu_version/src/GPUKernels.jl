@@ -1505,7 +1505,8 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                               ::Val{SphClip} = Val(false),
                                               periodicity = nothing, periodic_bounds = nothing,
                                               target_indices = nothing, pair_order = nothing,
-                                              boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, SkipWallWall, SphClip}
+                                              boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
+                                              ::Val{NativeRigid} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, SkipWallWall, SphClip, NativeRigid}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1649,6 +1650,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                     end
                     for pass in Int32(0):Int32(1)
                         is_fluid_pass = pass == Int32(0)
+                        NativeRigid && !is_fluid_pass && continue
                         (is_fluid_pass ? row_has_fluid_bricks(b0, b1) : row_has_wall_bricks(b0, b1)) || continue
                         jlo0, jhi0, rc0 = if use_clip
                             is_fluid_pass ?
@@ -1898,8 +1900,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     pair_signal_precleared || reset_pair_signal!(pair_signal,step)
     if wall_cell_start !== nothing
         n_fluid_dev !== nothing || throw(ArgumentError("Partitioned interactions require n_fluid_dev"))
-        viscous_dt === nothing && density_budget === nothing && native_rigid isa Val{false} ||
-            throw(ArgumentError("Partitioned interactions do not support viscous_dt, density_budget, or native_rigid"))
+        viscous_dt === nothing && density_budget === nothing ||
+            throw(ArgumentError("Partitioned interactions do not support viscous_dt or density_budget"))
         # ClonedPressureBoundary (UpdatedMDBC / DBCPlus) overwrites wall densities
         # before both gathers and never reads dρdtI[wall]; with stationary walls
         # (Fixed/Frozen only, zero gravity factor), no wall forces, floating bodies,
@@ -1974,7 +1976,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
                 cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                 vel_rho, cell_overflow, spherical_row_clip,
-                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
+                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid)
             wall_dev_args = map(CUDA.cudaconvert, wall_raw_args)
             k_wall = @cuda launch=false always_inline=always_inline fastmath=fastmath partitioned_wall_interaction_kernel!(wall_dev_args...)
             GC.@preserve wall_raw_args k_wall(wall_dev_args...; threads = threads, blocks = wall_blocks, stream = s2)
@@ -2011,7 +2013,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
                 cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                 vel_rho, cell_overflow, spherical_row_clip,
-                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
+                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid)
         end
         return nothing
     end

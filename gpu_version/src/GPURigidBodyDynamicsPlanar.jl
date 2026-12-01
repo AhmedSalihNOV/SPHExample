@@ -28,6 +28,8 @@ function attach_planar_rigid_dynamics(f,specification,particles,kernel;gravity =
         throw(ArgumentError("MaxTimeStep must be positive and representable in $T"))
     sort(Int.(particles.ID)) == collect(1:length(particles)) || throw(ArgumentError("native rigid dynamics requires dense IDs 1:N"))
     centres,body = Array(f.center),Array(f.body)
+    origin = f.origin
+    shifted_2d(p) = iszero(origin) ? SVector{2,TP}(p) : SVector{2,TP}(SVector{2,Float64}(p) - origin)
     joints = DevicePlanarRigidJoint{T,TP}[]
     for joint in specification.joints
         isfinite(T(joint.ratio)) && T(joint.ratio) != 0 || throw(ArgumentError("pulley Ratio must be representable and nonzero in $T"))
@@ -41,8 +43,8 @@ function attach_planar_rigid_dynamics(f,specification,particles,kernel;gravity =
         b = joint.body_b == 0 ? Int32(0) : joint.body_b <= length(body) ? body[joint.body_b] : Int32(0)
         a != 0 && (joint.body_b == 0 || b != 0) || throw(ArgumentError("joint markers must identify floating groups (or zero for world)"))
         axis = joint.kind in (2,3) ? SVector{2,T}(planar_point(joint.axis)) : SVector{2,T}(1,0)
-        push!(joints,DevicePlanarRigidJoint(joint.kind,a,b,SVector{2,TP}(planar_point(joint.attachment))-centres[a],
-            b == 0 ? SVector{2,TP}(planar_point(joint.anchor)) : SVector{2,TP}(planar_point(joint.anchor))-centres[b],axis,T(joint.ratio)))
+        push!(joints,DevicePlanarRigidJoint(joint.kind,a,b,shifted_2d(planar_point(joint.attachment))-centres[a],
+            b == 0 ? shifted_2d(planar_point(joint.anchor)) : shifted_2d(planar_point(joint.anchor))-centres[b],axis,T(joint.ratio)))
     end
     joint_order,joint_starts,joint_colours = rigid_edge_colours([(Int(j.a),Int(j.b)) for j in joints])
     references = zeros(SVector{2,TP},length(particles))
@@ -50,7 +52,7 @@ function attach_planar_rigid_dynamics(f,specification,particles,kernel;gravity =
     for i in eachindex(particles.ID)
         b = body[particles.GroupMarker[i]]
         if b != 0
-            references[particles.ID[i]] = particles.Position[i]-centres[b]
+            references[particles.ID[i]] = shifted_2d(particles.Position[i])-centres[b]
             radii[b] = max(radii[b],T(sqrt(sum(abs2,references[particles.ID[i]]))))
         end
     end
@@ -239,11 +241,12 @@ function solve_planar_rigid_stage!(f,step,final,gpu,cl)
     positions,ids,groups = gpu === nothing ? (nothing,nothing,nothing) : (gpu.Position,gpu.ID,gpu.GroupMarker)
     d,device = f.mechanics,planar_device(f)
     if d.has_contacts
+        solid_starts = cl.partitioned ? wall_cell_start(cl) : cl.CellStart
         @cuda threads=128 blocks=cld(Int(f.nbodies),128) planar_contact_pose_kernel!(d.angle,f.angle,f.turn,step,final,f.nbodies)
         @cuda threads=128 blocks=cld(length(f.indices),128) rigid_candidates_kernel!(device,d,positions,ids,groups,gpu.Type,
-            f.indices,gpu.CellID,cl.CellStart,cl.grid_dev,center,d.angle,step)
+            f.indices,gpu.CellID,solid_starts,cl.grid_dev,center,d.angle,step)
         @cuda threads=128 blocks=cld(length(d.winners),128) rigid_partners_kernel!(device,d,positions,ids,groups,gpu.Type,
-            gpu.CellID,cl.CellStart,cl.grid_dev,center,d.angle,velocity,omega,step)
+            gpu.CellID,solid_starts,cl.grid_dev,center,d.angle,velocity,omega,step)
         @cuda threads=128 blocks=cld(length(d.pairs),128) rigid_pack_contacts_kernel!(d,step)
     end
     @cuda threads=128 blocks=1 planar_project_kernel!(device,d,center,velocity,omega,positions,ids,groups,step,Val(final),Val(false))
@@ -257,28 +260,35 @@ function initialize_planar_rigid_velocities!(f,time)
     return nothing
 end
 
-function planar_particles_kernel!(positions,velocities,ids,types,groups,indices,body,references,center,angle,velocity,omega,step,pos_cells,cells,grid,support)
+function planar_particles_kernel!(positions,velocities,ids,types,groups,indices,body,references,center,angle,velocity,omega,step,pos_cells,cells,grid,support,vel_rho = nothing,Density = nothing,cell_overflow = nothing)
     step_active(step) || return nothing
     t = thread_index()
-    t > length(indices) && return nothing
-    @inbounds begin
+    T = eltype(omega)
+    ov = zero(T)
+    @inbounds if t <= length(indices)
         i = indices[t]
-        types[i] == Frozen && return nothing
-        b = body[groups[i]]
-        r = planar_rotate(angle[b],SVector{2,eltype(omega)}(references[ids[i]]))
-        x = center[b]+r
-        positions[i] = x
-        velocities[i] = velocity[b]+omega[b]*planar_perpendicular(r)
-        store_pos_cell!(pos_cells,i,x,cells,grid,support)
+        if types[i] != Frozen
+            b = body[groups[i]]
+            r = planar_rotate(angle[b],SVector{2,T}(references[ids[i]]))
+            x = center[b]+r
+            positions[i] = x
+            v = velocity[b]+omega[b]*planar_perpendicular(r)
+            velocities[i] = v
+            if vel_rho !== nothing && !(velocities isa VelRhoVelView)
+                store_vel_rho!(vel_rho,i,v,Density[i])
+            end
+            ov = store_pos_cell_overflow!(pos_cells,cell_overflow,i,x,cells,grid,support)
+        end
     end
+    block_update_cell_overflow!(cell_overflow,ov)
     return nothing
 end
 
-function place_planar_rigid_particles!(f,positions,velocities,ids,types,groups,step,final;pos_cells,cells,grid,support)
+function place_planar_rigid_particles!(f,positions,velocities,ids,types,groups,step,final;pos_cells,cells,grid,support,vel_rho = nothing,Density = nothing,cell_overflow = nothing)
     ids === nothing && throw(ArgumentError("native rigid particle placement requires stable particle IDs"))
     center,velocity,omega = final ? (f.center,f.velocity,f.omega) : (f.center_half,f.velocity_half,f.omega_half)
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(length(f.indices),ELEMENTWISE_THREADS) planar_particles_kernel!(positions,velocities,ids,types,groups,
-        f.indices,f.body,f.mechanics.references,center,f.mechanics.angle,velocity,omega,step,pos_cells,cells,grid,support)
+        f.indices,f.body,f.mechanics.references,center,f.mechanics.angle,velocity,omega,step,pos_cells,cells,grid,support,vel_rho,Density,cell_overflow)
     return nothing
 end
 

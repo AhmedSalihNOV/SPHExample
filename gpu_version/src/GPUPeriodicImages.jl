@@ -18,17 +18,20 @@ mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV}
 end
 
 function PeriodicImageWorkspace{D,T,TP}(n; reach=1, x_reach=reach, max_cells=50_000_000, deterministic=true,
-        preserve_pair_order=false, cache_fields=false, partitioned=false, pack_vel_rho=false) where {D,T,TP}
+        preserve_pair_order=false, cache_fields=false, partitioned=false, pack_vel_rho=false, pack_position=false) where {D,T,TP}
     0 < n <= GPUCellGrid.CELL_INDEX_LIMIT ÷ 2 || throw(ArgumentError("Periodic source capacity exceeds Int32 indexing"))
     use_vr = pack_vel_rho && D == 3 && T === Float32
+    use_p4 = pack_position && D == 3 && TP === Float32
     function arrays()
+        pos4 = use_p4 ? CuVector{Pos4{D,TP}}(undef, 2n) : nothing
+        pos  = use_p4 ? Pos4PosView(pos4) : CuVector{SVector{D,TP}}(undef, 2n)
         if use_vr
             vr = CuVector{VelRho{D,T}}(undef, 2n)
-            return (; Position=CuVector{SVector{D,TP}}(undef, 2n),
+            return (; Position=pos, Pos4=pos4,
                 Velocity=VelRhoVelView(vr), Density=VelRhoRhoView(vr),
                 VelRho=vr, Type=CuVector{ParticleType}(undef, 2n))
         end
-        return (; Position=CuVector{SVector{D,TP}}(undef, 2n),
+        return (; Position=pos, Pos4=pos4,
             Velocity=CuVector{SVector{D,T}}(undef, 2n), Density=CuVector{T}(undef, 2n),
             VelRho=nothing, Type=CuVector{ParticleType}(undef, 2n))
     end
@@ -374,10 +377,12 @@ function periodic_gather_kernel!(sorted,pairs,cells,targets,raw,tags,perm,ids,co
     i = thread_index()
     @inbounds if i <= capacity && i <= count[1]
         old = perm[i]
+        raw_pos = raw.Pos4 !== nothing ? raw.Pos4 : raw.Position
+        sorted_pos = sorted.Pos4 !== nothing ? sorted.Pos4 : sorted.Position
         if raw.VelRho !== nothing
-            GPUCellGrid.gather_fields!(i,old,(raw.Position,raw.VelRho,raw.Type),(sorted.Position,sorted.VelRho,sorted.Type))
+            GPUCellGrid.gather_fields!(i,old,(raw_pos,raw.VelRho,raw.Type),(sorted_pos,sorted.VelRho,sorted.Type))
         else
-            GPUCellGrid.gather_fields!(i,old,(raw.Position,raw.Velocity,raw.Density,raw.Type),(sorted.Position,sorted.Velocity,sorted.Density,sorted.Type))
+            GPUCellGrid.gather_fields!(i,old,(raw_pos,raw.Velocity,raw.Density,raw.Type),(sorted_pos,sorted.Velocity,sorted.Density,sorted.Type))
         end
         c = ids[old]
         cells[i] = c

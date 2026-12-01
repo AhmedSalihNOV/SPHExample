@@ -57,7 +57,8 @@ export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGr
        row_has_fluid_bricks, row_has_wall_bricks,
        ghost_brick_neighborhood, brick_row_bricks, brick_piece_range,
        morton3d_u64, morton_radix_sort!,
-       PosCell, VelRho, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
+       PosCell, Pos4, Pos4PosView, load_pos4, store_pos4!,
+       VelRho, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
        AccRate, AccRateAccView, AccRateRateView, load_acc_rate, store_acc_rate!, store_acc!,
        load_vec, store_vec!, SCAN_OFFSET_THREADS,
        OffsetCellStart, WallCellStartView, resolve_wall_cell_start,
@@ -1008,6 +1009,143 @@ end
 end
 
 """
+    Pos4{D, T}
+
+16-byte aligned packed position for 3D `Float32` simulations (`(x, y, z, 0)`).
+Stores a 3D coordinate in a 16-byte slot so neighbor gathers, cell-list
+reorders, and elementwise integration kernels issue single 128-bit
+`LDG.E.128` / `STG.E.128` transactions (`v4.b32`) without straddling cache-line
+boundaries, while `Pos4PosView` exposes a zero-allocation `AbstractVector{SVector{3, Float32}}`.
+"""
+struct Pos4{D, T}
+    pos::SVector{D, T}
+    pad::T
+end
+Pos4(pos::SVector{D, T}) where {D, T} = Pos4{D, T}(pos, zero(T))
+
+struct Pos4PosView{D, T, A <: AbstractVector{Pos4{D, T}}} <: AbstractVector{SVector{D, T}}
+    data::A
+end
+
+Adapt.adapt_structure(to, v::Pos4PosView{D, T}) where {D, T} = Pos4PosView(Adapt.adapt(to, v.data))
+
+Base.parent(v::Pos4PosView) = v.data
+Base.size(v::Pos4PosView) = size(v.data)
+Base.IndexStyle(::Type{<:Pos4PosView}) = IndexLinear()
+Base.pointer(v::Pos4PosView) = pointer(v.data)
+Base.similar(v::Pos4PosView{D, T, <:CuArray}, ::Type{E}, dims::Dims) where {D, T, E} = CuArray{E}(undef, dims)
+
+@inline load_pos4(arr::AbstractVector{Pos4{D, T}}, j::Integer) where {D, T} = (@inbounds arr[j]).pos
+@inline function load_pos4(arr::CuDeviceArray{Pos4{3, Float32}, N, AS}, j::Integer) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(arr)), j, Val(16))
+    return SVector{3, Float32}(
+        reinterpret(Float32, v[1].value),
+        reinterpret(Float32, v[2].value),
+        reinterpret(Float32, v[3].value),
+    )
+end
+
+@inline function store_pos4!(arr::AbstractVector{Pos4{D, T}}, i::Integer, val) where {D, T}
+    @inbounds arr[i] = Pos4{D, T}(SVector{D, T}(val), zero(T))
+    return nothing
+end
+@inline function store_pos4!(arr::CuDeviceArray{Pos4{3, Float32}, N, AS}, i::Integer,
+                             val::SVector{3, Float32}) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    packed = (VecElement(reinterpret(UInt32, val[1])),
+              VecElement(reinterpret(UInt32, val[2])),
+              VecElement(reinterpret(UInt32, val[3])),
+              VecElement(UInt32(0)))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(arr)), packed, i, Val(16))
+    return nothing
+end
+
+@inline load_vec(arr::Pos4PosView{3, Float32, CuDeviceArray{Pos4{3, Float32}, N, AS}}, j::Integer) where {N, AS} =
+    load_pos4(arr.data, j)
+@inline store_vec!(arr::Pos4PosView{3, Float32, CuDeviceArray{Pos4{3, Float32}, N, AS}}, i::Integer,
+                   val::SVector{3, Float32}) where {N, AS} =
+    store_pos4!(arr.data, i, val)
+
+Base.@propagate_inbounds @inline function Base.getindex(v::Pos4PosView{3, Float32, <:CuDeviceArray{Pos4{3, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    return load_pos4(v.data, i)
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::Pos4PosView{3, Float32, <:CuDeviceArray{Pos4{3, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    store_pos4!(v.data, i, SVector{3, Float32}(val))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::Pos4PosView{D, T}, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    return @inbounds v.data[i].pos
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::Pos4PosView{D, T}, val, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    @inbounds v.data[i] = Pos4{D, T}(SVector{D, T}(val), zero(T))
+    return v
+end
+
+const CuPos4PosView{D, T} = Pos4PosView{D, T, <:CuVector}
+
+function Base.Array(v::CuPos4PosView{D, T}) where {D, T}
+    h = Array(v.data)
+    out = Vector{SVector{D, T}}(undef, length(h))
+    @inbounds for i in eachindex(h)
+        out[i] = h[i].pos
+    end
+    return out
+end
+Base.collect(v::CuPos4PosView) = Array(v)
+
+function Base.fill!(v::CuPos4PosView{D, T}, val) where {D, T}
+    fill!(v.data, Pos4{D, T}(SVector{D, T}(val), zero(T)))
+    return v
+end
+function Base.copy(v::CuPos4PosView{D, T}) where {D, T}
+    out = CuVector{SVector{D, T}}(undef, length(v))
+    copyto!(out, v)
+    return out
+end
+function _host_copy_from_pos4_view!(dst::AbstractVector, src::CuPos4PosView)
+    h = Array(src.data)
+    length(dst) >= length(h) || throw(BoundsError(dst, length(h)))
+    @inbounds for i in eachindex(h)
+        dst[i] = h[i].pos
+    end
+    return dst
+end
+function _host_copy_to_pos4_view!(dst::CuPos4PosView{D, T}, src::AbstractVector) where {D, T}
+    length(dst) >= length(src) || throw(BoundsError(dst, length(src)))
+    isempty(src) && return dst
+    buf = Vector{Pos4{D, T}}(undef, length(src))
+    @inbounds for i in eachindex(src)
+        buf[i] = Pos4{D, T}(SVector{D, T}(src[i]), zero(T))
+    end
+    copyto!(view(dst.data, 1:length(src)), buf)
+    return dst
+end
+Base.copyto!(dst::CuVector, src::CuPos4PosView) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuPos4PosView, src::CuVector) = _device_copy_view!(dst, src)
+Base.copyto!(dst::CuPos4PosView, src::CuPos4PosView) = (copyto!(dst.data, src.data); dst)
+Base.copyto!(dst::Vector, src::CuPos4PosView) = _host_copy_from_pos4_view!(dst, src)
+Base.copyto!(dst::AbstractVector, src::CuPos4PosView) = _host_copy_from_pos4_view!(dst, src)
+Base.copyto!(dst::CuPos4PosView, src::Vector) = _host_copy_to_pos4_view!(dst, src)
+Base.copyto!(dst::CuPos4PosView, src::AbstractVector) = _host_copy_to_pos4_view!(dst, src)
+Base.Broadcast.BroadcastStyle(::Type{Pos4PosView{D, T, A}}) where {D, T, A} = Base.Broadcast.BroadcastStyle(A)
+function Base.copyto!(dst::CuPos4PosView, bc::Base.Broadcast.Broadcasted{Nothing})
+    axes(dst) == axes(bc) || Base.Broadcast.throwdm(axes(dst), axes(bc))
+    n = length(dst)
+    n == 0 && return dst
+    bc′ = Base.Broadcast.preprocess(dst, bc)
+    @cuda threads=SORT_THREADS blocks=cld(n, SORT_THREADS) _broadcast_vel_rho_view_kernel!(dst, bc′, Int32(n))
+    return dst
+end
+function Base.copyto!(dst::CuPos4PosView, bc::Base.Broadcast.Broadcasted)
+    return copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
+end
+
+"""
     VelRho{D, T}
 
 Packed `(velocity, density)` pair for an evaluated particle state. In 3D
@@ -1480,14 +1618,10 @@ function Base.copyto!(dst::Union{CuVelRhoVelView, CuVelRhoRhoView},
     return copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
 end
 
-Base.mightalias(a::VelRhoVelView, b::VelRhoVelView) = Base.mightalias(a.data, b.data)
-Base.mightalias(a::VelRhoRhoView, b::VelRhoRhoView) = Base.mightalias(a.data, b.data)
-Base.mightalias(a::VelRhoVelView, b::VelRhoRhoView) = Base.mightalias(a.data, b.data)
-Base.mightalias(a::VelRhoRhoView, b::VelRhoVelView) = Base.mightalias(a.data, b.data)
-Base.mightalias(a::VelRhoVelView, b::AbstractArray) = Base.mightalias(a.data, b)
-Base.mightalias(a::AbstractArray, b::VelRhoVelView) = Base.mightalias(a, b.data)
-Base.mightalias(a::VelRhoRhoView, b::AbstractArray) = Base.mightalias(a.data, b)
-Base.mightalias(a::AbstractArray, b::VelRhoRhoView) = Base.mightalias(a, b.data)
+const PackedFieldView = Union{Pos4PosView, VelRhoVelView, VelRhoRhoView, AccRateAccView, AccRateRateView}
+Base.mightalias(a::PackedFieldView, b::PackedFieldView) = Base.mightalias(a.data, b.data)
+Base.mightalias(a::PackedFieldView, b::AbstractArray) = Base.mightalias(a.data, b)
+Base.mightalias(a::AbstractArray, b::PackedFieldView) = Base.mightalias(a, b.data)
 
 """
     vel_rho_pair(Velocity, Density)
@@ -2168,6 +2302,61 @@ function bbox_reduce_scalar_kernel!(partial, invalid, Position, types, n::Int32,
     return nothing
 end
 
+function bbox_reduce_pos4_kernel!(partial, invalid, Position, types, n::Int32,
+                                  lo_init::T, hi_init::T, step) where {T}
+    grid_build_needed(step) || return nothing
+    i = Int64(thread_index())
+    stride = Int64(blockDim().x) * Int64(gridDim().x)
+    lo1 = lo_init; lo2 = lo_init; lo3 = lo_init
+    hi1 = hi_init; hi2 = hi_init; hi3 = hi_init
+    bad = zero(T)
+    @inbounds while i <= n
+        p = load_vec(Position, Int32(i))
+        x = p[1]; y = p[2]; z = p[3]
+        if live_particle(types, i)
+            bad = (isfinite(x) & isfinite(y) & isfinite(z)) ? bad : one(T)
+            lo1 = min(lo1, x); lo2 = min(lo2, y); lo3 = min(lo3, z)
+            hi1 = max(hi1, x); hi2 = max(hi2, y); hi3 = max(hi3, z)
+        end
+        i += stride
+    end
+    tid = threadIdx().x
+    B = 256
+    shared = CuStaticSharedArray(T, 7 * B)
+    @inbounds begin
+        shared[tid] = lo1; shared[B + tid] = lo2; shared[2B + tid] = lo3
+        shared[3B + tid] = hi1; shared[4B + tid] = hi2; shared[5B + tid] = hi3
+        shared[6B + tid] = bad
+    end
+    sync_threads()
+    s = Int32(B ÷ 2)
+    while s >= Int32(1)
+        if tid <= s
+            @inbounds begin
+                shared[tid] = min(shared[tid], shared[tid + s])
+                shared[B + tid] = min(shared[B + tid], shared[B + tid + s])
+                shared[2B + tid] = min(shared[2B + tid], shared[2B + tid + s])
+                shared[3B + tid] = max(shared[3B + tid], shared[3B + tid + s])
+                shared[4B + tid] = max(shared[4B + tid], shared[4B + tid + s])
+                shared[5B + tid] = max(shared[5B + tid], shared[5B + tid + s])
+                shared[6B + tid] = max(shared[6B + tid], shared[6B + tid + s])
+            end
+        end
+        sync_threads()
+        s ÷= Int32(2)
+    end
+    if tid == Int32(1)
+        base = (blockIdx().x - Int32(1)) * Int32(6)
+        @inbounds begin
+            partial[base + 1] = shared[1]; partial[base + 2] = shared[B + 1]
+            partial[base + 3] = shared[2B + 1]; partial[base + 4] = shared[3B + 1]
+            partial[base + 5] = shared[4B + 1]; partial[base + 6] = shared[5B + 1]
+            invalid[blockIdx().x] = Int32(shared[6B + 1])
+        end
+    end
+    return nothing
+end
+
 function finish_grid_metadata_kernel!(grid_dev, state_dev, partial, invalid, nblocks::Int32,
                                       lo_init::T, hi_init::T, inv_cell,
                                       max_cells::Int64, capacity::Int64,
@@ -2614,6 +2803,13 @@ end
     store_vel_rho!(dst, i, vr.vel, vr.rho)
     return nothing
 end
+@inline function _gather_copy!(dst::CuDeviceArray{Pos4{3, Float32}, N, AS},
+                               src::CuDeviceArray{Pos4{3, Float32}, N, AS}, i, old) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(src)), old, Val(16))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(dst)), v, i, Val(16))
+    return nothing
+end
 @inline function _gather_copy!(dst::CuDeviceArray{AccRate{3, Float32}, N, AS},
                                src::CuDeviceArray{AccRate{3, Float32}, N, AS}, i, old) where {N, AS}
     V = NTuple{4, VecElement{UInt32}}
@@ -3026,7 +3222,7 @@ or compaction reuses that scratch. Frozen entries use the corner margin bin;
 interactions explicitly exclude them.
 """
 function prepare_cell_grid!(ws::CellListWorkspace{D, T, R, Rx},
-                            Position::CuVector{SVector{D, T}}, InverseCutOff;
+                            Position::AbstractVector{SVector{D, T}}, InverseCutOff;
                             step::Union{Nothing, StepState} = nothing, freeze_state = nothing,
                             periodic_state = nothing) where {D, T, R, Rx}
     n = length(Position)
@@ -3061,11 +3257,16 @@ function prepare_cell_grid!(ws::CellListWorkspace{D, T, R, Rx},
         step === nothing || @cuda threads=1 blocks=1 finish_freeze_kernel!(ws.freeze_count, step)
     end
     types = freeze_state === nothing ? nothing : freeze_state.types
-    PositionScalar = reinterpret(T, Position)
     lo = T(Inf)
     hi = T(-Inf)
-    @cuda threads=256 blocks=ws.bbox_ws.nblocks bbox_reduce_scalar_kernel!(
-        ws.bbox_ws.partial, ws.bbox_ws.invalid, PositionScalar, types, Int32(n), lo, hi, step, Val(D))
+    if Position isa CuPos4PosView{3, Float32}
+        @cuda threads=256 blocks=ws.bbox_ws.nblocks bbox_reduce_pos4_kernel!(
+            ws.bbox_ws.partial, ws.bbox_ws.invalid, Position, types, Int32(n), lo, hi, step)
+    else
+        PositionScalar = reinterpret(T, Position)
+        @cuda threads=256 blocks=ws.bbox_ws.nblocks bbox_reduce_scalar_kernel!(
+            ws.bbox_ws.partial, ws.bbox_ws.invalid, PositionScalar, types, Int32(n), lo, hi, step, Val(D))
+    end
     sparse_flag = ws.sparse !== nothing
     max_limit = sparse_flag ? Int64(sparse_max_dir_entries(ws)) :
         Int64(ws.partitioned ? min(ws.max_cells, CELL_INDEX_LIMIT ÷ 2) : ws.max_cells)
@@ -3162,7 +3363,7 @@ function store_brick_meta_kernel!(meta_dev, meta)
     return nothing
 end
 
-function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::CuVector{SVector{D, T}},
+function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::AbstractVector{SVector{D, T}},
                            InverseCutOff, srcs::Tuple, dsts::Tuple; prepared::Bool = false, freeze_state = nothing,
                            sort_inactive::Bool = true, particle_types = nothing) where {D, T, R, Rx}
     n = length(Position)
@@ -3712,7 +3913,7 @@ enqueued, or `false` if `box_ncells` is invalid / exceeds `MAX_GPU_OCCUPIED_CELL
 """
 function enqueue_occupied_cells_gpu!(ws::OccupiedCellsWorkspace,
                                      linear_host::Vector{Int32}, header_host::Vector{Int32},
-                                     Position::CuVector{SVector{D, TP}},
+                                     Position::AbstractVector{SVector{D, TP}},
                                      origin::SVector{D, Float64}, export_scale,
                                      box_origin::NTuple{D, Int32}, box_dims::NTuple{D, Int32},
                                      box_ncells::Int64) where {D, TP}
@@ -3789,7 +3990,7 @@ Synchronous convenience wrapper around `enqueue_occupied_cells_gpu!` with
 automatic host fallback for outlier boxes exceeding `MAX_GPU_OCCUPIED_CELLS`.
 Produces the exact same ascending `CartesianIndex{D}` vector as `occupied_cells_host`.
 """
-function occupied_cells_gpu!(ws::OccupiedCellsWorkspace, Position::CuVector{SVector{D, TP}},
+function occupied_cells_gpu!(ws::OccupiedCellsWorkspace, Position::AbstractVector{SVector{D, TP}},
                              export_scale; grid::CellGrid{D}, H,
                              origin::SVector{D, Float64} = zero(SVector{D, Float64}),
                              scratch::Vector{CartesianIndex{D}} = CartesianIndex{D}[]) where {D, TP}

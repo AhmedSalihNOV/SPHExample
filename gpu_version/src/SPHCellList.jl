@@ -84,12 +84,15 @@ group markers may use lossless 32-bit device storage; host and output fields
 retain their original types.
 """
 mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
+                            PV <: AbstractVector{SVector{D, TP}},
+                            P4 <: Union{Nothing, CuVector{Pos4{D, TP}}},
                             VV <: AbstractVector{SVector{D, T}},
                             DV <: AbstractVector{T},
                             VR <: Union{Nothing, CuVector{VelRho{D, T}}},
                             AV <: AbstractVector{SVector{D, T}},
                             AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
-    Position::CuVector{SVector{D, TP}}
+    Position::PV
+    Pos4::P4
     Velocity::VV
     Density::DV
     VelRho::VR
@@ -111,49 +114,74 @@ mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
     origin::SVector{D, Float64}
 end
 
-function GPUParticles{D, T, TP, S}(Position, Velocity::VV, Density::DV, VelRho::VR,
+function GPUParticles{D, T, TP, S}(Position::PV, Pos4::P4, Velocity::VV, Density::DV, VelRho::VR,
                                   ID::CuVector{I}, Type, GroupMarker::CuVector{G},
                                   GhostPoints, GhostNormals, Acceleration::AV, AccRate::AR, CellID,
                                   GhostIndex, BoundarySlot, Kernel, KernelGradient,
                                   scratch::S,
                                   origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned,
+                                                     PV <: AbstractVector{SVector{D, TP}},
+                                                     P4 <: Union{Nothing, CuVector{Pos4{D, TP}}},
                                                      VV <: AbstractVector{SVector{D, T}},
                                                      DV <: AbstractVector{T},
                                                      VR <: Union{Nothing, CuVector{VelRho{D, T}}},
                                                      AV <: AbstractVector{SVector{D, T}},
                                                      AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
-    return GPUParticles{D, T, TP, S, I, G, VV, DV, VR, AV, AR}(Position, Velocity, Density, VelRho,
+    return GPUParticles{D, T, TP, S, I, G, PV, P4, VV, DV, VR, AV, AR}(Position, Pos4, Velocity, Density, VelRho,
         ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, AccRate, CellID,
         GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
 end
 
-function GPUParticles{D, T, TP, S}(Position, Velocity::VV, Density::DV, VelRho::VR,
+function GPUParticles{D, T, TP, S}(Position::PV, Velocity::VV, Density::DV, VelRho::VR,
+                                  ID::CuVector{I}, Type, GroupMarker::CuVector{G},
+                                  GhostPoints, GhostNormals, Acceleration::AV, AccRate::AR, CellID,
+                                  GhostIndex, BoundarySlot, Kernel, KernelGradient,
+                                  scratch::S,
+                                  origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned,
+                                                     PV <: AbstractVector{SVector{D, TP}},
+                                                     VV <: AbstractVector{SVector{D, T}},
+                                                     DV <: AbstractVector{T},
+                                                     VR <: Union{Nothing, CuVector{VelRho{D, T}}},
+                                                     AV <: AbstractVector{SVector{D, T}},
+                                                     AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
+    return GPUParticles{D, T, TP, S}(Position, nothing, Velocity, Density, VelRho,
+        ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, AccRate, CellID,
+        GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
+end
+
+function GPUParticles{D, T, TP, S}(Position::PV, Velocity::VV, Density::DV, VelRho::VR,
                                   ID::CuVector{I}, Type, GroupMarker::CuVector{G},
                                   GhostPoints, GhostNormals, Acceleration, CellID,
                                   GhostIndex, BoundarySlot, Kernel, KernelGradient,
                                   scratch::S,
                                   origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned,
+                                                     PV <: AbstractVector{SVector{D, TP}},
                                                      VV <: AbstractVector{SVector{D, T}},
                                                      DV <: AbstractVector{T},
                                                      VR <: Union{Nothing, CuVector{VelRho{D, T}}}}
-    return GPUParticles{D, T, TP, S}(Position, Velocity, Density, VelRho,
+    return GPUParticles{D, T, TP, S}(Position, nothing, Velocity, Density, VelRho,
         ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, nothing, CellID,
         GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
 end
 
-function GPUParticles{D, T, TP, S}(Position, Velocity::CuVector{SVector{D, T}}, Density::CuVector{T},
+function GPUParticles{D, T, TP, S}(Position::CuVector{SVector{D, TP}}, Velocity::CuVector{SVector{D, T}}, Density::CuVector{T},
                                   ID::CuVector{I}, Type, GroupMarker::CuVector{G},
                                   GhostPoints, GhostNormals, Acceleration, CellID,
                                   GhostIndex, BoundarySlot, Kernel, KernelGradient,
                                   scratch::S,
                                   origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP, S, I <: Integer, G <: Unsigned}
-    return GPUParticles{D, T, TP, S}(Position, Velocity, Density, nothing,
+    return GPUParticles{D, T, TP, S}(Position, nothing, Velocity, Density, nothing,
         ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, nothing, CellID,
         GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
 end
 
+@inline has_canonical_pos4(gpu::GPUParticles) = gpu.Pos4 !== nothing
 @inline has_canonical_vel_rho(gpu::GPUParticles) = gpu.VelRho !== nothing
 @inline has_canonical_acc_rate(gpu::GPUParticles) = gpu.AccRate !== nothing
+
+canonical_pos4_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
+    meta.GPUPackPosition && D == 3 && position_float_type(meta) === Float32 && meta.VariableResolution === nothing &&
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
@@ -215,7 +243,18 @@ function _upload_shifted(::Type{SVector{D, TP}}, x::AbstractVector, origin::SVec
     return CuArray(buf)
 end
 
-function _copy_shifted_to_device!(dst::CuVector{SVector{D, TP}}, src::AbstractVector, origin::SVector{D, Float64};
+function _upload_pos4_shifted(::Type{SVector{D, TP}}, x::AbstractVector, origin::SVector{D, Float64}) where {D, TP}
+    buf = Vector{Pos4{D, TP}}(undef, length(x))
+    shifted = !iszero(origin)
+    @inbounds for i in eachindex(x)
+        v = x[i]
+        p = shifted ? SVector{D, TP}(SVector{D, Float64}(v) - origin) : SVector{D, TP}(v)
+        buf[i] = Pos4{D, TP}(p, zero(TP))
+    end
+    return CuArray(buf)
+end
+
+function _copy_shifted_to_device!(dst::AbstractVector{SVector{D, TP}}, src::AbstractVector, origin::SVector{D, Float64};
                                   skip_zero::Bool = false) where {D, TP}
     if iszero(origin)
         return copyto!(dst, convert(Vector{SVector{D, TP}}, src))
@@ -257,13 +296,25 @@ function upload_particles(SimParticles::StructArray;
                           compact_metadata::Bool = false, kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
                           boundary_only::Bool = false, pack_vel_rho::Bool = false,
+                          pack_position::Bool = false,
                           origin::Union{Nothing, SVector} = nothing) where {TP}
     D = length(eltype(SimParticles.Position))
     T = eltype(SimParticles.Density)
     n = length(SimParticles)
     pos_origin = origin === nothing ? zero(SVector{D, Float64}) : SVector{D, Float64}(origin)
 
-    Position   = _upload_shifted(SVector{D, TP}, SimParticles.Position, pos_origin)
+    use_pos4 = pack_position && D == 3 && TP === Float32
+    if use_pos4
+        pos4_dev = _upload_pos4_shifted(SVector{D, TP}, SimParticles.Position, pos_origin)
+        pos4_scratch = CuVector{Pos4{D, TP}}(undef, n)
+        Position = Pos4PosView(pos4_dev)
+        scratch_position = Pos4PosView(pos4_scratch)
+    else
+        pos4_dev = nothing
+        pos4_scratch = CuVector{Pos4{D, TP}}(undef, 0)
+        Position = _upload_shifted(SVector{D, TP}, SimParticles.Position, pos_origin)
+        scratch_position = similar(Position)
+    end
     use_vel_rho = pack_vel_rho && D == 3 && T === Float32
     if use_vel_rho
         vr_host = Vector{VelRho{D, T}}(undef, n)
@@ -325,7 +376,8 @@ function upload_particles(SimParticles::StructArray;
         CUDA.zeros(SVector{D, T}, length(selected))
     end
     scratch = (
-        Position      = similar(Position),
+        Position      = scratch_position,
+        Pos4          = pos4_scratch,
         Velocity      = scratch_velocity,
         Density       = scratch_density,
         VelRho        = vel_rho_scratch,
@@ -341,6 +393,7 @@ function upload_particles(SimParticles::StructArray;
 
     return GPUParticles{D, T, TP, typeof(scratch)}(
         Position,
+        pos4_dev,
         Velocity,
         Density,
         vel_rho_dev,
@@ -365,13 +418,14 @@ end
 
 function upload_particles(SimParticles::StructArray, meta::SimulationMetaData{D, T, S, K, B};
                           pack_vel_rho::Bool = canonical_vel_rho_enabled(meta),
+                          pack_position::Bool = canonical_pos4_enabled(meta),
                           origin::Union{Nothing, SVector{D, Float64}} = nothing) where {D, T, S, K, B}
     compact = meta.GPUCompactBuffers
     pos_origin = origin === nothing ? zero(SVector{D, Float64}) : origin
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
         ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact, boundary_only = compact,
-        pack_vel_rho, origin = pos_origin)
+        pack_vel_rho, pack_position, origin = pos_origin)
 end
 
 # Host copy of a device vector; converted element-wise when the host element
@@ -395,7 +449,7 @@ function _copy_unshifted!(dst::AbstractVector{SVector{D, E}}, src::AbstractVecto
     return dst
 end
 
-function _download_unshifted!(dst::AbstractVector{SVector{D, E}}, src::CuVector{SVector{D, S}},
+function _download_unshifted!(dst::AbstractVector{SVector{D, E}}, src::AbstractVector{SVector{D, S}},
                               origin::SVector{D, Float64}; skip_zero::Bool = false) where {D, E, S}
     iszero(origin) && return _download!(dst, src)
     return _copy_unshifted!(dst, Array(src), origin; skip_zero)
@@ -516,7 +570,8 @@ are separate page-locked allocations; release them with `free!`.
 """
 mutable struct OutputDownload{D}
     fields::Vector{Symbol}          # `Position` and the downloaded fields, in the order of `buffers`
-    buffers::Vector{AbstractVector} # pinned staging buffer (or VelRho component view) per field
+    buffers::Vector{AbstractVector} # pinned staging buffer (or component view) per field
+    pos4::Any                       # single pinned `Vector{Pos4{3, Float32}}` for canonical Pos4, or `nothing`
     vel_rho::Any                    # single pinned `Vector{VelRho{3, Float32}}` for canonical VelRho, or `nothing`
     acc_rate::Any                   # single pinned `Vector{AccRate{3, Float32}}` for canonical AccRate, or `nothing`
     cid::Vector{Int32}              # pinned cell ids (empty unless the cells are exported)
@@ -539,7 +594,7 @@ end
 function OutputDownload{D}(fields, buffers, cid, ghost_index, floating, memory, event,
                            changing_fields, rebuild_count) where {D}
     zero_t = ntuple(_ -> Int32(0), Val(D))
-    return OutputDownload{D}(fields, buffers, nothing, nothing, cid, ghost_index, floating, memory, event,
+    return OutputDownload{D}(fields, buffers, nothing, nothing, nothing, cid, ghost_index, floating, memory, event,
         changing_fields, rebuild_count, zero(SVector{D, Float64}),
         Int32[], Int32[], zero_t, zero_t, false, false, CartesianIndex{D}[])
 end
@@ -549,11 +604,12 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
     names = Symbol[:Position, fields...]
     length(names) <= 8 * sizeof(UInt) || throw(ArgumentError("Too many particle fields for the output download mask."))
     foreach(f -> require_particle_field(gpu, f), fields)
+    stage_pos4 = has_canonical_pos4(gpu)
     stage_vr = has_canonical_vel_rho(gpu) && any(f -> f in (:Velocity, :Density), names)
     stage_ar = has_canonical_acc_rate(gpu) && (:Acceleration in names)
     changing_fields = UInt(0)
     for (i, f) in pairs(names)
-        if !(f in (:ID, :Type, :GroupMarker)) && !(stage_vr && f in (:Velocity, :Density)) && !(stage_ar && f === :Acceleration)
+        if !(f in (:ID, :Type, :GroupMarker)) && !(stage_pos4 && f === :Position) && !(stage_vr && f in (:Velocity, :Density)) && !(stage_ar && f === :Acceleration)
             changing_fields |= UInt(1) << (i - 1)
         end
     end
@@ -564,10 +620,13 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
         push!(memory, mem)
         return unsafe_wrap(Array, convert(Ptr{T}, mem), n)
     end
+    pos4 = stage_pos4 ? pinned(eltype(gpu.Pos4), length(gpu.Pos4)) : nothing
     vel_rho = stage_vr ? pinned(eltype(gpu.VelRho), length(gpu.VelRho)) : nothing
     acc_rate = stage_ar ? pinned(eltype(gpu.AccRate), length(gpu.AccRate)) : nothing
     buffers = AbstractVector[
-        if stage_vr && f === :Velocity
+        if stage_pos4 && f === :Position
+            Pos4PosView(pos4)
+        elseif stage_vr && f === :Velocity
             VelRhoVelView(vel_rho)
         elseif stage_vr && f === :Density
             VelRhoRhoView(vel_rho)
@@ -597,7 +656,7 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
             pinned(eltype(src), length(src))
         end)
     end
-    return OutputDownload{D}(names, buffers, vel_rho, acc_rate, cid, ghost_index, body_state, memory,
+    return OutputDownload{D}(names, buffers, pos4, vel_rho, acc_rate, cid, ghost_index, body_state, memory,
         CuEvent(CUDA.EVENT_DISABLE_TIMING), changing_fields, nothing, gpu.origin,
         grid_linear, grid_header, zero_t, zero_t, false, false, CartesianIndex{D}[])
 end
@@ -636,11 +695,14 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
     while !iszero(pending)
         i = trailing_zeros(pending) + 1
         f = dl.fields[i]
-        if (dl.vel_rho === nothing || !(f in (:Velocity, :Density))) && (dl.acc_rate === nothing || f !== :Acceleration)
+        if (dl.pos4 === nothing || f !== :Position) &&
+                (dl.vel_rho === nothing || !(f in (:Velocity, :Density))) &&
+                (dl.acc_rate === nothing || f !== :Acceleration)
             copy_async!(dl.buffers[i], getproperty(gpu, f))
         end
         pending &= pending - UInt(1)
     end
+    dl.pos4 === nothing || copy_async!(dl.pos4, gpu.Pos4)
     dl.vel_rho === nothing || copy_async!(dl.vel_rho, gpu.VelRho)
     dl.acc_rate === nothing || copy_async!(dl.acc_rate, gpu.AccRate)
     reuse_order || isempty(dl.cid) || copy_async!(dl.cid, gpu.CellID)
@@ -673,6 +735,9 @@ end
 # writer's slab buffer and only needs to carry auxiliary/measurement fields).
 function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where {D}
     selected = fields === nothing ? nothing : Set{Symbol}(fields)
+    need_pos4 = prototype.pos4 !== nothing &&
+        (selected === nothing || (:Position in selected))
+    pos4 = need_pos4 ? similar(prototype.pos4) : nothing
     need_vr = prototype.vel_rho !== nothing &&
         (selected === nothing || any(f -> f in (:Velocity, :Density), selected))
     vel_rho = need_vr ? similar(prototype.vel_rho) : nothing
@@ -680,7 +745,9 @@ function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where
         (selected === nothing || (:Acceleration in selected))
     acc_rate = need_ar ? similar(prototype.acc_rate) : nothing
     buffers = AbstractVector[
-        if prototype.vel_rho !== nothing && f === :Velocity
+        if prototype.pos4 !== nothing && f === :Position
+            need_pos4 ? Pos4PosView(pos4) : eltype(buf)[]
+        elseif prototype.vel_rho !== nothing && f === :Velocity
             need_vr ? VelRhoVelView(vel_rho) : eltype(buf)[]
         elseif prototype.vel_rho !== nothing && f === :Density
             need_vr ? VelRhoRhoView(vel_rho) : eltype(buf)[]
@@ -696,7 +763,7 @@ function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where
     need_ghosts = prototype.ghost_index !== nothing &&
         (selected === nothing || any(f -> f in (:GhostPoints, :GhostNormals), selected))
     zero_t = ntuple(_ -> Int32(0), Val(D))
-    return OutputDownload{D}(prototype.fields, buffers, vel_rho, acc_rate, similar(prototype.cid),
+    return OutputDownload{D}(prototype.fields, buffers, pos4, vel_rho, acc_rate, similar(prototype.cid),
         need_ghosts ? similar(prototype.ghost_index) : nothing,
         prototype.floating === nothing ? nothing : map(similar, prototype.floating),
         CUDA.HostMemory[], prototype.event, UInt(0), nothing, prototype.origin,
@@ -735,10 +802,12 @@ function collect_download!(frame::OutputDownload{D}, staging::OutputDownload{D};
                            export_scale = nothing) where {D}
     CUDA.synchronize(staging.event)
     for (f, dst, src) in zip(frame.fields, frame.buffers, staging.buffers)
+        staging.pos4 !== nothing && f === :Position && continue
         staging.vel_rho !== nothing && f in (:Velocity, :Density) && continue
         staging.acc_rate !== nothing && f === :Acceleration && continue
         isempty(dst) || copyto!(dst, src)
     end
+    frame.pos4 === nothing || copyto!(frame.pos4, staging.pos4)
     frame.vel_rho === nothing || copyto!(frame.vel_rho, staging.vel_rho)
     frame.acc_rate === nothing || copyto!(frame.acc_rate, staging.acc_rate)
     copyto!(frame.cid, staging.cid)
@@ -937,10 +1006,11 @@ The driver instead uses the existing reorder scratch, which is idle between
 rebuilds. Fixed entries are initialized after sorting and left untouched during
 steps. Neighbor reads remain dense, without an index map or extra allocation.
 """
-struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS}
+struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS}
     dρdtI::DR
     Velocityₙ⁺::VV
-    Positionₙ⁺::CuVector{SVector{D, TP}}
+    Positionₙ⁺::PV
+    Pos4ₙ⁺::P4
     ρₙ⁺::DV
     InvDensity::IC
     Pressure::IC
@@ -1003,6 +1073,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               shifting::Bool = true, shifting_metric::Bool = shifting, reuse_predictors::Bool = false,
                               share_pos_cells::Bool = reuse_predictors,
                               pack_vel_rho::Bool = false,
+                              pack_position::Bool = false,
                               acc_rate = nothing,
                               cache_interaction_fields::Bool = false,
                               fuse_predictor::Bool = false, pairwise_timestep::Bool = false,
@@ -1023,6 +1094,15 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
     pcₙ⁺ = TP === T ? nothing : (share_pos_cells && !fuse_predictor ? pc : CuVector{PosCell{D, T}}(undef, n))
     use_vr = pack_vel_rho && D == 3 && T === Float32 && !dual_time_stepping
+    use_p4 = pack_position && D == 3 && TP === Float32 && !dual_time_stepping
+    if use_p4 && !reuse_predictors
+        pos4ₙ⁺ = CuVector{Pos4{D, TP}}(undef, n)
+        fill!(pos4ₙ⁺, Pos4{D, TP}(zero(SVector{D, TP}), zero(TP)))
+        posₙ⁺ = Pos4PosView(pos4ₙ⁺)
+    else
+        pos4ₙ⁺ = nothing
+        posₙ⁺ = CUDA.zeros(SVector{D, TP}, reuse_predictors ? 0 : n)
+    end
     # Canonical VelRho4 lives on GPUParticles (accepted) and either gpu.scratch.VelRho
     # (when ReusePredictors = true) or VelRhoₙ⁺ here (when ReusePredictors = false),
     # eliminating the separate accepted/predictor VelRho shadow copies.
@@ -1052,14 +1132,15 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     images = periodic_images ? PeriodicImageWorkspace{D,T,TP}(n; reach=image_reach, x_reach=image_x_reach,
         max_cells=image_max_cells, deterministic=image_deterministic, cache_fields=cache_interaction_fields,
         preserve_pair_order=!dual_time_stepping, partitioned=partitioned_images && !dual_time_stepping,
-        pack_vel_rho=use_vr) : nothing
+        pack_vel_rho=use_vr, pack_position=use_p4) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
     rate_buf = acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate)
-    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal)}(
+    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal)}(
         rate_buf,
         velₙ⁺,
-        CUDA.zeros(SVector{D, TP}, reuse_predictors ? 0 : n),
+        posₙ⁺,
+        pos4ₙ⁺,
         rhoₙ⁺,
         inverse_density,
         pressure,
@@ -1084,6 +1165,7 @@ end
 function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaData{D, T, S, K, B}; kernel=nothing,
                               fuse_predictor::Bool = false,
                               pack_vel_rho::Bool = has_canonical_vel_rho(gpu) && meta.GPUPackVelRho,
+                              pack_position::Bool = has_canonical_pos4(gpu) && meta.GPUPackPosition,
                               partitioned_images::Bool = false) where {D, T, S, K, B}
     !fuse_predictor || B === NoMDBC || throw(ArgumentError("Fused predictors require NoMDBC support"))
     !pack_vel_rho || has_canonical_vel_rho(gpu) ||
@@ -1097,6 +1179,7 @@ function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaDat
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor,
         pack_vel_rho = pack_vel_rho && meta.VariableResolution === nothing,
+        pack_position = pack_position && meta.VariableResolution === nothing,
         acc_rate = gpu.AccRate,
         periodic = meta.Periodicity !== nothing,
         dual_time_stepping = meta.TimeSteppingMode isa DualSPHysicsSymplectic,
@@ -1160,6 +1243,7 @@ function GPUSupportArrays{D, T}(n::Integer, meta::SimulationMetaData{D, T, S, K,
         shifting_metric = !meta.GPUCompactBuffers,
         share_pos_cells = meta.GPUCompactBuffers,
         pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
+        pack_position = meta.GPUPackPosition && meta.VariableResolution === nothing,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         periodic = meta.Periodicity !== nothing,
         dual_time_stepping = meta.TimeSteppingMode isa DualSPHysicsSymplectic,
@@ -1359,15 +1443,18 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
     end
     s = gpu.scratch
     reconstruct = isempty(s.Acceleration) && !isempty(gpu.Acceleration)
+    canonical_pos4 = has_canonical_pos4(gpu)
     canonical_vr = has_canonical_vel_rho(gpu)
     canonical_ar = has_canonical_acc_rate(gpu) && !reconstruct
-    fields = filter(f -> (!canonical_vr || !(f in (:Velocity, :Density))) && (!canonical_ar || f !== :Acceleration) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
+    fields = filter(f -> (!canonical_pos4 || f !== :Position) && (!canonical_vr || !(f in (:Velocity, :Density))) && (!canonical_ar || f !== :Acceleration) && !isempty(getproperty(s, f)), PERSISTENT_FIELDS)
     compact_ghosts = gpu.BoundarySlot !== nothing
     srcs = (map(f -> getproperty(gpu, f), fields)...,
+        (canonical_pos4 ? (gpu.Pos4,) : ())...,
         (canonical_vr ? (gpu.VelRho,) : ())...,
         (canonical_ar ? (gpu.AccRate,) : ())...,
         (compact_ghosts ? (gpu.BoundarySlot,) : ())..., cl.CellIDScratch)
     dsts = (map(f -> getproperty(s, f), fields)...,
+        (canonical_pos4 ? (s.Pos4,) : ())...,
         (canonical_vr ? (s.VelRho,) : ())...,
         (canonical_ar ? (s.AccRate,) : ())...,
         (compact_ghosts ? (s.BoundarySlot,) : ())..., gpu.CellID)
@@ -1376,7 +1463,9 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
 
     # Swap the two sets of persistent arrays.
     gpu.scratch = (
-        Position = gpu.Position, Velocity = gpu.Velocity, Density = gpu.Density,
+        Position = gpu.Position,
+        Pos4 = canonical_pos4 ? gpu.Pos4 : s.Pos4,
+        Velocity = gpu.Velocity, Density = gpu.Density,
         VelRho = canonical_vr ? gpu.VelRho : s.VelRho,
         ID = gpu.ID, Type = gpu.Type,
         GroupMarker = gpu.GroupMarker,
@@ -1387,6 +1476,9 @@ function rebuild_cell_list!(gpu::GPUParticles, cl::CellListWorkspace, InverseCut
         AccRate = canonical_ar ? gpu.AccRate : s.AccRate,
     )
     gpu.Position      = s.Position
+    if canonical_pos4
+        gpu.Pos4 = s.Pos4
+    end
     gpu.Velocity      = s.Velocity
     gpu.Density       = s.Density
     if canonical_vr
@@ -2331,21 +2423,20 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
         motion, floating, external_forces, rotation, open_boundary)
     use_vel_rho = has_canonical_vel_rho(gpu) &&
         (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
+    use_pos4 = has_canonical_pos4(gpu) &&
+        (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.Pos4 !== nothing)
     use_sph_clip = configuration.effective.spherical_row_clip &&
-        !(floating !== nothing && hasproperty(floating, :mechanics)) &&
         (cl.periodicity === nothing || sup.PeriodicImages !== nothing) &&
         density_observer === nothing
     use_net_disp_rebuild = configuration.effective.net_displacement_rebuild &&
-        !(floating !== nothing && hasproperty(floating, :mechanics)) &&
         density_observer === nothing
     use_origin_shift = configuration.effective.origin_shift &&
-        !(floating !== nothing && hasproperty(floating, :mechanics)) &&
         (!iszero(gpu.origin) || state.configuration === nothing || state.configuration.effective.origin_shift)
     configuration = merge(configuration, (; effective = merge(configuration.effective,
         (; origin_shift = use_origin_shift,
            pair_coordinates = resolve_pair_coordinates(configuration.effective.pair_coordinates, use_origin_shift),
            fuse_predictor, partitioned_cell_list = cl.partitioned,
-           pack_vel_rho = use_vel_rho, spherical_row_clip = use_sph_clip,
+           pack_vel_rho = use_vel_rho, pack_position = use_pos4, spherical_row_clip = use_sph_clip,
            net_displacement_rebuild = use_net_disp_rebuild,
            sparse_grid = is_sparse(cl),
            rebuild_skin = (use_sph_clip || use_net_disp_rebuild) ? configuration.effective.rebuild_skin : 0.0))))
@@ -2849,7 +2940,6 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         validate_simple_mdbc_motion(SimMotion, BMode)
     validate_periodic_motion(SimMotion, SimMetaData.Periodicity)
     use_origin_shift = origin_shift_enabled(SimMetaData) &&
-        SimRigidBodyDynamics === nothing &&
         (SimStateSampling === nothing || sample_floating)
     damping = prepare_damping(SimDamping, Val(Dimensions))
     SimMetaData.GPUTimestepDiagnosticsEvery >= 0 || throw(ArgumentError("GPUTimestepDiagnosticsEvery must be nonnegative"))
@@ -3028,7 +3118,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             partitioned = SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) &&
                 !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces) &&
-                SimRigidBodyDynamics === nothing && SimDensityObserver === nothing
+                SimDensityObserver === nothing &&
+                (SimRigidBodyDynamics === nothing || any(==(Fluid), SimParticles.Type))
             device_periodicity = if SimMetaData.Periodicity === nothing || iszero(gpu.origin)
                 SimMetaData.Periodicity
             else
@@ -3075,9 +3166,10 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary)
         pack_vel_rho = has_canonical_vel_rho(gpu)
+        pack_position = has_canonical_pos4(gpu)
         if !workspace_reused
             sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor, pack_vel_rho,
-                partitioned_images = cl.partitioned)
+                pack_position, partitioned_images = cl.partitioned)
         end
         if sup.dual_state !== nothing && sup.dual_state.images !== nothing &&
             all(isfinite,SimTimeStepping.domain_min) && all(isfinite,SimTimeStepping.domain_max)
@@ -3095,19 +3187,19 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         state.configuration = cleaning_configuration(state.configuration,divergence_cleaning)
         effective_vel_rho = has_canonical_vel_rho(gpu) &&
             (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
+        effective_pos4 = has_canonical_pos4(gpu) &&
+            (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.Pos4 !== nothing)
         effective_sph_clip = state.configuration.effective.spherical_row_clip &&
-            !(floating !== nothing && hasproperty(floating, :mechanics)) &&
             (cl.periodicity === nothing || sup.PeriodicImages !== nothing) &&
             SimDensityObserver === nothing
         effective_net_disp_rebuild = state.configuration.effective.net_displacement_rebuild &&
-            !(floating !== nothing && hasproperty(floating, :mechanics)) &&
             SimDensityObserver === nothing
         state.configuration = merge(state.configuration,
             (; effective = merge(state.configuration.effective,
                 (; origin_shift = use_origin_shift,
                    pair_coordinates = resolve_pair_coordinates(state.configuration.effective.pair_coordinates, use_origin_shift),
                    fuse_predictor, partitioned_cell_list = cl.partitioned,
-                   pack_vel_rho = effective_vel_rho, spherical_row_clip = effective_sph_clip,
+                   pack_vel_rho = effective_vel_rho, pack_position = effective_pos4, spherical_row_clip = effective_sph_clip,
                    net_displacement_rebuild = effective_net_disp_rebuild,
                    sparse_grid = is_sparse(cl),
                    rebuild_skin = (effective_sph_clip || effective_net_disp_rebuild) ? state.configuration.effective.rebuild_skin : 0.0))))

@@ -41,7 +41,7 @@ using StaticArrays
 
 using ..Constraints: axial_spring_force, axial_coulomb_force
 using ..SimulationGeometry
-using ..GPUCellGrid: thread_index, compact_nonzero!, store_vel_rho!, update_cell_overflow!, VelRhoVelView
+using ..GPUCellGrid: thread_index, compact_nonzero!, store_vel_rho!, update_cell_overflow!, block_update_cell_overflow!, VelRhoVelView
 using ..GPUStepState
 using ..GPUKernels: lanes_sum, store_pos_cell!, store_pos_cell_overflow!, ELEMENTWISE_THREADS
 
@@ -828,7 +828,7 @@ function launch_floating_particles!(floating, PosOut, VelOut, PosIn, ParticleTyp
     n == 0 && return nothing
     if hasproperty(floating, :mechanics)
         return place_native_rigid_particles!(floating, PosOut, VelOut, particle_ids, ParticleType, GroupMarker, step, final;
-            pos_cells, cells = CellID, grid, support = H)
+            pos_cells, cells = CellID, grid, support = H, vel_rho, Density, cell_overflow)
     end
     center, velocity, omega = final ? (floating.center, floating.velocity, floating.omega) :
                                       (floating.center_half, floating.velocity_half, floating.omega_half)

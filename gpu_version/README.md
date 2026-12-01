@@ -4106,6 +4106,24 @@ ncu --profile-from-start off --set full --target-processes all -o target_gpu_pro
     julia --project=gpu_version gpu_version/benchmark/profile_target_gpu.jl --ncu-profile --case dambreak3d
 ```
 
+### Newton's 3rd Law half-stencil interactions (`GPUSymmetricInteractions`, opt-in)
+
+`GPUSymmetricInteractions = true` enables a Newton's-3rd-law half-stencil warp-subgroup interaction kernel (`symmetric_interaction_kernel!`) for uniform-grid 2D/3D `Float32` radial runs (`WendlandC2`, `ZeroDensityDiffusion` / `LinearDensityDiffusion` / `ZeroGravityLinearDensityDiffusion`, `ZeroViscosity` / `ArtificialViscosity` / `Laminar`, `NoMDBC` or `SimpleMDBC`, `NoShifting`, `NoKernelOutput`, `GPUCellSubdivision = 1`, `position_type === Float32`, nonperiodic, no sparse grid or auxiliary force/body systems). Each 32-thread warp processes `P = 4` consecutive cell-sorted particles across `K = 8` neighbor lanes, visits each pair `(i, j)` with `j > i` once over the upper half-stencil (`2` rows in 2D, `5` rows in 3D), reduces equal-and-opposite updates for `j` across the 4 subgroup lanes via full-warp shuffles (`0xffffffff`), and scatters once per subgroup with relaxed fire-and-forget PTX global reductions (`red.relaxed.gpu.global.add.f32`). Derivatives accumulate into a dedicated `N3LAcc` device buffer that `half_step_kernel!` and `final_step_kernel!` zero on consume without extra zeroing launches while preserving exact `Acceleration` output. Because atomic scatter order varies, `Float32` rounding is non-deterministic at machine epsilon; unsupported modes fall back cleanly to `interaction_kernel!`.
+
+Paired warmed alternating A/B measurements on `NVIDIA RTX A1000 Laptop GPU` (`sm_86`, 1.50 MiB L2, `R = 1, Rx = 4`, CUDA graphs, matching step/rebuild counts):
+
+| Case (`Float32`, `GPUOriginShift = true`) | Integrator | `N` | Baseline → `GPUSymmetricInteractions` | Paired Ratio (Speed-Up) | Wins |
+| --- | --- | ---: | ---: | ---: | :---: |
+| `StillWedgeMDBC` (4.0 s, solver-only, vs `short_walk=true`) | Symplectic | 3,027 | `320.52 → 299.35 ms` | `0.9348` (**+6.52%**, `1.07×`) | 9/9 |
+| `StillWedgeMDBC` (4.0 s, solver-only, vs `short_walk=false`) | Symplectic | 3,027 | `306.69 → 298.82 ms` | `0.9759` (**+2.41%**, `1.02×`) | 9/9 |
+| `StillWedgeMDBC` (4.0 s, full 0.01 s VTKHDF + grid output) | Symplectic | 3,027 | `377.36 → 358.26 ms` | `0.9541` (**+4.59%**, `1.05×`) | 9/9 |
+| `StillWedgeMDBC` (4.0 s, solver-only) | SingleNeighbor | 3,027 | `218.79 → 209.35 ms` | `0.9504` (**+4.96%**, `1.05×`) | 9/9 |
+| `DamBreak3D_dp0.02` (0.15 s, solver-only) | Symplectic | 17,446 | `401.46 → 307.09 ms` | `0.7649` (**+23.51%**, `1.31×`) | 5/5 |
+| `DamBreak3D_dp0.02` (0.15 s, solver-only) | SingleNeighbor | 17,446 | `214.40 → 175.60 ms` | `0.8192` (**+18.08%**, `1.22×`) | 4/5 |
+| `DamBreak3D_dp0.0085` (0.02 s, overflows 1.5 MiB L2) | Symplectic | 171,496 | `1298.92 → 1292.03 ms` | `1.0254` (`-2.54%`) | 2/5 |
+
+`GPUSymmetricInteractions` defaults to `false` in `SimulationMetaData` and is enabled by default in [example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) (toggle with `run_still_wedge(symmetric_interactions = false)`). Focused tests live in [test/symmetric_interactions.jl](test/symmetric_interactions.jl).
+
 ### L2 cache persistence / access policy windows (`L2AccessPolicy`, opt-in)
 
 `RunSimulation(...; SimL2Policy = L2AccessPolicy(...))` attaches CUDA compute-capability `>= 8.0` L2 persisting set-aside (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`) and per-kernel `CUaccessPolicyWindow` hints onto interaction and mDBC launches — including CUDA Graph kernel nodes on both primary and concurrent wall streams — with zero overhead when disabled (`SimL2Policy = nothing`, the default).

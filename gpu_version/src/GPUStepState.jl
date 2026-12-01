@@ -86,6 +86,7 @@ mutable struct StepState{T}
     primed::Bool        # the reduction workspace holds a valid reduction for the next `dt`
     readbacks::Int      # number of host read backs (device synchronizations of the loop)
     radial_interactions::Bool
+    symmetric_interactions::Bool
     scalar_sps_viscosity::Bool
     preload_interaction_types::Bool
     interaction_always_inline::Bool
@@ -115,7 +116,7 @@ function StepState{T}(; dt = zero(T), time = zero(T), dx = zero(T), iteration::I
     raw_dev = CuArray(raw_host)
     f = unsafe_wrap(CuArray, CuPtr{Float64}(pointer(raw_dev)), NUM_F; own = false)
     i = unsafe_wrap(CuArray, CuPtr{Int32}(pointer(raw_dev, STATE_F_BYTES + 1)), NUM_I; own = false)
-    return StepState{T}(raw_dev, raw_host, f, i, fh, ih, false, 0, false, false, false, false, false, nothing, 0, 0, 0, false, nothing,
+    return StepState{T}(raw_dev, raw_host, f, i, fh, ih, false, 0, false, false, false, false, false, false, nothing, 0, 0, 0, false, nothing,
                         Dict{Tuple{UInt, Int, Int}, CUDA.CuGraphExec}(), CUDA.zeros(Int32, 1))
 end
 

@@ -7,7 +7,7 @@ using ..SimulationMetaDataConfiguration
 using ..SimulationMetaDataConfiguration: periodic_images_enabled
 using ..SPHDensityDiffusionModels: ZeroDensityDiffusion, FourtakasDensityDiffusion
 using ..SPHViscosityModels: ZeroViscosity, LaminarSPS, ArtificialViscosity
-using ..GPUKernels: choose_lanes, interaction_options
+using ..GPUKernels: choose_lanes, interaction_options, symmetric_interactions_supported
 
 export effective_configuration
 
@@ -58,7 +58,9 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
     options = interaction_options(kernel, diffusion, viscosity;
         radial = meta.GPURadialInteractions, scalar_sps = meta.GPUScalarSPSViscosity,
         preload_types = meta.GPUPreloadInteractionTypes)
+    symmetric_supported = symmetric_interactions_supported(kernel, diffusion, viscosity)
     requested = (; radial_interactions = meta.GPURadialInteractions,
+        symmetric_interactions = meta.GPUSymmetricInteractions,
         fuse_predictor = meta.GPUFusePredictor,
         variable_resolution = meta.VariableResolution !== nothing,
         interaction_always_inline = meta.GPUInteractionAlwaysInline,
@@ -80,21 +82,31 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         sparse_grid = meta.GPUSparseGrid,
         periodic_cell_coordinates = meta.GPUPeriodicCellCoordinates, periodic_images=meta.GPUPeriodicImages)
     capabilities = (; radial_interactions = options.radial_supported,
+        symmetric_interactions = symmetric_supported,
         scalar_sps_viscosity = options.scalar_sps_supported, preload_interaction_types = options.preload_types_supported)
     lanes = meta.VariableResolution !== nothing ? 1 : meta.GPULanesPerParticle <= 0 ? choose_lanes(particle_count, Val(D)) : meta.GPULanesPerParticle
     mdbc = mdbc_launch_shape(meta, lanes)
     position_type = position_float_type(meta)
     origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
         meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+    use_symmetric = meta.GPUSymmetricInteractions && options.radial && symmetric_supported &&
+        T === Float32 && position_type === Float32 && D in (2, 3) &&
+        S === NoShifting && K === NoKernelOutput && (B === NoMDBC || B === SimpleMDBC) &&
+        meta.Periodicity === nothing && meta.VariableResolution === nothing &&
+        !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
+        meta.GPUCellSubdivision == 1 && !meta.GPUSparseGrid
     effective = (; sph_kernel = typeof(kernel.kernel), kernel_regularization = kernel.η²,
         variable_resolution = meta.VariableResolution === nothing ? nothing :
             (; method=:two_domain_mls,region=meta.VariableResolution.region,follow=meta.VariableResolution.follow,
                 include_buffers=meta.VariableResolution.include_buffers,particle_reserve=meta.VariableResolution.particle_reserve,
                 coarse_smoothing_length=kernel.h,fine_smoothing_length=meta.VariableResolution.fine_kernel === nothing ?
                     kernel.h/meta.VariableResolution.region.ratio : meta.VariableResolution.fine_kernel.h),
-        kernel_normalization = kernel.αD, interaction_kernel = :interaction_kernel!,
+        kernel_normalization = kernel.αD,
+        interaction_kernel = use_symmetric ? :symmetric_interaction_kernel! : :interaction_kernel!,
         interaction_path = options.radial ? :radial : :reference,
-        radial_interactions = options.radial, scalar_sps_viscosity = options.scalar_sps,
+        radial_interactions = options.radial,
+        symmetric_interactions = use_symmetric,
+        scalar_sps_viscosity = options.scalar_sps,
         preload_interaction_types = options.preload_types,
         interaction_always_inline = meta.GPUInteractionAlwaysInline,
         interaction_fastmath = meta.GPUInteractionFastMath,
@@ -128,7 +140,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
                 periodic_images=meta.TimeSteppingMode.periodic_images) : nothing,
         kernel_output_mode = K, cell_subdivision = meta.GPUCellSubdivision,
         x_cell_subdivision = meta.GPUXCellSubdivision,
-        partitioned_cell_list = meta.GPUPartitionedCellList && meta.VariableResolution === nothing &&
+        partitioned_cell_list = !use_symmetric && meta.GPUPartitionedCellList && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
             !(D == 2 && B === NoMDBC && meta.GPUBoundaryForces),
         pack_vel_rho = meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
@@ -149,13 +161,13 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)) ? meta.GPURebuildSkin : 0.0,
         periodicity = meta.Periodicity,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
-        fuse_predictor = meta.GPUFusePredictor && meta.GPUInteractionFastMath && B === NoMDBC &&
+        fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath && B === NoMDBC &&
             meta.TimeSteppingMode isa SymplecticTimeStepping && meta.Periodicity === nothing && meta.VariableResolution === nothing,
         boundary_forces = meta.GPUBoundaryForces, deterministic_sort = meta.GPUDeterministicSort,
         clip_timestep_to_output = meta.GPUClipTimeStepToOutput,
         interaction_threads = meta.GPUInteractionThreads, lanes_per_particle = lanes,
         mdbc_threads = mdbc.threads, mdbc_lanes_per_ghost = mdbc.lanes,
-        short_row_bit_walk = meta.GPUShortRowBitWalk && meta.VariableResolution === nothing &&
+        short_row_bit_walk = !use_symmetric && meta.GPUShortRowBitWalk && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && lanes <= 32 && 32 % lanes == 0,
         use_graph = meta.GPUUseGraph && !meta.GPUSyncTimers,
         max_steps_per_sync = meta.GPUSyncTimers ? 1 : max(1, meta.GPUMaxStepsPerSync))
@@ -163,7 +175,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
     if meta.VariableResolution !== nothing
         effective = merge(effective,(;position_type=Float64,
             cell_subdivision=1,x_cell_subdivision=1,
-            interaction_fastmath=false,radial_interactions=false,scalar_sps_viscosity=false,preload_interaction_types=false,force_fusion=false,
+            interaction_fastmath=false,radial_interactions=false,symmetric_interactions=false,scalar_sps_viscosity=false,preload_interaction_types=false,force_fusion=false,
             interaction_path=:reference,viscosity_path=viscosity isa ZeroViscosity ? :disabled : :reference_ordered,cache_interaction_fields=false,
             boundary_forces=D == 3 && B === UpdatedMDBC,lanes_per_particle=1,compact_buffers=false,async_output=false,
             output_buffer_bytes=0,max_steps_per_sync=meta.GPUSyncTimers ? 1 : clamp(meta.GPUMaxStepsPerSync,1,256)))
@@ -190,6 +202,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
                 (:GPUXCellSubdivision,meta.GPUXCellSubdivision,1),
                 (:GPUInteractionFastMath,meta.GPUInteractionFastMath,false),
                 (:GPURadialInteractions,meta.GPURadialInteractions,false),
+                (:GPUSymmetricInteractions,meta.GPUSymmetricInteractions,false),
                 (:GPUScalarSPSViscosity,meta.GPUScalarSPSViscosity,false),
                 (:GPUPreloadInteractionTypes,meta.GPUPreloadInteractionTypes,false),
                 (:GPUCacheInteractionFields,meta.GPUCacheInteractionFields,false),
@@ -213,6 +226,19 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
     if meta.VariableResolution === nothing && requested.radial_interactions && !effective.radial_interactions
         push!(fallbacks, (; option = :GPURadialInteractions, requested = true, effective = false,
             reason = :unsupported_kernel_or_models))
+    end
+    if meta.VariableResolution === nothing && requested.symmetric_interactions && !effective.symmetric_interactions
+        sym_reason = !options.radial ? :requires_radial_interactions :
+            !symmetric_supported ? :unsupported_kernel_or_models :
+            T !== Float32 || position_type !== Float32 ? :requires_float32_positions :
+            !(B === NoMDBC || B === SimpleMDBC) ? :unsupported_boundary_mode :
+            S !== NoShifting || K !== NoKernelOutput ? :unsupported_shifting_or_kernel_output :
+            meta.Periodicity !== nothing ? :unsupported_periodicity :
+            meta.TimeSteppingMode isa DualSPHysicsSymplectic ? :unsupported_time_stepping :
+            meta.GPUCellSubdivision != 1 || meta.GPUSparseGrid ? :requires_uniform_reach_one_grid :
+            :unsupported_configuration
+        push!(fallbacks, (; option = :GPUSymmetricInteractions, requested = true, effective = false,
+            reason = sym_reason))
     end
     if meta.VariableResolution === nothing && requested.scalar_sps_viscosity && !effective.scalar_sps_viscosity
         push!(fallbacks, (; option = :GPUScalarSPSViscosity, requested = true, effective = false,

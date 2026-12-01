@@ -238,6 +238,22 @@ stationary nonperiodic DBC runs with interaction fast math enabled. The driver
 keeps predictor caches and cell-relative positions separate from gather inputs.
 Prediction inherits interaction fast math and can change trajectories slightly;
 set this option to false for the separate predictor and its smaller scratch use.
+
+`GPUSymmetricInteractions = true` opts into a Newton's-3rd-law half-stencil
+interaction kernel (`symmetric_interaction_kernel!`) for supported uniform-grid
+`Float32` radial runs (`NoMDBC` or `SimpleMDBC`, `NoShifting`, `NoKernelOutput`,
+`GPUCellSubdivision = 1`, `position_type === Float32`, nonperiodic, no sparse
+grid or auxiliary force/body systems). Each 32-thread warp processes a group of
+`P = 4` consecutive cell-sorted particles across `K = 8` neighbor lanes, visits
+each pair `(i, j)` with `j > i` once over the upper half-stencil, reduces `j`'s
+equal-and-opposite force/continuity updates across the `P` lanes via warp
+shuffles, and scatters once per subgroup with relaxed PTX global reductions
+(`red.relaxed.gpu.global.add.f32`). Derivatives accumulate into a dedicated
+device buffer (`N3LAcc`) that the predictor/final integration kernels zero on
+consume, preserving exact `Acceleration` output without extra zeroing launches.
+Because atomic scatter order varies, `Float32` rounding is non-deterministic at
+machine epsilon. Defaults to `false`; unsupported configurations fall back
+automatically to the standard gather kernel.
 With periodic copies, the dense source capacity also holds its own two cache
 fields. Capacity is twice the original count, adding another
 `4 * sizeof(FloatType)` bytes per original beyond the original-state cache.
@@ -437,6 +453,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUInteractionAlwaysInline::Bool # force inlining only in the interaction kernel
     GPUInteractionFastMath::Bool # relaxed arithmetic only in the interaction kernel
     GPURadialInteractions::Bool  # opt-in scalar Wendland arithmetic and symmetric linear diffusion
+    GPUSymmetricInteractions::Bool # opt-in Newton's 3rd law half-stencil warp-subgroup interactions
     GPUScalarSPSViscosity::Bool   # separate opt-in rank-one SPS stress arithmetic (changes rounding)
     GPUPreloadInteractionTypes::Bool # reuse reference linear-diffusion type predicates (changes rounding)
     GPUBoundaryForces::Bool      # also evaluate the momentum equation for boundary particles (CPU parity)
@@ -610,6 +627,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUInteractionAlwaysInline::Bool        = true,
         GPUInteractionFastMath::Bool            = true,
         GPURadialInteractions::Bool             = false,
+        GPUSymmetricInteractions::Bool          = false,
         GPUScalarSPSViscosity::Bool              = false,
         GPUPreloadInteractionTypes::Bool        = true,
         GPUBoundaryForces::Bool                 = true,
@@ -663,7 +681,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         OutputVariables, OpenLogFile, TimeSteppingMode, VariableResolution,
         GPUSyncTimers, GPUDeterministicSort, GPUMaxCells, GPUInteractionThreads, GPULanesPerParticle,
         GPUMDBCThreads, GPUMDBCLanesPerGhost, GPUShortRowBitWalk,
-        GPUInteractionAlwaysInline, GPUInteractionFastMath, GPURadialInteractions, GPUScalarSPSViscosity,
+        GPUInteractionAlwaysInline, GPUInteractionFastMath, GPURadialInteractions, GPUSymmetricInteractions, GPUScalarSPSViscosity,
         GPUPreloadInteractionTypes,
         GPUBoundaryForces, GPUAsyncOutput, GPUMaxStepsPerSync, GPUUseGraph, GPUClipTimeStepToOutput,
         GPULegacyTimestep,

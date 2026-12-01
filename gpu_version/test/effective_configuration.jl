@@ -38,7 +38,7 @@ end
             GPUDoublePosition = true, GPUCacheInteractionFields = true, GPUCellSubdivision = 2)
         kernel = SPHKernelInstance{D,T}(WendlandC2(); dx = T(0.02))
         config = effective_configuration(meta, kernel, LinearDensityDiffusion(), LaminarSPS(); particle_count = 8)
-        @test config.capabilities == (; radial_interactions = true, scalar_sps_viscosity = true, preload_interaction_types = true)
+        @test config.capabilities == (; radial_interactions = true, symmetric_interactions = false, scalar_sps_viscosity = true, preload_interaction_types = true)
         @test config.effective.sph_kernel === WendlandC2
         @test config.effective.interaction_kernel === :interaction_kernel!
         @test config.effective.interaction_path === :radial

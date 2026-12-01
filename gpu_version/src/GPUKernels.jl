@@ -75,9 +75,10 @@ using ..GPUDivergenceCleaning: cleaning_psi, cleaning_derivative!, cleaning_pred
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic, is_planar_shifting, shifting_fraction
 
-export launch_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
+export launch_interactions!, launch_symmetric_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
        launch_prepare_interactions!, launch_finish!, launch_commit!, launch_step_reduction!, launch_pos_cells!,
-       step_map, step_reduce, choose_lanes, radial_interactions_supported, scalar_sps_supported, ELEMENTWISE_THREADS
+       step_map, step_reduce, choose_lanes, radial_interactions_supported, symmetric_interactions_supported,
+       symmetric_interaction_blocks, SYMMETRIC_DEFAULT_THREADS, scalar_sps_supported, ELEMENTWISE_THREADS
 
 const ELEMENTWISE_THREADS = REDUCE_THREADS
 const FULL_MASK = 0xffffffff
@@ -2797,7 +2798,8 @@ function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            ParticleType, GroupMarker, motion, step, SimConstants,
                            PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure,
                            reuse_predictors::Val, ::Val{FirstMotion}, carried::Val, n::Int32, cleaning = nothing,
-                           vel_rho_half = nothing, cell_overflow = nothing, vel_rho_src = nothing) where {FirstMotion}
+                           vel_rho_half = nothing, cell_overflow = nothing, vel_rho_src = nothing,
+                           acc_source = nothing, ::Val{ClearRate} = Val(false)) where {FirstMotion, ClearRate}
     step_active(step) || return nothing
     i = thread_index()
     T = eltype(Density)
@@ -2809,13 +2811,24 @@ function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
         @inbounds begin
             type = ParticleType[i]
             cleaning_predict!(cleaning,i,type,step_dt(step))
-            acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+            if acc_source !== nothing
+                if carried isa Val{false}
+                    acc_in = load_vec(acc_source, i)
+                    rate_in = dρdtI[i]
+                else
+                    acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+                end
+                store_vec!(acc_source, i, zero(acc_in))
+                ClearRate && (dρdtI[i] = zero(rate_in))
+            else
+                acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+            end
             acc, ov = predict_particle!(i, Positionₙ⁺, Velocityₙ⁺, ρₙ⁺, Position, Velocity, Density,
                 ParticleType, acc_in, rate_in, step, SimConstants,
                 PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure, reuse_predictors, carried,
                 vel_rho_half, cell_overflow, FirstMotion ? nothing : vel_rho_src)
             if type != Frozen
-                carried isa Val{false} && store_acc!(Acceleration, dρdtI, i, acc, rate_in)
+                carried isa Val{false} && acc_source === nothing && store_acc!(Acceleration, dρdtI, i, acc, rate_in)
                 if motion !== nothing && type == Moving
                     apply_motion!(i, Position, Velocity, ParticleType, GroupMarker, motion, dt₂, TotalTime)
                     if cell_overflow !== nothing
@@ -2854,7 +2867,8 @@ function launch_half_step!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            pos_cells = nothing, CellID = nothing, grid = nothing, SimKernel = nothing,
                            boundary_mode = SimpleMDBC(), first_motion::Bool = false, reuse_predictors::Bool = false,
                            inverse_density = nothing, pressure = nothing, carried::Bool = false, cleaning = nothing,
-                           vel_rho_half = nothing, cell_overflow = nothing)
+                           vel_rho_half = nothing, cell_overflow = nothing,
+                           acc_source = nothing, clear_rate::Bool = false)
     n = length(Position)
     n == 0 && return nothing
     canonical_dst = vel_rho_pair(Velocityₙ⁺, ρₙ⁺)
@@ -2870,7 +2884,7 @@ function launch_half_step!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
         Position, Velocity, Acceleration, Density, dρdtI,
         ParticleType, GroupMarker, motion, step, SimConstants,
         pos_cells, CellID, grid, H, boundary_mode, inverse_density, pressure, Val(reuse_predictors), Val(first_motion), Val(carried), Int32(n), cleaning,
-        vel_rho_half, cell_overflow, vel_rho_src)
+        vel_rho_half, cell_overflow, vel_rho_src, acc_source, Val(clear_rate))
     return nothing
 end
 
@@ -2933,7 +2947,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
                             PosCells, CellID, gridarg, InvDensity, NextInvDensity, NextPressure,
                             diagnostic_partial, particle_ids, damping, ::Val{CommitStep}, n::Int32, cleaning = nothing, pair_signal = nothing,
                             batch_end = nothing, vel_rho = nothing, cell_overflow = nothing,
-                            vel_rho_half = nothing) where {FlagShift, CommitStep}
+                            vel_rho_half = nothing, acc_source = nothing, ::Val{ClearRate} = Val(false)) where {FlagShift, CommitStep, ClearRate}
     step_active(step) || return nothing
     dt = step_dt(step)
     (; g, ρ₀) = SimConstants
@@ -2951,6 +2965,10 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         type = ParticleType[i]
         cleaning_commit!(cleaning,i,type,dt)
         if type == Frozen
+            if acc_source !== nothing
+                store_vec!(acc_source, i, zero(eltype(acc_source)))
+                ClearRate && (dρdtI[i] = zero(T))
+            end
             ρ = canonical_dst ? load_vel_rho(vel_rho, i).rho : Density[i]
             if !canonical_dst
                 store_vel_rho!(vel_rho, i, Velocity[i], ρ)
@@ -2979,7 +2997,13 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
 
         # DensityEpsi! followed by LimitDensityAtBoundary! (CPU order: "07
         # Final Density", "08 Final LimitDensityAtBoundary")
-        acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+        if acc_source !== nothing
+            acc_in = load_vec(acc_source, i)
+            rate_in = dρdtI[i]
+            store_vec!(acc_source, i, zero(acc_in))
+        else
+            acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+        end
         epsi = -divide_by_density(rate_in, InvDensity, i, ρ_half) * dt
         ρ   *= (2 - epsi) / (2 + epsi)
         ρ    = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_half : limit_density(ρ, ρ₀, ML)
@@ -2995,7 +3019,11 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
 
         # FullTimeStep
         acc = acc_in + ConstructGravitySVector(acc_in, g * GravityFactorValue(T, type))
-        store_acc!(Acceleration, dρdtI, i, acc, rate_in)
+        stored_rate = (acc_source !== nothing && ClearRate) ? zero(rate_in) : rate_in
+        store_acc!(Acceleration, dρdtI, i, acc, stored_rate)
+        if acc_source !== nothing && ClearRate && !(Acceleration isa AccRateAccView)
+            dρdtI[i] = zero(rate_in)
+        end
         v = v_old + acc * dt * ML
 
         # Symplectic corrector: the position moves with the half step velocity
@@ -3124,7 +3152,8 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
                             pos_cells = nothing, CellID = nothing, grid = nothing, commit_step::Bool = false,
                             inverse_density = nothing, next_inverse_density = nothing, next_pressure = nothing,
                             diagnostics = nothing, particle_ids = nothing, damping = (), cleaning = nothing, pair_signal = nothing,
-                            batch_end = nothing, vel_rho = nothing, cell_overflow = nothing, vel_rho_half = nothing)
+                            batch_end = nothing, vel_rho = nothing, cell_overflow = nothing, vel_rho_half = nothing,
+                            acc_source = nothing, clear_rate::Bool = false)
     commit_step && red.nblocks != 1 && throw(ArgumentError("fused commit requires one reduction block"))
     commit_step && batch_end !== nothing && throw(ArgumentError("a single-block commit and a batch-end completion are exclusive"))
     batch_end === nothing || step isa StepState ||
@@ -3160,7 +3189,7 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
         red.partial, FlagShift, boundary_mode, ghost_points, ghost_normals, boundary_slots,
         pos_cells, CellID, grid, inverse_density, next_inverse_density, next_pressure,
         diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n), cleaning, pair_signal, batch_end,
-        vel_rho, cell_overflow, vel_rho_half)
+        vel_rho, cell_overflow, vel_rho_half, acc_source, Val(clear_rate))
     return nothing
 end
 
@@ -3345,5 +3374,6 @@ function launch_commit!(state::StepState)
 end
 
 include("GPUDualSymplectic.jl")
+include("GPUSymmetricInteractions.jl")
 
 end # module

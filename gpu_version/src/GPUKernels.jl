@@ -58,6 +58,7 @@ using StaticArrays
 using LinearAlgebra
 
 using ..SPHKernels
+using ..GPUL2Policy: resolve_l2_window, with_l2_window
 using ..SPHViscosityModels
 using ..SPHDensityDiffusionModels
 using ..SimulationEquations
@@ -1802,7 +1803,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                               wall_dispatch = nothing,
                               stationary_walls::Val = Val(false), has_floating::Val = Val(false),
                               vel_rho = nothing, cell_overflow = nothing,
-                              spherical_row_clip::Val = Val(false))
+                              spherical_row_clip::Val = Val(false),
+                              l2_policy = nothing)
     density_budget === nothing || (
         lanes isa Val{1} && radial isa Val{false} && viscous_dt === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion} &&
@@ -1898,6 +1900,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
             throw(ArgumentError("Pair signal partials require one slot per interaction block"))
     end
     pair_signal_precleared || reset_pair_signal!(pair_signal,step)
+    l2_win = resolve_l2_window(l2_policy, Pairs, Velocity, vel_rho, CellStart, Acceleration, dρdtI;
+        n_fluid = n_fluid === nothing ? nothing : Int(n_fluid))
     if wall_cell_start !== nothing
         n_fluid_dev !== nothing || throw(ArgumentError("Partitioned interactions require n_fluid_dev"))
         viscous_dt === nothing && density_budget === nothing ||
@@ -1954,17 +1958,19 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
             s2 = wall_dispatch.stream
             CUDA.record(wall_dispatch.fork, s1)
             CUDA.wait(wall_dispatch.fork, s2)
-            @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=fluid_blocks partitioned_fluid_interaction_kernel!(
-                dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
-                Pairs, Position, Density, Velocity, ParticleType, SimParticles,
-                CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
-                SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                FlagKernel, FlagShift, lanes, boundary_data, inverse_density, pressure,
-                use_radial, use_scalar_sps, frozen_particles, include_gravity,
-                interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
-                cleaning, pair_signal, short_row_bit_walk,
-                vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
+            with_l2_window(s1, l2_win) do
+                @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=fluid_blocks partitioned_fluid_interaction_kernel!(
+                    dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
+                    Pairs, Position, Density, Velocity, ParticleType, SimParticles,
+                    CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
+                    SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                    FlagKernel, FlagShift, lanes, boundary_data, inverse_density, pressure,
+                    use_radial, use_scalar_sps, frozen_particles, include_gravity,
+                    interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
+                    cleaning, pair_signal, short_row_bit_walk,
+                    vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
+            end
             # Convert on s1 (current owner) so launching on s2 never triggers
             # CUDA.jl's stream-ownership synchronization during graph capture.
             wall_raw_args = (dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
@@ -1979,41 +1985,47 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid)
             wall_dev_args = map(CUDA.cudaconvert, wall_raw_args)
             k_wall = @cuda launch=false always_inline=always_inline fastmath=fastmath partitioned_wall_interaction_kernel!(wall_dev_args...)
-            GC.@preserve wall_raw_args k_wall(wall_dev_args...; threads = threads, blocks = wall_blocks, stream = s2)
+            with_l2_window(s2, l2_win) do
+                GC.@preserve wall_raw_args k_wall(wall_dev_args...; threads = threads, blocks = wall_blocks, stream = s2)
+            end
             CUDA.record(wall_dispatch.join, s2)
             CUDA.wait(wall_dispatch.join, s1)
             return nothing
         end
 
         if fluid_blocks > 0
-            @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=fluid_blocks partitioned_fluid_interaction_kernel!(
-                dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
-                Pairs, Position, Density, Velocity, ParticleType, SimParticles,
-                CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
-                SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                FlagKernel, FlagShift, lanes, boundary_data, inverse_density, pressure,
-                use_radial, use_scalar_sps, frozen_particles, include_gravity,
-                interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
-                cleaning, pair_signal, short_row_bit_walk,
-                vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
+            with_l2_window(CUDA.stream(), l2_win) do
+                @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=fluid_blocks partitioned_fluid_interaction_kernel!(
+                    dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
+                    Pairs, Position, Density, Velocity, ParticleType, SimParticles,
+                    CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
+                    SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                    FlagKernel, FlagShift, lanes, boundary_data, inverse_density, pressure,
+                    use_radial, use_scalar_sps, frozen_particles, include_gravity,
+                    interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
+                    cleaning, pair_signal, short_row_bit_walk,
+                    vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
+            end
         end
         if need_trailing_clear
             clear_pair_signal_partials!(pair_signal, step, fluid_blocks)
         end
 
         if run_walls
-            @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=wall_blocks partitioned_wall_interaction_kernel!(
-                dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
-                Pairs, Position, Density, Velocity, ParticleType, SimParticles,
-                CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
-                SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n),
-                use_radial, use_scalar_sps, frozen_particles, include_gravity,
-                interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
-                cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
-                vel_rho, cell_overflow, spherical_row_clip,
-                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid)
+            with_l2_window(CUDA.stream(), l2_win) do
+                @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=wall_blocks partitioned_wall_interaction_kernel!(
+                    dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
+                    Pairs, Position, Density, Velocity, ParticleType, SimParticles,
+                    CellStart, wall_cell_start, n_fluid_dev, CellID, grid, step,
+                    SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                    FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n),
+                    use_radial, use_scalar_sps, frozen_particles, include_gravity,
+                    interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
+                    cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
+                    vel_rho, cell_overflow, spherical_row_clip,
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid)
+            end
         end
         return nothing
     end
@@ -2022,13 +2034,15 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         boundary_forces isa Val{false} && FlagKernel isa Val{false} && FlagShift isa Val{false} &&
         viscous_dt === nothing && pair_signal === nothing && cleaning === nothing && density_budget === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion}
-    @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=cld(n * K, threads) interaction_kernel!(
-        dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
-        Pairs, Position, Density, Velocity, ParticleType, SimParticles,
-        CellStart, CellID, grid, step,
-        SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-        FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
-        vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor)
+    with_l2_window(CUDA.stream(), l2_win) do
+        @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=cld(n * K, threads) interaction_kernel!(
+            dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
+            Pairs, Position, Density, Velocity, ParticleType, SimParticles,
+            CellStart, CellID, grid, step,
+            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+            FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
+            vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor)
+    end
     return nothing
 end
 
@@ -2629,16 +2643,20 @@ function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, 
                       compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing, periodicity = nothing,
                       ghost_normals = nothing, periodic_bounds = nothing, reset_dry::Val = Val(false), floating_pose = nothing,
                       fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
-                      cell_overflow = nothing, spherical_row_clip::Val = Val(false), ghost_cache = nothing)
+                      cell_overflow = nothing, spherical_row_clip::Val = Val(false), ghost_cache = nothing,
+                      l2_policy = nothing)
     n = length(GhostIndex)
     n == 0 && return nothing
     vel_rho === nothing || Density isa VelRhoRhoView || Velocity !== nothing ||
         throw(ArgumentError("Packed VelRho updates in launch_mdbc! require Velocity"))
     K = typeof(lanes).parameters[1]
     Pairs = pos_cells === nothing ? Position : pos_cells
-    @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
-        Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
-        SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache)
+    l2_win = resolve_l2_window(l2_policy, Pairs, Velocity, vel_rho, CellStart, nothing, nothing; mdbc = true)
+    with_l2_window(CUDA.stream(), l2_win) do
+        @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
+            Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
+            SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache)
+    end
     return nothing
 end
 

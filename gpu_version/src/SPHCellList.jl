@@ -36,6 +36,7 @@ using ..SPHViscosityModels
 using ..SPHDensityDiffusionModels
 using ..GPUReductions
 using ..GPUStepState
+using ..GPUL2Policy: L2AccessPolicy, activate_l2_set_aside!, restore_l2_set_aside!, reset_persisting_l2!
 using ..ExternalForces: prepare_external_forces, launch_external_forces!
 using ..DampingZones: prepare_damping, shift_damping, launch_damping!
 using ..GPUDivergenceCleaning: DivergenceCleaning, CleaningWorkspace, validate_cleaning,
@@ -1692,7 +1693,8 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
         cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing),cleaning_half),pair_signal=collect_pair_signal ? get(ctx,:pair_signal,sup.PairSignal) : nothing,
         wall_cell_start = wall_cell_start_arg, n_fluid_dev, n_fluid, wall_dispatch = use_partitioned ? get(ctx, :wall_dispatch, nothing) : nothing,
         stationary_walls, has_floating,
-        vel_rho, cell_overflow, spherical_row_clip)
+        vel_rho, cell_overflow, spherical_row_clip,
+        l2_policy = get(ctx, :l2_policy, nothing))
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
 end
@@ -1750,6 +1752,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
     spherical_row_clip = get(ctx, :spherical_row_clip, Val(false))
     ghost_cache = get(ctx, :ghost_cache, nothing)
     fluid_only = Val(cl.partitioned && get(ctx, :open_boundary, nothing) === nothing)
+    l2_policy = get(ctx, :l2_policy, nothing)
     if boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
@@ -1761,7 +1764,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
-            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache)
+            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, l2_policy)
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
             cl.CellStart, kernel_grid(cl), step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
@@ -1770,7 +1773,7 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = sup.InvDensity,
             pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
-            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache)
+            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache, l2_policy)
     end
     return nothing
 end
@@ -2369,7 +2372,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                         divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
                         sample_deadline = Inf, clip_to_sample = false, pair_signal = sup.PairSignal,
                         pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false,
-                        ghost_cache = nothing, wall_dispatch = nothing) where {Dimensions, FloatType, SMode, KMode, BMode, LMode,
+                        ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing) where {Dimensions, FloatType, SMode, KMode, BMode, LMode,
                                                    SDD <: SPHDensityDiffusion, SV <: SPHViscosity}
     validate_shifting(SMode, SimMetaData.TimeSteppingMode, SimMetaData.VariableResolution)
     if divergence_cleaning !== nothing
@@ -2499,7 +2502,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
              density_observer, pair_signal, stationary_walls, ghost_cache,
              wall_dispatch = timed ? nothing : wall_dispatch,
              use_vel_rho, cell_overflow, spherical_row_clip, rebuild_skin, rebuild_limit,
-             net_disp_rebuild = use_net_disp_rebuild)
+             net_disp_rebuild = use_net_disp_rebuild, l2_policy)
 
     frame_time = next_output_time(SimMetaData)
     t_out = min(frame_time, sample_deadline)
@@ -2661,6 +2664,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
                     preserve_pressure = cl.nrebuilds == 0, kernel = SimKernel,
                     logger, time = SimMetaData.TotalTime, iteration = SimMetaData.Iteration,
                     inactive_particles = open_boundary !== nothing, sort_inactive = open_boundary === nothing)
+                reset_persisting_l2!(l2_policy)
                 if cl.generation != generation
                     # Fluid freezing changed the partitioned fluid/wall launch split.
                     invalidate_graphs!(state)
@@ -2854,6 +2858,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
     SimRotation::Union{Nothing,RotationMotion} = nothing,
     SimMotion::Union{Nothing,PrescribedMotion,MotionSystem} = nothing,
     ParaviewPressureRange = nothing,
+    SimL2Policy::Union{Nothing, L2AccessPolicy} = nothing,
     ) where {Dimensions, FloatType, SMode, KMode, BMode, LMode, SV <: SPHViscosity, SDD <: SPHDensityDiffusion}
 
     validate_shifting(SMode, SimTimeStepping, SimMetaData.VariableResolution)
@@ -3567,6 +3572,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         (; stream = CuStream(; flags = CUDA.STREAM_NON_BLOCKING),
            fork = CuEvent(CUDA.EVENT_DISABLE_TIMING),
            join = CuEvent(CUDA.EVENT_DISABLE_TIMING)) : nothing
+    active_l2_policy, saved_l2_limit = activate_l2_set_aside!(SimL2Policy)
 
     final_floating = nothing
     try
@@ -3594,7 +3600,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
                                                                  SimConstants, gpu, cl, sup, red, motion, state;
                                                                  floating = floating, external_forces, damping = device_damping, divergence_cleaning, rotation, open_boundary,logger = SimLogger, diagnostics,
                                                                  density_observer = SimDensityObserver, output_clip_times = SimOutputClipTimes,
-                                                                 sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache, wall_dispatch)
+                                                                 sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache, wall_dispatch,
+                                                                 l2_policy = active_l2_policy)
             accepted_time = SimMetaData.TotalTime
             if sample_index <= length(sample_times) && accepted_time >= sample_deadline
                 if sample_floating
@@ -3690,6 +3697,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             run_status = "failed"
             rethrow()
         finally
+            restore_l2_set_aside!(saved_l2_limit)
             finalize_output!(run_status)
         end
     end

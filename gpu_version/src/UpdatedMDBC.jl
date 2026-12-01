@@ -270,7 +270,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                periodicity = nothing, periodic_bounds = nothing, mirror_viscosity::Bool = true,
                                normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false),
                                vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false),
-                               ghost_cache = nothing)
+                               ghost_cache = nothing, l2_policy = nothing)
     n = length(GhostIndex)
     n == 0 && return nothing
     canonical_vr = vel_rho_pair(Velocity, Density)
@@ -285,10 +285,13 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
     slot = Int32(prepared ? coefficient_slot : 1)
     K = typeof(lanes).parameters[1]
     pairs = pos_cells === nothing ? Position : pos_cells
-    @cuda threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
-        Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
-        CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
-        inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
-        Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache)
+    l2_win = resolve_l2_window(l2_policy, pairs, Velocity, vel_rho, CellStart, nothing, nothing; mdbc = true)
+    with_l2_window(CUDA.stream(), l2_win) do
+        @cuda threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
+            Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
+            CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
+            inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
+            Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache)
+    end
     return nothing
 end

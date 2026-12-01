@@ -4106,6 +4106,12 @@ ncu --profile-from-start off --set full --target-processes all -o target_gpu_pro
     julia --project=gpu_version gpu_version/benchmark/profile_target_gpu.jl --ncu-profile --case dambreak3d
 ```
 
+### L2 cache persistence / access policy windows (`L2AccessPolicy`, opt-in)
+
+`RunSimulation(...; SimL2Policy = L2AccessPolicy(...))` attaches CUDA compute-capability `>= 8.0` L2 persisting set-aside (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`) and per-kernel `CUaccessPolicyWindow` hints onto interaction and mDBC launches — including CUDA Graph kernel nodes on both primary and concurrent wall streams — with zero overhead when disabled (`SimL2Policy = nothing`, the default).
+
+Across 5-round paired warmed alternating A/B sweeps on an `NVIDIA RTX A1000 Laptop GPU` (`sm_86`, 1.50 MiB L2, 1.03 MiB max persisting L2) spanning 55k (`Duckling3D_MDBC_dp0.01`), 171k (`DamBreak3D_dp0.0085`, `Position` and `PosCells`), and 517k (`DamBreak3D_517k`) 3D cases at `R = 1, Rx = 4` and `R = 2, Rx = 4 + SphClip`, every persisting policy (`:pairs`, `:vel_rho`, `:cell_start`, with `NORMAL` or `STREAMING` miss policy, `100%/50%/25%` set-aside, and fluid-prefix windows) monotonically regressed with set-aside size (up to **-7.85%** on `517k R = 2`), while `:outputs_streaming` on `AccRate` (`0 B` set-aside) was neutral (`1.0000x–1.0010x`) with bit-exact (`0.0`) parity. Because cell-sorted gather warps sweep linearly across a moving 3D spatial slab, persisting set-aside pins finished slabs behind the wavefront and starves co-accessed arrays in the normal L2 pool. L2 persistence therefore remains disabled by default; see [`benchmark/l2_persistence.md`](benchmark/l2_persistence.md) and [`benchmark/l2_persistence.jl`](benchmark/l2_persistence.jl) to re-test on high-L2 desktop GPUs (e.g. RTX 5080 / 64 MiB L2) up to 1M–2M particles.
+
 ### Stationary mDBC ghost-query cache and precomputed Wendland C2 gradient constants
 
 - **Precomputed `WendlandC2` gradient constants:** `SPHKernelInstance` caches

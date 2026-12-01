@@ -36,6 +36,7 @@ module SPHExampleGPU
         "ProduceHDFVTK.jl",
         "ExternalForces.jl",
         "GPUCellGrid.jl",
+        "GPUL2Policy.jl",
         "GPUKernels.jl",
         "OpenBoundaries.jl",
         "PrescribedRotation.jl",
@@ -148,6 +149,9 @@ module SPHExampleGPU
            OccupiedCellsWorkspace, occupied_cells_gpu!, map_floor,
            reach, x_reach, is_sparse, active_brick_count, active_cell_count,
            PosCell, CellRow, cell_rows, cell_size, pos_cell, pair_vector
+
+    using .GPUL2Policy
+    export L2AccessPolicy, l2_persistence_capabilities
 
     using .GPUKernels
     export launch_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,

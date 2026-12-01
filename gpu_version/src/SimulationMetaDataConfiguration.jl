@@ -239,6 +239,18 @@ keeps predictor caches and cell-relative positions separate from gather inputs.
 Prediction inherits interaction fast math and can change trajectories slightly;
 set this option to false for the separate predictor and its smaller scratch use.
 
+`GPUFuseCorrector = true` combines the corrector interaction gather and final
+particle integration (`Position`, `Velocity`, `Density`, `Acceleration`,
+`PosCells`, `cell_overflow`, and optional next-state caches) for stationary
+nonperiodic uniform-grid runs with `GPUInteractionFastMath = true`,
+`!GPULegacyTimestep`, `!GPUSymmetricInteractions`, `NoShifting`, and `NoMDBC`
+or `SimpleMDBC`. Each interaction block reduces squared norms
+`max(‖v‖², ‖a‖², ‖xₙ⁺ - x‖², pair_rate)` (avoiding `Inf` under `fastmath` and
+eliminating per-particle `sqrt`/division in the timestep reduction), and a
+1-block strict-math `finish_kernel!` recovers `dt1 = max_a2 > 0 ? sqrt(h / sqrt(max_a2)) : Inf`,
+commits the step, and selects the next timestep. Corrector integration inherits
+interaction fast math and can change trajectories slightly. Defaults to `false`.
+
 `GPUSymmetricInteractions = true` opts into a Newton's-3rd-law half-stencil
 interaction kernel (`symmetric_interaction_kernel!`) for supported uniform-grid
 `Float32` radial runs (`NoMDBC` or `SimpleMDBC`, `NoShifting`, `NoKernelOutput`,
@@ -480,6 +492,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUPeriodicImages::Bool      # dense periodic force sources for supported DBC runs
     GPUCacheInteractionFields::Bool # cache reciprocal density for interaction loops
     GPUFusePredictor::Bool       # fuse stationary DBC prediction into the first symplectic gather
+    GPUFuseCorrector::Bool       # fuse stationary final integration and squared-norm reduction into the corrector gather
     GPUCompactBuffers::Bool      # omit unused buffers and narrow GPU-only metadata when lossless
     GPUOutputQueueBytes::Int     # reusable host frames between collector and disk writer
     GPUOutputBufferBytes::Int    # host memory that holds output frames before they are written to the file
@@ -654,6 +667,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUPeriodicImages::Bool                 = true,
         GPUCacheInteractionFields::Bool         = false,
         GPUFusePredictor::Bool                  = true,
+        GPUFuseCorrector::Bool                  = false,
         GPUCompactBuffers::Bool                 = true,
         GPUOutputQueueBytes::Int                = 256 * 2^20,
         GPUOutputBufferBytes::Int               = 256 * 2^20,
@@ -688,7 +702,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
         GPUPackVelRho, GPUPackPosition, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild, GPUSparseGrid,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
-        GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
+        GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUFuseCorrector, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery,
     )
 end

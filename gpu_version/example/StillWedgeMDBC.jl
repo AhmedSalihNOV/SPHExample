@@ -21,8 +21,9 @@ function run_still_wedge(;
     open_log_file::Bool = true,
     generate_pdf_report::Bool = GeneratePDFReport,
     legacy_timestep::Bool = false,
-    symmetric_interactions::Bool = !legacy_timestep,
-    short_row_bit_walk::Bool = time_stepping isa SymplecticTimeStepping && !legacy_timestep && !symmetric_interactions,
+    symmetric_interactions::Bool = false,
+    fuse_corrector::Bool = !legacy_timestep && !symmetric_interactions,
+    short_row_bit_walk::Bool = false,
 )
     Dimensions = 2
     FloatType = Float32
@@ -78,6 +79,7 @@ function run_still_wedge(;
         GPULegacyTimestep = legacy_timestep,
         GPURadialInteractions = true,
         GPUSymmetricInteractions = symmetric_interactions,
+        GPUFuseCorrector = fuse_corrector,
         GPUCacheInteractionFields = false,
         GPUXCellSubdivision = 4,
         GPUShortRowBitWalk = short_row_bit_walk,

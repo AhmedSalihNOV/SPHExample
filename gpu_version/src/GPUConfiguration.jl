@@ -62,6 +62,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
     requested = (; radial_interactions = meta.GPURadialInteractions,
         symmetric_interactions = meta.GPUSymmetricInteractions,
         fuse_predictor = meta.GPUFusePredictor,
+        fuse_corrector = meta.GPUFuseCorrector,
         variable_resolution = meta.VariableResolution !== nothing,
         interaction_always_inline = meta.GPUInteractionAlwaysInline,
         interaction_fastmath = meta.GPUInteractionFastMath,
@@ -163,6 +164,11 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath && B === NoMDBC &&
             meta.TimeSteppingMode isa SymplecticTimeStepping && meta.Periodicity === nothing && meta.VariableResolution === nothing,
+        fuse_corrector = !use_symmetric && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
+            !meta.GPULegacyTimestep && S === NoShifting && (B === NoMDBC || B === SimpleMDBC) &&
+            (meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
+            meta.Periodicity === nothing && meta.VariableResolution === nothing &&
+            meta.GPUTimestepDiagnosticsEvery == 0,
         boundary_forces = meta.GPUBoundaryForces, deterministic_sort = meta.GPUDeterministicSort,
         clip_timestep_to_output = meta.GPUClipTimeStepToOutput,
         interaction_threads = meta.GPUInteractionThreads, lanes_per_particle = lanes,
@@ -175,7 +181,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
     if meta.VariableResolution !== nothing
         effective = merge(effective,(;position_type=Float64,
             cell_subdivision=1,x_cell_subdivision=1,
-            interaction_fastmath=false,radial_interactions=false,symmetric_interactions=false,scalar_sps_viscosity=false,preload_interaction_types=false,force_fusion=false,
+            interaction_fastmath=false,radial_interactions=false,symmetric_interactions=false,fuse_corrector=false,scalar_sps_viscosity=false,preload_interaction_types=false,force_fusion=false,
             interaction_path=:reference,viscosity_path=viscosity isa ZeroViscosity ? :disabled : :reference_ordered,cache_interaction_fields=false,
             boundary_forces=D == 3 && B === UpdatedMDBC,lanes_per_particle=1,compact_buffers=false,async_output=false,
             output_buffer_bytes=0,max_steps_per_sync=meta.GPUSyncTimers ? 1 : clamp(meta.GPUMaxStepsPerSync,1,256)))
@@ -203,6 +209,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
                 (:GPUInteractionFastMath,meta.GPUInteractionFastMath,false),
                 (:GPURadialInteractions,meta.GPURadialInteractions,false),
                 (:GPUSymmetricInteractions,meta.GPUSymmetricInteractions,false),
+                (:GPUFuseCorrector,meta.GPUFuseCorrector,false),
                 (:GPUScalarSPSViscosity,meta.GPUScalarSPSViscosity,false),
                 (:GPUPreloadInteractionTypes,meta.GPUPreloadInteractionTypes,false),
                 (:GPUCacheInteractionFields,meta.GPUCacheInteractionFields,false),
@@ -239,6 +246,18 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             :unsupported_configuration
         push!(fallbacks, (; option = :GPUSymmetricInteractions, requested = true, effective = false,
             reason = sym_reason))
+    end
+    if meta.VariableResolution === nothing && requested.fuse_corrector && !effective.fuse_corrector
+        fc_reason = use_symmetric ? :symmetric_interactions_selected :
+            !meta.GPUInteractionFastMath ? :requires_interaction_fastmath :
+            meta.GPULegacyTimestep ? :requires_pairwise_timestep :
+            S !== NoShifting ? :unsupported_shifting_mode :
+            !(B === NoMDBC || B === SimpleMDBC) ? :unsupported_boundary_mode :
+            meta.Periodicity !== nothing ? :unsupported_periodicity :
+            meta.GPUTimestepDiagnosticsEvery != 0 ? :unsupported_timestep_diagnostics :
+            :unsupported_time_stepping
+        push!(fallbacks, (; option = :GPUFuseCorrector, requested = true, effective = false,
+            reason = fc_reason))
     end
     if meta.VariableResolution === nothing && requested.scalar_sps_viscosity && !effective.scalar_sps_viscosity
         push!(fallbacks, (; option = :GPUScalarSPSViscosity, requested = true, effective = false,

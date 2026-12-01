@@ -76,7 +76,7 @@ using ..GPUDivergenceCleaning: cleaning_psi, cleaning_derivative!, cleaning_pred
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic, is_planar_shifting, shifting_fraction
 
 export launch_interactions!, launch_symmetric_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
-       launch_prepare_interactions!, launch_finish!, launch_commit!, launch_step_reduction!, launch_pos_cells!,
+       launch_prepare_interactions!, launch_finish!, launch_commit!, launch_step_reduction!, launch_squared_step_reduction!, launch_pos_cells!,
        step_map, step_reduce, choose_lanes, radial_interactions_supported, symmetric_interactions_supported,
        symmetric_interaction_blocks, SYMMETRIC_DEFAULT_THREADS, scalar_sps_supported, ELEMENTWISE_THREADS
 
@@ -469,7 +469,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                              ::Val{FuseReferenceForces} = Val(false), cleaning = nothing, pair_signal = nothing, density_budget = nothing,
                              ::Val{ShortRowBitWalk} = Val(false), ::Val{SkipDBCWallPairs} = Val(false),
                              vel_rho = nothing, cell_overflow = nothing, ::Val{SphClip} = Val(false),
-                             boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip}
+                             boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
+                             corrector_output = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -629,7 +630,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         if viscous_dt !== nothing
                             pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) * inverse_distance)
                         end
-                        if pair_signal !== nothing
+                        if pair_signal !== nothing || corrector_output !== nothing
                             pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) / (xᵢⱼ² + SimKernel.η²))
                         end
                         density_symmetric_term = Radial ? radial_factor * dot(vᵢⱼ, xᵢⱼ) : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
@@ -825,6 +826,10 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     end
 
     pred_ov = zero(T)
+    corr_v2 = zero(T)
+    corr_a2 = zero(T)
+    corr_d2 = zero(T)
+    corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
         if density_budget !== nothing
             density_budget.continuity[i] = continuity_budget
@@ -845,7 +850,13 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, ParticleType[source_i]))
         end
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants)
-        store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
+        if corrector_output !== nothing
+            acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
+                corrector_output, i, acc, dρdt, step, SimKernel, SimConstants)
+            store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, corrector_output.store_rate)
+        else
+            store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
+        end
         viscous_dt === nothing || (viscous_dt[i] = pair_rate)
         if FlagKernel
             Kernel[i]         = Wsum
@@ -859,6 +870,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         end
     end
     block_update_cell_overflow!(predictor_cell_overflow(predictor_output), pred_ov, Int32(2))
+    store_corrector_block_stats!(corrector_output, corr_v2, corr_a2, corr_d2, pair_rate, corr_ov, nothing)
     store_pair_signal!(pair_signal,pair_rate)
     return nothing
 end
@@ -1232,7 +1244,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                ::Val{FastMath} = Val(false),
                                                periodicity = nothing, periodic_bounds = nothing,
                                                target_indices = nothing, pair_order = nothing,
-                                               boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T)) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath}
+                                               boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
+                                               corrector_output = nothing) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1337,7 +1350,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                             Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
                                             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                             Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
-                                            Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal,
+                                            Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
+                                            pair_signal === nothing ? corrector_output : pair_signal,
                                             vel_rho, owner_i, anchor_i, pair_order)
                                 end
                             end
@@ -1413,7 +1427,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                                 Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                                 Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
-                                                interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho,
+                                                interaction_mass, ρ₀⁻¹, cleaning,
+                                                pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
                                                 owner_i, anchor_i, pair_order, boundary_visc_factor)
                                     end
                                 end
@@ -1460,6 +1475,10 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     end
 
     pred_ov = zero(T)
+    corr_v2 = zero(T)
+    corr_a2 = zero(T)
+    corr_d2 = zero(T)
+    corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
         type_out = FrozenParticles ? ParticleType[source_i] : Fluid
         if cleaning !== nothing
@@ -1475,7 +1494,13 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
         end
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants, Val(Fluid))
-        store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
+        if corrector_output !== nothing
+            acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
+                corrector_output, i, acc, dρdt, step, SimKernel, SimConstants, FrozenParticles ? nothing : Val(Fluid))
+            store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, corrector_output.store_rate)
+        else
+            store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
+        end
         if FlagKernel
             Kernel[i]         = Wsum
             KernelGradient[i] = ∇Wsum
@@ -1488,6 +1513,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         end
     end
     block_update_cell_overflow!(predictor_cell_overflow(predictor_output), pred_ov, Int32(2))
+    store_corrector_block_stats!(corrector_output, corr_v2, corr_a2, corr_d2, pair_rate, corr_ov, nothing)
     store_pair_signal!(pair_signal, pair_rate)
     return nothing
 end
@@ -1508,7 +1534,8 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                               periodicity = nothing, periodic_bounds = nothing,
                                               target_indices = nothing, pair_order = nothing,
                                               boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
-                                              ::Val{NativeRigid} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, SkipWallWall, SphClip, NativeRigid}
+                                              ::Val{NativeRigid} = Val(false),
+                                              corrector_output = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, SkipWallWall, SphClip, NativeRigid}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1603,7 +1630,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                     vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
                                     ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
                                     vᵢⱼ = vᵢ - vⱼ
-                                    if pair_signal !== nothing
+                                    if pair_signal !== nothing || corrector_output !== nothing
                                         pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) / (xᵢⱼ² + SimKernel.η²))
                                     end
                                     if Radial
@@ -1716,7 +1743,8 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                                     SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                                     Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                                     Val(FuseReferenceForces), boundary_data, offsets, InvDensity, Pressure,
-                                                    interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho,
+                                                    interaction_mass, ρ₀⁻¹, cleaning,
+                                                    pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
                                                     owner_i, anchor_i, pair_order, boundary_visc_factor)
                                         end
                                     end
@@ -1754,6 +1782,10 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
     end
 
     pred_ov = zero(T)
+    corr_v2 = zero(T)
+    corr_a2 = zero(T)
+    corr_d2 = zero(T)
+    corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
         if cleaning !== nothing
             density_i = Density[source_i]
@@ -1765,7 +1797,13 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, ParticleType[source_i]))
         end
         acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants)
-        store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
+        if corrector_output !== nothing
+            acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
+                corrector_output, i, acc, dρdt, step, SimKernel, SimConstants)
+            store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, corrector_output.store_rate)
+        else
+            store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
+        end
         if FlagKernel
             Kernel[i]         = Wsum
             KernelGradient[i] = ∇Wsum
@@ -1778,6 +1816,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
         end
     end
     block_update_cell_overflow!(predictor_cell_overflow(predictor_output), pred_ov, Int32(2))
+    store_corrector_block_stats!(corrector_output, corr_v2, corr_a2, corr_d2, pair_rate, corr_ov, pair_block_offset)
     store_pair_signal!(pair_signal, pair_rate, pair_block_offset)
     return nothing
 end
@@ -1796,6 +1835,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                               always_inline::Bool = true, fastmath::Bool = true, fuse_reference_forces::Bool = fastmath,
                               target_indices = nothing, target_count::Integer = length(Position), pair_order = nothing,
                               native_rigid::Val = Val(false), interaction_mass = nothing, predictor_output = nothing,
+                              corrector_output = nothing,
                               cleaning = nothing, pair_signal = nothing, density_budget = nothing,
                               pair_signal_precleared::Bool = false, pair_signal_trailing_zeroed::Bool = false,
                               short_row_bit_walk::Val = Val(false),
@@ -1866,6 +1906,25 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         pred_ov_buf = predictor_cell_overflow(predictor_output)
         pred_ov_buf === nothing || length(pred_ov_buf) >= 2 ||
             throw(DimensionMismatch("Fused predictor cell_overflow requires at least 2 slots to avoid read/write races"))
+    end
+    if corrector_output !== nothing
+        predictor_output === nothing || throw(ArgumentError("Fused predictor and fused corrector are mutually exclusive"))
+        target_indices === nothing && periodicity === nothing && boundary_data === nothing &&
+            include_gravity isa Val{false} && FlagShift isa Val{false} && cleaning === nothing ||
+            throw(ArgumentError("Fused corrector requires unmapped nonperiodic NoMDBC/SimpleMDBC targets without shifting, cleaning, or included gravity"))
+        inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho)
+        for output in (corrector_output.position, corrector_output.velocity, corrector_output.density,
+                       corrector_output.pos_cells, corrector_output.next_inverse_density, corrector_output.next_pressure,
+                       corrector_output.vel_rho)
+            output === nothing && continue
+            length(output) == n || throw(DimensionMismatch("Fused corrector destinations must cover every target"))
+            any(input -> input !== nothing && Base.mightalias(input, output), inputs) &&
+                throw(ArgumentError("Fused corrector destinations must not alias gather inputs"))
+        end
+        corr_blocks = wall_cell_start === nothing ? cld(n * K, threads) : (cld(n * K, threads) + 1)
+        length(corrector_output.partials) >= corr_blocks ||
+            throw(DimensionMismatch("Fused corrector partials require at least $corr_blocks slots"))
+        pair_signal = nothing
     end
     periodic_cell_coordinates && (periodicity === nothing || pos_cells === nothing) &&
         throw(ArgumentError("Periodic cell coordinates require periodicity and mixed-precision PosCell buffers"))
@@ -1948,8 +2007,9 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         need_trailing_clear = pair_signal isa PairSignalPartials &&
             (!run_walls || wall_pair_signal === nothing) &&
             !pair_signal_trailing_zeroed && fluid_blocks < length(pair_signal.values)
-        disjoint_pair_signal = !(wall_pair_signal isa PairSignalPartials) ||
-            fluid_blocks + wall_blocks <= length(wall_pair_signal.values)
+        disjoint_pair_signal = (!(wall_pair_signal isa PairSignalPartials) ||
+            fluid_blocks + wall_blocks <= length(wall_pair_signal.values)) &&
+            (corrector_output === nothing || fluid_blocks + wall_blocks <= length(corrector_output.partials))
         wall_pair_offset = disjoint_pair_signal ? DisjointPairOffset(Int32(fluid_blocks)) : Int32(fluid_blocks)
         use_concurrent_wall = wall_dispatch !== nothing && fluid_blocks > 0 && run_walls &&
             disjoint_pair_signal && !need_trailing_clear
@@ -1970,7 +2030,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output)
             end
             # Convert on s1 (current owner) so launching on s2 never triggers
             # CUDA.jl's stream-ownership synchronization during graph capture.
@@ -1983,7 +2043,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
                 cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                 vel_rho, cell_overflow, spherical_row_clip,
-                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid)
+                periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid, corrector_output)
             wall_dev_args = map(CUDA.cudaconvert, wall_raw_args)
             k_wall = @cuda launch=false always_inline=always_inline fastmath=fastmath partitioned_wall_interaction_kernel!(wall_dev_args...)
             with_l2_window(s2, l2_win) do
@@ -2006,7 +2066,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output)
             end
         end
         if need_trailing_clear
@@ -2025,7 +2085,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                     interaction_mass, inv(SimConstants.ρ₀), wall_predictor_output, Val(fuse_reference_forces),
                     cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                     vel_rho, cell_overflow, spherical_row_clip,
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid, corrector_output)
             end
         end
         return nothing
@@ -2033,7 +2093,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     # These diffusion models contribute zero for wall targets on wall-wall pairs.
     skip_dbc_wall_pairs = boundary_mode isa NoMDBC && boundary_data === nothing &&
         boundary_forces isa Val{false} && FlagKernel isa Val{false} && FlagShift isa Val{false} &&
-        viscous_dt === nothing && pair_signal === nothing && cleaning === nothing && density_budget === nothing &&
+        viscous_dt === nothing && pair_signal === nothing && corrector_output === nothing && cleaning === nothing && density_budget === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion}
     with_l2_window(CUDA.stream(), l2_win) do
         @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=cld(n * K, threads) interaction_kernel!(
@@ -2042,7 +2102,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
             CellStart, CellID, grid, step,
             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
             FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
-            vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor)
+            vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor, corrector_output)
     end
     return nothing
 end
@@ -2793,6 +2853,129 @@ end
     return acc_out
 end
 
+#---------------------------------------------------------------
+# Fused corrector integration & squared-norm block reduction
+#---------------------------------------------------------------
+
+@inline step_reduce_max4(a::SVector{4, T}, b::SVector{4, T}) where {T} =
+    SVector{4, T}(max(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]), max(a[4], b[4]))
+@inline step_reduce_max5(a::SVector{5, T}, b::SVector{5, T}) where {T} =
+    SVector{5, T}(max(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]), max(a[4], b[4]), max(a[5], b[5]))
+
+@inline function store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, ::Val{StoreRate}) where {StoreRate}
+    if StoreRate || Acceleration isa AccRateAccView
+        store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
+    else
+        store_vec!(Acceleration, i, acc)
+    end
+    return nothing
+end
+
+@inline function correct_after_gather!(out, i, acc_in, rate_in, step, SimKernel, SimConstants, known_type = nothing)
+    T = eltype(out.density)
+    acc_in = convert(eltype(out.velocity), acc_in)
+    rate_in = convert(T, rate_in)
+    dt = step_dt(step)
+    (; g, ρ₀, c₀, BackgroundPressure) = SimConstants
+    ρ₀⁻¹ = inv(ρ₀)
+    canonical_dst = is_canonical_vel_rho(out.vel_rho, out.velocity, out.density)
+    @inbounds begin
+        type = resolve_particle_type(known_type, out.types, i)
+        if type == Frozen
+            ρ = canonical_dst ? load_vel_rho(out.vel_rho, i).rho : out.density[i]
+            store_inverse_density!(out.next_inverse_density, i, ρ)
+            if out.next_pressure !== nothing
+                store_pressure!(out.next_pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure))
+            end
+            return acc_in, zero(T), zero(T), zero(T), zero(T)
+        end
+        ML = MotionLimiterValue(T, type)
+        v_old, ρ_old = if canonical_dst
+            vr = load_vel_rho(out.vel_rho, i)
+            vr.vel, vr.rho
+        else
+            load_vec(out.velocity, i), out.density[i]
+        end
+        vₙ⁺, ρ_half = if out.vel_rho_half !== nothing
+            vr_h = load_vel_rho(out.vel_rho_half, i)
+            vr_h.vel, vr_h.rho
+        else
+            load_vec(out.velocity_half, i), out.density_half[i]
+        end
+
+        epsi = -divide_by_density(rate_in, out.inverse_density, i, ρ_half) * dt
+        ρ = ρ_old * ((T(2) - epsi) / (T(2) + epsi))
+        ρ = limit_density(ρ, ρ₀, ML)
+        store_inverse_density!(out.next_inverse_density, i, ρ)
+        if out.next_pressure !== nothing
+            store_pressure!(out.next_pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure))
+        end
+
+        acc = acc_in + ConstructGravitySVector(acc_in, g * GravityFactorValue(T, type))
+        a2 = dot(acc, acc)
+        if ML != zero(T)
+            v = v_old + acc * dt
+            x = load_vec(out.position, i) + vₙ⁺ * dt
+            store_vec!(out.position, i, x)
+            if canonical_dst
+                store_vel_rho!(out.vel_rho, i, v, ρ)
+            else
+                store_vec!(out.velocity, i, v)
+                out.density[i] = ρ
+            end
+            v2 = dot(v, v)
+            diff_x = SVector{length(v), T}(load_vec(out.position_half, i) - x)
+            d2 = dot(diff_x, diff_x)
+            ov = store_pos_cell_overflow!(out.pos_cells, out.cell_overflow, i, x, out.cell_ids, out.grid, SimKernel.H)
+            return acc, v2, a2, d2, ov
+        else
+            if canonical_dst
+                store_vel_rho!(out.vel_rho, i, v_old, ρ)
+            else
+                out.density[i] = ρ
+            end
+            return acc, zero(T), a2, zero(T), zero(T)
+        end
+    end
+end
+
+@inline store_corrector_block_stats!(::Nothing, v2, a2, d2, pair_rate, ov, block_offset) = nothing
+@inline function _write_corrector_partial!(partials, val::SVector{4, T}, ::Nothing) where {T}
+    @inbounds partials[blockIdx().x] = val
+    return nothing
+end
+@inline function _write_corrector_partial!(partials, val::SVector{4, T}, off::DisjointPairOffset) where {T}
+    @inbounds partials[off.offset + blockIdx().x] = val
+    return nothing
+end
+@inline function _write_corrector_partial!(partials, val::SVector{4, T}, offset::Int32) where {T}
+    n = Int32(length(partials))
+    slot = offset + blockIdx().x
+    if slot <= n
+        @inbounds partials[slot] = val
+    else
+        wrap = slot - n
+        @inbounds partials[wrap] = step_reduce_max4(partials[wrap], val)
+    end
+    return nothing
+end
+
+@inline function store_corrector_block_stats!(out::NamedTuple, v2::T, a2::T, d2::T, pair_rate::T, ov::T, block_offset) where {T}
+    if out.cell_overflow !== nothing
+        r5 = block_reduce(SVector{5, T}(v2, a2, d2, pair_rate, ov), step_reduce_max5)
+        if threadIdx().x == Int32(1)
+            _write_corrector_partial!(out.partials, SVector{4, T}(r5[1], r5[2], r5[3], r5[4]), block_offset)
+            update_cell_overflow!(out.cell_overflow, r5[5], Int32(1))
+        end
+    else
+        r4 = block_reduce(SVector{4, T}(v2, a2, d2, pair_rate), step_reduce_max4)
+        if threadIdx().x == Int32(1)
+            _write_corrector_partial!(out.partials, r4, block_offset)
+        end
+    end
+    return nothing
+end
+
 function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            Position, Velocity, Acceleration, Density, dρdtI,
                            ParticleType, GroupMarker, motion, step, SimConstants,
@@ -3216,6 +3399,49 @@ function launch_step_reduction!(red::ReductionWorkspace{SVector{3, T}}, Position
     return nothing
 end
 
+function squared_step_reduction_kernel!(partials::CuDeviceVector{SVector{4, T}, 1},
+                                        Position, Velocity, Acceleration, Positionₙ⁺,
+                                        pair_signal, n::Int32) where {T}
+    i = thread_index()
+    stride = blockDim().x * gridDim().x
+    acc = SVector{4, T}(zero(T), zero(T), zero(T), zero(T))
+    @inbounds while i <= n
+        v = Velocity[i]
+        a = Acceleration[i]
+        dx = SVector{length(v), T}(Positionₙ⁺[i] - Position[i])
+        acc = step_reduce_max4(acc, SVector{4, T}(dot(v, v), dot(a, a), dot(dx, dx), zero(T)))
+        i += stride
+    end
+    ps = pair_signal === nothing ? zero(T) :
+        (pair_signal isa PairSignalPartials ? integration_pair_maximum(pair_signal) :
+         (blockIdx().x == Int32(1) && threadIdx().x == Int32(1) ? (@inbounds pair_signal[1]) : zero(T)))
+    r = block_reduce(SVector{4, T}(acc[1], acc[2], acc[3], max(acc[4], ps)), step_reduce_max4)
+    if threadIdx().x == Int32(1)
+        @inbounds partials[blockIdx().x] = r
+    end
+    return nothing
+end
+
+"""
+    launch_squared_step_reduction!(partials, Position, Velocity, Acceleration, Positionₙ⁺; pair_signal = nothing)
+
+Populate `partials` (`CuVector{SVector{4, T}}`) with squared-norm initial step
+statistics `(max ‖v‖², max ‖a‖², max ‖xₙ⁺ - x‖², max pair_signal)` for
+`finish_kernel!` with `squared_partials`. Zeroes unused trailing slots so
+`finish_kernel!` can reduce the full `partials` length uniformly across startup,
+rebuilds, and fused-corrector steps.
+"""
+function launch_squared_step_reduction!(partials::CuVector{SVector{4, T}}, Position, Velocity, Acceleration,
+                                        Positionₙ⁺; pair_signal = nothing) where {T}
+    n = length(Position)
+    fill!(partials, zero(SVector{4, T}))
+    n == 0 && return nothing
+    nb = min(length(partials), max(1, cld(n, ELEMENTWISE_THREADS)))
+    @cuda threads=ELEMENTWISE_THREADS blocks=nb squared_step_reduction_kernel!(
+        partials, Position, Velocity, Acceleration, Positionₙ⁺, pair_signal, Int32(n))
+    return nothing
+end
+
 #---------------------------------------------------------------
 # Device side loop control: time step from the reduction of the previous
 # step (with the cell list rebuild and output time decisions) and the commit
@@ -3231,7 +3457,8 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
                         diagnostic_partial, diagnostic_result, stage_sampler,dt_limit, timestep_controller = nothing,
                         ::Val{CommitPrevious} = Val(false), cleaning = nothing, pair_signal = nothing,
                         rebuild_limit::T = h, cell_overflow = nothing, rebuild_skin::T = zero(T),
-                        ::Val{NetDispRebuild} = Val(false)) where {T, CommitPrevious, NetDispRebuild}
+                        ::Val{NetDispRebuild} = Val(false),
+                        squared_partials = nothing) where {T, CommitPrevious, NetDispRebuild}
     if CommitPrevious
         threadIdx().x == Int32(1) && commit_kernel!(step)
         # The preceding step's particle writes completed in earlier kernels.
@@ -3254,6 +3481,49 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
             threadIdx().x == Int32(1) && GPUStepState.prepare_stage_samples!(stage_sampler, step)
             return nothing
         end
+    end
+
+    if squared_partials !== nothing
+        acc4 = SVector{4, T}(zero(T), zero(T), zero(T), zero(T))
+        b = threadIdx().x
+        @inbounds while b <= nblocks
+            acc4 = step_reduce_max4(acc4, squared_partials[b])
+            b += blockDim().x
+        end
+        r4 = block_reduce(acc4, step_reduce_max4)
+        if threadIdx().x == Int32(1)
+            @inbounds begin
+                visc = sqrt(r4[1])
+                dt1 = r4[2] > zero(T) ? sqrt(h / sqrt(r4[2])) : T(Inf)
+                maxdisp = sqrt(r4[3])
+                acoustic = h / acoustic_denominator(r4[4], visc, c₀, h)
+                dt = min(Float64(GPUStepState.controlled_timestep(timestep_controller, CFL * min(dt1, acoustic))), dt_limit)
+                if s[I_CLIP_OUTPUT] != 0
+                    dt = min(dt, f[F_TCLIP] - f[F_TIME])
+                end
+                d4 = 4 * maxdisp
+                ov = cell_overflow !== nothing ? load_cell_overflow_coherent(cell_overflow, T) : zero(T)
+                prev_dx = T(f[F_DX])
+                if NetDispRebuild && cell_overflow !== nothing
+                    dx = prev_dx >= rebuild_limit ? prev_dx : T(2) * ov
+                    step_disp = prev_dx >= rebuild_limit ? d4 : max(dx - prev_dx, maxdisp)
+                else
+                    dx = prev_dx + d4
+                    step_disp = d4
+                end
+                f[F_DT] = dt
+                f[F_DISP] = step_disp
+                f[F_DX] = dx
+                s[I_PHASE] = PHASE_DT_READY
+                skin_exceeded = cell_overflow !== nothing && rebuild_skin > zero(T) && ov >= rebuild_skin
+                if dx >= rebuild_limit || skin_exceeded
+                    s[I_STOP] = STOP_REBUILD
+                else
+                    GPUStepState.prepare_stage_samples!(stage_sampler, step)
+                end
+            end
+        end
+        return nothing
     end
 
     acc = SVector{3, T}(zero(T), T(Inf), zero(T))
@@ -3320,10 +3590,13 @@ function launch_finish!(state::StepState{T}, red::ReductionWorkspace{SVector{3, 
                         SimConstants; diagnostics = nothing, stage_sampler = nothing,dt_limit=Inf, timestep_controller=nothing,
                         commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing,
                         rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T),
-                        net_disp_rebuild::Bool = false) where {T}
-    @cuda threads=REDUCE_THREADS blocks=1 finish_kernel!(state, finish_arguments(red, SimKernel, SimConstants;
+                        net_disp_rebuild::Bool = false,
+                        squared_partials = nothing, squared_nblocks::Integer = 0) where {T}
+    args = finish_arguments(red, SimKernel, SimConstants;
         diagnostics, stage_sampler, dt_limit, timestep_controller, commit_previous, cleaning, pair_signal,
-        rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild)...)
+        rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild, squared_partials, squared_nblocks)
+    thr = squared_partials === nothing ? REDUCE_THREADS : (squared_nblocks <= 128 ? 128 : REDUCE_THREADS)
+    @cuda threads=thr blocks=1 finish_kernel!(state, args...)
     return nothing
 end
 
@@ -3337,13 +3610,15 @@ function finish_arguments(red::ReductionWorkspace{SVector{3, T}}, SimKernel, Sim
                           diagnostics = nothing, stage_sampler = nothing, dt_limit = Inf, timestep_controller = nothing,
                           commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing,
                           rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T),
-                          net_disp_rebuild::Bool = false) where {T}
+                          net_disp_rebuild::Bool = false,
+                          squared_partials = nothing, squared_nblocks::Integer = 0) where {T}
     diagnostic_partial = diagnostics === nothing ? nothing : diagnostics.reduction.partial
     diagnostic_result = diagnostics === nothing ? nothing : diagnostics.result
-    return (red.partial, Int32(red.nblocks), T(SimConstants.CFL), T(SimConstants.c₀), T(SimKernel.h),
+    nb = squared_partials === nothing ? Int32(red.nblocks) : Int32(squared_nblocks)
+    return (red.partial, nb, T(SimConstants.CFL), T(SimConstants.c₀), T(SimKernel.h),
             diagnostic_partial, diagnostic_result, stage_sampler, Float64(dt_limit), timestep_controller,
             Val(commit_previous), cleaning, pair_signal, T(rebuild_limit), cell_overflow, T(rebuild_skin),
-            Val(net_disp_rebuild))
+            Val(net_disp_rebuild), squared_partials)
 end
 
 # Single thread. Advances the time and the iteration counter after a step ran.

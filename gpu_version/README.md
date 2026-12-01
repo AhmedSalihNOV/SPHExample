@@ -4122,7 +4122,25 @@ Paired warmed alternating A/B measurements on `NVIDIA RTX A1000 Laptop GPU` (`sm
 | `DamBreak3D_dp0.02` (0.15 s, solver-only) | SingleNeighbor | 17,446 | `214.40 → 175.60 ms` | `0.8192` (**+18.08%**, `1.22×`) | 4/5 |
 | `DamBreak3D_dp0.0085` (0.02 s, overflows 1.5 MiB L2) | Symplectic | 171,496 | `1298.92 → 1292.03 ms` | `1.0254` (`-2.54%`) | 2/5 |
 
-`GPUSymmetricInteractions` defaults to `false` in `SimulationMetaData` and is enabled by default in [example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) (toggle with `run_still_wedge(symmetric_interactions = false)`). Focused tests live in [test/symmetric_interactions.jl](test/symmetric_interactions.jl).
+`GPUSymmetricInteractions` defaults to `false` in `SimulationMetaData` (and can be enabled in [example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) via `run_still_wedge(symmetric_interactions = true)`). Focused tests live in [test/symmetric_interactions.jl](test/symmetric_interactions.jl).
+
+### Fused corrector integration via `max ‖a‖²` (`GPUFuseCorrector`, opt-in)
+
+`GPUFuseCorrector = true` combines the corrector interaction gather (`interaction_kernel!`, and `partitioned_fluid/wall_interaction_kernel!`) with final particle integration (`Position`, `Velocity`, `Density`, `Acceleration`, `PosCells`, `cell_overflow`, and optional next-state caches) for stationary nonperiodic uniform-grid runs with `GPUInteractionFastMath = true`, `!GPULegacyTimestep`, `!GPUSymmetricInteractions`, `NoShifting`, and `NoMDBC` or `SimpleMDBC` (both `SymplecticTimeStepping` and `SingleNeighborTimeStepping`). Instead of reducing `min_i sqrt(h / ‖aᵢ‖)` (which produces `Inf` for zero acceleration and is unsafe under `fastmath`), each interaction block reduces squared norms `max(‖v‖², ‖a‖², ‖xₙ⁺ - x‖², pair_rate)` in one block reduction alongside `cell_overflow`, eliminating `final_step_kernel!` and per-particle `sqrt`/division. A 1-block strict-math `finish_kernel!` recovers `dt1 = max_a2 > 0 ? sqrt(h / sqrt(max_a2)) : Inf`, commits the step, and selects the next timestep. Results remain deterministic; corrector integration inherits interaction fast math.
+
+Paired warmed alternating A/B measurements on `NVIDIA RTX A1000 Laptop GPU` (`sm_86`, 1.50 MiB L2, `R = 1, Rx = 4`, CUDA graphs, matching step/rebuild counts):
+
+| Case (`Float32`, `GPUOriginShift = true`) | Integrator | `N` | Comparison (`A → GPUFuseCorrector`) | Paired Ratio (Speed-Up) | Wins |
+| --- | --- | ---: | ---: | ---: | :---: |
+| `StillWedgeMDBC` (4.0 s, solver-only, vs unfused gather) | Symplectic | 3,027 | `312.79 → 295.12 ms` | `0.9508` (**+4.92%**, `1.05×`) | 9/9 |
+| `StillWedgeMDBC` (4.0 s, solver-only, vs `GPUSymmetricInteractions`) | Symplectic | 3,027 | `304.77 → 296.99 ms` | `0.9708` (**+2.92%**, `1.03×`) | 9/9 |
+| `StillWedgeMDBC` (4.0 s, full 0.01 s VTKHDF + grid, vs `GPUSymmetricInteractions`) | Symplectic | 3,027 | `372.59 → 357.62 ms` | `0.9616` (**+3.84%**, `1.04×`) | 8/9 |
+| `StillWedgeMDBC` (4.0 s, solver-only, vs unfused gather) | SingleNeighbor | 3,027 | `223.45 → 199.07 ms` | `0.8961` (**+10.39%**, `1.12×`) | 9/9 |
+| `StillWedgeMDBC` (4.0 s, solver-only, vs `GPUSymmetricInteractions`) | SingleNeighbor | 3,027 | `213.40 → 202.77 ms` | `0.9503` (**+4.97%**, `1.05×`) | 9/9 |
+| `DamBreak3D_dp0.02` (0.15 s, partitioned) | Symplectic | 17,446 | `404.03 → 408.07 ms` | `1.0027` (`-0.27%`) | 2/5 |
+| `DamBreak3D_dp0.0085` (0.02 s, partitioned) | Symplectic | 171,496 | `1329.52 → 1252.52 ms` | `1.0007` (`-0.07%`) | 2/5 |
+
+`GPUFuseCorrector` defaults to `false` in `SimulationMetaData` and is enabled by default in [example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) (toggle via `run_still_wedge(fuse_corrector = false)`). Focused tests live in [test/corrector_fusion.jl](test/corrector_fusion.jl).
 
 ### L2 cache persistence / access policy windows (`L2AccessPolicy`, opt-in)
 

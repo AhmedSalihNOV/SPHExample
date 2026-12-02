@@ -4142,6 +4142,20 @@ Paired warmed alternating A/B measurements on `NVIDIA RTX A1000 Laptop GPU` (`sm
 
 `GPUFuseCorrector` defaults to `false` in `SimulationMetaData` and is enabled by default in [example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) (toggle via `run_still_wedge(fuse_corrector = false)`). Focused tests live in [test/corrector_fusion.jl](test/corrector_fusion.jl).
 
+### Single-kernel Fluid/Wall specialized dispatch (`GPUBoundaryForces = false`)
+
+For partitioned stationary-wall `NoMDBC` and `SimpleMDBC` simulations with `GPUBoundaryForces = false` (`NoShifting`, nonperiodic, unmapped targets), `launch_interactions!` dispatches a single `unified_partitioned_interaction_kernel!` instead of launching separate Fluid and Wall kernels across two CUDA streams. Blocks `1:fluid_blocks` execute pure-Fluid targets (compile-time `forces = true`, skipping wall-empty stencil rows via a 2D per-cell `WallRowMask` bitmask built at rebuild — skipping **67.1%** of fluid particles' wall scans on `StillWedgeMDBC` — or 3D brick masks), while blocks `fluid_blocks+1 : fluid_blocks+wall_blocks` execute stationary wall targets scanning only `FluidCellStart` (zero Wall–Wall pairs, zero wall momentum/viscosity/diffusion ALU, scalar stationary-wall predictor/corrector updates, and zero wall block reductions). `GPUBoundaryForces = true` does not enter this path and retains full wall-force evaluation.
+
+Paired, warmed, alternating A/B solver timings on the RTX A1000 Laptop GPU (`sm_86`, 1.50 MiB L2, `StillWedgeMDBC` `dx = 0.02`, `N = 3,027`, 4.0 s / 8,503 steps, on top of `GPUFuseCorrector = true`):
+
+| Case (`Float32`, `GPUOriginShift = true`, `GPUFuseCorrector = true`) | Integrator | Comparison (`GPUBoundaryForces = true` → `false` unified) | Paired Ratio (Speed-Up) | Wins |
+|---|---|---|---|---|
+| `StillWedgeMDBC` 4.0 s (solver-only) | `Symplectic` | `295.00 ms → 283.41 ms` (min `277.67 ms`) | **1.041× (+3.93%)** | 8/9 |
+| `StillWedgeMDBC` 4.0 s (solver-only) | `SingleNeighbor` | `202.10 ms → 195.20 ms` (min `194.23 ms`) | **1.035× (+3.41%)** | 9/9 |
+| `StillWedgeMDBC` 4.0 s (full output, 401 frames + grid) | `Symplectic` | `365.88 ms → 359.99 ms` (min `346.23 ms`) | **1.016× (+1.61%)** | 5/7 |
+
+[example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) defaults to `boundary_forces = false` (toggle via `run_still_wedge(boundary_forces = true)`). Focused tests live in [test/unified_fluid_wall_dispatch.jl](test/unified_fluid_wall_dispatch.jl).
+
 ### L2 cache persistence / access policy windows (`L2AccessPolicy`, opt-in)
 
 `RunSimulation(...; SimL2Policy = L2AccessPolicy(...))` attaches CUDA compute-capability `>= 8.0` L2 persisting set-aside (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`) and per-kernel `CUaccessPolicyWindow` hints onto interaction and mDBC launches — including CUDA Graph kernel nodes on both primary and concurrent wall streams — with zero overhead when disabled (`SimL2Policy = nothing`, the default).

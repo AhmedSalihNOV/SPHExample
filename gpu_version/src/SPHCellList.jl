@@ -1749,6 +1749,7 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
     end
     use_partitioned = cl.partitioned && (images === nothing || images.cl.partitioned)
     wall_cell_start_arg = use_partitioned ? wall_cell_start(images === nothing ? cl : images.cl) : nothing
+    wall_row_mask_arg = (use_partitioned && images === nothing) ? wall_row_mask(cl) : nothing
     n_fluid_dev = use_partitioned ? cl.n_fluid_dev : nothing
     open_boundary = get(ctx, :open_boundary, nothing)
     n_fluid = use_partitioned && open_boundary === nothing && cl.n_fluid >= 0 ? cl.n_fluid : nothing
@@ -1802,7 +1803,7 @@ function launch_solver_interactions!(ctx,position,density,velocity,pairs,step;in
         pair_signal_trailing_zeroed = use_partitioned,
         short_row_bit_walk=get(ctx, :short_row_bit_walk, Val(false)),
         cleaning=cleaning_fields(get(ctx,:divergence_cleaning,nothing),cleaning_half),pair_signal=pair_signal_arg,
-        wall_cell_start = wall_cell_start_arg, n_fluid_dev, n_fluid, wall_dispatch = use_partitioned ? get(ctx, :wall_dispatch, nothing) : nothing,
+        wall_cell_start = wall_cell_start_arg, wall_row_mask = wall_row_mask_arg, n_fluid_dev, n_fluid, wall_dispatch = use_partitioned ? get(ctx, :wall_dispatch, nothing) : nothing,
         stationary_walls, has_floating,
         vel_rho, cell_overflow, spherical_row_clip,
         l2_policy = get(ctx, :l2_policy, nothing))

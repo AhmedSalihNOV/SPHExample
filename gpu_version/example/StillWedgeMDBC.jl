@@ -23,6 +23,7 @@ function run_still_wedge(;
     legacy_timestep::Bool = false,
     symmetric_interactions::Bool = false,
     fuse_corrector::Bool = !legacy_timestep && !symmetric_interactions,
+    boundary_forces::Bool = false,
     short_row_bit_walk::Bool = false,
 )
     Dimensions = 2
@@ -80,6 +81,7 @@ function run_still_wedge(;
         GPURadialInteractions = true,
         GPUSymmetricInteractions = symmetric_interactions,
         GPUFuseCorrector = fuse_corrector,
+        GPUBoundaryForces = boundary_forces,
         GPUCacheInteractionFields = false,
         GPUXCellSubdivision = 4,
         GPUShortRowBitWalk = short_row_bit_walk,

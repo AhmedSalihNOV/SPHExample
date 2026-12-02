@@ -52,7 +52,7 @@ export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGr
        OccupiedCellsWorkspace, export_grid_box, enqueue_occupied_cells_gpu!, decode_occupied_cells!, occupied_cells_gpu!,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
-       kernel_grid, wall_cell_start, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
+       kernel_grid, wall_cell_start, wall_row_mask, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
        row_neighborhood, max_row_piece, row_active_bricks, row_piece_range,
        row_has_fluid_bricks, row_has_wall_bricks,
        ghost_brick_neighborhood, brick_row_bricks, brick_piece_range,
@@ -1803,6 +1803,7 @@ mutable struct CellListWorkspace{D, T, R, Rx}
     Counts::CuVector{Int32}          # capacity >= ncells (or 2*ncells when partitioned)
     partitioned::Bool
     WallCellStart::WallCellStartView{<:CuVector{Int32}, <:CuVector{CellGrid{D, R, Rx}}}
+    WallRowMask::CuVector{UInt8}     # 2D dense partitioned per-cell wall-row bitmask (empty otherwise)
     n_fluid_dev::CuVector{Int32}     # 1-element live fluid count when partitioned, else empty
     n_fluid::Int
     cell_overflow::CuVector{UInt32}  # 2-element live monotonic max cell overflow (slot 1: accepted, slot 2: fused predictor)
@@ -1824,6 +1825,7 @@ end
 @inline is_sparse(ws::CellListWorkspace) = ws.sparse !== nothing
 @inline kernel_grid(ws::CellListWorkspace) = ws.sparse === nothing ? ws.grid_dev : sparse_grid_view(ws.sparse)
 @inline wall_cell_start(ws::CellListWorkspace) = ws.sparse === nothing ? ws.WallCellStart : ws.sparse.WallCellStart
+@inline wall_row_mask(ws::CellListWorkspace) = isempty(ws.WallRowMask) ? nothing : ws.WallRowMask
 @inline active_brick_count(ws::CellListWorkspace) = ws.sparse === nothing ? 0 : Int(ws.sparse.meta.n_bricks)
 @inline active_cell_count(ws::CellListWorkspace) = ws.sparse === nothing ? Int(ws.grid.ncells) : Int(ws.sparse.meta.ncells)
 
@@ -1882,6 +1884,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     cell_start = CuVector{Int32}(undef, (partitioned ? 2 * counts_capacity : counts_capacity) + 1)
     counts = CuVector{Int32}(undef, partitioned ? 2 * counts_capacity : counts_capacity)
     wall_start = WallCellStartView(cell_start, grid_dev, partitioned ? counts_capacity + 1 : 0)
+    wall_mask = (D == 2 && partitioned && !sparse && 2 * R + 1 <= 8) ? CuVector{UInt8}(undef, counts_capacity) : CuVector{UInt8}(undef, 0)
     sparse_ws = sparse ? SparseBrickWorkspace{D, R, Rx}(cell_start, counts_capacity, partitioned) : nothing
     grid_state = GridBuildState{D, R, Rx}(grid, GRID_NOT_NEEDED)
     return CellListWorkspace{D, T, R, Rx}(
@@ -1903,6 +1906,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         counts,
         partitioned,
         wall_start,
+        wall_mask,
         partitioned ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         -1,
         CUDA.zeros(UInt32, 2),
@@ -3180,6 +3184,11 @@ function ensure_capacity!(ws::CellListWorkspace, ncells::Integer)
         ws.cell_capacity = new_capacity
         ws.CellStart, ws.Counts = cell_start, counts
         ws.WallCellStart = WallCellStartView(cell_start, ws.grid_dev, ws.partitioned ? new_capacity + 1 : 0)
+        if !isempty(ws.WallRowMask)
+            old_mask = ws.WallRowMask
+            ws.WallRowMask = CuVector{UInt8}(undef, new_capacity)
+            CUDA.unsafe_free!(old_mask)
+        end
         if ws.sparse !== nothing
             ws.sparse.WallCellStart = WallCellStartView(cell_start, ws.sparse.meta_dev, ws.partitioned ? new_capacity + 1 : 0)
         end
@@ -3358,6 +3367,37 @@ cell one. Only inactive particles occupy that margin cell; their order becomes
 unspecified while every active cell retains its deterministic sort. This is
 useful for drivers with a large dormant particle pool. The default is `true`.
 """
+function build_wall_row_mask_kernel!(WallRowMask, WallCellStart, gridarg)
+    grid = load_grid(gridarg)
+    c = thread_index()
+    c > grid.ncells && return nothing
+    n1 = grid.dims[1]
+    n2 = grid.dims[2]
+    R = reach(grid)
+    Rx = x_reach(grid)
+    cx = (c - Int32(1)) % n1
+    cy = (c - Int32(1)) ÷ n1
+    if cx < Rx || cx >= n1 - Rx || cy < R || cy >= n2 - R
+        @inbounds WallRowMask[c] = UInt8(0)
+        return nothing
+    end
+    WallStart = resolve_wall_cell_start(WallCellStart, grid)
+    @inbounds wfz = WallStart[Int32(2)]
+    mask = UInt8(0)
+    bit = UInt8(1)
+    @inbounds for dy in -R:R
+        row0 = c + dy * n1 - Rx
+        wlo = row0 == Int32(1) ? wfz : WallStart[row0]
+        whi = WallStart[row0 + Int32(2) * Rx + Int32(1)]
+        if whi > wlo
+            mask |= bit
+        end
+        bit <<= 1
+    end
+    @inbounds WallRowMask[c] = mask
+    return nothing
+end
+
 function store_brick_meta_kernel!(meta_dev, meta)
     @inbounds meta_dev[1] = meta
     return nothing
@@ -3510,6 +3550,11 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
         # with `n_fluid = CellStart[ncells + 1]`.
         fill!(view(ws.CellStart, 1:1), Int32(0))
         scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(total_cells + 1)), all_counts; inclusive = true)
+
+        if D == 2 && !isempty(ws.WallRowMask)
+            @cuda threads=threads blocks=cld(Int(ncells), threads) build_wall_row_mask_kernel!(
+                ws.WallRowMask, ws.WallCellStart, ws.grid_dev)
+        end
 
         fill!(all_counts, Int32(0))
         ws.deterministic && fill!(ws.MultiCellCount, Int32(0))

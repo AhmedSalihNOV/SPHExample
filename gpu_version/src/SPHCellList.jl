@@ -1249,7 +1249,7 @@ end
         pack_vel_rho=use_vr, pack_position=use_p4) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
-    n3l_acc = symmetric_interactions ? CUDA.zeros(SVector{D, T}, n) : nothing
+    n3l_acc = symmetric_interactions ? (D == 3 && T === Float32 ? CUDA.zeros(AccRate{3, Float32}, n) : CUDA.zeros(SVector{D, T}, n)) : nothing
     fused_partials = fuse_corrector ? CUDA.zeros(SVector{4, T}, max(1, Int(fused_corrector_blocks))) : nothing
     rate_buf = acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate)
     return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials)}(
@@ -1852,7 +1852,8 @@ function simulation_pair_signal(signal, particle_count, configuration, integrati
     # emission/retirement without invalidation); allocate disjoint slots for both.
     slots = configuration.partitioned_cell_list ? (dynamic_partition ? 2 * blocks : blocks + 1) : blocks
     if get(configuration, :symmetric_interactions, false)
-        slots = max(slots, symmetric_interaction_blocks(particle_count, SYMMETRIC_DEFAULT_THREADS))
+        sym_slots = symmetric_interaction_blocks(particle_count, SYMMETRIC_DEFAULT_THREADS)
+        slots = max(slots, configuration.partitioned_cell_list ? (2 * sym_slots + 2) : sym_slots)
     end
     return PairSignalPartials(CUDA.zeros(eltype(signal), slots), CUDA.zeros(eltype(signal), integration_blocks))
 end
@@ -1867,7 +1868,7 @@ function symmetric_interactions_enabled(meta::SimulationMetaData{D,T,S,K,B}, ker
         S === NoShifting && K === NoKernelOutput && (B === NoMDBC || B === SimpleMDBC) &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
         !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
-        meta.GPUCellSubdivision == 1 && !meta.GPUSparseGrid &&
+        !meta.GPUSparseGrid &&
         (floating === nothing || !floating.active) && isempty(external_forces) &&
         rotation === nothing && open_boundary === nothing &&
         divergence_cleaning === nothing && density_observer === nothing
@@ -1964,7 +1965,14 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
             fastmath = get(ctx, :interaction_fastmath, true),
             pair_signal = collect_pair_signal ? get(ctx, :pair_signal, sup.PairSignal) : nothing,
             vel_rho,
-            l2_policy = get(ctx, :l2_policy, nothing))
+            l2_policy = get(ctx, :l2_policy, nothing),
+            wall_cell_start = wall_cell_start_arg,
+            wall_row_mask = wall_row_mask_arg,
+            n_fluid_dev, n_fluid,
+            wall_dispatch = use_partitioned ? get(ctx, :wall_dispatch, nothing) : nothing,
+            stationary_walls,
+            cell_overflow,
+            spherical_row_clip)
         observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
         return nothing
     end
@@ -2893,12 +2901,11 @@ end
     end
     if use_symmetric
         fill!(sup.N3LAcc, zero(eltype(sup.N3LAcc)))
-        SingleNeighbor || fill!(sup.dρdtI, zero(eltype(sup.dρdtI)))
+        if !(sup.N3LAcc isa CuVector{AccRate{3, Float32}})
+            SingleNeighbor || fill!(sup.dρdtI, zero(eltype(sup.dρdtI)))
+        end
         if pair_signal isa PairSignalPartials
-            sym_blocks = symmetric_interaction_blocks(length(gpu), SYMMETRIC_DEFAULT_THREADS)
-            if length(pair_signal.values) > sym_blocks
-                fill!(view(pair_signal.values, (sym_blocks + 1):length(pair_signal.values)), zero(eltype(pair_signal.values)))
-            end
+            fill!(pair_signal.values, zero(eltype(pair_signal.values)))
         end
     end
     pos_ptr = UInt(pointer(gpu.Position))
@@ -3282,7 +3289,9 @@ end
         end
         if use_symmetric && cl.nrebuilds > 0
             fill!(sup.N3LAcc, zero(eltype(sup.N3LAcc)))
-            SingleNeighbor || fill!(sup.dρdtI, zero(eltype(sup.dρdtI)))
+            if !(sup.N3LAcc isa CuVector{AccRate{3, Float32}})
+                SingleNeighbor || fill!(sup.dρdtI, zero(eltype(sup.dρdtI)))
+            end
         end
         # No final step kernel has run yet: reduce the initial state for the
         # first time step. There is no half state yet; the initial displacement
@@ -4021,13 +4030,14 @@ end
                 SMode === NoShifting && KMode === NoKernelOutput && (BMode === NoMDBC || BMode === SimpleMDBC) &&
                 SimMetaData.Periodicity === nothing && SimMetaData.VariableResolution === nothing &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) &&
-                SimMetaData.GPUCellSubdivision == 1 && !SimMetaData.GPUSparseGrid &&
+                !SimMetaData.GPUSparseGrid &&
                 SimExternalForces === nothing && SimRotation === nothing && SimMotion === nothing &&
                 SimOpenBoundaries === nothing && SimDivergenceCleaning === nothing &&
                 SimDensityObserver === nothing && SimRigidBodyDynamics === nothing &&
                 !any(g -> g.Type == Floating, SimGeometry)
-            partitioned = !symmetric_pre && SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
+            partitioned = SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) &&
+                !(Dimensions == 2 && symmetric_pre) &&
                 !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces) &&
                 SimDensityObserver === nothing &&
                 (SimRigidBodyDynamics === nothing || any(==(Fluid), SimParticles.Type))

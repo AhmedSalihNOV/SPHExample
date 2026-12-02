@@ -1290,6 +1290,9 @@ struct AccRate{D, T}
     rate::T
 end
 
+@inline Base.zero(::Type{AccRate{D, T}}) where {D, T} = AccRate{D, T}(zero(SVector{D, T}), zero(T))
+@inline Base.zero(::AccRate{D, T}) where {D, T} = zero(AccRate{D, T})
+
 struct AccRateAccView{D, T, A <: AbstractVector{AccRate{D, T}}} <: AbstractVector{SVector{D, T}}
     data::A
 end

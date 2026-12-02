@@ -3804,6 +3804,48 @@ end
     return nothing
 end
 
+@inline function consume_n3l_acc_rate!(acc_source::CuDeviceArray{AccRate{3, Float32}, N, AS}, dρdtI, i::Integer,
+                                       ::Val{ClearRate}) where {N, AS, ClearRate}
+    V = NTuple{4, VecElement{UInt32}}
+    ptr = reinterpret(Core.LLVMPtr{V, AS}, pointer(acc_source))
+    v = unsafe_load(ptr, i, Val(16))
+    z = (VecElement(UInt32(0)), VecElement(UInt32(0)), VecElement(UInt32(0)), VecElement(UInt32(0)))
+    unsafe_store!(ptr, z, i, Val(16))
+    acc = SVector{3, Float32}(
+        reinterpret(Float32, v[1].value),
+        reinterpret(Float32, v[2].value),
+        reinterpret(Float32, v[3].value),
+    )
+    return (acc, reinterpret(Float32, v[4].value))
+end
+
+@inline function consume_n3l_acc_rate!(acc_source, dρdtI, i::Integer, ::Val{ClearRate}) where {ClearRate}
+    @inbounds begin
+        acc_in = load_vec(acc_source, i)
+        rate_in = dρdtI[i]
+        store_vec!(acc_source, i, zero(acc_in))
+        ClearRate && (dρdtI[i] = zero(rate_in))
+        return (acc_in, rate_in)
+    end
+end
+
+@inline function zero_n3l_acc_rate!(acc_source::CuDeviceArray{AccRate{3, Float32}, N, AS}, dρdtI, i::Integer,
+                                    ::Val{ClearRate}) where {N, AS, ClearRate}
+    V = NTuple{4, VecElement{UInt32}}
+    ptr = reinterpret(Core.LLVMPtr{V, AS}, pointer(acc_source))
+    z = (VecElement(UInt32(0)), VecElement(UInt32(0)), VecElement(UInt32(0)), VecElement(UInt32(0)))
+    unsafe_store!(ptr, z, i, Val(16))
+    return nothing
+end
+
+@inline function zero_n3l_acc_rate!(acc_source, dρdtI, i::Integer, ::Val{ClearRate}) where {ClearRate}
+    @inbounds begin
+        store_vec!(acc_source, i, zero(eltype(acc_source)))
+        ClearRate && (dρdtI[i] = zero(eltype(dρdtI)))
+    end
+    return nothing
+end
+
 function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            Position, Velocity, Acceleration, Density, dρdtI,
                            ParticleType, GroupMarker, motion, step, SimConstants,
@@ -3824,13 +3866,15 @@ function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
             cleaning_predict!(cleaning,i,type,step_dt(step))
             if acc_source !== nothing
                 if carried isa Val{false}
-                    acc_in = load_vec(acc_source, i)
-                    rate_in = dρdtI[i]
+                    acc_in, rate_in = consume_n3l_acc_rate!(acc_source, dρdtI, i, Val(ClearRate))
                 else
                     acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+                    # Packed 3D `AccRate` N3L buffers are already zeroed by `final_step_kernel!`;
+                    # legacy split buffers clear `acc_source` and `dρdtI` here.
+                    if !(acc_source isa CuDeviceArray{AccRate{3, Float32}})
+                        zero_n3l_acc_rate!(acc_source, dρdtI, i, Val(ClearRate))
+                    end
                 end
-                store_vec!(acc_source, i, zero(acc_in))
-                ClearRate && (dρdtI[i] = zero(rate_in))
             else
                 acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
             end
@@ -3977,8 +4021,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         cleaning_commit!(cleaning,i,type,dt)
         if type == Frozen
             if acc_source !== nothing
-                store_vec!(acc_source, i, zero(eltype(acc_source)))
-                ClearRate && (dρdtI[i] = zero(T))
+                zero_n3l_acc_rate!(acc_source, dρdtI, i, Val(ClearRate))
             end
             ρ = canonical_dst ? load_vel_rho(vel_rho, i).rho : Density[i]
             if !canonical_dst
@@ -4009,9 +4052,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         # DensityEpsi! followed by LimitDensityAtBoundary! (CPU order: "07
         # Final Density", "08 Final LimitDensityAtBoundary")
         if acc_source !== nothing
-            acc_in = load_vec(acc_source, i)
-            rate_in = dρdtI[i]
-            store_vec!(acc_source, i, zero(acc_in))
+            acc_in, rate_in = consume_n3l_acc_rate!(acc_source, dρdtI, i, Val(false))
         else
             acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
         end
@@ -4030,9 +4071,10 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
 
         # FullTimeStep
         acc = acc_in + ConstructGravitySVector(acc_in, g * GravityFactorValue(T, type))
-        stored_rate = (acc_source !== nothing && ClearRate) ? zero(rate_in) : rate_in
+        packed_n3l = acc_source isa CuDeviceArray{AccRate{3, Float32}}
+        stored_rate = (acc_source !== nothing && ClearRate && !packed_n3l) ? zero(rate_in) : rate_in
         store_acc!(Acceleration, dρdtI, i, acc, stored_rate)
-        if acc_source !== nothing && ClearRate && !(Acceleration isa AccRateAccView)
+        if acc_source !== nothing && ClearRate && !packed_n3l && !(Acceleration isa AccRateAccView)
             dρdtI[i] = zero(rate_in)
         end
         v = v_old + acc * dt * ML

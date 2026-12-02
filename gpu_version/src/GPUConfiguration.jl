@@ -102,7 +102,7 @@ end
         S === NoShifting && K === NoKernelOutput && (B === NoMDBC || B === SimpleMDBC) &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
         !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
-        meta.GPUCellSubdivision == 1 && !meta.GPUSparseGrid
+        !meta.GPUSparseGrid
     effective = (; sph_kernel = typeof(kernel.kernel), kernel_regularization = kernel.η²,
         variable_resolution = meta.VariableResolution === nothing ? nothing :
             (; method=:two_domain_mls,region=meta.VariableResolution.region,follow=meta.VariableResolution.follow,
@@ -148,8 +148,9 @@ end
                 periodic_images=meta.TimeSteppingMode.periodic_images) : nothing,
         kernel_output_mode = K, cell_subdivision = meta.GPUCellSubdivision,
         x_cell_subdivision = meta.GPUXCellSubdivision,
-        partitioned_cell_list = !use_symmetric && meta.GPUPartitionedCellList && meta.VariableResolution === nothing &&
+        partitioned_cell_list = meta.GPUPartitionedCellList && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
+            !(D == 2 && use_symmetric) &&
             !(D == 2 && B === NoMDBC && meta.GPUBoundaryForces),
         pack_vel_rho = meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
@@ -252,7 +253,7 @@ end
             S !== NoShifting || K !== NoKernelOutput ? :unsupported_shifting_or_kernel_output :
             meta.Periodicity !== nothing ? :unsupported_periodicity :
             meta.TimeSteppingMode isa DualSPHysicsSymplectic ? :unsupported_time_stepping :
-            meta.GPUCellSubdivision != 1 || meta.GPUSparseGrid ? :requires_uniform_reach_one_grid :
+            meta.GPUSparseGrid ? :requires_dense_grid :
             :unsupported_configuration
         push!(fallbacks, (; option = :GPUSymmetricInteractions, requested = true, effective = false,
             reason = sym_reason))

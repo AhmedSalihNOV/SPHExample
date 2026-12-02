@@ -58,12 +58,12 @@ export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGr
        ghost_brick_neighborhood, brick_row_bricks, brick_piece_range,
        morton3d_u64, morton_radix_sort!,
        PosCell, Pos4, Pos4PosView, load_pos4, store_pos4!,
-       VelRho, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
+       AbstractVelRho, VelRho, VelRhoP, VelRhoVelView, VelRhoRhoView, vel_rho_pair, is_canonical_vel_rho,
        AccRate, AccRateAccView, AccRateRateView, load_acc_rate, store_acc_rate!, store_acc!,
        load_vec, store_vec!, SCAN_OFFSET_THREADS,
        OffsetCellStart, WallCellStartView, resolve_wall_cell_start,
        CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
-       load_vel_rho, store_vel_rho!, spherical_row_xbounds, clipped_row_range,
+       load_vel_rho, store_vel_rho!, store_vel_rho_p!, spherical_row_xbounds, clipped_row_range,
        cell_overflow_distance, overflow_bits, load_cell_overflow, load_cell_overflow_accepted,
        load_cell_overflow_coherent, update_cell_overflow!, block_update_cell_overflow!,
        prepare_cell_grid!, sync_cell_grid!, consume_cell_grid!, GRID_OK, GRID_NOT_NEEDED, GRID_CAPACITY,
@@ -1145,6 +1145,8 @@ function Base.copyto!(dst::CuPos4PosView, bc::Base.Broadcast.Broadcasted)
     return copyto!(dst, convert(Base.Broadcast.Broadcasted{Nothing}, bc))
 end
 
+abstract type AbstractVelRho{D, T} end
+
 """
     VelRho{D, T}
 
@@ -1153,12 +1155,28 @@ Packed `(velocity, density)` pair for an evaluated particle state. In 3D
 `STG.E.128` transaction (`v4.b32`) per particle instead of separate 12-byte
 velocity and 4-byte density accesses across two arrays.
 """
-struct VelRho{D, T}
+struct VelRho{D, T} <: AbstractVelRho{D, T}
     vel::SVector{D, T}
     rho::T
 end
 
-@inline load_vel_rho(vr::AbstractVector{VelRho{D, T}}, j::Integer) where {D, T} = @inbounds vr[j]
+"""
+    VelRhoP{D, T}
+
+Packed `(velocity, density, pressure)` triple for a 2D evaluated particle state.
+In 2D `Float32` the struct is 16 bytes `(vx, vy, ρ, P)` with zero padding waste,
+allowing a single 128-bit `LDG.E.128` / `STG.E.128` transaction per particle so
+neighbor gathers load `(vⱼ, ρⱼ, Pⱼ)` in one instruction without recomputing
+`EquationOfStateGamma7` inside the pair loop.
+"""
+struct VelRhoP{D, T} <: AbstractVelRho{D, T}
+    vel::SVector{D, T}
+    rho::T
+    p::T
+end
+VelRhoP{D, T}(vel::SVector{D, T}, rho::T) where {D, T} = VelRhoP{D, T}(vel, rho, zero(T))
+
+@inline load_vel_rho(vr::AbstractVector{<:AbstractVelRho{D, T}}, j::Integer) where {D, T} = @inbounds vr[j]
 @inline function load_vel_rho(vr::CuDeviceArray{VelRho{3, Float32}, N, AS}, j::Integer) where {N, AS}
     V = NTuple{4, VecElement{UInt32}}
     v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr)), j, Val(16))
@@ -1171,10 +1189,26 @@ end
         reinterpret(Float32, v[4].value),
     )
 end
+@inline function load_vel_rho(vr::CuDeviceArray{VelRhoP{2, Float32}, N, AS}, j::Integer) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr)), j, Val(16))
+    return VelRhoP{2, Float32}(
+        SVector{2, Float32}(
+            reinterpret(Float32, v[1].value),
+            reinterpret(Float32, v[2].value),
+        ),
+        reinterpret(Float32, v[3].value),
+        reinterpret(Float32, v[4].value),
+    )
+end
 
 @inline store_vel_rho!(::Nothing, i, v, ρ) = nothing
 @inline function store_vel_rho!(vr::AbstractVector{VelRho{D, T}}, i::Integer, v, ρ) where {D, T}
     @inbounds vr[i] = VelRho{D, T}(SVector{D, T}(v), T(ρ))
+    return nothing
+end
+@inline function store_vel_rho!(vr::AbstractVector{VelRhoP{D, T}}, i::Integer, v, ρ) where {D, T}
+    @inbounds vr[i] = VelRhoP{D, T}(SVector{D, T}(v), T(ρ), vr[i].p)
     return nothing
 end
 @inline function store_vel_rho!(vr::CuDeviceArray{VelRho{3, Float32}, N, AS}, i::Integer,
@@ -1184,6 +1218,30 @@ end
               VecElement(reinterpret(UInt32, v[2])),
               VecElement(reinterpret(UInt32, v[3])),
               VecElement(reinterpret(UInt32, ρ)))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr)), packed, i, Val(16))
+    return nothing
+end
+@inline function store_vel_rho!(vr::CuDeviceArray{VelRhoP{2, Float32}, N, AS}, i::Integer,
+                                v::SVector{2, Float32}, ρ::Float32) where {N, AS}
+    old = load_vel_rho(vr, i)
+    store_vel_rho_p!(vr, i, v, ρ, old.p)
+    return nothing
+end
+
+@inline store_vel_rho_p!(::Nothing, i, v, ρ, p) = nothing
+@inline store_vel_rho_p!(vr::AbstractVector{VelRho{D, T}}, i::Integer, v, ρ, p) where {D, T} =
+    store_vel_rho!(vr, i, v, ρ)
+@inline function store_vel_rho_p!(vr::AbstractVector{VelRhoP{D, T}}, i::Integer, v, ρ, p) where {D, T}
+    @inbounds vr[i] = VelRhoP{D, T}(SVector{D, T}(v), T(ρ), T(p))
+    return nothing
+end
+@inline function store_vel_rho_p!(vr::CuDeviceArray{VelRhoP{2, Float32}, N, AS}, i::Integer,
+                                  v::SVector{2, Float32}, ρ::Float32, p::Float32) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    packed = (VecElement(reinterpret(UInt32, v[1])),
+              VecElement(reinterpret(UInt32, v[2])),
+              VecElement(reinterpret(UInt32, ρ)),
+              VecElement(reinterpret(UInt32, p)))
     unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(vr)), packed, i, Val(16))
     return nothing
 end
@@ -1401,7 +1459,7 @@ Zero-allocation `AbstractVector{SVector{D, T}}` view over the velocity component
 of a canonical `VelRho{D, T}` buffer. On CUDA devices, element loads/stores
 access bytes `0..11` directly without touching the density slot (`bytes 12..15`).
 """
-struct VelRhoVelView{D, T, A <: AbstractVector{VelRho{D, T}}} <: AbstractVector{SVector{D, T}}
+struct VelRhoVelView{D, T, A <: AbstractVector{<:AbstractVelRho{D, T}}} <: AbstractVector{SVector{D, T}}
     data::A
 end
 
@@ -1409,10 +1467,10 @@ end
     VelRhoRhoView(data)
 
 Zero-allocation `AbstractVector{T}` view over the density component of a
-canonical `VelRho{D, T}` buffer. On CUDA devices, element loads/stores access
-only the density slot (`bytes 12..15`) without reading or writing velocity.
+canonical `VelRho{D, T}` or `VelRhoP{D, T}` buffer. On CUDA devices, element
+loads/stores access only the density slot without reading or writing velocity.
 """
-struct VelRhoRhoView{D, T, A <: AbstractVector{VelRho{D, T}}} <: AbstractVector{T}
+struct VelRhoRhoView{D, T, A <: AbstractVector{<:AbstractVelRho{D, T}}} <: AbstractVector{T}
     data::A
 end
 
@@ -1454,23 +1512,58 @@ Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoRhoView{3, Flo
     unsafe_store!(ptr, Float32(val), 4, Val(4))
     return v
 end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRhoVelView{2, Float32, <:CuDeviceArray{VelRhoP{2, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    V = NTuple{2, VecElement{UInt32}}
+    p = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(v.data, i)), 1, Val(8))
+    return SVector{2, Float32}(reinterpret(Float32, p[1].value), reinterpret(Float32, p[2].value))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoVelView{2, Float32, <:CuDeviceArray{VelRhoP{2, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    sv = SVector{2, Float32}(val)
+    V = NTuple{2, VecElement{UInt32}}
+    packed = (VecElement(reinterpret(UInt32, sv[1])), VecElement(reinterpret(UInt32, sv[2])))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(v.data, i)), packed, 1, Val(8))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.getindex(v::VelRhoRhoView{2, Float32, <:CuDeviceArray{VelRhoP{2, Float32}, N, AS}}, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    return unsafe_load(ptr, 3, Val(4))
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoRhoView{2, Float32, <:CuDeviceArray{VelRhoP{2, Float32}, N, AS}}, val, i::Int) where {N, AS}
+    @boundscheck checkbounds(v.data, i)
+    ptr = reinterpret(Core.LLVMPtr{Float32, AS}, pointer(v.data, i))
+    unsafe_store!(ptr, Float32(val), 3, Val(4))
+    return v
+end
 
 Base.@propagate_inbounds @inline function Base.getindex(v::VelRhoVelView{D, T}, i::Int) where {D, T}
     @boundscheck checkbounds(v.data, i)
     return @inbounds v.data[i].vel
 end
-Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoVelView{D, T}, val, i::Int) where {D, T}
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoVelView{D, T, <:AbstractVector{VelRho{D, T}}}, val, i::Int) where {D, T}
     @boundscheck checkbounds(v.data, i)
     @inbounds v.data[i] = VelRho{D, T}(SVector{D, T}(val), v.data[i].rho)
+    return v
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoVelView{D, T, <:AbstractVector{VelRhoP{D, T}}}, val, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    @inbounds v.data[i] = VelRhoP{D, T}(SVector{D, T}(val), v.data[i].rho, v.data[i].p)
     return v
 end
 Base.@propagate_inbounds @inline function Base.getindex(v::VelRhoRhoView{D, T}, i::Int) where {D, T}
     @boundscheck checkbounds(v.data, i)
     return @inbounds v.data[i].rho
 end
-Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoRhoView{D, T}, val, i::Int) where {D, T}
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoRhoView{D, T, <:AbstractVector{VelRho{D, T}}}, val, i::Int) where {D, T}
     @boundscheck checkbounds(v.data, i)
     @inbounds v.data[i] = VelRho{D, T}(v.data[i].vel, T(val))
+    return v
+end
+Base.@propagate_inbounds @inline function Base.setindex!(v::VelRhoRhoView{D, T, <:AbstractVector{VelRhoP{D, T}}}, val, i::Int) where {D, T}
+    @boundscheck checkbounds(v.data, i)
+    @inbounds v.data[i] = VelRhoP{D, T}(v.data[i].vel, T(val), v.data[i].p)
     return v
 end
 
@@ -1641,7 +1734,7 @@ views backed by `vel_rho`, so a single 128-bit `store_vel_rho!` updates both
 without separate `Velocity`/`Density` stores.
 """
 @inline is_canonical_vel_rho(::Nothing, Velocity, Density) = false
-@inline is_canonical_vel_rho(::AbstractVector{<:VelRho}, ::VelRhoVelView, ::VelRhoRhoView) = true
+@inline is_canonical_vel_rho(::AbstractVector{<:AbstractVelRho}, ::VelRhoVelView, ::VelRhoRhoView) = true
 @inline is_canonical_vel_rho(vr, Velocity, Density) = false
 
 @inline function pair_vector(PosCells::AbstractVector{PosCell{D, T}}, pᵢ::PosCell{D, T}, j::Int32,
@@ -2805,6 +2898,13 @@ end
                                src::CuDeviceArray{VelRho{3, Float32}, N, AS}, i, old) where {N, AS}
     vr = load_vel_rho(src, old)
     store_vel_rho!(dst, i, vr.vel, vr.rho)
+    return nothing
+end
+@inline function _gather_copy!(dst::CuDeviceArray{VelRhoP{2, Float32}, N, AS},
+                               src::CuDeviceArray{VelRhoP{2, Float32}, N, AS}, i, old) where {N, AS}
+    V = NTuple{4, VecElement{UInt32}}
+    v = unsafe_load(reinterpret(Core.LLVMPtr{V, AS}, pointer(src)), old, Val(16))
+    unsafe_store!(reinterpret(Core.LLVMPtr{V, AS}, pointer(dst)), v, i, Val(16))
     return nothing
 end
 @inline function _gather_copy!(dst::CuDeviceArray{Pos4{3, Float32}, N, AS},

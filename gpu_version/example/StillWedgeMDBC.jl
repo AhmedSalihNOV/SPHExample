@@ -24,6 +24,7 @@ function run_still_wedge(;
     symmetric_interactions::Bool = false,
     fuse_corrector::Bool = !legacy_timestep && !symmetric_interactions,
     boundary_forces::Bool = false,
+    pack_vel_rho_p::Bool = false,
     short_row_bit_walk::Bool = false,
 )
     Dimensions = 2
@@ -82,6 +83,7 @@ function run_still_wedge(;
         GPUSymmetricInteractions = symmetric_interactions,
         GPUFuseCorrector = fuse_corrector,
         GPUBoundaryForces = boundary_forces,
+        GPUPackVelRhoP = pack_vel_rho_p,
         GPUCacheInteractionFields = false,
         GPUXCellSubdivision = 4,
         GPUShortRowBitWalk = short_row_bit_walk,

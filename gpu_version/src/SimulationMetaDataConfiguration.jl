@@ -377,6 +377,15 @@ and shadow `VelRho` buffers, saving 4 bytes/particle relative to
 fused 3D DBC). Inactive in 2D or `Float64`. Set `GPUPackVelRho = false` to
 store separate `Velocity` and `Density` device arrays.
 
+`GPUPackVelRhoP = true` (opt-in, default `false`) packs 2D `Float32`
+`(vx, vy, ρ, P)` into canonical 16-byte `VelRhoP{2, Float32}` slots (zero
+padding waste) for supported nonperiodic 2D `Float32` `NoMDBC` / `SimpleMDBC`
+simulations. Neighbor gathers read `(vⱼ, ρⱼ, Pⱼ)` in a single 128-bit
+`LDG.E.128` transaction without recomputing `EquationOfStateGamma7` inside pair
+loops, while predictor/corrector updates write `(vx, vy, ρ, P)` in a single
+128-bit `STG.E.128` transaction and `Velocity` / `Density` remain zero-allocation
+views. Adds 4 bytes/particle over unpacked 2D `Velocity + Density`.
+
 `GPUPackPosition = true` (opt-in, default `false`) stores 3D `Float32` device
 positions (`TP === Float32`, e.g., under `GPUOriginShift = true`) in 16-byte
 aligned `Pos4{3, Float32}` slots (`(x, y, z, 0)`) so neighbor gathers, cell-list
@@ -478,6 +487,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUXCellSubdivision::Int     # cells per support radius H along contiguous x-axis (defaults to GPUCellSubdivision)
     GPUPartitionedCellList::Bool # partition reordered particles into fluid and boundary cell-sorted blocks
     GPUPackVelRho::Bool          # pack 3D Float32 (vx, vy, vz, ρ) into 16-byte VelRho for 128-bit gather loads
+    GPUPackVelRhoP::Bool         # pack 2D Float32 (vx, vy, ρ, P) into 16-byte VelRhoP for 128-bit gather loads without pair-loop EOS
     GPUPackPosition::Bool        # pack 3D Float32 positions into 16-byte Pos4 for 128-bit LDG.E.128 / STG.E.128
     GPUSphericalRowClip::Bool    # particle-local spherical row-range clipping when GPUCellSubdivision >= 2
     GPURebuildSkin::Float64      # overflow skin (in units of H) triggering rebuild when spherical clipping or net-displacement rebuild is active (0 disables)
@@ -653,6 +663,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUXCellSubdivision::Int                = max(4, GPUCellSubdivision),
         GPUPartitionedCellList::Bool            = true,
         GPUPackVelRho::Bool                     = true,
+        GPUPackVelRhoP::Bool                    = false,
         GPUPackPosition::Bool                   = false,
         GPUSphericalRowClip::Bool               = true,
         GPURebuildSkin::Real                    = 0.0,
@@ -700,7 +711,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUBoundaryForces, GPUAsyncOutput, GPUMaxStepsPerSync, GPUUseGraph, GPUClipTimeStepToOutput,
         GPULegacyTimestep,
         GPUCellSubdivision, GPUXCellSubdivision, GPUPartitionedCellList,
-        GPUPackVelRho, GPUPackPosition, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild, GPUSparseGrid,
+        GPUPackVelRho, GPUPackVelRhoP, GPUPackPosition, GPUSphericalRowClip, rebuild_skin, GPUNetDisplacementRebuild, GPUSparseGrid,
         GPUFixedGrid, GPUGridExpansion, Periodicity,
         GPUDoublePosition, GPUOriginShift, GPUPeriodicCellCoordinates, GPUPeriodicImages, GPUCacheInteractionFields, GPUFusePredictor, GPUFuseCorrector, GPUCompactBuffers, GPUOutputQueueBytes, GPUOutputBufferBytes,
         GPUTimestepDiagnosticsEvery,

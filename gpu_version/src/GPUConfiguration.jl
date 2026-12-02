@@ -76,6 +76,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
         cell_subdivision = meta.GPUCellSubdivision, x_cell_subdivision = meta.GPUXCellSubdivision,
         partitioned_cell_list = meta.GPUPartitionedCellList,
         pack_vel_rho = meta.GPUPackVelRho,
+        pack_vel_rho_p = meta.GPUPackVelRhoP,
         pack_position = meta.GPUPackPosition,
         spherical_row_clip = meta.GPUSphericalRowClip,
         rebuild_skin = meta.GPURebuildSkin,
@@ -146,6 +147,9 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             !(D == 2 && B === NoMDBC && meta.GPUBoundaryForces),
         pack_vel_rho = meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
+        pack_vel_rho_p = meta.GPUPackVelRhoP && D == 2 && T === Float32 &&
+            (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing &&
+            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         pack_position = meta.GPUPackPosition && D == 3 && position_type === Float32 && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         spherical_row_clip = meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&

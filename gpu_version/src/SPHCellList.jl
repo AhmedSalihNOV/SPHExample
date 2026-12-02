@@ -89,7 +89,7 @@ mutable struct GPUParticles{D, T, TP, S, I <: Integer, G <: Unsigned,
                             P4 <: Union{Nothing, CuVector{Pos4{D, TP}}},
                             VV <: AbstractVector{SVector{D, T}},
                             DV <: AbstractVector{T},
-                            VR <: Union{Nothing, CuVector{VelRho{D, T}}},
+                            VR <: Union{Nothing, CuVector{<:AbstractVelRho{D, T}}},
                             AV <: AbstractVector{SVector{D, T}},
                             AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
     Position::PV
@@ -125,7 +125,7 @@ function GPUParticles{D, T, TP, S}(Position::PV, Pos4::P4, Velocity::VV, Density
                                                      P4 <: Union{Nothing, CuVector{Pos4{D, TP}}},
                                                      VV <: AbstractVector{SVector{D, T}},
                                                      DV <: AbstractVector{T},
-                                                     VR <: Union{Nothing, CuVector{VelRho{D, T}}},
+                                                     VR <: Union{Nothing, CuVector{<:AbstractVelRho{D, T}}},
                                                      AV <: AbstractVector{SVector{D, T}},
                                                      AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
     return GPUParticles{D, T, TP, S, I, G, PV, P4, VV, DV, VR, AV, AR}(Position, Pos4, Velocity, Density, VelRho,
@@ -142,7 +142,7 @@ function GPUParticles{D, T, TP, S}(Position::PV, Velocity::VV, Density::DV, VelR
                                                      PV <: AbstractVector{SVector{D, TP}},
                                                      VV <: AbstractVector{SVector{D, T}},
                                                      DV <: AbstractVector{T},
-                                                     VR <: Union{Nothing, CuVector{VelRho{D, T}}},
+                                                     VR <: Union{Nothing, CuVector{<:AbstractVelRho{D, T}}},
                                                      AV <: AbstractVector{SVector{D, T}},
                                                      AR <: Union{Nothing, CuVector{AccRate{D, T}}}}
     return GPUParticles{D, T, TP, S}(Position, nothing, Velocity, Density, VelRho,
@@ -159,7 +159,7 @@ function GPUParticles{D, T, TP, S}(Position::PV, Velocity::VV, Density::DV, VelR
                                                      PV <: AbstractVector{SVector{D, TP}},
                                                      VV <: AbstractVector{SVector{D, T}},
                                                      DV <: AbstractVector{T},
-                                                     VR <: Union{Nothing, CuVector{VelRho{D, T}}}}
+                                                     VR <: Union{Nothing, CuVector{<:AbstractVelRho{D, T}}}}
     return GPUParticles{D, T, TP, S}(Position, nothing, Velocity, Density, VelRho,
         ID, Type, GroupMarker, GhostPoints, GhostNormals, Acceleration, nothing, CellID,
         GhostIndex, BoundarySlot, Kernel, KernelGradient, scratch, origin)
@@ -178,6 +178,7 @@ end
 
 @inline has_canonical_pos4(gpu::GPUParticles) = gpu.Pos4 !== nothing
 @inline has_canonical_vel_rho(gpu::GPUParticles) = gpu.VelRho !== nothing
+@inline has_canonical_vel_rho_p(gpu::GPUParticles) = gpu.VelRho isa CuVector{VelRhoP{2, Float32}}
 @inline has_canonical_acc_rate(gpu::GPUParticles) = gpu.AccRate !== nothing
 
 canonical_pos4_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
@@ -186,6 +187,11 @@ canonical_pos4_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
 
 canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+
+canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T, S, K, B} =
+    meta.GPUPackVelRhoP && D == 2 && T === Float32 && (B === NoMDBC || B === SimpleMDBC) &&
+    meta.Periodicity === nothing && meta.VariableResolution === nothing &&
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 origin_shift_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
@@ -297,6 +303,7 @@ function upload_particles(SimParticles::StructArray;
                           compact_metadata::Bool = false, kernel_output::Bool = true,
                           ghost_data::Bool = true, reconstruct_fields::Bool = false,
                           boundary_only::Bool = false, pack_vel_rho::Bool = false,
+                          pack_vel_rho_p::Bool = false,
                           pack_position::Bool = false,
                           origin::Union{Nothing, SVector} = nothing) where {TP}
     D = length(eltype(SimParticles.Position))
@@ -317,6 +324,7 @@ function upload_particles(SimParticles::StructArray;
         scratch_position = similar(Position)
     end
     use_vel_rho = pack_vel_rho && D == 3 && T === Float32
+    use_vel_rho_p = !use_vel_rho && pack_vel_rho_p && D == 2 && T === Float32
     if use_vel_rho
         vr_host = Vector{VelRho{D, T}}(undef, n)
         v_host, r_host = SimParticles.Velocity, SimParticles.Density
@@ -338,6 +346,22 @@ function upload_particles(SimParticles::StructArray;
         acc_rate_scratch = CuVector{AccRate{D, T}}(undef, reconstruct_fields ? 0 : n)
         Acceleration = AccRateAccView(acc_rate_dev)
         scratch_acceleration = AccRateAccView(acc_rate_scratch)
+    elseif use_vel_rho_p
+        vr_host = Vector{VelRhoP{D, T}}(undef, n)
+        v_host, r_host = SimParticles.Velocity, SimParticles.Density
+        @inbounds for i in 1:n
+            vr_host[i] = VelRhoP{D, T}(SVector{D, T}(v_host[i]), T(r_host[i]))
+        end
+        vel_rho_dev = CuArray(vr_host)
+        vel_rho_scratch = CuVector{VelRhoP{D, T}}(undef, n)
+        Velocity = VelRhoVelView(vel_rho_dev)
+        Density = VelRhoRhoView(vel_rho_dev)
+        scratch_velocity = VelRhoVelView(vel_rho_scratch)
+        scratch_density = VelRhoRhoView(vel_rho_scratch)
+        acc_rate_dev = nothing
+        acc_rate_scratch = CuVector{AccRate{D, T}}(undef, 0)
+        Acceleration = CuArray(SimParticles.Acceleration)
+        scratch_acceleration = CuVector{SVector{D, T}}(undef, reconstruct_fields ? 0 : n)
     else
         vel_rho_dev = nothing
         vel_rho_scratch = CuVector{VelRho{D, T}}(undef, 0)
@@ -419,6 +443,7 @@ end
 
 function upload_particles(SimParticles::StructArray, meta::SimulationMetaData{D, T, S, K, B};
                           pack_vel_rho::Bool = canonical_vel_rho_enabled(meta),
+                          pack_vel_rho_p::Bool = canonical_vel_rho_p_enabled(meta),
                           pack_position::Bool = canonical_pos4_enabled(meta),
                           origin::Union{Nothing, SVector{D, Float64}} = nothing) where {D, T, S, K, B}
     compact = meta.GPUCompactBuffers
@@ -426,7 +451,7 @@ function upload_particles(SimParticles::StructArray, meta::SimulationMetaData{D,
     return upload_particles(SimParticles; position_type = position_float_type(meta),
         compact_metadata = compact, kernel_output = !compact || K === StoreKernelOutput,
         ghost_data = !compact || B !== NoMDBC, reconstruct_fields = compact, boundary_only = compact,
-        pack_vel_rho, pack_position, origin = pos_origin)
+        pack_vel_rho, pack_vel_rho_p, pack_position, origin = pos_origin)
 end
 
 # Host copy of a device vector; converted element-wise when the host element
@@ -1077,6 +1102,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               shifting::Bool = true, shifting_metric::Bool = shifting, reuse_predictors::Bool = false,
                               share_pos_cells::Bool = reuse_predictors,
                               pack_vel_rho::Bool = false,
+                              pack_vel_rho_p::Bool = false,
                               pack_position::Bool = false,
                               acc_rate = nothing,
                               cache_interaction_fields::Bool = false,
@@ -1103,6 +1129,8 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
     pcₙ⁺ = TP === T ? nothing : (share_pos_cells && !fuse_predictor && !fuse_corrector ? pc : CuVector{PosCell{D, T}}(undef, n))
     use_vr = pack_vel_rho && D == 3 && T === Float32 && !dual_time_stepping
+    use_vrp = !use_vr && pack_vel_rho_p && D == 2 && T === Float32 && !dual_time_stepping && !updated_mdbc && !periodic
+    use_any_vr = use_vr || use_vrp
     use_p4 = pack_position && D == 3 && TP === Float32 && !dual_time_stepping
     if use_p4 && !reuse_predictors
         pos4ₙ⁺ = CuVector{Pos4{D, TP}}(undef, n)
@@ -1112,18 +1140,22 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
         pos4ₙ⁺ = nothing
         posₙ⁺ = CUDA.zeros(SVector{D, TP}, reuse_predictors ? 0 : n)
     end
-    # Canonical VelRho4 lives on GPUParticles (accepted) and either gpu.scratch.VelRho
-    # (when ReusePredictors = true) or VelRhoₙ⁺ here (when ReusePredictors = false),
-    # eliminating the separate accepted/predictor VelRho shadow copies.
+    # Canonical VelRho4 / VelRhoP lives on GPUParticles (accepted) and either
+    # gpu.scratch.VelRho (when ReusePredictors = true) or VelRhoₙ⁺ here (when
+    # ReusePredictors = false), eliminating separate shadow copies.
     vr = nothing
     if use_vr && !reuse_predictors
         vrₙ⁺ = CuVector{VelRho{D, T}}(undef, n)
         velₙ⁺ = VelRhoVelView(vrₙ⁺)
         rhoₙ⁺ = VelRhoRhoView(vrₙ⁺)
+    elseif use_vrp && !reuse_predictors
+        vrₙ⁺ = CuVector{VelRhoP{D, T}}(undef, n)
+        velₙ⁺ = VelRhoVelView(vrₙ⁺)
+        rhoₙ⁺ = VelRhoRhoView(vrₙ⁺)
     else
         vrₙ⁺ = nothing
         velₙ⁺ = CUDA.zeros(SVector{D, T}, reuse_predictors ? 0 : n)
-        rhoₙ⁺ = CUDA.zeros(T, (use_vr && reuse_predictors) ? 0 : n)
+        rhoₙ⁺ = CUDA.zeros(T, (use_any_vr && reuse_predictors) ? 0 : n)
     end
     boundary_slots === nothing || length(boundary_slots) == n ||
         throw(DimensionMismatch("boundary slot map must have one entry per particle"))
@@ -1181,12 +1213,13 @@ function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaDat
                               fuse_corrector::Bool = false,
                               fused_corrector_blocks::Integer = 0,
                               symmetric_interactions::Bool = false,
-                              pack_vel_rho::Bool = has_canonical_vel_rho(gpu) && meta.GPUPackVelRho,
+                              pack_vel_rho::Bool = (gpu.VelRho isa CuVector{VelRho{D, T}}) && meta.GPUPackVelRho,
+                              pack_vel_rho_p::Bool = has_canonical_vel_rho_p(gpu) && meta.GPUPackVelRhoP,
                               pack_position::Bool = has_canonical_pos4(gpu) && meta.GPUPackPosition,
                               partitioned_images::Bool = false) where {D, T, S, K, B}
     !fuse_predictor || B === NoMDBC || throw(ArgumentError("Fused predictors require NoMDBC support"))
     !fuse_corrector || (B === NoMDBC || B === SimpleMDBC) || throw(ArgumentError("Fused correctors require NoMDBC or SimpleMDBC support"))
-    !pack_vel_rho || has_canonical_vel_rho(gpu) ||
+    (!pack_vel_rho && !pack_vel_rho_p) || has_canonical_vel_rho(gpu) ||
         throw(ArgumentError("Packed VelRho support arrays require GPUParticles uploaded with canonical VelRho storage"))
     position_type(gpu) === position_float_type(meta) ||
         throw(ArgumentError("GPU positions and support-array metadata must use the same precision"))
@@ -1208,6 +1241,7 @@ function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaDat
         fused_corrector_blocks = fc_blocks,
         symmetric_interactions,
         pack_vel_rho = pack_vel_rho && meta.VariableResolution === nothing,
+        pack_vel_rho_p = pack_vel_rho_p && meta.VariableResolution === nothing,
         pack_position = pack_position && meta.VariableResolution === nothing,
         acc_rate = gpu.AccRate,
         periodic = meta.Periodicity !== nothing,
@@ -1244,7 +1278,10 @@ function fixed_predictors_kernel!(Positionₙ⁺, Velocityₙ⁺, VelRhoₙ⁺, 
     i > n && return nothing
     @inbounds if types[i] == Fixed
         store_vec!(Positionₙ⁺, i, load_vec(Position, i))
-        if VelRhoₙ⁺ !== nothing && VelRho !== nothing
+        if VelRhoₙ⁺ isa AbstractVector{VelRhoP{2, Float32}} && VelRho isa AbstractVector{VelRhoP{2, Float32}}
+            vr = load_vel_rho(VelRho, i)
+            store_vel_rho_p!(VelRhoₙ⁺, i, vr.vel, vr.rho, vr.p)
+        elseif VelRhoₙ⁺ !== nothing && VelRho !== nothing
             vr = load_vel_rho(VelRho, i)
             store_vel_rho!(VelRhoₙ⁺, i, vr.vel, vr.rho)
         else
@@ -1272,6 +1309,7 @@ function GPUSupportArrays{D, T}(n::Integer, meta::SimulationMetaData{D, T, S, K,
         shifting_metric = !meta.GPUCompactBuffers,
         share_pos_cells = meta.GPUCompactBuffers,
         pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
+        pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing && meta.VariableResolution === nothing,
         pack_position = meta.GPUPackPosition && meta.VariableResolution === nothing,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         periodic = meta.Periodicity !== nothing,
@@ -1395,7 +1433,10 @@ function rebuild_epilogue_kernel!(slots, owners, sorted_slots,
             x = Position[i]
             if Positionₙ⁺ !== nothing && types[i] == Fixed
                 Positionₙ⁺[i] = x
-                if VelRhoₙ⁺ !== nothing && VelRho !== nothing
+                if VelRhoₙ⁺ isa AbstractVector{VelRhoP{2, Float32}} && VelRho isa AbstractVector{VelRhoP{2, Float32}}
+                    vr = load_vel_rho(VelRho, i)
+                    store_vel_rho_p!(VelRhoₙ⁺, i, vr.vel, vr.rho, vr.p)
+                elseif VelRhoₙ⁺ !== nothing && VelRho !== nothing
                     vr = load_vel_rho(VelRho, i)
                     store_vel_rho!(VelRhoₙ⁺, i, vr.vel, vr.rho)
                 else
@@ -2558,8 +2599,9 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
         corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping,
             divergence_cleaning, density_observer, diagnostics, symmetric_interactions = use_symmetric)
-    use_vel_rho = has_canonical_vel_rho(gpu) &&
+    use_vel_rho = (gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}) &&
         (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
+    use_vel_rho_p = has_canonical_vel_rho_p(gpu)
     use_pos4 = has_canonical_pos4(gpu) &&
         (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.Pos4 !== nothing)
     use_sph_clip = configuration.effective.spherical_row_clip &&
@@ -2575,7 +2617,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
            interaction_kernel = use_symmetric ? :symmetric_interaction_kernel! : configuration.effective.interaction_kernel,
            symmetric_interactions = use_symmetric,
            fuse_predictor, fuse_corrector, partitioned_cell_list = cl.partitioned,
-           pack_vel_rho = use_vel_rho, pack_position = use_pos4, spherical_row_clip = use_sph_clip,
+           pack_vel_rho = use_vel_rho, pack_vel_rho_p = use_vel_rho_p, pack_position = use_pos4, spherical_row_clip = use_sph_clip,
            net_displacement_rebuild = use_net_disp_rebuild,
            sparse_grid = is_sparse(cl),
            rebuild_skin = (use_sph_clip || use_net_disp_rebuild) ? configuration.effective.rebuild_skin : 0.0))))
@@ -2640,7 +2682,7 @@ function SimulationLoop(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel,
              logger = LMode === StoreLog ? logger : nothing,
              density_observer, pair_signal, stationary_walls, ghost_cache,
              wall_dispatch = timed ? nothing : wall_dispatch,
-             use_vel_rho, cell_overflow, spherical_row_clip, rebuild_skin, rebuild_limit,
+             use_vel_rho = use_vel_rho || use_vel_rho_p, cell_overflow, spherical_row_clip, rebuild_skin, rebuild_limit,
              net_disp_rebuild = use_net_disp_rebuild, l2_policy)
 
     frame_time = next_output_time(SimMetaData)
@@ -3354,7 +3396,8 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
         fuse_corrector = corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping = device_damping,
             divergence_cleaning, density_observer = SimDensityObserver, diagnostics, symmetric_interactions)
-        pack_vel_rho = has_canonical_vel_rho(gpu)
+        pack_vel_rho = gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}
+        pack_vel_rho_p = has_canonical_vel_rho_p(gpu)
         pack_position = has_canonical_pos4(gpu)
         if !workspace_reused
             fc_blocks = if fuse_corrector
@@ -3365,8 +3408,9 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             end
             sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor,
                 fuse_corrector, fused_corrector_blocks = fc_blocks,
-                symmetric_interactions, pack_vel_rho, pack_position, partitioned_images = cl.partitioned)
+                symmetric_interactions, pack_vel_rho, pack_vel_rho_p, pack_position, partitioned_images = cl.partitioned)
         end
+        launch_refresh_vel_rho_p!(gpu.VelRho, SimConstants)
         if sup.dual_state !== nothing && sup.dual_state.images !== nothing &&
             all(isfinite,SimTimeStepping.domain_min) && all(isfinite,SimTimeStepping.domain_max)
             initialize_periodic_images!(sup.dual_state.images,SimMetaData.Periodicity,SimTimeStepping,SimKernel)
@@ -3381,8 +3425,9 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
             particle_count = NumberOfPoints)
         state.configuration = rigid_configuration(state.configuration, floating)
         state.configuration = cleaning_configuration(state.configuration,divergence_cleaning)
-        effective_vel_rho = has_canonical_vel_rho(gpu) &&
+        effective_vel_rho = (gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}) &&
             (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
+        effective_vel_rho_p = has_canonical_vel_rho_p(gpu)
         effective_pos4 = has_canonical_pos4(gpu) &&
             (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.Pos4 !== nothing)
         effective_sph_clip = state.configuration.effective.spherical_row_clip &&
@@ -3397,7 +3442,7 @@ function run_simulation!(;SimWorkspace = nothing, SimGeometry::Vector{SPHGeometr
                    interaction_kernel = symmetric_interactions ? :symmetric_interaction_kernel! : state.configuration.effective.interaction_kernel,
                    symmetric_interactions,
                    fuse_predictor, fuse_corrector, partitioned_cell_list = cl.partitioned,
-                   pack_vel_rho = effective_vel_rho, pack_position = effective_pos4, spherical_row_clip = effective_sph_clip,
+                   pack_vel_rho = effective_vel_rho, pack_vel_rho_p = effective_vel_rho_p, pack_position = effective_pos4, spherical_row_clip = effective_sph_clip,
                    net_displacement_rebuild = effective_net_disp_rebuild,
                    sparse_grid = is_sparse(cl),
                    rebuild_skin = (effective_sph_clip || effective_net_disp_rebuild) ? state.configuration.effective.rebuild_skin : 0.0))))

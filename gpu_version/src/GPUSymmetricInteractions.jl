@@ -193,9 +193,14 @@ end
                     wallⱼ = is_wall(typeⱼ)
                     forceⱼ = BoundaryForces | (typeⱼ == Fluid) | (typeⱼ == Floating)
                     if !(wallᵢ & wallⱼ & !BoundaryForces)
-                        vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
+                        if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
+                            vrⱼ = load_vel_rho(vel_rho, j)
+                            vⱼ, ρⱼ, Pⱼ = vrⱼ.vel, vrⱼ.rho, vrⱼ.p
+                        else
+                            vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
+                            Pⱼ = _symmetric_pressure(Pressure, j, ρⱼ, ρ₀⁻¹, Cb, p_bg, Val(HasBg))
+                        end
                         ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
-                        Pⱼ = _symmetric_pressure(Pressure, j, ρⱼ, ρ₀⁻¹, Cb, p_bg, Val(HasBg))
                         f_vec, dᵢ, dⱼ_val, pr = _symmetric_pair_eval(
                             xᵢⱼ, r2, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, wallᵢ, forceᵢ,
                             vⱼ, ρⱼ, ρⱼ⁻¹, Pⱼ, wallⱼ, forceⱼ,
@@ -288,11 +293,17 @@ function symmetric_interaction_kernel!(
         @inbounds typeᵢ = ParticleType[i]
         if !FrozenParticles || typeᵢ != Frozen
             xᵢ = load_vec(Position, i)
-            vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, i)
-            ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
             wallᵢ = is_wall(typeᵢ)
             forceᵢ = BoundaryForces | (typeᵢ == Fluid) | (typeᵢ == Floating)
-            Pᵢ = forceᵢ ? _symmetric_pressure(Pressure, i, ρᵢ, ρ₀⁻¹, Cb, p_bg, Val(HasBg)) : 0.0f0
+            if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
+                vrᵢ = load_vel_rho(vel_rho, i)
+                vᵢ, ρᵢ = vrᵢ.vel, vrᵢ.rho
+                Pᵢ = forceᵢ ? vrᵢ.p : 0.0f0
+            else
+                vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, i)
+                Pᵢ = forceᵢ ? _symmetric_pressure(Pressure, i, ρᵢ, ρ₀⁻¹, Cb, p_bg, Val(HasBg)) : 0.0f0
+            end
+            ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
             @inbounds c = CellID[i]
         else
             valid_i = false

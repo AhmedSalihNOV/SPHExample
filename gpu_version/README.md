@@ -4156,6 +4156,23 @@ Paired, warmed, alternating A/B solver timings on the RTX A1000 Laptop GPU (`sm_
 
 [example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) defaults to `boundary_forces = false` (toggle via `run_still_wedge(boundary_forces = true)`). Focused tests live in [test/unified_fluid_wall_dispatch.jl](test/unified_fluid_wall_dispatch.jl).
 
+### 2D 128-bit packed `(vx, vy, ρ, P)` (`GPUPackVelRhoP`, opt-in)
+
+`GPUPackVelRhoP = true` (default `false`) packs 2D `Float32` particle velocity, density, and pressure into a canonical 16-byte `VelRhoP{2, Float32}` struct (zero padding waste) for nonperiodic 2D `Float32` `NoMDBC` and `SimpleMDBC` simulations (`Velocity` and `Density` remain zero-allocation views over `gpu.VelRho`, adding 4 bytes/particle over unpacked 2D arrays). Neighbor gathers load `(vⱼ, ρⱼ, Pⱼ)` in a single 128-bit `LDG.E.128` transaction without recomputing `EquationOfStateGamma7` inside pair loops, while predictor, corrector, and mDBC updates keep the packed pressure slot synchronized via 128-bit `STG.E.128` writes. Works with `GPUBoundaryForces = true`, `GPUBoundaryForces = false` (unified Fluid/Wall dispatch), `GPUFuseCorrector`, `GPUFusePredictor`, and `GPUSymmetricInteractions`.
+
+Paired, warmed, alternating A/B solver timings on the RTX A1000 Laptop GPU (`sm_86`, 1.50 MiB L2, `GPUFuseCorrector = true`):
+
+| Case (`Float32`, `GPUOriginShift = true`, `GPUFuseCorrector = true`) | `GPUBoundaryForces` | Comparison (`GPUPackVelRhoP = false → true`) | Paired Ratio (Speed-Up) | Wins |
+|---|---|---|---|---|
+| `StillWedgeMDBC` `dx = 0.02` (`N = 3,027`, 4.0 s solver-only, `Symplectic`) | `true` | `292.36 ms → 286.92 ms` | **1.019× (+1.86%)** | 8/9 |
+| `StillWedgeMDBC` `dx = 0.02` (`N = 3,027`, 4.0 s solver-only, `SingleNeighbor`) | `true` | `201.27 ms → 198.26 ms` | **1.015× (+1.50%)** | 9/9 |
+| `StillWedgeMDBC` `dx = 0.02` (`N = 3,027`, 4.0 s full output, `Symplectic`) | `true` | `384.38 ms → 372.46 ms` | **1.032× (+3.10%)** | 6/7 |
+| `StillWedgeMDBC` `dx = 0.01` (`N = 12,000`, 0.5 s solver-only, `Symplectic`) | `true` | `203.67 ms → 197.00 ms` | **1.034× (+3.28%)** | 6/7 |
+| `StillWedgeMDBC` `dx = 0.01` (`N = 12,000`, 0.5 s solver-only, `Symplectic`) | `false` (unified) | `208.80 ms → 204.48 ms` | **1.021× (+2.06%)** | 7/7 |
+| `StillWedgeMDBC` `dx = 0.02` (`N = 3,027`, 4.0 s solver-only, `Symplectic`) | `false` (unified) | `274.98 ms → 281.23 ms` | 0.978× (-2.27%) | 0/9 |
+
+Because `dx = 0.02` (`N = 3,027`) already fits entirely in L1 cache and benefits most from skipping stationary wall EOS under unified dispatch, `GPUPackVelRhoP` stays opt-in (`false` by default in `SimulationMetaData` and `StillWedgeMDBC.jl`, toggle via `run_still_wedge(pack_vel_rho_p = true)`), delivering its largest gains on `GPUBoundaryForces = true` runs and larger 2D resolutions (`N ≥ 10k`). Focused tests live in [test/pack_vel_rho_p.jl](test/pack_vel_rho_p.jl).
+
 ### L2 cache persistence / access policy windows (`L2AccessPolicy`, opt-in)
 
 `RunSimulation(...; SimL2Policy = L2AccessPolicy(...))` attaches CUDA compute-capability `>= 8.0` L2 persisting set-aside (`CU_LIMIT_PERSISTING_L2_CACHE_SIZE`) and per-kernel `CUaccessPolicyWindow` hints onto interaction and mDBC launches — including CUDA Graph kernel nodes on both primary and concurrent wall streams — with zero overhead when disabled (`SimL2Policy = nothing`, the default).

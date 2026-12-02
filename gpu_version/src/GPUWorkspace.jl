@@ -96,6 +96,7 @@ function workspace_signature(host, meta::SimulationMetaData{D,T,S,K,B}, kernel, 
         reach = meta.GPUCellSubdivision, x_reach = meta.GPUXCellSubdivision,
         partitioned = config.effective.partitioned_cell_list,
         pack_vel_rho = meta.GPUPackVelRho,
+        pack_vel_rho_p = config.effective.pack_vel_rho_p,
         pack_position = meta.GPUPackPosition,
         spherical_row_clip = meta.GPUSphericalRowClip,
         rebuild_skin = meta.GPURebuildSkin,
@@ -110,6 +111,7 @@ workspace_zero(::Type{ParticleType}) = Fixed
 workspace_zero(::Type{PosCell{D,T}}) where {D,T} = PosCell{D,T}(zero(SVector{D,T}), Int32(0))
 workspace_zero(::Type{Pos4{D,T}}) where {D,T} = Pos4{D,T}(zero(SVector{D,T}), zero(T))
 workspace_zero(::Type{VelRho{D,T}}) where {D,T} = VelRho{D,T}(zero(SVector{D,T}), zero(T))
+workspace_zero(::Type{VelRhoP{D,T}}) where {D,T} = VelRhoP{D,T}(zero(SVector{D,T}), zero(T), zero(T))
 workspace_zero(::Type{AccRate{D,T}}) where {D,T} = AccRate{D,T}(zero(SVector{D,T}), zero(T))
 clear_workspace_array!(array::CuArray) = isempty(array) ? nothing : fill!(array, workspace_zero(eltype(array)))
 clear_workspace_array!(other) = nothing

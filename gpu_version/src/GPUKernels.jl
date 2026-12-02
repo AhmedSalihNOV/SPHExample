@@ -76,7 +76,7 @@ using ..GPUDivergenceCleaning: cleaning_psi, cleaning_derivative!, cleaning_pred
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic, is_planar_shifting, shifting_fraction
 
 export launch_interactions!, launch_symmetric_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
-       launch_prepare_interactions!, launch_finish!, launch_commit!, launch_step_reduction!, launch_squared_step_reduction!, launch_pos_cells!,
+       launch_prepare_interactions!, launch_refresh_vel_rho_p!, launch_finish!, launch_commit!, launch_step_reduction!, launch_squared_step_reduction!, launch_pos_cells!,
        step_map, step_reduce, choose_lanes, radial_interactions_supported, symmetric_interactions_supported,
        symmetric_interaction_blocks, SYMMETRIC_DEFAULT_THREADS, scalar_sps_supported, ELEMENTWISE_THREADS
 
@@ -395,11 +395,51 @@ end
 end
 
 @inline function load_neighbor_vel_rho(::Nothing, Velocity, Density, j::Int32)
-    @inbounds return Velocity[j], Density[j]
+    @inbounds return load_vec(Velocity, j), Density[j]
 end
-@inline function load_neighbor_vel_rho(vr::AbstractVector{VelRho{D, T}}, Velocity, Density, j::Int32) where {D, T}
+@inline function load_neighbor_vel_rho(vr::AbstractVector{<:AbstractVelRho{D, T}}, Velocity, Density, j::Int32) where {D, T}
     x = load_vel_rho(vr, j)
     return x.vel, x.rho
+end
+
+@inline function load_neighbor_vel_rho_p(vr::AbstractVector{VelRhoP{2, Float32}}, Velocity, Density, Pressure, j::Int32,
+                                         type, c₀, ρ₀, boundary_data, ρ₀⁻¹, p_bg)
+    x = load_vel_rho(vr, j)
+    return x.vel, x.rho, x.p
+end
+@inline function load_neighbor_vel_rho_p(vr, Velocity, Density, Pressure, j::Int32,
+                                         type, c₀, ρ₀, boundary_data, ρ₀⁻¹, p_bg)
+    v, ρ = load_neighbor_vel_rho(vr, Velocity, Density, j)
+    P = interaction_pressure(Pressure, j, ρ, type, c₀, ρ₀, boundary_data, ρ₀⁻¹, p_bg)
+    return v, ρ, P
+end
+
+@inline store_vel_rho_state!(::Nothing, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, p_bg) = nothing
+@inline store_vel_rho_state!(vr::AbstractVector{VelRho{D, T}}, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, p_bg) where {D, T} =
+    store_vel_rho!(vr, i, v, ρ)
+@inline function store_vel_rho_state!(vr::AbstractVector{VelRhoP{2, Float32}}, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, p_bg)
+    p = EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, p_bg)
+    store_vel_rho_p!(vr, i, v, ρ, p)
+    return nothing
+end
+
+function refresh_vel_rho_p_kernel!(vr::CuDeviceVector{VelRhoP{2, Float32}, 1}, c₀::Float32, ρ₀::Float32, ρ₀⁻¹::Float32, p_bg::Float32, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    x = load_vel_rho(vr, i)
+    p = EquationOfStateGamma7(x.rho, c₀, ρ₀, ρ₀⁻¹, p_bg)
+    store_vel_rho_p!(vr, i, x.vel, x.rho, p)
+    return nothing
+end
+
+launch_refresh_vel_rho_p!(vr, SimConstants) = nothing
+function launch_refresh_vel_rho_p!(vr::CuVector{VelRhoP{2, Float32}}, SimConstants)
+    n = length(vr)
+    n == 0 && return nothing
+    ρ₀ = Float32(SimConstants.ρ₀)
+    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) refresh_vel_rho_p_kernel!(
+        vr, Float32(SimConstants.c₀), ρ₀, inv(ρ₀), Float32(SimConstants.BackgroundPressure), Int32(n))
+    return nothing
 end
 
 @inline pair_rel(p::PosCell, c::Int32, grid, s) = p.rel
@@ -506,27 +546,29 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     slotᵢ = valid ? boundary_slot(boundary_data, ParticleType, source_i) : Int32(0)
     @inbounds if valid && (!FrozenParticles || ParticleType[source_i] != Frozen) && boundary_enabled(boundary_data, slotᵢ)
         pᵢ  = load_pair_point(Pairs, source_i)
-        if vel_rho !== nothing && boundary_data === nothing
+        typeᵢ = ParticleType[source_i]
+        psi_i = cleaning_psi(cleaning,source_i,typeᵢ,T)
+        MLᵢ = MotionLimiterValue(T, typeᵢ)
+        forces = BoundaryForces | (MLᵢ != zero(T)) | (typeᵢ == Floating)
+        if vel_rho isa AbstractVector{VelRhoP{2, Float32}} && boundary_data === nothing && viscous_dt === nothing
+            vrᵢ = load_vel_rho(vel_rho, source_i)
+            vᵢ = vrᵢ.vel
+            viscous_vᵢ = vᵢ
+            ρᵢ = vrᵢ.rho
+            Pᵢ = forces ? vrᵢ.p : zero(T)
+        elseif vel_rho !== nothing && boundary_data === nothing
             vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, source_i)
             viscous_vᵢ = vᵢ
+            Pᵢ = forces ? (viscous_dt === nothing ? interaction_pressure(Pressure,source_i,ρᵢ,typeᵢ,c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
+                dual_pressure(ρᵢ,SimConstants,Val(FastMath),ρ₀⁻¹)) : zero(T)
         else
             vᵢ  = boundary_velocity(boundary_data, Velocity, ParticleType, source_i, slotᵢ)
             viscous_vᵢ = boundary_viscous_velocity(boundary_data, Velocity, ParticleType, source_i, slotᵢ)
             ρᵢ  = Density[source_i]
+            Pᵢ = forces ? (viscous_dt === nothing ? interaction_pressure(Pressure,source_i,ρᵢ,typeᵢ,c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
+                dual_pressure(ρᵢ,SimConstants,Val(FastMath),ρ₀⁻¹)) : zero(T)
         end
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
-        typeᵢ = ParticleType[source_i]
-        psi_i = cleaning_psi(cleaning,source_i,typeᵢ,T)
-        MLᵢ = MotionLimiterValue(T, typeᵢ)
-
-        # Boundary particles only need the density rate; their acceleration is
-        # never applied (MotionLimiter = 0). Skipping the momentum terms for them
-        # is optional because the CPU code includes their acceleration in the
-        # force based time step criterion. Floating bodies always need them:
-        # their particle accelerations sum to the force on the body.
-        forces = BoundaryForces | (MLᵢ != zero(T)) | (typeᵢ == Floating)
-        Pᵢ = forces ? (viscous_dt === nothing ? interaction_pressure(Pressure,source_i,ρᵢ,typeᵢ,c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
-            dual_pressure(ρᵢ,SimConstants,Val(FastMath),ρ₀⁻¹)) : zero(T)
         wallᵢ = is_wall(typeᵢ)
         offsets = contact_offsets(boundary_data)
 
@@ -617,7 +659,11 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
                         end
 
-                        if vel_rho !== nothing && boundary_data === nothing
+                        Pⱼ_packed = zero(T)
+                        if vel_rho isa AbstractVector{VelRhoP{2, Float32}} && boundary_data === nothing && viscous_dt === nothing
+                            vrⱼ = load_vel_rho(vel_rho, j)
+                            vⱼ, ρⱼ, Pⱼ_packed = vrⱼ.vel, vrⱼ.rho, vrⱼ.p
+                        elseif vel_rho !== nothing && boundary_data === nothing
                             vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
                         else
                             ρⱼ = Density[j]
@@ -750,8 +796,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 visc *= boundary_visc_factor
                             end
                             interaction_mass === nothing || (visc *= mass_j/m₀)
-                            Pⱼ = viscous_dt === nothing ? interaction_pressure(Pressure,j,ρⱼ,ParticleType[j],c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
-                                dual_pressure(ρⱼ,SimConstants,Val(FastMath),ρ₀⁻¹)
+                            Pⱼ = (vel_rho isa AbstractVector{VelRhoP{2, Float32}} && boundary_data === nothing && viscous_dt === nothing) ? Pⱼ_packed :
+                                (viscous_dt === nothing ? interaction_pressure(Pressure,j,ρⱼ,ParticleType[j],c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
+                                dual_pressure(ρⱼ,SimConstants,Val(FastMath),ρ₀⁻¹))
                             Pfac = viscous_dt === nothing ? (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹) : (Pᵢ + Pⱼ) / (ρᵢ * ρⱼ)
                             f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
                                 tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
@@ -967,7 +1014,8 @@ preserving reference pair orientation after sorting periodic sources.
     end
 
     @inbounds begin
-        vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
+        vⱼ, ρⱼ, Pⱼ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, j,
+            Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
         ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
         volume_j = m₀ * ρⱼ⁻¹
     end
@@ -1038,7 +1086,6 @@ preserving reference pair orientation after sorting periodic sources.
         visc = sgn * v1
     end
 
-    Pⱼ = interaction_pressure(Pressure, j, ρⱼ, Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
     Pfac = (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹)
     f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
         tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
@@ -1091,8 +1138,12 @@ end
         ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
     end
 
+    Pⱼ_packed = zero(T)
     @inbounds begin
-        if vel_rho !== nothing && (boundary_data === nothing || typeⱼ == Fluid)
+        if vel_rho isa AbstractVector{VelRhoP{2, Float32}} && (boundary_data === nothing || typeⱼ == Fluid)
+            vrⱼ = load_vel_rho(vel_rho, j)
+            vⱼ, ρⱼ, Pⱼ_packed = vrⱼ.vel, vrⱼ.rho, vrⱼ.p
+        elseif vel_rho !== nothing && (boundary_data === nothing || typeⱼ == Fluid)
             vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
         else
             ρⱼ = Density[j]
@@ -1202,7 +1253,8 @@ end
             visc *= boundary_visc_factor
         end
         interaction_mass === nothing || (visc *= mass_j / m₀)
-        Pⱼ = interaction_pressure(Pressure, j, ρⱼ, typeⱼ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure)
+        Pⱼ = (vel_rho isa AbstractVector{VelRhoP{2, Float32}} && (boundary_data === nothing || typeⱼ == Fluid)) ?
+            Pⱼ_packed : interaction_pressure(Pressure, j, ρⱼ, typeⱼ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure)
         Pfac = (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹)
         f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
             tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
@@ -1285,9 +1337,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         if !FrozenParticles || ParticleType[source_i] != Frozen
             # Pure Fluid target: `typeᵢ == Fluid`, `MLᵢ == 1`, `forces == true`, `slotᵢ == 0`.
             pᵢ   = load_pair_point(Pairs, source_i)
-            vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, source_i)
+            vᵢ, ρᵢ, Pᵢ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, source_i,
+                Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
-            Pᵢ   = interaction_pressure(Pressure, source_i, ρᵢ, Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
             psi_i = cleaning_psi(cleaning, source_i, Fluid, T)
             c      = pair_cell(pᵢ, CellID, source_i)
             own_lo = FluidCellStart[c] + Int32(1)
@@ -1575,7 +1627,12 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
         slotᵢ = boundary_slot(boundary_data, ParticleType, source_i)
         if (!FrozenParticles || typeᵢ != Frozen) && boundary_enabled(boundary_data, slotᵢ)
             pᵢ = load_pair_point(Pairs, source_i)
-            if vel_rho !== nothing && boundary_data === nothing
+            Pᵢ_packed = zero(T)
+            if vel_rho isa AbstractVector{VelRhoP{2, Float32}} && boundary_data === nothing
+                vrᵢ = load_vel_rho(vel_rho, source_i)
+                vᵢ, ρᵢ, Pᵢ_packed = vrᵢ.vel, vrᵢ.rho, vrᵢ.p
+                viscous_vᵢ = vᵢ
+            elseif vel_rho !== nothing && boundary_data === nothing
                 vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, source_i)
                 viscous_vᵢ = vᵢ
             else
@@ -1661,7 +1718,8 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                 wallᵢ = is_wall(typeᵢ)
                 MLᵢ = MotionLimiterValue(T, typeᵢ)
                 forces = BoundaryForces | (MLᵢ != zero(T)) | (typeᵢ == Floating)
-                Pᵢ = forces ? interaction_pressure(Pressure, source_i, ρᵢ, typeᵢ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure) : zero(T)
+                Pᵢ = forces ? ((vel_rho isa AbstractVector{VelRhoP{2, Float32}} && boundary_data === nothing) ?
+                    Pᵢ_packed : interaction_pressure(Pressure, source_i, ρᵢ, typeᵢ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure)) : zero(T)
                 psi_i = cleaning_psi(cleaning, source_i, typeᵢ, T)
                 own_lo = WallStart[c] + Int32(1)
                 own_hi = WallStart[c + Int32(1)]
@@ -1830,17 +1888,27 @@ end
     @inbounds begin
         if FrozenParticles && out.types[i] == Frozen
             ρ = out.source_vel_rho !== nothing ? load_vel_rho(out.source_vel_rho, i).rho : out.source_density[i]
-            out.density[i] = ρ
+            if out.vel_rho isa AbstractVector{VelRhoP{2, Float32}}
+                store_vel_rho_state!(out.vel_rho, i, zero(eltype(out.velocity)), ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
+            else
+                out.density[i] = ρ
+            end
             store_inverse_density!(out.inverse_density, i, ρ)
             store_pressure!(out.pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure))
             return nothing
         end
         ρ_old = out.source_vel_rho !== nothing ? load_vel_rho(out.source_vel_rho, i).rho : out.source_density[i]
         ρ = limit_density(ρ_old + rate * (step_dt(step) / 2), ρ₀, zero(T))
-        out.density[i] = ρ
+        if out.vel_rho isa AbstractVector{VelRhoP{2, Float32}}
+            store_vel_rho_state!(out.vel_rho, i, zero(eltype(out.velocity)), ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
+        else
+            out.density[i] = ρ
+        end
         if !(out.reuse_predictors isa Val{true})
             store_vec!(out.position, i, load_vec(out.source_position, i))
-            store_vec!(out.velocity, i, zero(eltype(out.velocity)))
+            if !(out.vel_rho isa AbstractVector{VelRhoP{2, Float32}})
+                store_vec!(out.velocity, i, zero(eltype(out.velocity)))
+            end
         end
         if out.pos_cells !== nothing
             store_pos_cell!(out.pos_cells, i, load_vec(out.source_position, i), out.cell_ids, out.grid, out.H)
@@ -1871,7 +1939,11 @@ end
         ρ_half = out.vel_rho_half !== nothing ? load_vel_rho(out.vel_rho_half, i).rho : out.density_half[i]
         epsi = -divide_by_density(rate, out.inverse_density, i, ρ_half) * dt
         ρ = limit_density(ρ_old * ((T(2) - epsi) / (T(2) + epsi)), ρ₀, zero(T))
-        out.density[i] = ρ
+        if out.vel_rho isa AbstractVector{VelRhoP{2, Float32}}
+            store_vel_rho_state!(out.vel_rho, i, zero(eltype(out.velocity)), ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
+        else
+            out.density[i] = ρ
+        end
         store_inverse_density!(out.next_inverse_density, i, ρ)
         if out.next_pressure !== nothing
             store_pressure!(out.next_pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure))
@@ -1934,9 +2006,9 @@ function unified_partitioned_interaction_kernel!(
 
         @inbounds if valid && (!FrozenParticles || ParticleType[i] != Frozen)
             pᵢ = load_pair_point(Pairs, i)
-            vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, i)
+            vᵢ, ρᵢ, Pᵢ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, i,
+                Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
-            Pᵢ = interaction_pressure(Pressure, i, ρᵢ, Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
             c = pair_cell(pᵢ, CellID, i)
             own_lo = FluidCellStart[c] + Int32(1)
             own_hi = FluidCellStart[c + Int32(1)]
@@ -3166,15 +3238,25 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
             v = b[1] / A[1, 1]
             ρ = isnan(v) ? ρ₀ : v
         end
-        Density[i]  = ρ
-        if vel_rho !== nothing && !(Density isa VelRhoRhoView)
-            store_vel_rho!(vel_rho, i, Velocity[i], ρ)
+        ρ₀⁻¹ = inv(ρ₀)
+        p_new = EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
+        if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
+            v_cur = load_vel_rho(vel_rho, i).vel
+            store_vel_rho_p!(vel_rho, i, v_cur, ρ, p_new)
+        elseif Density isa VelRhoRhoView && Density.data isa AbstractVector{VelRhoP{2, Float32}}
+            v_cur = load_vel_rho(Density.data, i).vel
+            store_vel_rho_p!(Density.data, i, v_cur, ρ, p_new)
+        else
+            Density[i]  = ρ
+            if vel_rho !== nothing && !(Density isa VelRhoRhoView)
+                store_vel_rho!(vel_rho, i, Velocity[i], ρ)
+            end
         end
         if ghost_cache === nothing && GhostNormals !== nothing && (ParticleType[i] == Moving || ParticleType[i] == Floating)
             GhostPoints[Compact ? g : i] = gp
         end
         store_inverse_density!(InvDensity, i, ρ)
-        store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure))
+        store_pressure!(Pressure, i, p_new)
     end
     return nothing
 end
@@ -3283,11 +3365,11 @@ end
             x_frozen = load_vec(Position, i)
             store_vec!(Positionₙ⁺, i, x_frozen)
             if canonical_dst
-                store_vel_rho!(vel_rho_half, i, v_zero, ρ)
+                store_vel_rho_state!(vel_rho_half, i, v_zero, ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure)
             else
                 store_vec!(Velocityₙ⁺, i, v_zero)
                 ρₙ⁺[i] = ρ
-                store_vel_rho!(vel_rho_half, i, v_zero, ρ)
+                store_vel_rho_state!(vel_rho_half, i, v_zero, ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure)
             end
             store_inverse_density!(InvDensity, i, ρ)
             store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure))
@@ -3308,27 +3390,33 @@ end
         end
         ρ = ρ_old + rate * dt₂
         ρ = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_old : limit_density(ρ, ρ₀, ML)
+        ρ₀⁻¹ = inv(ρ₀)
         if !ReusePredictors || type != Fixed
             xₙ⁺ += vₙ⁺ * dt₂ * ML
             vₙ⁺ = vₙ⁺ + acc * dt₂ * ML
             store_vec!(Positionₙ⁺, i, xₙ⁺)
             if canonical_dst
-                store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
+                store_vel_rho_state!(vel_rho_half, i, vₙ⁺, ρ, c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
             else
                 store_vec!(Velocityₙ⁺, i, vₙ⁺)
                 ρₙ⁺[i] = ρ
-                store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
+                store_vel_rho_state!(vel_rho_half, i, vₙ⁺, ρ, c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
             end
         else
             # Fixed particles with reused predictor scratch keep their initialized
-            # position and velocity untouched and update only the density slot.
-            ρₙ⁺[i] = ρ
-            if !canonical_dst
-                store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
+            # position and velocity untouched and update only the density (and
+            # packed pressure when using VelRhoP) slot.
+            if vel_rho_half isa AbstractVector{VelRhoP{2, Float32}}
+                store_vel_rho_state!(vel_rho_half, i, vₙ⁺, ρ, c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
+            else
+                ρₙ⁺[i] = ρ
+                if !canonical_dst
+                    store_vel_rho!(vel_rho_half, i, vₙ⁺, ρ)
+                end
             end
         end
         store_inverse_density!(InvDensity, i, ρ)
-        store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, inv(ρ₀), SimConstants.BackgroundPressure))
+        store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure))
 
         ov = store_pos_cell_overflow!(PosCellsₙ⁺, cell_overflow, i, xₙ⁺, CellID, gridarg, H)
     end
@@ -3422,7 +3510,7 @@ end
             x = load_vec(out.position, i) + vₙ⁺ * dt
             store_vec!(out.position, i, x)
             if canonical_dst
-                store_vel_rho!(out.vel_rho, i, v, ρ)
+                store_vel_rho_state!(out.vel_rho, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
             else
                 store_vec!(out.velocity, i, v)
                 out.density[i] = ρ
@@ -3434,7 +3522,7 @@ end
             return acc, v2, a2, d2, ov
         else
             if canonical_dst
-                store_vel_rho!(out.vel_rho, i, v_old, ρ)
+                store_vel_rho_state!(out.vel_rho, i, v_old, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
             else
                 out.density[i] = ρ
             end
@@ -3733,10 +3821,10 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         store_vec!(Position, i, x)
         v = damped_velocity(damping, x, v, type, dt, step_time(step) + dt)
         if canonical_dst
-            store_vel_rho!(vel_rho, i, v, ρ)
+            store_vel_rho_state!(vel_rho, i, v, ρ, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
         else
             store_vec!(Velocity, i, v)
-            store_vel_rho!(vel_rho, i, v, ρ)
+            store_vel_rho_state!(vel_rho, i, v, ρ, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
         end
         acc_ov = max(acc_ov, store_pos_cell_overflow!(PosCells, cell_overflow, i, x, CellID, gridarg, SimKernel.H))
         # Keep SimpleMDBC output and the next step's correction at the accepted pose.

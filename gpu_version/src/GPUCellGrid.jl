@@ -52,7 +52,7 @@ export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGr
        OccupiedCellsWorkspace, export_grid_box, enqueue_occupied_cells_gpu!, decode_occupied_cells!, occupied_cells_gpu!,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
-       kernel_grid, wall_cell_start, wall_row_mask, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
+       kernel_grid, wall_cell_start, wall_row_mask, wall_mask_row, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
        row_neighborhood, max_row_piece, row_active_bricks, row_piece_range,
        row_has_fluid_bricks, row_has_wall_bricks,
        ghost_brick_neighborhood, brick_row_bricks, brick_piece_range,
@@ -673,6 +673,37 @@ end
 end
 
 @inline cell_rows(grid::CellGrid{D, R}) where {D, R} = CellRows{D, R}(grid.dims[1], grid.dims[1] * grid.dims[2])
+
+@inline function wall_row_mask_type(D::Int, R::Int)
+    nrows = (2 * R + 1)^(D - 1)
+    return nrows <= 8 ? UInt8 : nrows <= 16 ? UInt16 : UInt32
+end
+
+@inline wall_row_mask_supported(D::Int, R::Int) = (D == 2 || D == 3) && (2 * R + 1)^(D - 1) <= 32
+
+"""
+    wall_mask_row(grid, bit) -> CellRow
+
+Decode the `0`-based bit index `bit` of a cell's `WallRowMask` into the
+corresponding `CellRow` in the same `(dz, dy)` order as `cell_rows(grid)`.
+Uses unsigned division by compile-time constant `2R + 1` to avoid `div.s32`.
+"""
+@inline function wall_mask_row(grid::CellGrid{2, R}, bit::Int32) where {R}
+    dy = bit - Int32(R)
+    return CellRow(dy * grid.dims[1], dy, Int32(0))
+end
+
+@inline function wall_mask_row(grid::CellGrid{3, R}, bit::Int32) where {R}
+    W = UInt32(2R + 1)
+    u = reinterpret(UInt32, bit)
+    dz_u = Base.udiv_int(u, W)
+    dy_u = u - dz_u * W
+    dy = reinterpret(Int32, dy_u) - Int32(R)
+    dz = reinterpret(Int32, dz_u) - Int32(R)
+    n1 = grid.dims[1]
+    n12 = n1 * grid.dims[2]
+    return CellRow(dy * n1 + dz * n12, dy, dz)
+end
 
 """
     row_offsets(grid)
@@ -1877,7 +1908,7 @@ a dedicated header read for standalone calls, before launching the histogram.
 per side; `grid_initialized` distinguishes those bounds from the placeholder
 header, including when conditional preparation skips the first launch.
 """
-mutable struct CellListWorkspace{D, T, R, Rx}
+mutable struct CellListWorkspace{D, T, R, Rx, M <: Unsigned}
     grid::CellGrid{D, R, Rx}
     grid_dev::CuVector{CellGrid{D, R, Rx}}
     grid_state_dev::CuVector{GridBuildState{D, R, Rx}}
@@ -1896,7 +1927,7 @@ mutable struct CellListWorkspace{D, T, R, Rx}
     Counts::CuVector{Int32}          # capacity >= ncells (or 2*ncells when partitioned)
     partitioned::Bool
     WallCellStart::WallCellStartView{<:CuVector{Int32}, <:CuVector{CellGrid{D, R, Rx}}}
-    WallRowMask::CuVector{UInt8}     # 2D dense partitioned per-cell wall-row bitmask (empty otherwise)
+    WallRowMask::CuVector{M}         # dense partitioned per-cell wall-row bitmask (empty otherwise)
     n_fluid_dev::CuVector{Int32}     # 1-element live fluid count when partitioned, else empty
     n_fluid::Int
     cell_overflow::CuVector{UInt32}  # 2-element live monotonic max cell overflow (slot 1: accepted, slot 2: fused predictor)
@@ -1977,10 +2008,11 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     cell_start = CuVector{Int32}(undef, (partitioned ? 2 * counts_capacity : counts_capacity) + 1)
     counts = CuVector{Int32}(undef, partitioned ? 2 * counts_capacity : counts_capacity)
     wall_start = WallCellStartView(cell_start, grid_dev, partitioned ? counts_capacity + 1 : 0)
-    wall_mask = (D == 2 && partitioned && !sparse && 2 * R + 1 <= 8) ? CuVector{UInt8}(undef, counts_capacity) : CuVector{UInt8}(undef, 0)
+    M = wall_row_mask_type(D, R)
+    wall_mask = (partitioned && !sparse && wall_row_mask_supported(D, R)) ? CuVector{M}(undef, counts_capacity) : CuVector{M}(undef, 0)
     sparse_ws = sparse ? SparseBrickWorkspace{D, R, Rx}(cell_start, counts_capacity, partitioned) : nothing
     grid_state = GridBuildState{D, R, Rx}(grid, GRID_NOT_NEEDED)
-    return CellListWorkspace{D, T, R, Rx}(
+    return CellListWorkspace{D, T, R, Rx, M}(
         grid,
         grid_dev,
         CuArray([grid_state]),
@@ -3286,7 +3318,7 @@ function ensure_capacity!(ws::CellListWorkspace, ncells::Integer)
         ws.WallCellStart = WallCellStartView(cell_start, ws.grid_dev, ws.partitioned ? new_capacity + 1 : 0)
         if !isempty(ws.WallRowMask)
             old_mask = ws.WallRowMask
-            ws.WallRowMask = CuVector{UInt8}(undef, new_capacity)
+            ws.WallRowMask = CuVector{eltype(old_mask)}(undef, new_capacity)
             CUDA.unsafe_free!(old_mask)
         end
         if ws.sparse !== nothing
@@ -3467,34 +3499,72 @@ cell one. Only inactive particles occupy that margin cell; their order becomes
 unspecified while every active cell retains its deterministic sort. This is
 useful for drivers with a large dormant particle pool. The default is `true`.
 """
-function build_wall_row_mask_kernel!(WallRowMask, WallCellStart, gridarg)
-    grid = load_grid(gridarg)
-    c = thread_index()
-    c > grid.ncells && return nothing
+@inline function _build_wall_row_mask!(WallRowMask, WallCellStart, grid::CellGrid{2, R, Rx}, c::Int32) where {R, Rx}
+    M = eltype(WallRowMask)
     n1 = grid.dims[1]
     n2 = grid.dims[2]
-    R = reach(grid)
-    Rx = x_reach(grid)
-    cx = (c - Int32(1)) % n1
-    cy = (c - Int32(1)) ÷ n1
-    if cx < Rx || cx >= n1 - Rx || cy < R || cy >= n2 - R
-        @inbounds WallRowMask[c] = UInt8(0)
+    r = Int32(R)
+    rx = Int32(Rx)
+    cx, cy = local_coords(grid, c)
+    if cx < rx || cx >= n1 - rx || cy < r || cy >= n2 - r
+        @inbounds WallRowMask[c] = zero(M)
         return nothing
     end
     WallStart = resolve_wall_cell_start(WallCellStart, grid)
     @inbounds wfz = WallStart[Int32(2)]
-    mask = UInt8(0)
-    bit = UInt8(1)
-    @inbounds for dy in -R:R
-        row0 = c + dy * n1 - Rx
+    mask = zero(M)
+    bit = one(M)
+    @inbounds for dy in -r:r
+        row0 = c + dy * n1 - rx
         wlo = row0 == Int32(1) ? wfz : WallStart[row0]
-        whi = WallStart[row0 + Int32(2) * Rx + Int32(1)]
+        whi = WallStart[row0 + Int32(2) * rx + Int32(1)]
         if whi > wlo
             mask |= bit
         end
         bit <<= 1
     end
     @inbounds WallRowMask[c] = mask
+    return nothing
+end
+
+@inline function _build_wall_row_mask!(WallRowMask, WallCellStart, grid::CellGrid{3, R, Rx}, c::Int32) where {R, Rx}
+    M = eltype(WallRowMask)
+    n1 = grid.dims[1]
+    n2 = grid.dims[2]
+    n3 = grid.dims[3]
+    r = Int32(R)
+    rx = Int32(Rx)
+    cx, cy, cz = local_coords(grid, c)
+    if cx < rx || cx >= n1 - rx || cy < r || cy >= n2 - r || cz < r || cz >= n3 - r
+        @inbounds WallRowMask[c] = zero(M)
+        return nothing
+    end
+    n12 = n1 * n2
+    WallStart = resolve_wall_cell_start(WallCellStart, grid)
+    @inbounds wfz = WallStart[Int32(2)]
+    mask = zero(M)
+    bit = one(M)
+    @inbounds for dz in -r:r
+        plane0 = c + dz * n12 - rx
+        for dy in -r:r
+            row0 = plane0 + dy * n1
+            wlo = row0 == Int32(1) ? wfz : WallStart[row0]
+            whi = WallStart[row0 + Int32(2) * rx + Int32(1)]
+            if whi > wlo
+                mask |= bit
+            end
+            bit <<= 1
+        end
+    end
+    @inbounds WallRowMask[c] = mask
+    return nothing
+end
+
+function build_wall_row_mask_kernel!(WallRowMask, WallCellStart, gridarg)
+    grid = load_grid(gridarg)
+    c = thread_index()
+    c > grid.ncells && return nothing
+    _build_wall_row_mask!(WallRowMask, WallCellStart, grid, c)
     return nothing
 end
 
@@ -3651,7 +3721,7 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
         fill!(view(ws.CellStart, 1:1), Int32(0))
         scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(total_cells + 1)), all_counts; inclusive = true)
 
-        if D == 2 && !isempty(ws.WallRowMask)
+        if !isempty(ws.WallRowMask)
             @cuda threads=threads blocks=cld(Int(ncells), threads) build_wall_row_mask_kernel!(
                 ws.WallRowMask, ws.WallCellStart, ws.grid_dev)
         end

@@ -220,4 +220,195 @@ using LinearAlgebra
         @test d_ws.dr_f == 0.0f0
         @test d_ws.dr_w == 0.0f0
     end
+
+    @testset "3D WallRowMask (R=1 UInt16, R=2 UInt32), PTX cleanliness, and 3D parity" begin
+        dx = 0.04f0
+        c3 = SimulationConstants{Float32}(3; dx = dx, c₀ = 25.0f0, ρ₀ = 1000.0f0, δᵩ = 0.1f0, CFL = 0.2f0)
+        kern3 = SPHKernelInstance{3, Float32}(WendlandC2(); dx = dx)
+        wall_pos = SVector{3, Float32}[]
+        ghost_pts = SVector{3, Float32}[]
+        ghost_nrm = SVector{3, Float32}[]
+        fluid_pos = SVector{3, Float32}[]
+        origin3 = SVector{3, Float32}(0.2f0, 0.2f0, 0.2f0)
+        nx, ny, nz = 10, 10, 8
+        for ix in -1:nx, iy in -1:ny, iz in -1:(nz - 1)
+            x = origin3 + SVector{3, Float32}(ix * dx, iy * dx, iz * dx)
+            is_w = (iz < 0) || (ix < 0) || (ix >= nx) || (iy < 0) || (iy >= ny)
+            if is_w
+                push!(wall_pos, x)
+                gx = ix < 0 ? Float32((-1 - 2 * ix) * dx) : (ix >= nx ? Float32((2 * (nx - 1) - 2 * ix + 1) * dx) : 0.0f0)
+                gy = iy < 0 ? Float32((-1 - 2 * iy) * dx) : (iy >= ny ? Float32((2 * (ny - 1) - 2 * iy + 1) * dx) : 0.0f0)
+                gz = iz < 0 ? Float32((-1 - 2 * iz) * dx) : 0.0f0
+                nvec = SVector{3, Float32}(gx, gy, gz)
+                push!(ghost_nrm, nvec)
+                push!(ghost_pts, x + nvec)
+            elseif iz < 6
+                push!(fluid_pos, x)
+            end
+        end
+        geom3_dbc = [
+            SPHGeometry{3, Float32}(wall_pos; Density = c3.ρ₀, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{3, Float32}(fluid_pos; Density = c3.ρ₀, GroupMarker = 2, Type = Fluid),
+        ]
+        geom3_mdbc = [
+            SPHGeometry{3, Float32}(;
+                Particles = StructArray(;
+                    Position = wall_pos,
+                    Density = fill(c3.ρ₀, length(wall_pos)),
+                    GhostPoints = ghost_pts,
+                    GhostNormals = ghost_nrm,
+                ),
+                GroupMarker = 1, Type = Fixed),
+            SPHGeometry{3, Float32}(fluid_pos; Density = c3.ρ₀, GroupMarker = 2, Type = Fluid),
+        ]
+
+        # Exact 3D WallRowMask bit verification for R=1 (UInt16, 9 rows) and R=2 (UInt32, 25 rows).
+        # Use a wide/tall box (`> 3H` across) so interior fluid cells are strictly > H from all walls even at R=1.
+        mask_wall_pos = SVector{3, Float32}[]
+        mask_fluid_pos = SVector{3, Float32}[]
+        for ix in -1:16, iy in -1:16, iz in -1:12
+            x = origin3 + SVector{3, Float32}(ix * dx, iy * dx, iz * dx)
+            if (iz < 0) || (ix < 0) || (ix >= 16) || (iy < 0) || (iy >= 16)
+                push!(mask_wall_pos, x)
+            elseif iz < 12
+                push!(mask_fluid_pos, x)
+            end
+        end
+        geom3_mask = [
+            SPHGeometry{3, Float32}(mask_wall_pos; Density = c3.ρ₀, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{3, Float32}(mask_fluid_pos; Density = c3.ρ₀, GroupMarker = 2, Type = Fluid),
+        ]
+        for (R, Rx, ExpectedM) in ((1, 4, UInt16), (2, 4, UInt32))
+            meta = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "mask3d", SaveLocation = mktempdir(), SimulationTime = 0.001,
+                OutputTimes = 1.0, VisualizeInParaview = false, OpenLogFile = false,
+                GPUCellSubdivision = R, GPUXCellSubdivision = Rx)
+            p = AllocateDataStructures(geom3_mask, meta)
+            gpu = SPHExampleGPU.SPHCellList.upload_particles(p, meta)
+            cl = SPHExampleGPU.GPUCellGrid.CellListWorkspace{3, Float32}(length(p); reach = R, x_reach = Rx, partitioned = true)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, kern3.H⁻¹; constants = c3, kernel = kern3)
+
+            @test eltype(cl.WallRowMask) === ExpectedM
+            @test !isempty(cl.WallRowMask)
+            grid = cl.grid
+            # Verify wall_mask_row matches cell_rows bit-for-bit in exact order
+            expected_rows = collect(SPHExampleGPU.GPUCellGrid.cell_rows(grid))
+            @test length(expected_rows) == (2 * R + 1)^2
+            for bit in 0:(length(expected_rows) - 1)
+                @test SPHExampleGPU.GPUCellGrid.wall_mask_row(grid, Int32(bit)) == expected_rows[bit + 1]
+            end
+
+            ncells = Int(grid.ncells)
+            n1, n2, n3 = Int(grid.dims[1]), Int(grid.dims[2]), Int(grid.dims[3])
+            n12 = n1 * n2
+            wstart = Array(view(cl.WallCellStart, 1:(ncells + 1)))
+            wmask = Array(view(cl.WallRowMask, 1:ncells))
+            wfz = wstart[2]
+            mismatches = 0
+            for c in 1:ncells
+                c0 = c - 1
+                cx = c0 % n1
+                t = c0 ÷ n1
+                cy = t % n2
+                cz = t ÷ n2
+                expected = zero(ExpectedM)
+                if !(cx < Rx || cx >= n1 - Rx || cy < R || cy >= n2 - R || cz < R || cz >= n3 - R)
+                    bit = one(ExpectedM)
+                    for dz in -R:R, dy in -R:R
+                        row0 = c + dy * n1 + dz * n12 - Rx
+                        wlo = row0 == 1 ? wfz : wstart[row0]
+                        whi = wstart[row0 + 2 * Rx + 1]
+                        if whi > wlo
+                            expected |= bit
+                        end
+                        bit <<= 1
+                    end
+                end
+                mismatches += (wmask[c] != expected)
+            end
+            @test mismatches == 0
+            fluid_cids = Array(gpu.CellID)[1:cl.n_fluid]
+            @test any(c -> wmask[c] == zero(ExpectedM), fluid_cids)
+            @test any(c -> wmask[c] != zero(ExpectedM), fluid_cids)
+
+            # PTX cleanliness of partitioned_fluid_interaction_kernel! with 3D WallRowMask
+            CG = SPHExampleGPU.GPUCellGrid
+            GK = SPHExampleGPU.GPUKernels
+            SS = SPHExampleGPU.GPUStepState
+            n = length(gpu)
+            drho = CUDA.zeros(Float32, n)
+            acc = CUDA.zeros(SVector{3, Float32}, n)
+            kval = CUDA.zeros(Float32, 0)
+            kgrad = CUDA.zeros(SVector{3, Float32}, 0)
+            gC = CUDA.zeros(SVector{3, Float32}, 0)
+            gr = CUDA.zeros(Float32, 0)
+            sim_p = (Position = gpu.Position, Density = gpu.Density, Velocity = gpu.Velocity, Type = gpu.Type)
+            step = SS.StepState{Float32}()
+            k_pf = @cuda launch=false always_inline=true fastmath=true GK.partitioned_fluid_interaction_kernel!(
+                drho, acc, kval, kgrad, gC, gr, gpu.Position, gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, sim_p,
+                cl.CellStart, CG.wall_cell_start(cl), cl.n_fluid_dev, gpu.CellID, CG.kernel_grid(cl), step,
+                LinearDensityDiffusion(), ArtificialViscosity(), kern3, c3,
+                Val(false), Val(false), Val(1), nothing, nothing, nothing,
+                Val(true), Val(false), Val(false), Val(false), nothing, inv(c3.ρ₀), nothing, Val(true),
+                nothing, nothing, Val(false), gpu.VelRho, cl.cell_overflow, Val(R >= 2), Val(false),
+                nothing, nothing, nothing, nothing, 1.0f0, nothing, CG.wall_row_mask(cl))
+            ptx = sprint(io -> CUDA.code_ptx(io, k_pf.f, typeof(k_pf).parameters[2]; kernel = true, always_inline = true, fastmath = true))
+            @test CUDA.memory(k_pf).local == 0
+            @test !occursin("trap;", ptx)
+            @test !occursin("div.s32", ptx)
+            @test !occursin(r"\bcall\b", ptx)
+        end
+
+        # 3D end-to-end parity across NoMDBC, SimpleMDBC, UpdatedMDBC, bf=false/true, R=1/2
+        function run_3d_case(geom; bmode, bf::Bool, partitioned::Bool, R::Int = 1, Rx::Int = 4, fc::Bool = true)
+            dir = mktempdir()
+            logger = SimulationLogger(dir)
+            try
+                meta = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, bmode, NoLog}(
+                    SimulationName = "mask3d_e2e", SaveLocation = dir,
+                    SimulationTime = 0.008, OutputTimes = 1.0,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPUDoublePosition = false, GPUOriginShift = true,
+                    GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = fc,
+                    GPUBoundaryForces = bf, GPUPartitionedCellList = partitioned,
+                    GPUCellSubdivision = R, GPUXCellSubdivision = Rx,
+                    GPUSphericalRowClip = (R >= 2),
+                )
+                p = AllocateDataStructures(geom, meta)
+                res = redirect_stdout(devnull) do
+                    RunSimulation(
+                        SimGeometry = geom, SimMetaData = meta, SimConstants = c3,
+                        SimKernel = kern3, SimLogger = logger, SimParticles = p,
+                        SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
+                        SimTimeStepping = SymplecticTimeStepping(),
+                    )
+                end
+                return p, res
+            finally
+                close(logger.LoggerIo)
+                rm(dir; recursive = true, force = true)
+            end
+        end
+
+        for (geom, bmode, bf, R) in (
+            (geom3_dbc,  NoMDBC,      false, 1),
+            (geom3_dbc,  NoMDBC,      true,  1),
+            (geom3_dbc,  NoMDBC,      false, 2),
+            (geom3_mdbc, SimpleMDBC,  false, 1),
+            (geom3_mdbc, SimpleMDBC,  true,  2),
+            (geom3_mdbc, UpdatedMDBC, false, 1),
+            (geom3_mdbc, UpdatedMDBC, true,  2),
+        )
+            p_ref, r_ref = run_3d_case(geom; bmode, bf, partitioned = false, R)
+            p_prt, r_prt = run_3d_case(geom; bmode, bf, partitioned = true,  R)
+            @test !r_ref.configuration.effective.partitioned_cell_list
+            @test r_prt.configuration.effective.partitioned_cell_list
+            @test r_prt.performance.steps == r_ref.performance.steps
+            d = max_diffs(p_ref, p_prt)
+            @test d.dx_f < 2f-5
+            @test d.dv_f < 5f-4
+            @test d.dr_f < 5f-3
+            @test d.dr_w < 5f-3
+        end
+    end
 end

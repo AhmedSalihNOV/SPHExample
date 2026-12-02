@@ -1123,9 +1123,9 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     !periodic_images || (periodic && !cache_periodic_queries && !updated_mdbc) ||
         throw(ArgumentError("Periodic images require periodic DBC support without query caching"))
     !fuse_predictor || (!updated_mdbc && !periodic && !dual_time_stepping) ||
-        throw(ArgumentError("Fused predictors require nonperiodic ordinary DBC support"))
-    !fuse_corrector || (!updated_mdbc && !periodic && !dual_time_stepping && !symmetric_interactions) ||
-        throw(ArgumentError("Fused correctors require nonperiodic ordinary NoMDBC/SimpleMDBC gather support"))
+        throw(ArgumentError("Fused predictors require nonperiodic ordinary NoMDBC/SimpleMDBC support"))
+    !fuse_corrector || (!periodic && !dual_time_stepping && !symmetric_interactions) ||
+        throw(ArgumentError("Fused correctors require nonperiodic ordinary gather support"))
     pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
     pcₙ⁺ = TP === T ? nothing : (share_pos_cells && !fuse_predictor && !fuse_corrector ? pc : CuVector{PosCell{D, T}}(undef, n))
     use_vr = pack_vel_rho && D == 3 && T === Float32 && !dual_time_stepping
@@ -1217,8 +1217,8 @@ function GPUSupportArrays{D, T}(gpu::GPUParticles{D, T}, meta::SimulationMetaDat
                               pack_vel_rho_p::Bool = has_canonical_vel_rho_p(gpu) && meta.GPUPackVelRhoP,
                               pack_position::Bool = has_canonical_pos4(gpu) && meta.GPUPackPosition,
                               partitioned_images::Bool = false) where {D, T, S, K, B}
-    !fuse_predictor || B === NoMDBC || throw(ArgumentError("Fused predictors require NoMDBC support"))
-    !fuse_corrector || (B === NoMDBC || B === SimpleMDBC) || throw(ArgumentError("Fused correctors require NoMDBC or SimpleMDBC support"))
+    !fuse_predictor || (B === NoMDBC || B === SimpleMDBC) || throw(ArgumentError("Fused predictors require NoMDBC or SimpleMDBC support"))
+    !fuse_corrector || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused correctors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
     (!pack_vel_rho && !pack_vel_rho_p) || has_canonical_vel_rho(gpu) ||
         throw(ArgumentError("Packed VelRho support arrays require GPUParticles uploaded with canonical VelRho storage"))
     position_type(gpu) === position_float_type(meta) ||
@@ -1676,7 +1676,7 @@ function predictor_outputs(ctx)
         reuse_predictors = Val(sup.ReusePredictors))
 end
 
-function corrector_outputs(ctx)
+function corrector_outputs(ctx; batch_end = nothing)
     (; gpu, sup, cl, SingleNeighbor) = ctx
     position_half, velocity_half = predictor_arrays(sup, gpu)
     density_half = predictor_density(sup, gpu)
@@ -1692,7 +1692,9 @@ function corrector_outputs(ctx)
         next_pressure = cache_final ? sup.Pressure : nothing,
         cell_overflow = get(ctx, :cell_overflow, nothing),
         partials = sup.FusedStepPartials,
-        store_rate = Val(SingleNeighbor))
+        boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
+        store_rate = Val(SingleNeighbor),
+        batch_end)
 end
 
 simulation_pair_signal(::Nothing, particle_count, configuration, integration_blocks; dynamic_partition::Bool = false) = nothing
@@ -1727,7 +1729,7 @@ end
 function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, floating,
                                   external_forces, rotation, open_boundary,
                                   symmetric_interactions::Bool = false) where {D,T,S,K,B}
-    return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath && B === NoMDBC &&
+    return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath && (B === NoMDBC || B === SimpleMDBC) &&
         meta.TimeSteppingMode isa SymplecticTimeStepping && meta.Periodicity === nothing &&
         meta.VariableResolution === nothing && !motion.active &&
         (floating === nothing || !floating.active) && isempty(external_forces) &&
@@ -1740,7 +1742,7 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                                   density_observer = nothing, diagnostics = nothing,
                                   symmetric_interactions::Bool = false) where {D,T,S,K,B}
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
-        !meta.GPULegacyTimestep && S === NoShifting && (B === NoMDBC || B === SimpleMDBC) &&
+        !meta.GPULegacyTimestep && S === NoShifting && (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
         (meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
         !motion.active && (floating === nothing || !floating.active) && isempty(external_forces) &&
@@ -1906,6 +1908,8 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
     ghost_cache = get(ctx, :ghost_cache, nothing)
     fluid_only = Val(cl.partitioned && get(ctx, :open_boundary, nothing) === nothing)
     l2_policy = get(ctx, :l2_policy, nothing)
+    inv_density = half ? sup.InvDensityₙ⁺ : sup.InvDensity
+    pressure_cache = half ? sup.Pressureₙ⁺ : sup.Pressure
     if boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
@@ -1913,8 +1917,8 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             motion = get(ctx, :motion, nothing), groups = gpu.GroupMarker,
             prescribed_motion = get(ctx, :rotation, nothing), prepared,
             coefficient_slot = half ? 2 : 1, fraction = half ? 0.5 : 0.0,
-            compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = sup.InvDensity,
-            pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
+            compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = inv_density,
+            pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
             fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, l2_policy)
@@ -1923,8 +1927,8 @@ function enqueue_boundary_correction!(ctx, step, half::Bool; prepared::Bool = fa
             cl.CellStart, kernel_grid(cl), step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
             ghost_normals = gpu.GhostNormals,
             floating_pose = floating_mdbc_pose(ctx, half),
-            compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = sup.InvDensity,
-            pressure = sup.Pressure, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
+            compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = inv_density,
+            pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
             fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache, l2_policy)
     end
@@ -2153,12 +2157,23 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
         prepare_periodic_bounds!(ctx, position_half, state)
     end
 
+    open_boundary = get(ctx,:open_boundary,nothing)
+    density_observer = get(ctx, :density_observer, nothing)
+    fused_corrector_end = fuse_corrector && length(gpu) > 0 && !floats && open_boundary === nothing &&
+        density_observer === nothing && rotation === nothing && isempty(get(ctx, :external_forces, ())) && !timed
+    corrector_batch_end = !fused_corrector_end ? nothing : (;
+        done = state.blocks_done,
+        rebuild_limit = eltype(gpu.Density)(rebuild_limit),
+        rebuild_skin = eltype(gpu.Density)(rebuild_skin),
+        net_disp_rebuild = Val(net_disp_rebuild),
+        finish_next = finish_next)
+
     # Corrector: every term, including the viscosity and density diffusion
     # models, is evaluated at the predictor state.
     @phase HourGlass "08 Second NeighborLoop" timed launch_solver_interactions!(
         ctx,position_half,density_half,velocity_half,sup.PosCellsₙ⁺,state; cleaning_half=true,
         pair_signal_precleared=fuse_predictor || fuse_corrector,
-        corrector_output = fuse_corrector ? corrector_outputs(ctx) : nothing)
+        corrector_output = fuse_corrector ? corrector_outputs(ctx; batch_end = corrector_batch_end) : nothing)
 
     @phase HourGlass "09 External Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
         gpu.Acceleration, position_half, velocity_half, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
@@ -2184,8 +2199,6 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
 
     # The last final-integration block can commit the step and select the next
     # timestep when nothing else of the step follows it.
-    open_boundary = get(ctx,:open_boundary,nothing)
-    density_observer = get(ctx, :density_observer, nothing)
     fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !timed
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
@@ -2226,7 +2239,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     launch_open_boundary_events!(open_boundary,gpu,sup,cl,SimKernel,SimConstants,state)
     launch_open_boundary_values!(open_boundary,gpu.Position,gpu.Velocity,gpu.Density,
         gpu.Type,gpu.GroupMarker,CellStart,grid,SimKernel,SimConstants,state)
-    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector) && !fused_end
+    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector) && !fused_end && !fused_corrector_end
         if finish_next
             launch_finish!(state, red, SimKernel, SimConstants;
                 diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,

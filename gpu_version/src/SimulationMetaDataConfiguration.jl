@@ -234,17 +234,19 @@ independent of `GPUCompactBuffers`, defaults to `false`, and trades device
 memory for fewer neighbor-loop divisions and EOS evaluations; elapsed speed
 depends on the case and GPU.
 `GPUFusePredictor = true` combines the first symplectic gather and prediction in
-stationary nonperiodic DBC runs with interaction fast math enabled. The driver
-keeps predictor caches and cell-relative positions separate from gather inputs.
-Prediction inherits interaction fast math and can change trajectories slightly;
-set this option to false for the separate predictor and its smaller scratch use.
+stationary nonperiodic `NoMDBC` and `SimpleMDBC` runs with interaction fast math
+enabled. The driver keeps predictor caches and cell-relative positions separate
+from gather inputs. Prediction inherits interaction fast math and can change
+trajectories slightly; set this option to false for the separate predictor and
+its smaller scratch use.
 
 `GPUFuseCorrector = true` combines the corrector interaction gather and final
 particle integration (`Position`, `Velocity`, `Density`, `Acceleration`,
 `PosCells`, `cell_overflow`, and optional next-state caches) for stationary
 nonperiodic uniform-grid runs with `GPUInteractionFastMath = true`,
-`!GPULegacyTimestep`, `!GPUSymmetricInteractions`, `NoShifting`, and `NoMDBC`
-or `SimpleMDBC`. Each interaction block reduces squared norms
+`!GPULegacyTimestep`, `!GPUSymmetricInteractions`, `NoShifting`, and `NoMDBC`,
+`SimpleMDBC`, or `ClonedPressureBoundary` (`UpdatedMDBC`, `DBCPlus`, etc.).
+Each interaction block reduces squared norms
 `max(‖v‖², ‖a‖², ‖xₙ⁺ - x‖², pair_rate)` (avoiding `Inf` under `fastmath` and
 eliminating per-particle `sqrt`/division in the timestep reduction), and a
 1-block strict-math `finish_kernel!` recovers `dt1 = max_a2 > 0 ? sqrt(h / sqrt(max_a2)) : Inf`,

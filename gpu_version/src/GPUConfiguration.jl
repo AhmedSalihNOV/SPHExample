@@ -166,10 +166,10 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)) ? meta.GPURebuildSkin : 0.0,
         periodicity = meta.Periodicity,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
-        fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath && B === NoMDBC &&
+        fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath && (B === NoMDBC || B === SimpleMDBC) &&
             meta.TimeSteppingMode isa SymplecticTimeStepping && meta.Periodicity === nothing && meta.VariableResolution === nothing,
         fuse_corrector = !use_symmetric && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
-            !meta.GPULegacyTimestep && S === NoShifting && (B === NoMDBC || B === SimpleMDBC) &&
+            !meta.GPULegacyTimestep && S === NoShifting && (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
             (meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
             meta.Periodicity === nothing && meta.VariableResolution === nothing &&
             meta.GPUTimestepDiagnosticsEvery == 0,
@@ -256,7 +256,7 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
             !meta.GPUInteractionFastMath ? :requires_interaction_fastmath :
             meta.GPULegacyTimestep ? :requires_pairwise_timestep :
             S !== NoShifting ? :unsupported_shifting_mode :
-            !(B === NoMDBC || B === SimpleMDBC) ? :unsupported_boundary_mode :
+            !(B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) ? :unsupported_boundary_mode :
             meta.Periodicity !== nothing ? :unsupported_periodicity :
             meta.GPUTimestepDiagnosticsEvery != 0 ? :unsupported_timestep_diagnostics :
             :unsupported_time_stepping

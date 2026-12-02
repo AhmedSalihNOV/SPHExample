@@ -2,6 +2,7 @@ using Test
 using SPHExampleGPU
 using CUDA
 using StaticArrays
+using StructArrays
 using LinearAlgebra
 
 @testset "Fused corrector integration via max ||a||^2" begin
@@ -59,7 +60,7 @@ using LinearAlgebra
         @test cfg_sym.effective.fuse_corrector == false
         @test any(f -> f.option === :GPUFuseCorrector && f.reason === :symmetric_interactions_selected, cfg_sym.fallbacks)
 
-        # Fallback: shifting / UpdatedMDBC / diagnostics
+        # Fallback: shifting / diagnostics; stationary UpdatedMDBC is now supported
         meta_shift = SimulationMetaData{2, Float32, PlanarShifting, NoKernelOutput, NoMDBC, NoLog}(
             SimulationName = "FCShift", SaveLocation = tempdir(), GPUFuseCorrector = true,
         )
@@ -67,7 +68,7 @@ using LinearAlgebra
         meta_umdbc = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
             SimulationName = "FCU", SaveLocation = tempdir(), GPUFuseCorrector = true,
         )
-        @test effective_configuration(meta_umdbc, kern, diff, visc; particle_count = 100).effective.fuse_corrector == false
+        @test effective_configuration(meta_umdbc, kern, diff, visc; particle_count = 100).effective.fuse_corrector == true
         meta_diag = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
             SimulationName = "FCDiag", SaveLocation = tempdir(), GPUFuseCorrector = true, GPUTimestepDiagnosticsEvery = 1,
         )
@@ -229,6 +230,125 @@ using LinearAlgebra
             ib = sortperm(pb.ID); if_ = sortperm(pf.ID)
             @test maximum(k -> norm(pb.Position[ib[k]] - pf.Position[if_[k]]), eachindex(ib)) < 1e-4
             @test maximum(k -> abs(pb.Density[ib[k]] - pf.Density[if_[k]]), eachindex(ib)) < 0.02f0
+        end
+
+        @testset "Stationary UpdatedMDBC fused corrector parity (2D/3D, bf=false/true, cache, Symplectic/SingleNeighbor)" begin
+            for D in (2, 3)
+                T = Float32
+                dx = T(0.04)
+                V = SVector{D, T}
+                wall_pos = V[]
+                ghost_pts = V[]
+                ghost_nrm = V[]
+                fluid_pos = V[]
+                nrm = V(ntuple(d -> d == D ? T(2) * dx : zero(T), D))
+                for idx in CartesianIndices(ntuple(d -> d == D ? (-1:0) : (0:4), D))
+                    p = V(ntuple(d -> T(idx[d]) * dx, D))
+                    push!(wall_pos, p)
+                    push!(ghost_nrm, nrm)
+                    push!(ghost_pts, p + nrm)
+                end
+                for idx in CartesianIndices(ntuple(d -> d == D ? (1:3) : (1:3), D))
+                    push!(fluid_pos, V(ntuple(d -> T(idx[d]) * dx, D)))
+                end
+                consts = SimulationConstants{T}(D; dx, c₀ = T(25), CFL = T(0.2))
+                kern = SPHKernelInstance{D, T}(WendlandC2(); dx)
+                geom = [
+                    SPHGeometry{D, T}(; Particles = StructArray(;
+                        Position = wall_pos, Density = fill(consts.ρ₀, length(wall_pos)),
+                        GhostPoints = ghost_pts, GhostNormals = ghost_nrm),
+                        GroupMarker = 1, Type = Fixed),
+                    SPHGeometry{D, T}(fluid_pos; Density = hydrostatic_density(fluid_pos, consts),
+                        GroupMarker = 2, Type = Fluid),
+                ]
+                function run_umdbc(fc::Bool; scheme, bf::Bool, cache::Bool, partitioned::Bool = true)
+                    dir = mktempdir()
+                    logger = SimulationLogger(dir)
+                    try
+                        meta = SimulationMetaData{D, T, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
+                            SimulationName = "FCUpdatedMDBC", SaveLocation = dir,
+                            SimulationTime = 0.008, OutputTimes = 0.004,
+                            VisualizeInParaview = false, ExportSingleVTKHDF = true, ExportGridCells = false,
+                            OpenLogFile = false, GPUDoublePosition = false, GPUOriginShift = true,
+                            GPURadialInteractions = true, GPUFuseCorrector = fc,
+                            GPUCacheInteractionFields = cache, GPUBoundaryForces = bf,
+                            GPUPartitionedCellList = partitioned,
+                        )
+                        parts = AllocateDataStructures(geom, meta)
+                        res = redirect_stdout(devnull) do
+                            RunSimulation(; SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
+                                SimKernel = kern, SimLogger = logger, SimParticles = parts,
+                                SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
+                                SimTimeStepping = scheme)
+                        end
+                        return parts, res
+                    finally
+                        close(logger.LoggerIo)
+                        rm(dir; recursive = true, force = true)
+                    end
+                end
+
+                cases = D == 2 ? (
+                    (SymplecticTimeStepping(), false, false, true),
+                    (SymplecticTimeStepping(), true,  true,  true),
+                    (SingleNeighborTimeStepping(), false, true, true),
+                    (SymplecticTimeStepping(), false, false, false),
+                ) : (
+                    (SymplecticTimeStepping(), false, false, true),
+                    (SymplecticTimeStepping(), true,  true,  true),
+                    (SingleNeighborTimeStepping(), false, false, true),
+                )
+                for (scheme, bf, cache, partitioned) in cases
+                    pb, rb = run_umdbc(false; scheme, bf, cache, partitioned)
+                    pf, rf = run_umdbc(true;  scheme, bf, cache, partitioned)
+                    @test !rb.configuration.effective.fuse_corrector
+                    @test rf.configuration.effective.fuse_corrector
+                    @test rf.configuration.execution.graph_capture_failures == 0
+                    @test rf.performance.steps == rb.performance.steps
+                    ib = sortperm(pb.ID); if_ = sortperm(pf.ID)
+                    @test pb.ID[ib] == pf.ID[if_]
+                    @test maximum(k -> norm(pb.Position[ib[k]] - pf.Position[if_[k]]), eachindex(ib)) < 5f-5
+                    @test maximum(k -> norm(pb.Velocity[ib[k]] - pf.Velocity[if_[k]]), eachindex(ib)) < 5f-4
+                    @test maximum(k -> abs(pb.Density[ib[k]] - pf.Density[if_[k]]), eachindex(ib)) < 2f-2
+                end
+            end
+
+            # Non-stationary UpdatedMDBC (with moving boundary) must disable corrector fusion
+            T = Float32
+            dx = T(0.04)
+            nrm = SVector{2, T}(0, 2dx)
+            wpos = [SVector{2, T}(i * dx, 0) for i in 0:3]
+            fpos = [SVector{2, T}(i * dx, j * dx) for i in 1:2 for j in 1:2]
+            motion = MotionDetails{2, T}(Velocity = T(0.1), StartTime = T(0), Duration = T(1), Direction = SVector{2, T}(1, 0))
+            geom_m = [
+                SPHGeometry{2, T}(; Particles = StructArray(;
+                    Position = wpos, Density = fill(T(1000), length(wpos)),
+                    GhostPoints = [p + nrm for p in wpos], GhostNormals = fill(nrm, length(wpos))),
+                    GroupMarker = 1, Type = Moving, Motion = motion),
+                SPHGeometry{2, T}(fpos; Density = T(1000), GroupMarker = 2, Type = Fluid),
+            ]
+            dir = mktempdir()
+            logger = SimulationLogger(dir)
+            try
+                consts = SimulationConstants{T}(2; dx, c₀ = T(25), CFL = T(0.2))
+                kern = SPHKernelInstance{2, T}(WendlandC2(); dx)
+                meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
+                    SimulationName = "FCUpdatedMDBCMoving", SaveLocation = dir,
+                    SimulationTime = 0.002, OutputTimes = 1.0,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPURadialInteractions = true, GPUFuseCorrector = true)
+                parts = AllocateDataStructures(geom_m, meta)
+                res = redirect_stdout(devnull) do
+                    RunSimulation(; SimGeometry = geom_m, SimMetaData = meta, SimConstants = consts,
+                        SimKernel = kern, SimLogger = logger, SimParticles = parts,
+                        SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
+                        SimTimeStepping = SymplecticTimeStepping())
+                end
+                @test res.configuration.effective.fuse_corrector == false
+            finally
+                close(logger.LoggerIo)
+                rm(dir; recursive = true, force = true)
+            end
         end
     end
 end

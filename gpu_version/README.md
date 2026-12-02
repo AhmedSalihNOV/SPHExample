@@ -2974,39 +2974,45 @@ identical to Float64 runs.
 
 The package ships a [PrecompileTools](https://github.com/JuliaLang/PrecompileTools.jl)
 workload (`src/PrecompileWorkload.jl`). When the package is precompiled it
-exercises the polygon/particle generation tools and runs tiny versions of the
-example configurations (2D/3D, mDBC and DBC, radial and reference interactions,
-moving and floating bodies, planar shifting, single-neighbor and symplectic
-time stepping, and SPH measurements) for one short output interval. The host
-code (polygon drawing, lattice and conforming sampling, CSV input, logging,
-VTKHDF output, measurements, and the time loop) is then cached in the package
-image. If a working GPU is present during precompilation, so are the CUDA
-kernels (including both single-block and multi-block final-step variants) for
-one and four lanes plus the automatic lane choice. On an RTX A1000 laptop GPU,
-first-run compilation across the example and generator scripts drops from
-10–25 s to under 1 s (about 0.08–0.67 s total compilation per script, with
-`RunSimulation` compiling in 0.00–0.16 s). Loading the package
-(`using SPHExampleGPU`, about 5–7 s, mostly CUDA.jl) stays the same, and no
-sysimage is needed.
+exercises the polygon/particle generation tools and runs small multi-block
+versions (>256 particles) of the example configurations (2D/3D, mDBC and DBC,
+radial and reference interactions, moving and floating bodies, planar shifting,
+single-neighbor and symplectic time stepping, and SPH measurements) for one
+short output interval. The host driver, logging, configuration snapshots,
+VTKHDF output, geometry exports, and CUDA kernel-launch wrappers are structured
+with non-parametric configuration/state structs and `@nospecialize` boundaries
+so they compile once rather than once per concrete particle/support-array
+layout. If a working GPU is present during precompilation, the CUDA kernels are
+also cached for one lane (all cases) and four lanes (small 2D cases), plus
+automatic lane selection (`choose_lanes`).
 
-This has a cost and some limits:
+Measured on an RTX A1000 laptop GPU (Julia 1.12.7):
 
-* With dependencies already precompiled, the package takes about 170 s to
-  precompile on the RTX A1000 above, and about 45 s without a working GPU. A
-  clean setup also needs to precompile dependencies, which adds to this time.
-  Package precompilation runs once per package or dependency change, not once
-  per session.
+* With dependencies already precompiled, package precompilation drops from
+  ~386 s (313 MiB pkgimage `.dll`, 32.0 MiB `.text`) to ~153–205 s (164.8 MiB
+  `.dll`, ~9.6 MiB `.text`) with a working GPU, and from ~90–122 s (111.7 MiB
+  `.dll`) to ~85–89 s (78.6 MiB `.dll`) without a GPU. Package precompilation
+  runs once per package or dependency change, not once per session.
+* Loading the package (`using SPHExampleGPU`) drops from ~12–13 s to ~6.8–8.5 s
+  (close to the ~6.0 s no-workload floor, dominated by CUDA.jl/Meshes.jl/HDF5.jl).
+* Precompiled 2D/3D cases compile `RunSimulation` in ~0.34–0.52 s (down from
+  ~0.94–1.02 s).
+* Unprecompiled GPU configurations (for example `GPUFuseCorrector = true` or
+  `UpdatedMDBC`) drop from ~15.7–16.4 s to ~3.7–6.4 s of first-run compilation
+  (almost entirely pure CUDA kernel compilation, with host driver overhead
+  eliminated).
 * Kernels are cached only for the GPU architecture present during
   precompilation. Without a GPU (for example on an HPC login node) only the host
   code is cached, and kernels compile on the first run. Precompile on a GPU node
   to cache them as well.
 * Only the precompiled types and lane counts are cached. Other types and
-  explicit lane counts still work but compile on first use. By default that
-  means `Float32`, the `WendlandC2` kernel, both `SymplecticTimeStepping` and
+  explicit lane counts still work and benefit from the type-erased host driver,
+  compiling only their new CUDA kernels on first use. By default that means
+  `Float32`, the `WendlandC2` kernel, both `SymplecticTimeStepping` and
   `SingleNeighborTimeStepping`, the viscosity and density diffusion models of
-  the examples, and one-lane, four-lane plus automatic gather kernels. Keep
-  `FloatType`, the models and (for explicit tuning) `GPULanesPerParticle`
-  consistent between runs to benefit.
+  the examples, one-lane gather kernels for all cases, and four-lane kernels
+  for small 2D cases (`StillWedge*`). Keep `FloatType`, the models and (for
+  explicit tuning) `GPULanesPerParticle` consistent between runs to benefit.
 
 The following preferences, stored in `LocalPreferences.toml`, change the
 workload. Restart Julia after setting them; the package then precompiles again.
@@ -3015,10 +3021,12 @@ workload. Restart Julia after setting them; the package then precompiles again.
 using Preferences, SPHExampleGPU
 # also cache Float64 (the test suite and CPU parity runs use it)
 set_preferences!(SPHExampleGPU, "precompile_float_types" => ["Float32", "Float64"])
-# also cache every supported explicit gather lane count (default [1, 4], plus automatic)
+# also cache every supported explicit gather lane count (default [1, 4])
 set_preferences!(SPHExampleGPU, "precompile_gpu_lanes" => [1, 2, 4, 8, 16, 32])
 # also cache the kernels of GPUDoublePosition = true for every case
 set_preferences!(SPHExampleGPU, "precompile_double_position" => true)
+# also cache concave/holed DelaunayTriangulation in SavePolygonVTKHDF (default false)
+set_preferences!(SPHExampleGPU, "precompile_polygon_triangulation" => true)
 # turn the workload off, e.g. while editing the package source
 set_preferences!(SPHExampleGPU, "precompile_workload" => false; force = true)
 ```

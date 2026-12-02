@@ -78,16 +78,27 @@ module SimulationLoggerConfiguration
         end
     end
 
-    function host_particle_bytes(particles)
-        seen = Base.IdSet()
-        return sum(components(particles); init = 0) do buffer
-            buffer in seen && return 0
-            push!(seen, buffer)
-            return sizeof(buffer)
+    function emit_log_lines(logger::AbstractLogger, lines::Vector{String})
+        with_logger(logger) do
+            for line in lines
+                @info line
+            end
         end
+        return nothing
     end
 
-    function memory_usage_line(label, bytes, particles)
+    function host_particle_bytes(@nospecialize(particles))
+        seen = Base.IdSet()
+        total = 0
+        for buffer in components(particles)
+            buffer in seen && continue
+            push!(seen, buffer)
+            total += sizeof(buffer)
+        end
+        return total
+    end
+
+    function memory_usage_line(label::AbstractString, bytes::Integer, particles::Integer)
         per_particle = particles == 0 ? "n/a" : @sprintf("%.2f", bytes / particles)
         return @sprintf("%s: %d bytes (%.4f MiB; %s bytes/particle)",
             label, bytes, bytes / 2.0^20, per_particle)
@@ -101,56 +112,58 @@ module SimulationLoggerConfiguration
     Shared array objects are counted once. The optional `sort_by` argument
     controls how the group marker statistics are ordered.
     """
-    function LogSimulationDetails(SimLogger::SimulationLogger, SimGeometry::Vector{Geometry{Dimensions, FloatType}}, SimParticles; sort_by=:GroupMarker) where {Dimensions, FloatType}
-        with_logger(SimLogger.Logger) do
-            # Calculate the maximum lengths for alignment
-            max_csv_len = maximum(length(geom.CSVFile) for geom in SimGeometry) + 2
-            max_group_marker_len = maximum(length(string(geom.GroupMarker)) for geom in SimGeometry) + 2
-            max_type_len = maximum(length(string(geom.Type)) for geom in SimGeometry) + 2
-    
-            @info "Simulation Geometry Details:"
-            for geom in SimGeometry
-                csv_file = geom.CSVFile
-                group_marker = geom.GroupMarker
-                particle_type = geom.Type
-                motion = if geom.Motion === nothing "None" else string(geom.Motion) end
-    
-                formatted_csv_file = rpad(csv_file, max_csv_len)
-                formatted_group_marker = rpad(string(group_marker), max_group_marker_len)
-                formatted_type = rpad(string(particle_type), max_type_len)
-                formatted_motion = motion  # No padding necessary if motion detail is to start immediately after type
-    
-                @info "CSV File -> $formatted_csv_file, Group Marker -> $formatted_group_marker, Type -> $formatted_type, Motion -> $formatted_motion"
-            end
-    
-            # Handling particle types and counts
-            @info "Particle Types and Counts:"
-            type_counts = [(t, sum(SimParticles.Type .== t)) for t in unique(SimParticles.Type)]
-            sort!(type_counts, by=x -> Int(x[1]))
-            for (type, count) in type_counts
-                formatted_type = rpad(string(type), max_type_len)
-                formatted_count = lpad(string(count), 6)  # Right-aligned count for numerical clarity
-                @info "Type $formatted_type: $formatted_count particles"
-            end
-    
-            total_particles = length(SimParticles.Type)
-            @info "Total number of particles: $total_particles"
-            @info "Simulation dimensions: $Dimensions"
-            @info "Particle precision: physics $(eltype(SimParticles.Density)); CPU positions $(eltype(eltype(SimParticles.Position)))"
-            @info memory_usage_line("CPU particle arrays", host_particle_bytes(SimParticles), total_particles)
-            @info "CPU particle memory scope: array payload only; excludes geometry inputs, support/threaded/sorting arrays, output buffers, array headers and unused capacity."
-    
-            if sort_by == :GroupMarker
-                @info "Group Markers and Counts (Sorted):"
-                marker_counts = sort([(marker, sum(SimParticles.GroupMarker .== marker)) for marker in unique(SimParticles.GroupMarker)])
-                for (marker, count) in marker_counts
-                    formatted_marker = rpad(string(marker), max_group_marker_len)
-                    formatted_count = lpad(string(count), 6)
-                    @info "Marker $formatted_marker: $formatted_count particles"
-                end
-            end
-            @info ""
+    function LogSimulationDetails(SimLogger::SimulationLogger, @nospecialize(SimGeometry::AbstractVector), @nospecialize(SimParticles); sort_by::Symbol = :GroupMarker)
+        Dimensions = length(eltype(SimParticles.Position))
+        lines = String[]
+        max_csv_len = maximum(length(geom.CSVFile) for geom in SimGeometry) + 2
+        max_group_marker_len = maximum(length(string(geom.GroupMarker)) for geom in SimGeometry) + 2
+        max_type_len = maximum(length(string(geom.Type)) for geom in SimGeometry) + 2
+
+        push!(lines, "Simulation Geometry Details:")
+        for geom in SimGeometry
+            csv_file = geom.CSVFile
+            group_marker = geom.GroupMarker
+            particle_type = geom.Type
+            motion = if geom.Motion === nothing "None" else string(geom.Motion) end
+
+            formatted_csv_file = rpad(csv_file, max_csv_len)
+            formatted_group_marker = rpad(string(group_marker), max_group_marker_len)
+            formatted_type = rpad(string(particle_type), max_type_len)
+            formatted_motion = motion
+
+            push!(lines, "CSV File -> $formatted_csv_file, Group Marker -> $formatted_group_marker, Type -> $formatted_type, Motion -> $formatted_motion")
         end
+
+        push!(lines, "Particle Types and Counts:")
+        pt = SimParticles.Type
+        type_counts = [(t, count(==(t), pt)) for t in unique(pt)]
+        sort!(type_counts, by=x -> Int(x[1]))
+        for (type, cnt) in type_counts
+            formatted_type = rpad(string(type), max_type_len)
+            formatted_count = lpad(string(cnt), 6)
+            push!(lines, "Type $formatted_type: $formatted_count particles")
+        end
+
+        total_particles = length(pt)
+        push!(lines, "Total number of particles: $total_particles")
+        push!(lines, "Simulation dimensions: $Dimensions")
+        push!(lines, "Particle precision: physics $(eltype(SimParticles.Density)); CPU positions $(eltype(eltype(SimParticles.Position)))")
+        push!(lines, memory_usage_line("CPU particle arrays", host_particle_bytes(SimParticles), total_particles))
+        push!(lines, "CPU particle memory scope: array payload only; excludes geometry inputs, support/threaded/sorting arrays, output buffers, array headers and unused capacity.")
+
+        if sort_by == :GroupMarker
+            push!(lines, "Group Markers and Counts (Sorted):")
+            gm = SimParticles.GroupMarker
+            marker_counts = sort([(marker, count(==(marker), gm)) for marker in unique(gm)])
+            for (marker, cnt) in marker_counts
+                formatted_marker = rpad(string(marker), max_group_marker_len)
+                formatted_count = lpad(string(cnt), 6)
+                push!(lines, "Marker $formatted_marker: $formatted_count particles")
+            end
+        end
+        push!(lines, "")
+        emit_log_lines(SimLogger.Logger, lines)
+        return nothing
     end
     
     
@@ -162,24 +175,21 @@ module SimulationLoggerConfiguration
     store the start time. This is typically called once before the time stepping
     loop begins.
     """
-    function InitializeLogger(SimLogger,SimConstants,SimMetaData, SimKernel, SimViscosity, SimDensityDiffusion, SimGeometry, SimParticles)
-        with_logger(SimLogger.Logger) do
-            @info sprint(InteractiveUtils.versioninfo)
-            @info "Julia threads: $(Threads.nthreads())"
-            @info SimConstants
-            @info SimMetaData
-            @info SimKernel
-            @info SimViscosity
-            @info SimDensityDiffusion
-            
-            # Print the formatted date and time
-            @info "Logger Start Time: " * SimLogger.CurrentDataStr
-
-            LogSimulationDetails(SimLogger, SimGeometry, SimParticles)
-
-            @info SimLogger.ValuesToPrint
-            @info SimLogger.ValuesToPrintC
-        end
+    function InitializeLogger(SimLogger::SimulationLogger, @nospecialize(SimConstants), @nospecialize(SimMetaData), @nospecialize(SimKernel), @nospecialize(SimViscosity), @nospecialize(SimDensityDiffusion), @nospecialize(SimGeometry), @nospecialize(SimParticles))
+        lines = String[
+            sprint(InteractiveUtils.versioninfo),
+            "Julia threads: $(Threads.nthreads())",
+            string(SimConstants),
+            string(SimMetaData),
+            string(SimKernel),
+            string(SimViscosity),
+            string(SimDensityDiffusion),
+            "Logger Start Time: " * SimLogger.CurrentDataStr,
+        ]
+        emit_log_lines(SimLogger.Logger, lines)
+        LogSimulationDetails(SimLogger, SimGeometry, SimParticles)
+        emit_log_lines(SimLogger.Logger, String[SimLogger.ValuesToPrint, SimLogger.ValuesToPrintC])
+        return nothing
     end
 
 

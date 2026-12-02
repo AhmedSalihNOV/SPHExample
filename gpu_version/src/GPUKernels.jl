@@ -58,7 +58,7 @@ using StaticArrays
 using LinearAlgebra
 
 using ..SPHKernels
-using ..GPUL2Policy: resolve_l2_window, with_l2_window
+using ..GPUL2Policy: resolve_l2_window, with_l2_window, set_stream_access_policy!, reset_stream_access_policy!
 using ..SPHViscosityModels
 using ..SPHDensityDiffusionModels
 using ..SimulationEquations
@@ -2448,6 +2448,28 @@ function unified_partitioned_interaction_kernel!(
     return nothing
 end
 
+mutable struct _InteractionLaunchCfg
+    dρdtI::Any; Acceleration::Any; Kernel::Any; KernelGradient::Any; ∇Cᵢ::Any; ∇◌rᵢ::Any
+    Position::Any; Density::Any; Velocity::Any; ParticleType::Any
+    CellStart::Any; CellID::Any; grid::Any; step::Any
+    SimDensityDiffusion::Any; SimViscosity::Any; SimKernel::Any; SimConstants::Any
+    FlagKernel::Any; FlagShift::Any
+    threads::Int; lanes::Any; boundary_forces::Any; pos_cells::Any; boundary_data::Any
+    radial::Any; scalar_sps::Any; inverse_density::Any; preload_types::Any
+    pressure::Any; frozen_particles::Any; include_gravity::Any; periodicity::Any
+    periodic_bounds::Any; periodic_cell_coordinates::Bool; viscous_dt::Any
+    fast_math::Bool; always_inline::Bool; fastmath::Bool; fuse_reference_forces::Bool
+    target_indices::Any; target_count::Int; pair_order::Any
+    native_rigid::Any; interaction_mass::Any; predictor_output::Any; corrector_output::Any
+    cleaning::Any; pair_signal::Any; density_budget::Any
+    pair_signal_precleared::Bool; pair_signal_trailing_zeroed::Bool
+    short_row_bit_walk::Any; boundary_mode::Any
+    wall_cell_start::Any; wall_row_mask::Any; n_fluid_dev::Any; n_fluid::Any
+    wall_dispatch::Any; stationary_walls::Any; has_floating::Any
+    vel_rho::Any; cell_overflow::Any; spherical_row_clip::Any; l2_policy::Any
+    _InteractionLaunchCfg() = new()
+end
+
 function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
                               Position, Density, Velocity, ParticleType,
                               CellStart, CellID, grid, step,
@@ -2473,6 +2495,42 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                               vel_rho = nothing, cell_overflow = nothing,
                               spherical_row_clip::Val = Val(false),
                               l2_policy = nothing)
+    cfg = _InteractionLaunchCfg()
+    cfg.dρdtI = dρdtI; cfg.Acceleration = Acceleration; cfg.Kernel = Kernel; cfg.KernelGradient = KernelGradient
+    cfg.∇Cᵢ = ∇Cᵢ; cfg.∇◌rᵢ = ∇◌rᵢ; cfg.Position = Position; cfg.Density = Density
+    cfg.Velocity = Velocity; cfg.ParticleType = ParticleType; cfg.CellStart = CellStart; cfg.CellID = CellID
+    cfg.grid = grid; cfg.step = step; cfg.SimDensityDiffusion = SimDensityDiffusion; cfg.SimViscosity = SimViscosity
+    cfg.SimKernel = SimKernel; cfg.SimConstants = SimConstants; cfg.FlagKernel = FlagKernel; cfg.FlagShift = FlagShift
+    cfg.threads = Int(threads); cfg.lanes = lanes; cfg.boundary_forces = boundary_forces; cfg.pos_cells = pos_cells
+    cfg.boundary_data = boundary_data; cfg.radial = radial; cfg.scalar_sps = scalar_sps
+    cfg.inverse_density = inverse_density; cfg.preload_types = preload_types; cfg.pressure = pressure
+    cfg.frozen_particles = frozen_particles; cfg.include_gravity = include_gravity; cfg.periodicity = periodicity
+    cfg.periodic_bounds = periodic_bounds; cfg.periodic_cell_coordinates = periodic_cell_coordinates
+    cfg.viscous_dt = viscous_dt; cfg.fast_math = fast_math; cfg.always_inline = always_inline
+    cfg.fastmath = fastmath; cfg.fuse_reference_forces = fuse_reference_forces; cfg.target_indices = target_indices
+    cfg.target_count = Int(target_count); cfg.pair_order = pair_order; cfg.native_rigid = native_rigid
+    cfg.interaction_mass = interaction_mass; cfg.predictor_output = predictor_output
+    cfg.corrector_output = corrector_output; cfg.cleaning = cleaning; cfg.pair_signal = pair_signal
+    cfg.density_budget = density_budget; cfg.pair_signal_precleared = pair_signal_precleared
+    cfg.pair_signal_trailing_zeroed = pair_signal_trailing_zeroed; cfg.short_row_bit_walk = short_row_bit_walk
+    cfg.boundary_mode = boundary_mode; cfg.wall_cell_start = wall_cell_start; cfg.wall_row_mask = wall_row_mask
+    cfg.n_fluid_dev = n_fluid_dev; cfg.n_fluid = n_fluid; cfg.wall_dispatch = wall_dispatch
+    cfg.stationary_walls = stationary_walls; cfg.has_floating = has_floating; cfg.vel_rho = vel_rho
+    cfg.cell_overflow = cell_overflow; cfg.spherical_row_clip = spherical_row_clip; cfg.l2_policy = l2_policy
+    return _launch_interactions_impl!(cfg)
+end
+
+@noinline function _launch_interactions_impl!(cfg::_InteractionLaunchCfg)
+    (; dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ, Position, Density, Velocity, ParticleType,
+       CellStart, CellID, grid, step, SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+       FlagKernel, FlagShift, threads, lanes, boundary_forces, pos_cells, boundary_data,
+       radial, scalar_sps, inverse_density, preload_types, pressure, frozen_particles, include_gravity,
+       periodicity, periodic_bounds, periodic_cell_coordinates, viscous_dt, fast_math, always_inline,
+       fastmath, fuse_reference_forces, target_indices, target_count, pair_order, native_rigid,
+       interaction_mass, predictor_output, corrector_output, cleaning, pair_signal, density_budget,
+       pair_signal_precleared, pair_signal_trailing_zeroed, short_row_bit_walk, boundary_mode,
+       wall_cell_start, wall_row_mask, n_fluid_dev, n_fluid, wall_dispatch, stationary_walls,
+       has_floating, vel_rho, cell_overflow, spherical_row_clip, l2_policy) = cfg
     density_budget === nothing || (
         lanes isa Val{1} && radial isa Val{false} && viscous_dt === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion} &&
@@ -2645,7 +2703,9 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
             pair_order === nothing && n_fluid !== nothing && fluid_blocks > 0 && run_walls &&
             disjoint_pair_signal
         if use_unified_dispatch
-            with_l2_window(CUDA.stream(), l2_win) do
+            s1 = CUDA.stream()
+            l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+            try
                 @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=(fluid_blocks + wall_blocks) unified_partitioned_interaction_kernel!(
                     dρdtI, Acceleration,
                     Pairs, Position, Density, Velocity, ParticleType, SimParticles,
@@ -2657,6 +2717,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                     pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
                     boundary_visc_factor, corrector_output)
+            finally
+                l2_win === nothing || reset_stream_access_policy!(s1)
             end
             return nothing
         end
@@ -2669,7 +2731,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
             s2 = wall_dispatch.stream
             CUDA.record(wall_dispatch.fork, s1)
             CUDA.wait(wall_dispatch.fork, s2)
-            with_l2_window(s1, l2_win) do
+            l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+            try
                 @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=fluid_blocks partitioned_fluid_interaction_kernel!(
                     dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
                     Pairs, Position, Density, Velocity, ParticleType, SimParticles,
@@ -2681,6 +2744,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
                     periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask)
+            finally
+                l2_win === nothing || reset_stream_access_policy!(s1)
             end
             # Convert on s1 (current owner) so launching on s2 never triggers
             # CUDA.jl's stream-ownership synchronization during graph capture.
@@ -2696,8 +2761,11 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid, corrector_output)
             wall_dev_args = map(CUDA.cudaconvert, wall_raw_args)
             k_wall = @cuda launch=false always_inline=always_inline fastmath=fastmath partitioned_wall_interaction_kernel!(wall_dev_args...)
-            with_l2_window(s2, l2_win) do
+            l2_win === nothing || set_stream_access_policy!(s2, l2_win)
+            try
                 GC.@preserve wall_raw_args k_wall(wall_dev_args...; threads = threads, blocks = wall_blocks, stream = s2)
+            finally
+                l2_win === nothing || reset_stream_access_policy!(s2)
             end
             CUDA.record(wall_dispatch.join, s2)
             CUDA.wait(wall_dispatch.join, s1)
@@ -2705,7 +2773,9 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         end
 
         if fluid_blocks > 0
-            with_l2_window(CUDA.stream(), l2_win) do
+            s1 = CUDA.stream()
+            l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+            try
                 @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=fluid_blocks partitioned_fluid_interaction_kernel!(
                     dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
                     Pairs, Position, Density, Velocity, ParticleType, SimParticles,
@@ -2717,6 +2787,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
                     periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask)
+            finally
+                l2_win === nothing || reset_stream_access_policy!(s1)
             end
         end
         if need_trailing_clear
@@ -2729,7 +2801,9 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                 corrector_output, n_fluid_dev, step, SimConstants, boundary_mode,
                 Int32(n), Int32(fluid_blocks), frozen_particles)
         elseif run_walls
-            with_l2_window(CUDA.stream(), l2_win) do
+            s1 = CUDA.stream()
+            l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+            try
                 @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=wall_blocks partitioned_wall_interaction_kernel!(
                     dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
                     Pairs, Position, Density, Velocity, ParticleType, SimParticles,
@@ -2741,6 +2815,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                     cleaning, wall_pair_signal, wall_pair_offset, Val(skip_wall_wall),
                     vel_rho, cell_overflow, spherical_row_clip,
                     periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, native_rigid, corrector_output)
+            finally
+                l2_win === nothing || reset_stream_access_policy!(s1)
             end
         end
         return nothing
@@ -2750,7 +2826,9 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
         boundary_forces isa Val{false} && FlagKernel isa Val{false} && FlagShift isa Val{false} &&
         viscous_dt === nothing && pair_signal === nothing && corrector_output === nothing && cleaning === nothing && density_budget === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion}
-    with_l2_window(CUDA.stream(), l2_win) do
+    s1 = CUDA.stream()
+    l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+    try
         @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=cld(n * K, threads) interaction_kernel!(
             dρdtI, Acceleration, Kernel, KernelGradient, ∇Cᵢ, ∇◌rᵢ,
             Pairs, Position, Density, Velocity, ParticleType, SimParticles,
@@ -2758,6 +2836,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
             FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
             vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor, corrector_output)
+    finally
+        l2_win === nothing || reset_stream_access_policy!(s1)
     end
     return nothing
 end
@@ -3364,13 +3444,13 @@ The uniform simulation driver supplies `floating_pose` for the accepted or
 predictor rigid orientation; without a pose the displacement is unrotated.
 This keeps translation and rotation on the GPU, including graph replay.
 """
-function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
-                      SimKernel, SimConstants; threads::Integer = 128, lanes::Val = Val(1), pos_cells = nothing,
-                      compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing, periodicity = nothing,
-                      ghost_normals = nothing, periodic_bounds = nothing, reset_dry::Val = Val(false), floating_pose = nothing,
-                      fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
-                      cell_overflow = nothing, spherical_row_clip::Val = Val(false), ghost_cache = nothing,
-                      l2_policy = nothing)
+@noinline function launch_mdbc!(@nospecialize(Density), @nospecialize(Position), @nospecialize(GhostPoints), @nospecialize(GhostIndex), @nospecialize(ParticleType), @nospecialize(CellStart), @nospecialize(grid), @nospecialize(step),
+                      @nospecialize(SimKernel), @nospecialize(SimConstants); threads::Integer = 128, @nospecialize(lanes::Val = Val(1)), @nospecialize(pos_cells = nothing),
+                      @nospecialize(compact_ghosts::Val = Val(false)), @nospecialize(inverse_density = nothing), @nospecialize(pressure = nothing), @nospecialize(periodicity = nothing),
+                      @nospecialize(ghost_normals = nothing), @nospecialize(periodic_bounds = nothing), @nospecialize(reset_dry::Val = Val(false)), @nospecialize(floating_pose = nothing),
+                      @nospecialize(fluid_only::Val = Val(false)), @nospecialize(vel_rho = nothing), @nospecialize(Velocity = nothing),
+                      @nospecialize(cell_overflow = nothing), @nospecialize(spherical_row_clip::Val = Val(false)), @nospecialize(ghost_cache = nothing),
+                      @nospecialize(l2_policy = nothing))
     n = length(GhostIndex)
     n == 0 && return nothing
     vel_rho === nothing || Density isa VelRhoRhoView || Velocity !== nothing ||
@@ -3378,10 +3458,14 @@ function launch_mdbc!(Density, Position, GhostPoints, GhostIndex, ParticleType, 
     K = typeof(lanes).parameters[1]
     Pairs = pos_cells === nothing ? Position : pos_cells
     l2_win = resolve_l2_window(l2_policy, Pairs, Velocity, vel_rho, CellStart, nothing, nothing; mdbc = true)
-    with_l2_window(CUDA.stream(), l2_win) do
+    s1 = CUDA.stream()
+    l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+    try
         @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
             Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
             SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache)
+    finally
+        l2_win === nothing || reset_stream_access_policy!(s1)
     end
     return nothing
 end
@@ -3788,14 +3872,14 @@ reciprocal and pressure.
 corrector or a startup/rebuild interaction with `include_gravity = Val(true)`.
 The default expects interaction acceleration and adds gravity once.
 """
-function launch_half_step!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
-                           Position, Velocity, Acceleration, Density, dρdtI,
-                           ParticleType, GroupMarker, motion, step, SimConstants;
-                           pos_cells = nothing, CellID = nothing, grid = nothing, SimKernel = nothing,
-                           boundary_mode = SimpleMDBC(), first_motion::Bool = false, reuse_predictors::Bool = false,
-                           inverse_density = nothing, pressure = nothing, carried::Bool = false, cleaning = nothing,
-                           vel_rho_half = nothing, cell_overflow = nothing,
-                           acc_source = nothing, clear_rate::Bool = false)
+@noinline function launch_half_step!(@nospecialize(Positionₙ⁺), @nospecialize(Velocityₙ⁺), @nospecialize(ρₙ⁺),
+                           @nospecialize(Position), @nospecialize(Velocity), @nospecialize(Acceleration), @nospecialize(Density), @nospecialize(dρdtI),
+                           @nospecialize(ParticleType), @nospecialize(GroupMarker), @nospecialize(motion), @nospecialize(step), @nospecialize(SimConstants);
+                           @nospecialize(pos_cells = nothing), @nospecialize(CellID = nothing), @nospecialize(grid = nothing), @nospecialize(SimKernel = nothing),
+                           @nospecialize(boundary_mode = SimpleMDBC()), first_motion::Bool = false, reuse_predictors::Bool = false,
+                           @nospecialize(inverse_density = nothing), @nospecialize(pressure = nothing), carried::Bool = false, @nospecialize(cleaning = nothing),
+                           @nospecialize(vel_rho_half = nothing), @nospecialize(cell_overflow = nothing),
+                           @nospecialize(acc_source = nothing), clear_rate::Bool = false)
     n = length(Position)
     n == 0 && return nothing
     canonical_dst = vel_rho_pair(Velocityₙ⁺, ρₙ⁺)
@@ -4072,6 +4156,19 @@ Without these destinations, the predictor caches are left unchanged.
 With `diagnostics`, retain the stable `particle_ids` of both timestep limits
 alongside the numerical reduction, excluding the same frozen entries.
 """
+mutable struct _FinalStepLaunchCfg
+    Position::Any; Velocity::Any; Acceleration::Any; Density::Any; dρdtI::Any; ρₙ⁺::Any
+    Positionₙ⁺::Any; Velocityₙ⁺::Any; ParticleType::Any; ∇Cᵢ::Any; ∇◌rᵢ::Any
+    step::Any; SimKernel::Any; SimConstants::Any; red::Any; FlagShift::Any
+    boundary_mode::Any; ghost_points::Any; ghost_normals::Any; boundary_slots::Any
+    pos_cells::Any; CellID::Any; grid::Any; commit_step::Bool
+    inverse_density::Any; next_inverse_density::Any; next_pressure::Any
+    diagnostics::Any; particle_ids::Any; damping::Any; cleaning::Any; pair_signal::Any
+    batch_end::Any; vel_rho::Any; cell_overflow::Any; vel_rho_half::Any
+    acc_source::Any; clear_rate::Bool
+    _FinalStepLaunchCfg() = new()
+end
+
 function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, ρₙ⁺, Positionₙ⁺,
                             Velocityₙ⁺, ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
                             red::ReductionWorkspace, FlagShift::Val; boundary_mode = SimpleMDBC(),
@@ -4081,6 +4178,29 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
                             diagnostics = nothing, particle_ids = nothing, damping = (), cleaning = nothing, pair_signal = nothing,
                             batch_end = nothing, vel_rho = nothing, cell_overflow = nothing, vel_rho_half = nothing,
                             acc_source = nothing, clear_rate::Bool = false)
+    cfg = _FinalStepLaunchCfg()
+    cfg.Position = Position; cfg.Velocity = Velocity; cfg.Acceleration = Acceleration; cfg.Density = Density
+    cfg.dρdtI = dρdtI; cfg.ρₙ⁺ = ρₙ⁺; cfg.Positionₙ⁺ = Positionₙ⁺; cfg.Velocityₙ⁺ = Velocityₙ⁺
+    cfg.ParticleType = ParticleType; cfg.∇Cᵢ = ∇Cᵢ; cfg.∇◌rᵢ = ∇◌rᵢ; cfg.step = step
+    cfg.SimKernel = SimKernel; cfg.SimConstants = SimConstants; cfg.red = red; cfg.FlagShift = FlagShift
+    cfg.boundary_mode = boundary_mode; cfg.ghost_points = ghost_points; cfg.ghost_normals = ghost_normals
+    cfg.boundary_slots = boundary_slots; cfg.pos_cells = pos_cells; cfg.CellID = CellID; cfg.grid = grid
+    cfg.commit_step = commit_step; cfg.inverse_density = inverse_density
+    cfg.next_inverse_density = next_inverse_density; cfg.next_pressure = next_pressure
+    cfg.diagnostics = diagnostics; cfg.particle_ids = particle_ids; cfg.damping = damping
+    cfg.cleaning = cleaning; cfg.pair_signal = pair_signal; cfg.batch_end = batch_end
+    cfg.vel_rho = vel_rho; cfg.cell_overflow = cell_overflow; cfg.vel_rho_half = vel_rho_half
+    cfg.acc_source = acc_source; cfg.clear_rate = clear_rate
+    return _launch_final_step_impl!(cfg)
+end
+
+@noinline function _launch_final_step_impl!(cfg::_FinalStepLaunchCfg)
+    (; Position, Velocity, Acceleration, Density, dρdtI, ρₙ⁺, Positionₙ⁺, Velocityₙ⁺,
+       ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants, red, FlagShift,
+       boundary_mode, ghost_points, ghost_normals, boundary_slots, pos_cells, CellID, grid,
+       commit_step, inverse_density, next_inverse_density, next_pressure, diagnostics,
+       particle_ids, damping, cleaning, pair_signal, batch_end, vel_rho, cell_overflow,
+       vel_rho_half, acc_source, clear_rate) = cfg
     commit_step && red.nblocks != 1 && throw(ArgumentError("fused commit requires one reduction block"))
     commit_step && batch_end !== nothing && throw(ArgumentError("a single-block commit and a batch-end completion are exclusive"))
     batch_end === nothing || step isa StepState ||
@@ -4405,12 +4525,13 @@ With `commit_previous = true`, commit the preceding completed step before
 selecting the next timestep. Only use this after all of that step's particle,
 body and open-boundary updates have completed, in place of `launch_commit!`.
 """
-function launch_finish!(state::StepState{T}, red::ReductionWorkspace{SVector{3, T}}, SimKernel,
-                        SimConstants; diagnostics = nothing, stage_sampler = nothing,dt_limit=Inf, timestep_controller=nothing,
-                        commit_previous::Bool = false, cleaning = nothing, pair_signal = nothing,
-                        rebuild_limit = SimKernel.h, cell_overflow = nothing, rebuild_skin = zero(T),
+@noinline function launch_finish!(@nospecialize(state::StepState), @nospecialize(red::ReductionWorkspace), @nospecialize(SimKernel),
+                        @nospecialize(SimConstants); @nospecialize(diagnostics = nothing), @nospecialize(stage_sampler = nothing), dt_limit = Inf, @nospecialize(timestep_controller = nothing),
+                        commit_previous::Bool = false, @nospecialize(cleaning = nothing), @nospecialize(pair_signal = nothing),
+                        rebuild_limit = SimKernel.h, @nospecialize(cell_overflow = nothing), rebuild_skin = zero(typeof(state).parameters[1]),
                         net_disp_rebuild::Bool = false,
-                        squared_partials = nothing, squared_nblocks::Integer = 0) where {T}
+                        @nospecialize(squared_partials = nothing), squared_nblocks::Integer = 0)
+    T = typeof(state).parameters[1]
     if squared_partials !== nothing
         single_warp = squared_nblocks <= 256
         thr = single_warp ? 32 : REDUCE_THREADS

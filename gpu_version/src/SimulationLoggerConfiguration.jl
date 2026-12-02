@@ -14,7 +14,16 @@ module SimulationLoggerConfiguration
     using ..SimulationGeometry
     using ..SimulationMetaDataConfiguration: position_float_type
 
-    export SimulationLogger, generate_format_string, InitializeLogger, LogSimulationDetails, LogStep, step_log_line, log_line, LogFinal
+    export SimulationLogger, generate_format_string, InitializeLogger, LogSimulationDetails, LogStep, step_log_line, log_line, LogFinal, emit_log_lines
+
+    function emit_log_lines(logger::AbstractLogger, lines::Vector{String})
+        with_logger(logger) do
+            for line in lines
+                @info line
+            end
+        end
+        return nothing
+    end
 
     """
         generate_format_string(values; padding=10)
@@ -87,16 +96,18 @@ module SimulationLoggerConfiguration
 
     elapsed_wall_time(logger::SimulationLogger) = (time_ns() - logger.clock.start_ns) / 1e9
 
-    function host_particle_bytes(particles)
+    function host_particle_bytes(@nospecialize(particles))
         seen = Base.IdSet()
-        return sum(components(particles); init = 0) do buffer
-            buffer in seen && return 0
+        total = 0
+        for buffer in components(particles)
+            buffer in seen && continue
             push!(seen, buffer)
-            return sizeof(buffer)
+            total += sizeof(buffer)
         end
+        return total
     end
 
-    function memory_usage_line(label, bytes, particles)
+    function memory_usage_line(label::AbstractString, bytes::Integer, particles::Integer)
         per_particle = particles == 0 ? "n/a" : @sprintf("%.2f", bytes / particles)
         return @sprintf("%s: %d bytes (%.4f MiB; %s bytes/particle)",
             label, bytes, bytes / 2.0^20, per_particle)
@@ -109,7 +120,7 @@ module SimulationLoggerConfiguration
     their contents. Shared array objects are counted once; host arrays with
     inline elements, allocator reservations and allocation overhead are excluded.
     """
-    function device_buffer_bytes(x, seen = Base.IdSet())
+    function device_buffer_bytes(@nospecialize(x), seen::Base.IdSet{Any} = Base.IdSet())
         (x === nothing || isbitstype(typeof(x))) && return 0
         x in seen && return 0
         push!(seen, x)
@@ -119,13 +130,27 @@ module SimulationLoggerConfiguration
             p = parent(x)
             p !== x && return device_buffer_bytes(p, seen)
             isbitstype(eltype(x)) && return 0
-            return sum(v -> device_buffer_bytes(v, seen), x; init = 0)
+            total = 0
+            for v in x
+                total += device_buffer_bytes(v, seen)
+            end
+            return total
+        elseif x isa Tuple
+            total = 0
+            for i in 1:length(x)
+                total += device_buffer_bytes(x[i], seen)
+            end
+            return total
         end
-        return sum(name -> device_buffer_bytes(getfield(x, name), seen),
-            fieldnames(typeof(x)); init = 0)
+        total = 0
+        T = typeof(x)
+        for i in 1:fieldcount(T)
+            isdefined(x, i) && (total += device_buffer_bytes(getfield(x, i), seen))
+        end
+        return total
     end
 
-    function gpu_memory_bytes(buffers)
+    function gpu_memory_bytes(@nospecialize(buffers))
         seen = Base.IdSet()
         return (; particles = device_buffer_bytes(buffers.particles, seen),
             support = device_buffer_bytes(buffers.support, seen),
@@ -142,7 +167,7 @@ module SimulationLoggerConfiguration
             used / 2.0^20, reserved / 2.0^20, free_vram / 2.0^20)
     end
 
-    function output_pipeline_memory_line(output_memory)
+    function output_pipeline_memory_line(@nospecialize(output_memory))
         return @sprintf("Output staging & buffer capacity: %.4f MiB pinned + %.4f MiB queue (up to %d frames) + %.4f MiB HDF5 writer buffer",
             output_memory.pinned_bytes / 2.0^20,
             output_memory.queue_bytes / 2.0^20,
@@ -150,19 +175,20 @@ module SimulationLoggerConfiguration
             output_memory.writer_bytes / 2.0^20)
     end
 
-    function log_gpu_memory(logger, buffers, particles; phase, output_memory = nothing)
+    function log_gpu_memory(logger::SimulationLogger, @nospecialize(buffers), particles::Integer; phase::AbstractString, @nospecialize(output_memory = nothing))
         bytes = gpu_memory_bytes(buffers)
-        with_logger(logger.Logger) do
-            @info "GPU live-buffer memory ($phase):"
-            @info memory_usage_line("GPU particle arrays (state + reorder)", bytes.particles, particles)
-            @info memory_usage_line("GPU support arrays", bytes.support, particles)
-            @info memory_usage_line("GPU cell-list workspace", bytes.cells, particles)
-            @info memory_usage_line("GPU auxiliary arrays (motion, reductions, step state, floating)", bytes.auxiliary, particles)
-            @info memory_usage_line("GPU accounted buffers total", sum(bytes), particles)
-            @info cuda_pool_memory_line()
-            output_memory === nothing || @info output_pipeline_memory_line(output_memory)
-            @info "GPU memory scope: live array payload; shared arrays counted once. Excludes output/staging buffers, CUDA context/JIT/graphs, allocator reservations and allocation overhead; not process or peak VRAM."
-        end
+        lines = String[
+            "GPU live-buffer memory ($phase):",
+            memory_usage_line("GPU particle arrays (state + reorder)", bytes.particles, particles),
+            memory_usage_line("GPU support arrays", bytes.support, particles),
+            memory_usage_line("GPU cell-list workspace", bytes.cells, particles),
+            memory_usage_line("GPU auxiliary arrays (motion, reductions, step state, floating)", bytes.auxiliary, particles),
+            memory_usage_line("GPU accounted buffers total", sum(bytes), particles),
+            cuda_pool_memory_line(),
+        ]
+        output_memory === nothing || push!(lines, output_pipeline_memory_line(output_memory))
+        push!(lines, "GPU memory scope: live array payload; shared arrays counted once. Excludes output/staging buffers, CUDA context/JIT/graphs, allocator reservations and allocation overhead; not process or peak VRAM.")
+        emit_log_lines(logger.Logger, lines)
         return nothing
     end
 
@@ -174,57 +200,61 @@ module SimulationLoggerConfiguration
     Shared array objects are counted once. The optional `sort_by` argument
     controls how the group marker statistics are ordered.
     """
-    function LogSimulationDetails(SimLogger::SimulationLogger, SimGeometry::Vector{SPHGeometry{Dimensions, FloatType}}, SimParticles; sort_by=:GroupMarker) where {Dimensions, FloatType}
-        with_logger(SimLogger.Logger) do
-            # Calculate the maximum lengths for alignment
-            max_csv_len = maximum(length(isempty(geom.CSVFile) ? "generated particles" : geom.CSVFile)
-                                  for geom in SimGeometry) + 2
-            max_group_marker_len = maximum(length(string(geom.GroupMarker)) for geom in SimGeometry) + 2
-            max_type_len = maximum(length(string(geom.Type)) for geom in SimGeometry) + 2
-    
-            @info "Simulation SPHGeometry Details:"
-            for geom in SimGeometry
-                csv_file = isempty(geom.CSVFile) ? "generated particles" : geom.CSVFile
-                group_marker = geom.GroupMarker
-                particle_type = geom.Type
-                motion = if geom.Motion === nothing "None" else string(geom.Motion) end
-    
-                formatted_csv_file = rpad(csv_file, max_csv_len)
-                formatted_group_marker = rpad(string(group_marker), max_group_marker_len)
-                formatted_type = rpad(string(particle_type), max_type_len)
-                formatted_motion = motion  # No padding necessary if motion detail is to start immediately after type
-    
-                @info "Particle Source -> $formatted_csv_file, Group Marker -> $formatted_group_marker, Type -> $formatted_type, Motion -> $formatted_motion"
-            end
-    
-            # Handling particle types and counts
-            @info "Particle Types and Counts:"
-            type_counts = [(t, sum(SimParticles.Type .== t)) for t in unique(SimParticles.Type)]
-            sort!(type_counts, by=x -> Int(x[1]))
-            for (type, count) in type_counts
-                formatted_type = rpad(string(type), max_type_len)
-                formatted_count = lpad(string(count), 6)  # Right-aligned count for numerical clarity
-                @info "Type $formatted_type: $formatted_count particles"
-            end
-    
-            total_particles = length(SimParticles.Type)
-            @info "Total number of particles: $total_particles"
-            @info "Simulation dimensions: $Dimensions"
-            @info "Particle precision: physics $(eltype(SimParticles.Density)); CPU positions $(eltype(eltype(SimParticles.Position)))"
-            @info memory_usage_line("CPU particle arrays", host_particle_bytes(SimParticles), total_particles)
-            @info "CPU particle memory scope: array payload only; excludes geometry inputs, output/staging buffers, array headers and unused capacity."
-    
-            if sort_by == :GroupMarker
-                @info "Group Markers and Counts (Sorted):"
-                marker_counts = sort([(marker, sum(SimParticles.GroupMarker .== marker)) for marker in unique(SimParticles.GroupMarker)])
-                for (marker, count) in marker_counts
-                    formatted_marker = rpad(string(marker), max_group_marker_len)
-                    formatted_count = lpad(string(count), 6)
-                    @info "Marker $formatted_marker: $formatted_count particles"
-                end
-            end
-            @info ""
+    function LogSimulationDetails(SimLogger::SimulationLogger, @nospecialize(SimGeometry::AbstractVector), @nospecialize(SimParticles); sort_by::Symbol = :GroupMarker)
+        Dimensions = length(eltype(SimParticles.Position))
+        lines = String[]
+        # Calculate the maximum lengths for alignment
+        max_csv_len = maximum(length(isempty(geom.CSVFile) ? "generated particles" : geom.CSVFile)
+                              for geom in SimGeometry) + 2
+        max_group_marker_len = maximum(length(string(geom.GroupMarker)) for geom in SimGeometry) + 2
+        max_type_len = maximum(length(string(geom.Type)) for geom in SimGeometry) + 2
+
+        push!(lines, "Simulation SPHGeometry Details:")
+        for geom in SimGeometry
+            csv_file = isempty(geom.CSVFile) ? "generated particles" : geom.CSVFile
+            group_marker = geom.GroupMarker
+            particle_type = geom.Type
+            motion = if geom.Motion === nothing "None" else string(geom.Motion) end
+
+            formatted_csv_file = rpad(csv_file, max_csv_len)
+            formatted_group_marker = rpad(string(group_marker), max_group_marker_len)
+            formatted_type = rpad(string(particle_type), max_type_len)
+            formatted_motion = motion  # No padding necessary if motion detail is to start immediately after type
+
+            push!(lines, "Particle Source -> $formatted_csv_file, Group Marker -> $formatted_group_marker, Type -> $formatted_type, Motion -> $formatted_motion")
         end
+
+        # Handling particle types and counts
+        push!(lines, "Particle Types and Counts:")
+        pt = SimParticles.Type
+        type_counts = [(t, count(==(t), pt)) for t in unique(pt)]
+        sort!(type_counts, by=x -> Int(x[1]))
+        for (type, cnt) in type_counts
+            formatted_type = rpad(string(type), max_type_len)
+            formatted_count = lpad(string(cnt), 6)  # Right-aligned count for numerical clarity
+            push!(lines, "Type $formatted_type: $formatted_count particles")
+        end
+
+        total_particles = length(pt)
+        push!(lines, "Total number of particles: $total_particles")
+        push!(lines, "Simulation dimensions: $Dimensions")
+        push!(lines, "Particle precision: physics $(eltype(SimParticles.Density)); CPU positions $(eltype(eltype(SimParticles.Position)))")
+        push!(lines, memory_usage_line("CPU particle arrays", host_particle_bytes(SimParticles), total_particles))
+        push!(lines, "CPU particle memory scope: array payload only; excludes geometry inputs, output/staging buffers, array headers and unused capacity.")
+
+        if sort_by == :GroupMarker
+            push!(lines, "Group Markers and Counts (Sorted):")
+            gm = SimParticles.GroupMarker
+            marker_counts = sort([(marker, count(==(marker), gm)) for marker in unique(gm)])
+            for (marker, cnt) in marker_counts
+                formatted_marker = rpad(string(marker), max_group_marker_len)
+                formatted_count = lpad(string(cnt), 6)
+                push!(lines, "Marker $formatted_marker: $formatted_count particles")
+            end
+        end
+        push!(lines, "")
+        emit_log_lines(SimLogger.Logger, lines)
+        return nothing
     end
     
     
@@ -242,41 +272,40 @@ module SimulationLoggerConfiguration
     Host-only callers may omit these buffers; GPU memory is then explicitly
     marked as unreported.
     """
-    function InitializeLogger(SimLogger,SimConstants,SimMetaData, SimKernel, SimViscosity, SimDensityDiffusion, SimGeometry, SimParticles; gpu_buffers = nothing, output_memory = nothing)
-        with_logger(SimLogger.Logger) do
-            @info sprint(InteractiveUtils.versioninfo)
-            @info "Julia threads: $(Threads.nthreads())"
-            if CUDA.functional()
-                @info "CUDA information:\n$(sprint(CUDA.versioninfo))"
-                dev = CUDA.device()
-                @info "GPU: $(CUDA.name(dev)), compute capability $(CUDA.capability(dev)), " *
-                      "$(CUDA.totalmem(dev)) bytes total VRAM, CUDA.jl $(pkgversion(CUDA))"
-                @info "GPU float type: $(eltype(SimParticles.Density))"
-                @info "GPU position type: $(position_float_type(SimMetaData))"
-            else
-                @info "CUDA information: unavailable (CUDA is not functional)"
-            end
-            @info string(SimConstants)
-            @info string(SimMetaData)
-            @info string(SimKernel)
-            @info string(SimViscosity)
-            @info string(SimDensityDiffusion)
-            
-            # Print the formatted date and time
-            @info "Logger Start Time: " * SimLogger.CurrentDataStr
-
-            LogSimulationDetails(SimLogger, SimGeometry, SimParticles)
-
-            if gpu_buffers === nothing
-                @info "GPU buffer memory: not reported (device buffers not supplied)"
-            else
-                log_gpu_memory(SimLogger, gpu_buffers, length(SimParticles);
-                    phase = "startup, before first cell-list rebuild", output_memory)
-            end
-
-            @info SimLogger.ValuesToPrint
-            @info SimLogger.ValuesToPrintC
+    function InitializeLogger(SimLogger::SimulationLogger, @nospecialize(SimConstants), @nospecialize(SimMetaData), @nospecialize(SimKernel), @nospecialize(SimViscosity), @nospecialize(SimDensityDiffusion), @nospecialize(SimGeometry), @nospecialize(SimParticles); @nospecialize(gpu_buffers = nothing), @nospecialize(output_memory = nothing))
+        lines = String[
+            sprint(InteractiveUtils.versioninfo),
+            "Julia threads: $(Threads.nthreads())",
+        ]
+        if CUDA.functional()
+            push!(lines, "CUDA information:\n$(sprint(CUDA.versioninfo))")
+            dev = CUDA.device()
+            push!(lines, "GPU: $(CUDA.name(dev)), compute capability $(CUDA.capability(dev)), " *
+                  "$(CUDA.totalmem(dev)) bytes total VRAM, CUDA.jl $(pkgversion(CUDA))")
+            push!(lines, "GPU float type: $(eltype(SimParticles.Density))")
+            push!(lines, "GPU position type: $(position_float_type(SimMetaData))")
+        else
+            push!(lines, "CUDA information: unavailable (CUDA is not functional)")
         end
+        push!(lines, string(SimConstants))
+        push!(lines, string(SimMetaData))
+        push!(lines, string(SimKernel))
+        push!(lines, string(SimViscosity))
+        push!(lines, string(SimDensityDiffusion))
+        push!(lines, "Logger Start Time: " * SimLogger.CurrentDataStr)
+        emit_log_lines(SimLogger.Logger, lines)
+
+        LogSimulationDetails(SimLogger, SimGeometry, SimParticles)
+
+        if gpu_buffers === nothing
+            emit_log_lines(SimLogger.Logger, String["GPU buffer memory: not reported (device buffers not supplied)"])
+        else
+            log_gpu_memory(SimLogger, gpu_buffers, length(SimParticles);
+                phase = "startup, before first cell-list rebuild", output_memory)
+        end
+
+        emit_log_lines(SimLogger.Logger, String[SimLogger.ValuesToPrint, SimLogger.ValuesToPrintC])
+        return nothing
     end
 
 
@@ -288,7 +317,7 @@ module SimulationLoggerConfiguration
     emission (`log_line`). Progress is emitted by the simulation thread while
     the values belong to the current frame, independently of disk output.
     """
-    function step_log_line(SimLogger, SimMetaData, HourGlass)
+    function step_log_line(SimLogger::SimulationLogger, @nospecialize(SimMetaData), HourGlass)
         PartNumber               = "Part_" * lpad(SimMetaData.OutputIterationCounter, 4, "0")
         PartTime                 = string(@sprintf("%-.6f", SimMetaData.TotalTime))
         PartTotalSteps           = string(SimMetaData.Iteration)
@@ -339,7 +368,7 @@ module SimulationLoggerConfiguration
 
     Format and emit the log line of the current output (see `step_log_line`).
     """
-    LogStep(SimLogger, SimMetaData, HourGlass) = log_line(SimLogger, step_log_line(SimLogger, SimMetaData, HourGlass))
+    LogStep(SimLogger::SimulationLogger, @nospecialize(SimMetaData), HourGlass) = log_line(SimLogger, step_log_line(SimLogger, SimMetaData, HourGlass))
     
 
     """

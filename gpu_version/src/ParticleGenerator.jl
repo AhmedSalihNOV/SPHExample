@@ -99,15 +99,20 @@ before the fluid and the walls around them.
 A lower precision `dx` such as `SimConstants.dx` with `Float32` is used as the
 decimal it represents (`0.02f0` → `0.02`), see `lattice_spacing`.
 """
-function sample_particles(regions::AbstractVector{<:ParticleRegion}, dx::Real;
+function sample_particles(@nospecialize(regions::AbstractVector{<:ParticleRegion}), dx::Real;
                           tolerance::Real = 1e-6 * lattice_spacing(dx))
-    dx = lattice_spacing(dx)
-    lattice = particle_lattice(regions, dx)
-    claimed = falses(length(lattice))
-    placed = PointHash{length(eltype(lattice))}(dx)
-    territories = Function[]  # whether an earlier region owns a point
+    return _sample_particles_impl(ParticleRegion[r for r in regions], lattice_spacing(dx), Float64(tolerance))
+end
 
-    return map(regions) do region
+@noinline function _sample_particles_impl(regions::Vector{ParticleRegion}, dx::Float64, tolerance::Float64)
+    lattice = particle_lattice(regions, dx)
+    D = length(eltype(lattice))
+    claimed = falses(length(lattice))
+    placed = PointHash{D}(dx)
+    territories = Function[]  # whether an earlier region owns a point
+    results = Vector{NamedTuple{(:name, :type, :positions), Tuple{String, ParticleType, Vector{SVector{D, Float64}}}}}(undef, length(regions))
+
+    for (k, region) in enumerate(regions)
         positions, territory = if region.sampling === :conforming
             conforming_positions!(claimed, lattice, region, dx, tolerance, territories, placed)
         else
@@ -116,8 +121,9 @@ function sample_particles(regions::AbstractVector{<:ParticleRegion}, dx::Real;
         end
         push!(territories, territory)
         foreach(x -> push!(placed, x), positions)
-        (; region.name, region.type, positions)
+        results[k] = (; region.name, region.type, positions)
     end
+    return results
 end
 
 """

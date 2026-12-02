@@ -46,7 +46,8 @@ Variable resolution also retains full-width host IDs/group markers so the
 coarse container can safely receive particles from the fine domain at output.
 """
 function AllocateDataStructures(SimGeometry::Vector{<:SPHGeometry{Dimensions, FloatType}},
-                                SimMetaData::SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode}) where {Dimensions, FloatType, SMode, KMode, BMode}
+                                @nospecialize(SimMetaData::SimulationMetaData)) where {Dimensions, FloatType}
+    KMode, BMode = typeof(SimMetaData).parameters[4:5]
     compact = SimMetaData.GPUCompactBuffers
     has_geom_ghosts = any(geom -> hasproperty(geom.Particles, :GhostPoints) ||
                                   hasproperty(geom.Particles, :GhostNormals), SimGeometry)
@@ -133,8 +134,27 @@ function AllocateDataStructures(SimGeometry::Vector{<:SPHGeometry{Dimensions, Fl
         offset += n
     end
 
-    sort!(SimParticles, by = p -> p.ID)
+    _sort_particles_by_id!(SimParticles)
 
+    return SimParticles
+end
+
+function _permute_column!(col::Vector{T}, perm::Vector{Int}) where {T}
+    tmp = similar(col)
+    @inbounds for i in eachindex(perm)
+        tmp[i] = col[perm[i]]
+    end
+    copyto!(col, tmp)
+    return col
+end
+
+function _sort_particles_by_id!(@nospecialize(SimParticles::StructArray))
+    ids = SimParticles.ID
+    issorted(ids) && return SimParticles
+    perm = sortperm(ids)
+    for col in StructArrays.components(SimParticles)
+        _permute_column!(col, perm)
+    end
     return SimParticles
 end
 

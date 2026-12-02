@@ -73,35 +73,32 @@ function initial_body_center(geometry)
     return center
 end
 
-function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, SimConstants;
-                        position_type::Type{TP} = T, time = zero(T),
-                        origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP}
-    D in (2, 3) || throw(ArgumentError("floating bodies require 2D or 3D particles"))
-    floating = filter(geom -> geom.Type == Floating || geom.Floating !== nothing, SimGeometry)
-    for geom in floating
-        (geom.Type == Floating && geom.Floating !== nothing) ||
-            error("Floating bodies need `Type = Floating` together with `Floating = FloatingDetails(...)`" *
-                  " (group marker $(geom.GroupMarker)).")
-    end
-    nbodies = length(floating)
-
-    ngroups = max(1, Int(maximum(SimParticles.GroupMarker; init = 0)))
-    nstate = max(nbodies, 1)
+@noinline function _populate_floating_bodies!(
+    floating::Vector{SPHGeometry{D, T}},
+    @nospecialize(SimParticles),
+    @nospecialize(SimConstants),
+    ::Type{TP},
+    time,
+    origin::SVector{D, Float64},
+    body::Vector{Int32},
+    mass::Vector{T},
+    inertia,
+    inertia_inv,
+    pause::Vector{T},
+    center::Vector{SVector{D, TP}},
+    constraints::AbstractVector,
+    velocity::Vector{SVector{D, T}},
+    omega,
+    count::Vector{Int},
+    springs::Vector{DeviceSpring{D, T, TP}},
+    spring_starts::Vector{Int32},
+    interaction_mass,
+) where {D, T, TP}
     InertiaType = floating_inertia_type(Val(D), T)
-    body     = zeros(Int32, ngroups)
-    mass     = ones(T, nstate)
-    inertia  = fill(one(InertiaType), nstate)
-    inertia_inv = fill(one(InertiaType), nstate)
-    pause    = zeros(T, nstate)
-    center   = zeros(SVector{D, TP}, nstate)
-    constraints = fill(FloatingConstraints{D,T}(), nstate)
-    velocity = zeros(SVector{D,T}, nstate)
-    omega = zeros(D == 2 ? T : SVector{3,T}, nstate)
-    count    = zeros(Int, max(nbodies, 1))
-    springs = DeviceSpring{D,T,TP}[]
-    spring_starts = ones(Int32,nstate+1)
     spring_dt = Inf
-    interaction_mass = any(g -> g.Floating.InteractionMass !== nothing,floating) ? fill(T(SimConstants.m₀),length(body)) : nothing
+    gm = SimParticles.GroupMarker
+    pt = SimParticles.Type
+    pos = SimParticles.Position
     for (b, geom) in enumerate(floating)
         g = geom.GroupMarker
         body[g] != 0 && error("Two floating bodies share the group marker $g.")
@@ -111,11 +108,10 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, Si
             isfinite(value) && value > 0 || throw(ArgumentError("floating InteractionMass must be finite and positive in $T"))
             interaction_mass[g] = value
         end
-        members = findall(k -> SimParticles.GroupMarker[k] == g && SimParticles.Type[k] == Floating,
-                          eachindex(SimParticles.GroupMarker))
+        members = findall(k -> gm[k] == g && pt[k] == Floating, eachindex(gm))
         isempty(members) && error("The floating body with group marker $g has no particles.")
         mₖ = T(geom.Floating.RelativeWeight) * SimConstants.m₀
-        positions  = SimParticles.Position[members]
+        positions  = pos[members]
         c_world    = geom.Floating.Center === nothing ? sum(SVector{D, Float64}.(positions)) / length(members) : initial_body_center(geom)
         c          = iszero(origin) ? SVector{D, TP}(c_world) : SVector{D, TP}(c_world - origin)
         all(isfinite,c) || throw(ArgumentError("floating Center is not representable in $TP"))
@@ -202,6 +198,44 @@ function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, SimParticles, Si
                 velocity[b] = shifted_config.hinge ? angular_cross(omega[b], SVector{D,T}(c - typeof(c)(shifted_config.point))) : constrained_velocity(velocity[b], shifted_config)
             end
         end
+    end
+    return spring_dt
+end
+
+function FloatingArrays(SimGeometry::Vector{SPHGeometry{D, T}}, @nospecialize(SimParticles), @nospecialize(SimConstants);
+                        position_type::Type{TP} = T, time = zero(T),
+                        origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, T, TP}
+    D in (2, 3) || throw(ArgumentError("floating bodies require 2D or 3D particles"))
+    floating = filter(geom -> geom.Type == Floating || geom.Floating !== nothing, SimGeometry)
+    for geom in floating
+        (geom.Type == Floating && geom.Floating !== nothing) ||
+            error("Floating bodies need `Type = Floating` together with `Floating = FloatingDetails(...)`" *
+                  " (group marker $(geom.GroupMarker)).")
+    end
+    nbodies = length(floating)
+
+    ngroups = max(1, Int(maximum(SimParticles.GroupMarker; init = 0)))
+    nstate = max(nbodies, 1)
+    InertiaType = floating_inertia_type(Val(D), T)
+    body     = zeros(Int32, ngroups)
+    mass     = ones(T, nstate)
+    inertia  = fill(one(InertiaType), nstate)
+    inertia_inv = fill(one(InertiaType), nstate)
+    pause    = zeros(T, nstate)
+    center   = zeros(SVector{D, TP}, nstate)
+    constraints = fill(FloatingConstraints{D,T}(), nstate)
+    velocity = zeros(SVector{D,T}, nstate)
+    omega = zeros(D == 2 ? T : SVector{3,T}, nstate)
+    count    = zeros(Int, max(nbodies, 1))
+    springs = DeviceSpring{D,T,TP}[]
+    spring_starts = ones(Int32,nstate+1)
+    spring_dt = Inf
+    interaction_mass = nbodies > 0 && any(g -> g.Floating.InteractionMass !== nothing,floating) ? fill(T(SimConstants.m₀),length(body)) : nothing
+    if nbodies > 0
+        spring_dt = _populate_floating_bodies!(
+            floating, SimParticles, SimConstants, TP, time, origin,
+            body, mass, inertia, inertia_inv, pause, center, constraints,
+            velocity, omega, count, springs, spring_starts, interaction_mass)
     end
 
     zv(E) = CUDA.zeros(E, nstate)

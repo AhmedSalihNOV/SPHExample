@@ -20,6 +20,12 @@
 #                               kernel variants), default `false`; the cases
 #                               whose examples use double positions always cache
 #                               this mode
+#   - `precompile_polygon_triangulation`: also precompile concave/holed polygon
+#                               triangulation (`DelaunayTriangulation`) in
+#                               `SavePolygonVTKHDF` / `SavePolygonMotionSequence`,
+#                               default `false` (convex geometry export is always
+#                               precompiled; enabling this adds ~60 s and ~65 MiB
+#                               of `DelaunayTriangulation.jl` cache)
 # `precompile_workload = false` (PrecompileTools) disables the workload.
 
 using PrecompileTools: @setup_workload, @compile_workload
@@ -42,6 +48,8 @@ end
 
 const _PRECOMPILE_DOUBLE_POSITION = @load_preference("precompile_double_position", false)::Bool
 
+const _PRECOMPILE_POLYGON_TRIANGULATION = @load_preference("precompile_polygon_triangulation", false)::Bool
+
 # Write a small box of particles in the CSV layout of the files in `input/`: a
 # three layer floor, a fluid block and a block that can be moved. In 2D the
 # particles lie in the x-z plane like the DualSPHysics exports. Returns the
@@ -49,9 +57,14 @@ const _PRECOMPILE_DOUBLE_POSITION = @load_preference("precompile_double_position
 function _write_precompile_geometry(dir::String, D::Int, dx::Float64)
     ny    = D == 3 ? 6 : 1
     jfl   = D == 3 ? (1:4) : (0:0)
-    bound = [(i * dx, j * dx, -l * dx) for l in 0:2 for j in 0:(ny - 1) for i in 0:11]
-    fluid = [(i * dx, j * dx, k * dx) for k in 1:4 for j in jfl for i in 2:5]
-    solid = [(i * dx, j * dx, k * dx) for k in 1:2 for j in jfl for i in 8:9]
+    # Keep total particle count > 256 (REDUCE_THREADS) in both 2D and 3D so
+    # RunSimulation directly compiles the multi-block `final_step_kernel!` and
+    # `batch_end` path used by real examples without an extra standalone launch.
+    nx    = D == 3 ? 12 : 70
+    ifl   = D == 3 ? (2:5) : (2:17)
+    bound = [(i * dx, j * dx, -l * dx) for l in 0:2 for j in 0:(ny - 1) for i in 0:(nx - 1)]
+    fluid = [(i * dx, j * dx, k * dx) for k in 1:4 for j in jfl for i in ifl]
+    solid = [(i * dx, j * dx, k * dx) for k in 1:2 for j in jfl for i in (last(ifl) + 3):(last(ifl) + 4)]
 
     function write_particles(name, points, first_id)
         path = joinpath(dir, "$(name)_$(D)d.csv")
@@ -101,18 +114,8 @@ function _precompile_geometry_tools(dir::String, ::Type{T}) where {T}
         clipped !== nothing && polygon(water_outline; holes = [offset_polygon(clipped, -1e-6)])
     end
 
-    # Exercise the distinct region-vector element types used across the examples.
-    sample_particles([ParticleRegion("Bound", tank, Fixed), ParticleRegion("Fluid", water, Fluid)], T(dx))
-    sample_particles([ParticleRegion("Bound", tank, Fixed), ParticleRegion("Fluid", water, Fluid)], dx)
-    sample_particles([ParticleRegion("Bound", Multi([tank, box]), Fixed), ParticleRegion("Fluid", water, Fluid)], T(dx))
-    sample_particles([ParticleRegion("Bound", Multi([tank, box]), Fixed), ParticleRegion("Fluid", water, Fluid)], dx)
-    sample_particles([ParticleRegion("Cyl", cyl, Floating; sampling = :conforming),
-                      ParticleRegion("Bound", tank, Fixed),
-                      ParticleRegion("Fluid", water, Fluid)], T(dx))
-    sample_particles([ParticleRegion("Cyl", cyl, Floating; sampling = :conforming),
-                      ParticleRegion("Bound", tank, Fixed),
-                      ParticleRegion("Fluid", water, Fluid)], dx)
-
+    # Exercise representative 2D lattice/conforming/Multi sampling and Float->Float64 spacing.
+    ParticleGenerator.lattice_spacing(T(dx))
     regions_2d = [
         ParticleRegion("Cyl", cyl, Floating; sampling = :conforming),
         ParticleRegion("Body", box, Moving; sampling = :conforming),
@@ -121,13 +124,6 @@ function _precompile_geometry_tools(dir::String, ::Type{T}) where {T}
         ParticleRegion("Fluid", water, Fluid),
     ]
     sampled_2d = sample_particles(regions_2d, dx)
-    sample_particles(regions_2d, T(dx))
-    sample_particles([
-        ParticleRegion("Curved", Multi([cyl, baffle]), Fixed; sampling = :conforming),
-        ParticleRegion("Body", box, Moving; sampling = :conforming),
-        ParticleRegion("Bound", Multi([tank, tri]), Fixed),
-        ParticleRegion("Fluid", water, Fluid),
-    ], dx)
 
     c_f64 = SimulationConstants{Float64}(; dx)
     c_t   = SimulationConstants{T}(; dx)
@@ -139,21 +135,32 @@ function _precompile_geometry_tools(dir::String, ::Type{T}) where {T}
     EquationOfStateGamma7.(hd_64, c_f64.c₀, c_f64.ρ₀)
 
     write_particle_csv(joinpath(dir, "geom_particles.csv"), fluid_pos; density = hd_64, first_id = 0)
-    SavePolygonVTKHDF(joinpath(dir, "geom2d.vtkhdf"), (; tank, water, closed_tank, curved = Multi([cyl, baffle])))
-    SavePolygonMotionSequence(
-        joinpath(dir, "motion2d_t.vtkhdf"),
-        (; tank = closed_tank, square = box);
-        motions = (; square = MotionDetails{2, T}(Velocity = one(T), StartTime = zero(T),
-                                                  Duration = one(T), Direction = SVector{2, T}(1, 0))),
-        times = 0.0:0.5:1.0,
-    )
-    SavePolygonMotionSequence(
-        joinpath(dir, "motion2d_f64.vtkhdf"),
-        (; tank = closed_tank, square = box);
-        motions = (; square = MotionDetails{2, Float64}(Velocity = 1.0, StartTime = 0.0,
-                                                        Duration = 1.0, Direction = SVector{2, Float64}(1, 0))),
-        times = 0.0:0.5:1.0,
-    )
+    if _PRECOMPILE_POLYGON_TRIANGULATION
+        SavePolygonVTKHDF(joinpath(dir, "geom2d.vtkhdf"), (; tank, water, closed_tank, curved = Multi([cyl, baffle])))
+        SavePolygonMotionSequence(
+            joinpath(dir, "motion2d_t.vtkhdf"),
+            (; tank = closed_tank, square = box);
+            motions = (; square = MotionDetails{2, T}(Velocity = one(T), StartTime = zero(T),
+                                                      Duration = one(T), Direction = SVector{2, T}(1, 0))),
+            times = 0.0:0.5:1.0,
+        )
+        SavePolygonMotionSequence(
+            joinpath(dir, "motion2d_f64.vtkhdf"),
+            (; tank = closed_tank, square = box);
+            motions = (; square = MotionDetails{2, Float64}(Velocity = 1.0, StartTime = 0.0,
+                                                            Duration = 1.0, Direction = SVector{2, Float64}(1, 0))),
+            times = 0.0:0.5:1.0,
+        )
+    else
+        SavePolygonVTKHDF(joinpath(dir, "geom2d.vtkhdf"), (; water = water_outline, box, curved = Multi([cyl, tri])))
+        SavePolygonMotionSequence(
+            joinpath(dir, "motion2d_t.vtkhdf"),
+            (; tank = water_outline, square = box);
+            motions = (; square = MotionDetails{2, T}(Velocity = one(T), StartTime = zero(T),
+                                                      Duration = one(T), Direction = SVector{2, T}(1, 0))),
+            times = 0.0:0.5:1.0,
+        )
+    end
 
     p_wall   = prism(closed_tank, -dx, 0.6)
     p_floor  = prism(shrunk, -dx, 0.0)
@@ -166,8 +173,13 @@ function _precompile_geometry_tools(dir::String, ::Type{T}) where {T}
     ], dx)
     hd_3d = hydrostatic_density(sampled_3d[2].positions, c_f64)
     write_particle_csv(joinpath(dir, "geom3d_particles.csv"), sampled_3d[2].positions; density = hd_3d, first_id = 0)
-    SavePolygonVTKHDF(joinpath(dir, "geom3d.vtkhdf"),
-                      (; boundary = (p_wall, p_floor, p_pillar, p_wedge), water = p_water))
+    if _PRECOMPILE_POLYGON_TRIANGULATION
+        SavePolygonVTKHDF(joinpath(dir, "geom3d.vtkhdf"),
+                          (; boundary = (p_wall, p_floor, p_pillar, p_wedge), water = p_water))
+    else
+        SavePolygonVTKHDF(joinpath(dir, "geom3d.vtkhdf"),
+                          (; boundary = (p_floor, p_pillar, p_wedge), water = p_water))
+    end
     pos3d = to_3d(fluid_pos)
     append!(SVector{3, Float64}[], pos3d)
     append!(SVector{3, Float64}[], sampled_3d[2].positions)
@@ -195,14 +207,18 @@ function _precompile_geometry_tools(dir::String, ::Type{T}) where {T}
                              Floating = FloatingDetails{T}(RelativeWeight = T(1.2), PauseTime = one(T)))
     g3_a = SPHGeometry{3, T}(pos3; Density = c_t.ρ₀, GroupMarker = 1, Type = Fixed)
 
-    for dpos in (false, true), cells in (false, true), ghosts in (false, true)
+    for dpos in (_PRECOMPILE_DOUBLE_POSITION ? (false, true) : (false,))
         TP = dpos ? Float64 : T
-        AllocateDataStructures([g2_a, g2_b]; position_type = TP, cells = cells,
-                               kernel_output = false, ghost_data = ghosts, compact_metadata = true)
-        AllocateDataStructures([g2_c, g2_d, g2_e]; position_type = TP, cells = cells,
-                               kernel_output = false, ghost_data = ghosts, compact_metadata = true)
-        AllocateDataStructures([g3_a]; position_type = TP, cells = cells,
-                               kernel_output = false, ghost_data = ghosts, compact_metadata = true)
+        for cells in (false, true), ghosts in (false, true)
+            AllocateDataStructures([g2_a, g2_b]; position_type = TP, cells = cells,
+                                   kernel_output = false, ghost_data = ghosts, compact_metadata = true)
+        end
+        AllocateDataStructures([g2_c, g2_d, g2_e]; position_type = TP, cells = true,
+                               kernel_output = false, ghost_data = true, compact_metadata = true)
+        AllocateDataStructures([g3_a]; position_type = TP, cells = true,
+                               kernel_output = false, ghost_data = false, compact_metadata = true)
+        AllocateDataStructures([g3_a]; position_type = TP, cells = false,
+                               kernel_output = false, ghost_data = true, compact_metadata = true)
     end
     return nothing
 end
@@ -410,13 +426,15 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
         ParticleNormalsPath = nothing,
     )
 
-    return (mdbc_2d, dbc_2d, dbc_2d_radial, dbc_2d_radial_cached, dbc_2d_zero_visc,
+    return (mdbc_2d, dbc_2d, dbc_2d_radial, dbc_2d_zero_visc,
             moving_2d, cavity_2d, floating_2d_symplectic, floating_2d_single,
             mdbc_3d, mdbc_3d_meas, dbc_3d)
 end
 
+const _SMALL_2D_CASE_NAMES = ("MDBC2D", "DBC2D", "DBC2DRadial")
+
 # Complete run on the GPU, as done by the example scripts.
-function _precompile_run(case, lanes::Int, double_position::Bool)
+function _precompile_run(@nospecialize(case), lanes::Int, double_position::Bool)
     meta = case.SimMetaData
     meta.GPULanesPerParticle = lanes
     meta.GPUDoublePosition   = double_position || meta.GPUDoublePosition
@@ -453,42 +471,11 @@ function _precompile_run(case, lanes::Int, double_position::Bool)
             SimMeasurements = measurements,
         )
     end
-    # Also compile the multi-block `commit_step = Val(false)` variant of
-    # `launch_final_step!` (tiny precompile geometries have n <= 256 so
-    # `red.nblocks == 1` only exercises `Val(true)`, whereas examples have n > 256).
-    D = typeof(meta).parameters[1]
-    T = typeof(meta).parameters[2]
-    SMode = typeof(meta).parameters[3]
-    BMode = typeof(meta).parameters[5]
-    gpu = upload_particles(particles, meta)
-    red = ReductionWorkspace{SVector{3, T}}(length(particles))
-    cl  = CellListWorkspace{D, position_float_type(meta)}(length(particles);
-              reach = meta.GPUCellSubdivision, x_reach = meta.GPUXCellSubdivision, max_cells = meta.GPUMaxCells,
-              fixed_grid = meta.GPUFixedGrid, expansion = meta.GPUGridExpansion,
-              deterministic = meta.GPUDeterministicSort)
-    sup = GPUSupportArrays{D, T}(gpu, meta)
-    state = StepState{T}(; time = meta.TotalTime, iteration = meta.Iteration,
-                           dx = one(T) + case.SimKernel.h)
-    pos_half, vel_half = SPHCellList.predictor_arrays(sup, gpu)
-    rho_half = SPHCellList.predictor_density(sup, gpu)
-    launch_final_step!(
-        gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density,
-        sup.dρdtI, rho_half, pos_half, vel_half, gpu.Type,
-        sup.∇Cᵢ, sup.∇◌rᵢ, state, case.SimKernel, case.SimConstants, red,
-        Val(SMode <: PlanarShifting ? SMode : false);
-        boundary_mode = BMode(),
-        ghost_points = gpu.GhostPoints, ghost_normals = gpu.GhostNormals,
-        boundary_slots = gpu.BoundarySlot,
-        pos_cells = sup.PosCells, CellID = gpu.CellID, grid = cl.grid_dev,
-        commit_step = false, inverse_density = sup.InvDensity,
-    )
-    launch_commit!(state)
-    CUDA.synchronize()
     return nothing
 end
 
 # Host side of a run (input, logging and output) for machines without a GPU.
-function _precompile_host(case)
+function _precompile_host(@nospecialize(case))
     meta = case.SimMetaData
     (; SimGeometry, SimConstants, SimKernel, SimViscosity, SimDensityDiffusion) = case
     CleanUpSimulationFolder(meta.SaveLocation)
@@ -517,10 +504,12 @@ end
 @setup_workload begin
     dir = mktempdir()
     gpu = CUDA.functional()
-    # Lanes per particle are a compile time parameter of the gather kernels and
-    # the automatic choice (0) depends on the particle count and the device, so
-    # every lane count of the preference is compiled.
-    lane_counts = gpu ? [_PRECOMPILE_GPU_LANES; 0] : [0]
+    # Lanes per particle are a compile time parameter of the gather kernels.
+    # Compile the configured lane counts (default [1, 4], which cover real 2D/3D
+    # particle counts) instead of also running `lanes = 0` on tiny 50-200
+    # particle geometries (where `choose_lanes` would compile unused K = 32
+    # kernels for every case). Automatic selection itself is compiled directly.
+    lane_counts = gpu ? copy(_PRECOMPILE_GPU_LANES) : [0]
     position_modes = _PRECOMPILE_DOUBLE_POSITION ? (false, true) : (false,)
     @compile_workload begin
         redirect_stdout(devnull) do
@@ -529,6 +518,8 @@ end
                 @info "precompile" output_dir = dir particles = 1 relative_weights = [1.0]
             end
             if gpu
+                choose_lanes(100, Val(2))
+                choose_lanes(100, Val(3))
                 for D in (2, 3), E in (Float32, Float64)
                     CUDA.zeros(SVector{D, E}, 1)
                     CUDA.zeros(E, 1)
@@ -540,10 +531,28 @@ end
                 _precompile_geometry_tools(mkpath(joinpath(dir, "geom_$(T)")), T)
                 for (n, lanes) in enumerate(lane_counts), dpos in position_modes
                     # Every run gets fresh meta data and its own save locations.
-                    for case in _precompile_cases(mkpath(joinpath(dir, "$(T)_$(n)_$(dpos)")), T)
-                        # Multi-lane gather kernels are only chosen for small 2D cases.
-                        lanes > 1 && !(lanes in _PRECOMPILE_GPU_LANES && length(_PRECOMPILE_GPU_LANES) > 2) &&
-                            typeof(case.SimMetaData).parameters[1] == 3 && continue
+                    cases = _precompile_cases(mkpath(joinpath(dir, "$(T)_$(n)_$(dpos)")), T)
+                    if !gpu
+                        # Host paths are largely type-erased; representative 2D/3D cases
+                        # cover CSV/normals, in-memory ghosts, grid export and measurements.
+                        for idx in (1, 4, 10)
+                            _precompile_host(cases[idx])
+                        end
+                        continue
+                    end
+                    for case in cases
+                        # Under default `[1, 4]` lanes, multi-lane kernels (lanes > 1) are only
+                        # chosen by small ~3k-particle 2D cases (`StillWedge*`), not 3D or larger 2D cases.
+                        if lanes > 1 && length(_PRECOMPILE_GPU_LANES) <= 2 &&
+                                !(case.SimMetaData.SimulationName in _SMALL_2D_CASE_NAMES)
+                            continue
+                        end
+                        # `MDBC3DMeas` shares all CUDA kernels with `MDBC3D`; only its
+                        # host measurement/VTK writer needs precompilation.
+                        if get(case, :SimMeasurements, nothing) !== nothing
+                            n == 1 && !dpos && _precompile_host(case)
+                            continue
+                        end
                         if gpu
                             try
                                 _precompile_run(case, lanes, dpos)

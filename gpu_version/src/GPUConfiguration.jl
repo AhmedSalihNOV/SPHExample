@@ -52,8 +52,14 @@ resolves `fuse_predictor` against allocated support and actual motion, floating
 bodies, external forces, rotation and open boundaries, and reports observed
 graph/direct batch counts and capture failures under `execution`.
 """
-function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel, diffusion, viscosity;
-                                 particle_count::Integer) where {D, T, S, K, B}
+function effective_configuration(meta::SimulationMetaData, kernel, diffusion, viscosity;
+                                 particle_count::Integer)
+    return _effective_configuration_impl(meta, kernel, diffusion, viscosity, Int(particle_count))
+end
+
+@noinline function _effective_configuration_impl(@nospecialize(meta::SimulationMetaData), @nospecialize(kernel), @nospecialize(diffusion), @nospecialize(viscosity),
+                                                 particle_count::Int)
+    D, T, S, K, B = typeof(meta).parameters[1:5]
     particle_count >= 0 || throw(ArgumentError("particle_count must be nonnegative"))
     options = interaction_options(kernel, diffusion, viscosity;
         radial = meta.GPURadialInteractions, scalar_sps = meta.GPUScalarSPSViscosity,
@@ -278,7 +284,29 @@ function effective_configuration(meta::SimulationMetaData{D, T, S, K, B}, kernel
     return (; requested, capabilities, effective, fallbacks = Tuple(fallbacks))
 end
 
-function configuration_snapshot(state)
+function _format_named_tuple(@nospecialize(nt::NamedTuple))::String
+    ks = keys(nt)
+    n = length(ks)
+    n == 0 && return "NamedTuple()"
+    io = IOBuffer()
+    print(io, '(')
+    for i in 1:n
+        i > 1 && print(io, ", ")
+        k = ks[i]
+        v = getfield(nt, i)
+        print(io, k, " = ")
+        if v isa NamedTuple
+            print(io, _format_named_tuple(v))
+        else
+            show(io, v)
+        end
+    end
+    n == 1 && print(io, ',')
+    print(io, ')')
+    return String(take!(io))
+end
+
+function configuration_snapshot(@nospecialize(state))
     configuration = state.configuration
     configuration === nothing && return nothing
     graph_batches, direct_batches = state.graph_batches, state.direct_batches
@@ -294,26 +322,31 @@ function configuration_snapshot(state)
     return merge(configuration, (; fallbacks, execution))
 end
 
-function log_effective_configuration(logger, configuration; phase, to_console::Bool = true)
+function log_effective_configuration(@nospecialize(logger), @nospecialize(configuration); phase::AbstractString, to_console::Bool = true)
     configuration === nothing && return nothing
     e = configuration.effective
+    lines = String[
+        "Effective GPU configuration ($phase):",
+        "Requested GPU options: $(_format_named_tuple(configuration.requested))",
+        "Supported specializations: $(_format_named_tuple(configuration.capabilities))",
+        "SPH kernel: $(e.sph_kernel); interaction kernel: $(e.interaction_kernel), path=$(e.interaction_path), scalar_sps=$(e.scalar_sps_viscosity)",
+        "Density diffusion: $(e.density_diffusion_model), operator=$(e.density_diffusion_operator); viscosity: $(e.viscosity_model), path=$(e.viscosity_path)",
+        "Numerical configuration: $(_format_named_tuple(e))",
+    ]
+    for fallback in configuration.fallbacks
+        push!(lines, "Configuration fallback: $(fallback.option), requested=$(fallback.requested), effective=$(fallback.effective), reason=$(fallback.reason)")
+        if hasproperty(fallback, :detail)
+            push!(lines, "Capture failure detail: $(fallback.detail)")
+        end
+    end
+    if hasproperty(configuration, :execution)
+        push!(lines, "Observed GPU execution: $(_format_named_tuple(configuration.execution))")
+    end
     report_logger = to_console ? logger.Logger :
         FormatLogger((io, args) -> println(io, args.message), logger.LoggerIo)
     with_logger(report_logger) do
-        @info "Effective GPU configuration ($phase):"
-        @info "Requested GPU options: $(configuration.requested)"
-        @info "Supported specializations: $(configuration.capabilities)"
-        @info "SPH kernel: $(e.sph_kernel); interaction kernel: $(e.interaction_kernel), path=$(e.interaction_path), scalar_sps=$(e.scalar_sps_viscosity)"
-        @info "Density diffusion: $(e.density_diffusion_model), operator=$(e.density_diffusion_operator); viscosity: $(e.viscosity_model), path=$(e.viscosity_path)"
-        @info "Numerical configuration: $(e)"
-        for fallback in configuration.fallbacks
-            @info "Configuration fallback: $(fallback.option), requested=$(fallback.requested), effective=$(fallback.effective), reason=$(fallback.reason)"
-            if hasproperty(fallback, :detail)
-                @info "Capture failure detail: $(fallback.detail)"
-            end
-        end
-        if hasproperty(configuration, :execution)
-            @info "Observed GPU execution: $(configuration.execution)"
+        for line in lines
+            @info line
         end
     end
     return nothing

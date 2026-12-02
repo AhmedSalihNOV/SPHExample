@@ -44,6 +44,25 @@ function LoadSpecificCSV(::Val{D}, ::Type{T}, particle_type::ParticleType,
     return points, density, types, group_marker, idp
 end
 
+function _permute_column!(col::Vector{T}, perm::Vector{Int}) where {T}
+    tmp = similar(col)
+    @inbounds for i in eachindex(perm)
+        tmp[i] = col[perm[i]]
+    end
+    copyto!(col, tmp)
+    return col
+end
+
+function _sort_particles_by_id!(@nospecialize(SimParticles::StructArray))
+    ids = SimParticles.ID
+    issorted(ids) && return SimParticles
+    perm = sortperm(ids)
+    for col in StructArrays.components(SimParticles)
+        _permute_column!(col, perm)
+    end
+    return SimParticles
+end
+
 function AllocateDataStructures(SimGeometry::Vector{<:Geometry{Dimensions, FloatType}}) where {Dimensions, FloatType}
     Position    = Vector{SVector{Dimensions, FloatType}}()
     Density     = Vector{FloatType}()
@@ -115,7 +134,7 @@ function AllocateDataStructures(SimGeometry::Vector{<:Geometry{Dimensions, Float
 
     SimParticles = StructArray((Cells = Cells, ChunkID = ChunkID, Kernel = Kernel, KernelGradient = KernelGradient, Position=Position, Acceleration=Acceleration, Velocity=Velocity, Density=Density, Pressure=Pressureᵢ, GravityFactor=GravityFactor, MotionLimiter=MotionLimiter, BoundaryBool = BoundaryBool, ID = Idp , Type = Types, GroupMarker = GroupMarker, GhostPoints = GhostPoints, GhostNormals=GhostNormals))
 
-    sort!(SimParticles, by = p -> p.ID)
+    _sort_particles_by_id!(SimParticles)
 
     return SimParticles
 end

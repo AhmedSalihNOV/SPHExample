@@ -315,9 +315,13 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     the cell data array `Region`. 2D coordinates are written in the XY plane
     with `z = 0`. Returns `filepath`.
     """
-    function SavePolygonVTKHDF(filepath::AbstractString, regions::NamedTuple)
+    function SavePolygonVTKHDF(filepath::AbstractString, @nospecialize(regions::NamedTuple))
         isempty(regions) && throw(ArgumentError("at least one polygon region is required"))
-        points, connectivity, offsets, region_ids = polygonal_regions(values(regions))
+        return _save_polygon_vtkhdf_impl(String(filepath), Any[r for r in values(regions)])
+    end
+
+    @noinline function _save_polygon_vtkhdf_impl(filepath::String, regions::Vector{Any})
+        points, connectivity, offsets, region_ids = polygonal_regions(regions)
 
         mkpath(dirname(abspath(filepath)))
         h5open(filepath, "w") do io
@@ -366,17 +370,27 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     match the particle frames exactly; particle datasets are moved within the
     file without copying. Existing blocks are preserved. Returns `filepath`.
     """
-    function SavePolygonMotionSequence(filepath::AbstractString, regions::NamedTuple;
-                                       motions::NamedTuple,
+    function SavePolygonMotionSequence(filepath::AbstractString, @nospecialize(regions::NamedTuple);
+                                       @nospecialize(motions::NamedTuple),
                                        times::AbstractVector{<:Real},
                                        block_name::Union{Nothing,AbstractString} = nothing,
-                                       cell_fields::NamedTuple = (;))
+                                       @nospecialize(cell_fields::NamedTuple = (;)))
         isempty(regions) && throw(ArgumentError("at least one polygon region is required"))
         isempty(motions) && throw(ArgumentError("at least one moving region is required"))
+        region_keys = Symbol[k for k in keys(regions)]
+        region_vals = Any[v for v in values(regions)]
+        motion_map = Dict{Symbol, Any}(k => v for (k, v) in pairs(motions))
+        cf_pairs = Pair{Symbol, Any}[k => v for (k, v) in pairs(cell_fields)]
+        return _save_polygon_motion_impl(String(filepath), region_keys, region_vals, motion_map,
+                                         Float64.(times), block_name === nothing ? nothing : String(block_name), cf_pairs)
+    end
+
+    @noinline function _save_polygon_motion_impl(filepath::String, region_keys::Vector{Symbol}, region_vals::Vector{Any},
+                                                 motion_map::Dict{Symbol, Any}, frame_times::Vector{Float64},
+                                                 block_name::Union{Nothing, String}, cf_pairs::Vector{Pair{Symbol, Any}})
         lowercase(splitext(filepath)[2]) == ".vtkhdf" ||
             throw(ArgumentError("motion sequence filepath must have a .vtkhdf extension"))
 
-        frame_times = Float64.(times)
         length(frame_times) >= 2 ||
             throw(ArgumentError("at least two frame times are required"))
         previous_time = -Inf
@@ -390,8 +404,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             previous_time = time
         end
 
-        for (name, motion) in pairs(motions)
-            hasproperty(regions, name) ||
+        region_key_set = Set(region_keys)
+        for (name, motion) in motion_map
+            name in region_key_set ||
                 throw(ArgumentError("motion refers to unknown region `$(name)`"))
             if motion isa MotionDetails
                 validate_preview_motion(name, motion)
@@ -401,7 +416,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         end
 
         point_regions = Int[]
-        points, connectivity, offsets, region_ids = polygonal_regions(values(regions); point_regions)
+        points, connectivity, offsets, region_ids = polygonal_regions(region_vals; point_regions)
         npoints = length(points)
         ncells = length(region_ids)
         nconnectivity = length(connectivity)
@@ -411,13 +426,13 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         step_offsets = Vector{Int64}(undef, length(offsets) * nsteps)
         step_regions = Vector{Int32}(undef, ncells * nsteps)
         field_data = Dict{String,Union{Vector{Float64},Matrix{Float64}}}()
-        for (name, field) in pairs(cell_fields)
+        for (name, field) in cf_pairs
             array_name = String(name)
             !isempty(array_name) && !occursin('/',array_name) && array_name != "Region" ||
                 throw(ArgumentError("cell field names must be nonempty, contain no slash and differ from Region"))
-            applicable(field,first(keys(regions)),first(frame_times)) ||
+            applicable(field,first(region_keys),first(frame_times)) ||
                 throw(ArgumentError("cell field `$name` must be callable as (region_name, time)"))
-            sample = preview_cell_field(field(first(keys(regions)),first(frame_times)),name,first(frame_times))
+            sample = preview_cell_field(field(first(region_keys),first(frame_times)),name,first(frame_times))
             field_data[array_name] = sample isa Real ? Vector{Float64}(undef,ncells*nsteps) : Matrix{Float64}(undef,3,ncells*nsteps)
         end
 
@@ -426,9 +441,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             for i in eachindex(points)
                 region = point_regions[i]
                 region == 0 && continue
-                name = keys(regions)[region]
-                hasproperty(motions, name) || continue
-                motion = getproperty(motions, name)
+                name = region_keys[region]
+                haskey(motion_map, name) || continue
+                motion = motion_map[name]
                 value = if motion isa MotionDetails
                     displacement = motion.MoveParticles ? preview_displacement(motion, time) : zero(motion.Direction)
                     points[i] + preview_point(displacement, name, time)
@@ -447,8 +462,8 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             step_connectivity[connectivity_rows] = connectivity
             step_offsets[offset_rows] = offsets
             step_regions[region_rows] = region_ids
-            for (name, field) in pairs(cell_fields)
-                samples = [preview_cell_field(field(region,time),name,time) for region in keys(regions)]
+            for (name, field) in cf_pairs
+                samples = [preview_cell_field(field(region,time),name,time) for region in region_keys]
                 data = field_data[String(name)]
                 all(value -> (value isa Real) == (data isa Vector),samples) ||
                     throw(ArgumentError("cell field `$name` must keep the same scalar/vector shape at every region and time"))
@@ -619,6 +634,12 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         return translate(region, displacement)
     end
 
+    const _TRIANGULATOR = Ref{Any}(discretize)
+
+    @noinline function _triangulate_polygon(@nospecialize(polygon))
+        return _TRIANGULATOR[](polygon, DelaunayTriangulation())
+    end
+
     """
     Convert the polygons of all `regions` into one point list with VTK style
     (zero based) connectivity and offsets. Convex polygons without holes are
@@ -626,7 +647,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     constrained Delaunay. Convex prism caps are single cells, while concave or
     holed caps are triangulated; prism sides are quads.
     """
-    function polygonal_regions(regions; point_regions = nothing)
+    @noinline function polygonal_regions(@nospecialize(regions); point_regions = nothing)
         points       = SVector{3, Float64}[]
         connectivity = Int64[]
         offsets      = Int64[0]
@@ -677,7 +698,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             end
 
             # Constrained triangulation keeps concavities and holes empty.
-            mesh        = discretize(polygon, DelaunayTriangulation())
+            mesh        = _triangulate_polygon(polygon)
             first_point = length(points)
             for vertex in vertices(mesh)
                 x, y = Meshes.ustrip.(to(vertex))
@@ -2263,15 +2284,301 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     is appended directly to temporal datasets (or written per numbered file),
     with current point counts and offsets; fixed-size staging is disabled.
     """
-    function SetupVTKOutput(
-            SimMetaData, SimParticles, SimKernel, Dimensions;
-            measurements::Union{Nothing, MeasurementConfig} = nothing,
-            fluid_type = nothing,
-            constants = nothing,
-            damping = (),
+    mutable struct VTKOutputState
+        SimMetaData::Any
+        SimParticles::Any
+        SimKernel::Any
+        output_vars::Vector{String}
+        multi_file::Bool
+        variable_count::Bool
+        composite_output::Bool
+        has_host_pressure::Bool
+        has_floating::Bool
+        boundary_mode::Any
+        c₀::Any
+        ρ₀::Any
+        p_bg::Any
+        particle_savepath::String
+        grid_savepath::String
+        pos_buf::Any
+        vec_bufs::Dict{String, Matrix}
+        type_buf::Any
+        press_buf::Any
+        frame_writer::Any
+        grid_writer::Any
+        measurement_writer::Any
+        damping_writer::Any
+        damping_geometry::Any
+        floating_root::Any
+        floating_markers::Any
+        file_handles::Any
+    end
+
+    @inline _vtk_particle_filename(s::VTKOutputState, iter) = "$(s.particle_savepath)_$(lpad(iter, 6, "0")).vtkhdf"
+    @inline _vtk_grid_filename(s::VTKOutputState, iter) = "$(s.grid_savepath)_$(lpad(iter, 6, "0")).vtkhdf"
+    @inline _vtk_field_source(s::VTKOutputState, name::AbstractString) = getproperty(s.SimParticles, Symbol(name))
+
+    function _vtk_download_field_index(@nospecialize(download))
+        d = Dict{Symbol, Int}()
+        fields = download.fields
+        for i in eachindex(fields)
+            d[fields[i]] = i
+        end
+        return d
+    end
+
+    function _vtk_unshift_body_state(@nospecialize(bs), @nospecialize(origin))
+        (bs === nothing || iszero(origin)) && return bs
+        D = length(origin)
+        return merge(bs, (; center = [SVector{D, Float64}(c) + origin for c in bs.center]))
+    end
+
+    function _vtk_default_body_state(s::VTKOutputState, @nospecialize(download))
+        return s.has_floating && download !== nothing ?
+            _vtk_unshift_body_state(download.floating, download.origin) : nothing
+    end
+
+    function _vtk_output_field(s::VTKOutputState, name::AbstractString)
+        name == "Type" && return map!(Int8, s.type_buf, s.SimParticles.Type)
+        if name == "Pressure" && !s.has_host_pressure
+            types = s.SimMetaData.Iteration > 0 && s.boundary_mode isa ClonedPressureBoundary && hasproperty(s.SimParticles, :Type) ?
+                s.SimParticles.Type : nothing
+            return fill_pressure!(s.press_buf, s.SimParticles.Density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
+        end
+        src = _vtk_field_source(s, name)
+        buf = get(s.vec_bufs, name, nothing)
+        buf === nothing && return src
+        return components!(buf, src)
+    end
+
+    function _vtk_stage_particle_slot(s::VTKOutputState, @nospecialize(download))
+        fw = s.frame_writer
+        fw === nothing && return nothing
+        fidx = _vtk_download_field_index(download)
+        positions = download.buffers[fidx[:Position]]
+        owners = download.ghost_index
+        dl_origin = download.origin
+        cols = next_columns(fw)
+        fill_shifted_field!(view(fw.positions, :, cols), positions, dl_origin)
+        for (buf, name) in zip(fw.data, s.output_vars)
+            sym = Symbol(name)
+            if sym === :Pressure && !haskey(fidx, :Pressure)
+                density = download.buffers[fidx[:Density]]
+                types = s.boundary_mode isa ClonedPressureBoundary ? download.buffers[fidx[:Type]] : nothing
+                fill_pressure!(view(buf, cols), density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
+                continue
+            end
+            src = download.buffers[fidx[sym]]
+            if buf isa AbstractMatrix
+                dest = view(buf, :, cols)
+                if owners !== nothing && sym in (:GhostPoints, :GhostNormals)
+                    fill_boundary_field!(dest, src, owners; origin = sym === :GhostPoints ? dl_origin : nothing)
+                elseif sym === :GhostPoints && !iszero(dl_origin)
+                    fill_shifted_field!(dest, src, dl_origin; skip_zero = true)
+                else
+                    fill_field!(dest, src)
+                end
+            else
+                fill_field!(view(buf, cols), src)
+            end
+        end
+        return nothing
+    end
+
+    function _vtk_save_particle_data(s::VTKOutputState, iteration, time = s.SimMetaData.TotalTime;
+                                     @nospecialize(download = nothing), staged_slot::Bool = false,
+                                     @nospecialize(body_state = _vtk_default_body_state(s, download)))
+        s.has_floating && body_state === nothing &&
+            throw(ArgumentError("Floating-body output requires the body state matching this particle frame"))
+        floating_frame = s.has_floating ? (; state = body_state, markers = s.floating_markers, time) : nothing
+        output_vars = s.output_vars
+        SimParticles = s.SimParticles
+        fw = s.frame_writer
+        if s.variable_count
+            download === nothing && !staged_slot || throw(ArgumentError("variable-count output requires a completed host frame"))
+            data = Vector{Any}(undef, length(output_vars))
+            for i in eachindex(output_vars)
+                name = output_vars[i]
+                src = _vtk_field_source(s, name)
+                data[i] = name == "Type" ? Int8.(src) : ncomponents(src) == 3 ?
+                    components!(Matrix{component_type(src)}(undef, 3, length(src)), src) : src
+            end
+            if s.multi_file
+                SaveVTKHDF(s.file_handles.particle_files, iteration, _vtk_particle_filename(s, iteration),
+                    components!(Matrix{Float64}(undef, 3, length(SimParticles.Position)), SimParticles.Position), output_vars, data...;
+                    damping_geometry = s.damping_geometry, floating_frame)
+            else
+                root = s.file_handles.particle_files[s.composite_output ? "VTKHDF/Particles" : "VTKHDF"]
+                try
+                    AppendVTKHDFData(root, time, components!(Matrix{Float64}(undef, 3, length(SimParticles.Position)), SimParticles.Position), output_vars, data...)
+                finally
+                    close(root)
+                end
+            end
+        elseif staged_slot
+            push!(fw.times, Float64(time))
+            fw.pending += 1
+            fw.pending == fw.capacity && flush_frames!(fw)
+        elseif download === nothing
+            if s.multi_file
+                output_data = Vector{Any}(undef, length(output_vars))
+                for i in eachindex(output_vars)
+                    output_data[i] = _vtk_output_field(s, output_vars[i])
+                end
+                SaveVTKHDF(s.file_handles.particle_files, iteration, _vtk_particle_filename(s, iteration),
+                           components!(s.pos_buf, SimParticles.Position), output_vars, output_data...;
+                           damping_geometry = s.damping_geometry, floating_frame)
+            elseif s.has_host_pressure || !("Pressure" in output_vars)
+                srcs = Vector{Any}(undef, length(output_vars))
+                for i in eachindex(output_vars)
+                    srcs[i] = _vtk_field_source(s, output_vars[i])
+                end
+                append_frame!(fw, time, SimParticles.Position, srcs...)
+            else
+                cols = next_columns(fw)
+                fill_field!(view(fw.positions, :, cols), SimParticles.Position)
+                types = s.SimMetaData.Iteration > 0 && s.boundary_mode isa ClonedPressureBoundary && hasproperty(SimParticles, :Type) ?
+                    SimParticles.Type : nothing
+                for (buf, name) in zip(fw.data, output_vars)
+                    if name == "Pressure"
+                        fill_pressure!(view(buf, cols), SimParticles.Density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
+                    else
+                        src = _vtk_field_source(s, name)
+                        if buf isa AbstractMatrix
+                            fill_field!(view(buf, :, cols), src)
+                        else
+                            fill_field!(view(buf, cols), src)
+                        end
+                    end
+                end
+                push!(fw.times, Float64(time))
+                fw.pending += 1
+                fw.pending == fw.capacity && flush_frames!(fw)
+            end
+        else
+            fidx = _vtk_download_field_index(download)
+            positions = download.buffers[fidx[:Position]]
+            owners = download.ghost_index
+            dl_origin = download.origin
+            if s.multi_file
+                fill_shifted_field!(s.pos_buf, positions, dl_origin)
+                output_data = Vector{Any}(undef, length(output_vars))
+                for i in eachindex(output_vars)
+                    name = output_vars[i]
+                    sym = Symbol(name)
+                    if sym === :Pressure && !haskey(fidx, :Pressure)
+                        density = download.buffers[fidx[:Density]]
+                        types = s.boundary_mode isa ClonedPressureBoundary ? download.buffers[fidx[:Type]] : nothing
+                        output_data[i] = fill_pressure!(s.press_buf, density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
+                        continue
+                    end
+                    src = download.buffers[fidx[sym]]
+                    if name == "Type"
+                        output_data[i] = map!(Int8, s.type_buf, src)
+                        continue
+                    end
+                    buf = get(s.vec_bufs, name, nothing)
+                    if buf === nothing
+                        fsrc = _vtk_field_source(s, name)
+                        output_data[i] = src isa Vector && eltype(src) === eltype(fsrc) ? src : copyto!(fsrc, src)
+                        continue
+                    end
+                    if owners !== nothing && sym in (:GhostPoints, :GhostNormals)
+                        output_data[i] = fill_boundary_field!(buf, src, owners; origin = sym === :GhostPoints ? dl_origin : nothing)
+                    elseif sym === :GhostPoints && !iszero(dl_origin)
+                        output_data[i] = fill_shifted_field!(buf, src, dl_origin; skip_zero = true)
+                    else
+                        output_data[i] = components!(buf, src)
+                    end
+                end
+                SaveVTKHDF(s.file_handles.particle_files, iteration, _vtk_particle_filename(s, iteration),
+                           s.pos_buf, output_vars, output_data...;
+                           damping_geometry = s.damping_geometry, floating_frame)
+            else
+                _vtk_stage_particle_slot(s, download)
+                push!(fw.times, Float64(time))
+                fw.pending += 1
+                fw.pending == fw.capacity && flush_frames!(fw)
+            end
+        end
+        s.measurement_writer === nothing ||
+            append_measurements!(s.measurement_writer, time, SimParticles)
+        s.damping_writer === nothing ||
+            append_damping_frame!(s.damping_writer, time)
+        s.floating_root === nothing ||
+            append_floating_frame!(s.floating_root, time, body_state, s.floating_markers)
+        return nothing
+    end
+
+    function _vtk_save_cell_grid(s::VTKOutputState, iteration, @nospecialize(cells), @nospecialize(SimParticles), time = s.SimMetaData.TotalTime)
+        if s.SimMetaData.ExportGridCells
+            isempty(cells) && return nothing
+            cell_edge = grid_cell_edge(s.SimKernel, s.SimMetaData)
+            if s.multi_file
+                SaveCellGridVTKHDF(_vtk_grid_filename(s, iteration), cell_edge, cells)
+            else
+                append_grid_frame!(s.grid_writer, time, cell_edge, cells)
+            end
+        end
+        return nothing
+    end
+
+    function _vtk_close_files(s::VTKOutputState)
+        if s.multi_file
+            for i in eachindex(s.file_handles.particle_files)
+                isassigned(s.file_handles.particle_files, i) || continue
+                f = s.file_handles.particle_files[i]
+                isopen(f) && close(f)
+            end
+        else
+            if isopen(s.file_handles.particle_files)
+                s.frame_writer === nothing || flush_frames!(s.frame_writer)
+                s.measurement_writer === nothing ||
+                    flush_measurements!(s.measurement_writer)
+                s.floating_root === nothing || close(s.floating_root)
+                close(s.file_handles.particle_files)
+            end
+            if s.file_handles.grid_files !== nothing && isopen(s.file_handles.grid_files)
+                flush_frames!(s.grid_writer)
+                close(s.file_handles.grid_files)
+            end
+        end
+        return nothing
+    end
+
+    struct _SaveParticlesFn
+        state::VTKOutputState
+    end
+    (f::_SaveParticlesFn)(iteration, time = f.state.SimMetaData.TotalTime;
+                          @nospecialize(download = nothing), staged_slot::Bool = false,
+                          @nospecialize(body_state = _vtk_default_body_state(f.state, download))) =
+        _vtk_save_particle_data(f.state, iteration, time; download, staged_slot, body_state)
+
+    struct _StageParticlesFn
+        state::VTKOutputState
+    end
+    (f::_StageParticlesFn)(@nospecialize(download)) = _vtk_stage_particle_slot(f.state, download)
+
+    struct _SaveGridFn
+        state::VTKOutputState
+    end
+    (f::_SaveGridFn)(iteration, @nospecialize(cells), @nospecialize(SimParticles), time = f.state.SimMetaData.TotalTime) =
+        _vtk_save_cell_grid(f.state, iteration, cells, SimParticles, time)
+
+    struct _CloseFilesFn
+        state::VTKOutputState
+    end
+    (f::_CloseFilesFn)() = _vtk_close_files(f.state)
+
+    @noinline function SetupVTKOutput(
+            @nospecialize(SimMetaData), @nospecialize(SimParticles), @nospecialize(SimKernel), Dimensions::Int;
+            @nospecialize(measurements::Union{Nothing, MeasurementConfig} = nothing),
+            @nospecialize(fluid_type = nothing),
+            @nospecialize(constants = nothing),
+            @nospecialize(damping = ()),
             variable_count::Bool = false,
-            floating_state = nothing,
-            floating_markers = Int[],
+            @nospecialize(floating_state = nothing),
+            @nospecialize(floating_markers = Int[]),
         )
         measurement_plan = if measurements === nothing ||
                               !has_measurements(measurements)
@@ -2301,10 +2608,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         grid_savepath = joinpath(SimMetaData.SaveLocation, "CellGrid_$(SimMetaData.SimulationName)")
 
         # File naming functions
-        particle_filename = (iter) -> "$(particle_savepath)_$(lpad(iter,6,"0")).vtkhdf"
-        grid_filename = (iter) -> "$(grid_savepath)_$(lpad(iter,6,"0")).vtkhdf"
-
-        output_vars = SimMetaData.OutputVariables
+        output_vars = Vector{String}(SimMetaData.OutputVariables)
         multi_file  = !SimMetaData.ExportSingleVTKHDF
         n = length(SimParticles.Position)
         FloatType = _metadata_float_type(SimMetaData)
@@ -2315,45 +2619,20 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         ρ₀ = FloatType(sim_constants.ρ₀)
         p_bg = FloatType(sim_constants.BackgroundPressure)
 
-        # The particle field behind an output variable, and an array with the
-        # element type and component count of the variable as it is written
-        # (`Type` is written as `Int8`, vector fields as `3 × N` components in
-        # the precision of the field) for creating the datasets.
-        field_source(name) = getproperty(SimParticles, Symbol(name))
-        function field_descriptor(name)
-            name == "Type" && return Int8[]
-            name == "Pressure" && !has_host_pressure && return FloatType[]
-            src = field_source(name)
-            return ncomponents(src) == 3 ? Matrix{component_type(src)}(undef, 3, 0) : src
-        end
-
         # Multi file mode: host arrays written for the output variables.
-        # Vector fields are written from a preallocated `3 × N` component
-        # matrix in the precision of the field (the positions and ghost nodes
-        # may be `Float64` with `GPUDoublePosition` while the other vector
-        # fields are `Float32`): in 2D the third row is zero, in 3D the matrix
-        # replaces the copy that `stack` made per frame. `Type` is written as
-        # `Int8` from a buffer as well. The single file mode fills the frame
-        # buffers of the `PolyDataFrameWriter` directly and needs none of these.
-        component_buffer(src) = Matrix{component_type(src)}(undef, 3, n)
-        pos_buf  = multi_file && !variable_count ? component_buffer(SimParticles.Position) : nothing
-        vec_bufs = Dict{String, Matrix}(name => component_buffer(field_source(name))
-                                        for name in output_vars if multi_file && !variable_count && (name != "Pressure" || has_host_pressure) && ncomponents(field_source(name)) == 3)
+        pos_buf  = multi_file && !variable_count ? Matrix{component_type(SimParticles.Position)}(undef, 3, n) : nothing
+        vec_bufs = Dict{String, Matrix}()
+        if multi_file && !variable_count
+            for name in output_vars
+                (name == "Pressure" && !has_host_pressure) && continue
+                src = getproperty(SimParticles, Symbol(name))
+                if ncomponents(src) == 3
+                    vec_bufs[name] = Matrix{component_type(src)}(undef, 3, n)
+                end
+            end
+        end
         type_buf = multi_file && !variable_count && "Type" in output_vars ? Vector{Int8}(undef, n) : nothing
         press_buf = multi_file && !variable_count && "Pressure" in output_vars && !has_host_pressure ? Vector{FloatType}(undef, n) : nothing
-        function output_field(name)
-            name == "Type" && return map!(Int8, type_buf, SimParticles.Type)
-            if name == "Pressure" && !has_host_pressure
-                types = SimMetaData.Iteration > 0 && boundary_mode isa ClonedPressureBoundary && hasproperty(SimParticles, :Type) ?
-                    SimParticles.Type : nothing
-                return fill_pressure!(press_buf, SimParticles.Density, c₀, ρ₀, boundary_mode, types, p_bg)
-            end
-            src = field_source(name)
-            buf = get(vec_bufs, name, nothing)
-            buf === nothing && return src
-            return components!(buf, src)
-        end
-        output_position() = components!(pos_buf, SimParticles.Position)
 
         # Initialize storage for file handles and the frame writers of the single file mode
         frame_writer = nothing
@@ -2385,7 +2664,18 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                 grid_files = nothing,
             )
         else
-            descriptors = [field_descriptor(name) for name in output_vars]
+            descriptors = Vector{Any}(undef, length(output_vars))
+            for i in eachindex(output_vars)
+                name = output_vars[i]
+                if name == "Type"
+                    descriptors[i] = Int8[]
+                elseif name == "Pressure" && !has_host_pressure
+                    descriptors[i] = FloatType[]
+                else
+                    src = getproperty(SimParticles, Symbol(name))
+                    descriptors[i] = ncomponents(src) == 3 ? Matrix{component_type(src)}(undef, 3, 0) : src
+                end
+            end
 
             # Frames held in host memory before a flush: the memory budget
             # divided by the size of a frame. A particle frame holds the
@@ -2461,199 +2751,21 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             end
         end
 
-        # Main saving functions. `time` is passed explicitly so that a writer
-        # running asynchronously stamps the step with the time of the download.
-        # `download` optionally supplies a completed `OutputDownload` so that
-        # single-file and multi-file writers can read downloaded buffers directly
-        # without an intermediate copy through `SimParticles`. When `staged_slot`
-        # is true, the collector has already filled `frame_writer`'s current slot.
-        function download_field_index(download)
-            return Dict{Symbol, Int}(name => i for (i, name) in enumerate(download.fields))
-        end
-
-        function stage_particle_slot(download)
-            frame_writer === nothing && return nothing
-            fidx = download_field_index(download)
-            positions = download.buffers[fidx[:Position]]
-            owners = download.ghost_index
-            dl_origin = download.origin
-            cols = next_columns(frame_writer)
-            fill_shifted_field!(view(frame_writer.positions, :, cols), positions, dl_origin)
-            for (buf, name) in zip(frame_writer.data, output_vars)
-                sym = Symbol(name)
-                if sym === :Pressure && !haskey(fidx, :Pressure)
-                    density = download.buffers[fidx[:Density]]
-                    types = boundary_mode isa ClonedPressureBoundary ? download.buffers[fidx[:Type]] : nothing
-                    fill_pressure!(view(buf, cols), density, c₀, ρ₀, boundary_mode, types, p_bg)
-                    continue
-                end
-                src = download.buffers[fidx[sym]]
-                if buf isa AbstractMatrix
-                    dest = view(buf, :, cols)
-                    if owners !== nothing && sym in (:GhostPoints, :GhostNormals)
-                        fill_boundary_field!(dest, src, owners; origin = sym === :GhostPoints ? dl_origin : nothing)
-                    elseif sym === :GhostPoints && !iszero(dl_origin)
-                        fill_shifted_field!(dest, src, dl_origin; skip_zero = true)
-                    else
-                        fill_field!(dest, src)
-                    end
-                else
-                    fill_field!(view(buf, cols), src)
-                end
-            end
-            return nothing
-        end
-
-        function unshift_body_state(bs, origin)
-            (bs === nothing || iszero(origin)) && return bs
-            return merge(bs, (; center = [SVector{length(origin), Float64}(c) + origin for c in bs.center]))
-        end
-
-        function save_particle_data(iteration, time = SimMetaData.TotalTime;
-                                    download = nothing, staged_slot::Bool = false,
-                                    body_state = has_floating && download !== nothing ?
-                                        unshift_body_state(download.floating, download.origin) : nothing)
-            has_floating && body_state === nothing &&
-                throw(ArgumentError("Floating-body output requires the body state matching this particle frame"))
-            floating_frame = has_floating ? (; state = body_state, markers = floating_markers, time) : nothing
-            if variable_count
-                download === nothing && !staged_slot || throw(ArgumentError("variable-count output requires a completed host frame"))
-                data = map(output_vars) do name
-                    src = field_source(name)
-                    name == "Type" ? Int8.(src) : ncomponents(src) == 3 ?
-                        components!(Matrix{component_type(src)}(undef,3,length(src)),src) : src
-                end
-                if multi_file
-                    SaveVTKHDF(file_handles.particle_files,iteration,particle_filename(iteration),
-                        components!(Matrix{Float64}(undef,3,length(SimParticles.Position)),SimParticles.Position),output_vars,data...; damping_geometry, floating_frame)
-                else
-                    root = file_handles.particle_files[composite_output ? "VTKHDF/Particles" : "VTKHDF"]
-                    try
-                        AppendVTKHDFData(root,time,components!(Matrix{Float64}(undef,3,length(SimParticles.Position)),SimParticles.Position),output_vars,data...)
-                    finally
-                        close(root)
-                    end
-                end
-            elseif staged_slot
-                push!(frame_writer.times, Float64(time))
-                frame_writer.pending += 1
-                frame_writer.pending == frame_writer.capacity && flush_frames!(frame_writer)
-            elseif download === nothing
-                if multi_file
-                    output_data = [output_field(name) for name in output_vars]
-                    SaveVTKHDF(file_handles.particle_files, iteration, particle_filename(iteration),
-                               output_position(), output_vars, output_data...;
-                               damping_geometry, floating_frame)
-                elseif has_host_pressure || !("Pressure" in output_vars)
-                    append_frame!(frame_writer, time, SimParticles.Position, (field_source(name) for name in output_vars)...)
-                else
-                    cols = next_columns(frame_writer)
-                    fill_field!(view(frame_writer.positions, :, cols), SimParticles.Position)
-                    types = SimMetaData.Iteration > 0 && boundary_mode isa ClonedPressureBoundary && hasproperty(SimParticles, :Type) ?
-                        SimParticles.Type : nothing
-                    for (buf, name) in zip(frame_writer.data, output_vars)
-                        if name == "Pressure"
-                            fill_pressure!(view(buf, cols), SimParticles.Density, c₀, ρ₀, boundary_mode, types, p_bg)
-                        else
-                            src = field_source(name)
-                            if buf isa AbstractMatrix
-                                fill_field!(view(buf, :, cols), src)
-                            else
-                                fill_field!(view(buf, cols), src)
-                            end
-                        end
-                    end
-                    push!(frame_writer.times, Float64(time))
-                    frame_writer.pending += 1
-                    frame_writer.pending == frame_writer.capacity && flush_frames!(frame_writer)
-                end
-            else
-                fidx = download_field_index(download)
-                positions = download.buffers[fidx[:Position]]
-                owners = download.ghost_index
-                dl_origin = download.origin
-                if multi_file
-                    fill_shifted_field!(pos_buf, positions, dl_origin)
-                    output_data = map(output_vars) do name
-                        sym = Symbol(name)
-                        if sym === :Pressure && !haskey(fidx, :Pressure)
-                            density = download.buffers[fidx[:Density]]
-                            types = boundary_mode isa ClonedPressureBoundary ? download.buffers[fidx[:Type]] : nothing
-                            return fill_pressure!(press_buf, density, c₀, ρ₀, boundary_mode, types, p_bg)
-                        end
-                        src = download.buffers[fidx[sym]]
-                        name == "Type" && return map!(Int8, type_buf, src)
-                        buf = get(vec_bufs, name, nothing)
-                        buf === nothing && return src isa Vector && eltype(src) === eltype(field_source(name)) ? src :
-                            copyto!(field_source(name), src)
-                        if owners !== nothing && sym in (:GhostPoints, :GhostNormals)
-                            return fill_boundary_field!(buf, src, owners; origin = sym === :GhostPoints ? dl_origin : nothing)
-                        elseif sym === :GhostPoints && !iszero(dl_origin)
-                            return fill_shifted_field!(buf, src, dl_origin; skip_zero = true)
-                        end
-                        return components!(buf, src)
-                    end
-                    SaveVTKHDF(file_handles.particle_files, iteration, particle_filename(iteration),
-                               pos_buf, output_vars, output_data...;
-                               damping_geometry, floating_frame)
-                else
-                    stage_particle_slot(download)
-                    push!(frame_writer.times, Float64(time))
-                    frame_writer.pending += 1
-                    frame_writer.pending == frame_writer.capacity && flush_frames!(frame_writer)
-                end
-            end
-            measurement_writer === nothing ||
-                append_measurements!(measurement_writer, time, SimParticles)
-            damping_writer === nothing ||
-                append_damping_frame!(damping_writer, time)
-            floating_root === nothing ||
-                append_floating_frame!(floating_root, time, body_state, floating_markers)
-        end
-
-        function save_cell_grid(iteration, cells, SimParticles, time = SimMetaData.TotalTime)
-            if SimMetaData.ExportGridCells
-                isempty(cells) && return nothing
-                cell_edge = grid_cell_edge(SimKernel, SimMetaData)
-                if multi_file
-                    SaveCellGridVTKHDF(grid_filename(iteration), cell_edge, cells)
-                else
-                    append_grid_frame!(grid_writer, time, cell_edge, cells)
-                end
-            end
-        end
-
-        function close_files()
-            if multi_file
-                # Close all particle files in multi-file mode
-                for i in eachindex(file_handles.particle_files)
-                    isassigned(file_handles.particle_files, i) || continue
-                    f = file_handles.particle_files[i]
-                    isopen(f) && close(f)
-                end
-            else
-                # Write the pending frames and close the single-file handles
-                if isopen(file_handles.particle_files)
-                    frame_writer === nothing || flush_frames!(frame_writer)
-                    measurement_writer === nothing ||
-                        flush_measurements!(measurement_writer)
-                    floating_root === nothing || close(floating_root)
-                    close(file_handles.particle_files)
-                end
-                if file_handles.grid_files !== nothing && isopen(file_handles.grid_files)
-                    flush_frames!(grid_writer)
-                    close(file_handles.grid_files)
-                end
-            end
-        end
+        state = VTKOutputState(
+            SimMetaData, SimParticles, SimKernel, output_vars, multi_file, variable_count,
+            composite_output, has_host_pressure, has_floating, boundary_mode, c₀, ρ₀, p_bg,
+            particle_savepath, grid_savepath, pos_buf, vec_bufs, type_buf, press_buf,
+            frame_writer, grid_writer, measurement_writer, damping_writer, damping_geometry,
+            floating_root, floating_markers, file_handles,
+        )
 
         # Return interface functions and handles
         return (
-            save_particles = save_particle_data,
-            stage_particles = stage_particle_slot,
+            save_particles = _SaveParticlesFn(state),
+            stage_particles = _StageParticlesFn(state),
             frame_writer = frame_writer,
-            save_grid = save_cell_grid,
-            close_files = close_files,
+            save_grid = _SaveGridFn(state),
+            close_files = _CloseFilesFn(state),
             file_handles = file_handles,  # For advanced access if needed
             variable_names = output_vars,
             frames_per_flush = frames_per_flush,

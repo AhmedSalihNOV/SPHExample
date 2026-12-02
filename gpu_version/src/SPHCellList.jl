@@ -1676,7 +1676,7 @@ function predictor_outputs(ctx)
         reuse_predictors = Val(sup.ReusePredictors))
 end
 
-function corrector_outputs(ctx; batch_end = nothing)
+function corrector_outputs(ctx)
     (; gpu, sup, cl, SingleNeighbor) = ctx
     position_half, velocity_half = predictor_arrays(sup, gpu)
     density_half = predictor_density(sup, gpu)
@@ -1693,8 +1693,7 @@ function corrector_outputs(ctx; batch_end = nothing)
         cell_overflow = get(ctx, :cell_overflow, nothing),
         partials = sup.FusedStepPartials,
         boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
-        store_rate = Val(SingleNeighbor),
-        batch_end)
+        store_rate = Val(SingleNeighbor))
 end
 
 simulation_pair_signal(::Nothing, particle_count, configuration, integration_blocks; dynamic_partition::Bool = false) = nothing
@@ -2157,23 +2156,12 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
         prepare_periodic_bounds!(ctx, position_half, state)
     end
 
-    open_boundary = get(ctx,:open_boundary,nothing)
-    density_observer = get(ctx, :density_observer, nothing)
-    fused_corrector_end = fuse_corrector && length(gpu) > 0 && !floats && open_boundary === nothing &&
-        density_observer === nothing && rotation === nothing && isempty(get(ctx, :external_forces, ())) && !timed
-    corrector_batch_end = !fused_corrector_end ? nothing : (;
-        done = state.blocks_done,
-        rebuild_limit = eltype(gpu.Density)(rebuild_limit),
-        rebuild_skin = eltype(gpu.Density)(rebuild_skin),
-        net_disp_rebuild = Val(net_disp_rebuild),
-        finish_next = finish_next)
-
     # Corrector: every term, including the viscosity and density diffusion
     # models, is evaluated at the predictor state.
     @phase HourGlass "08 Second NeighborLoop" timed launch_solver_interactions!(
         ctx,position_half,density_half,velocity_half,sup.PosCellsₙ⁺,state; cleaning_half=true,
         pair_signal_precleared=fuse_predictor || fuse_corrector,
-        corrector_output = fuse_corrector ? corrector_outputs(ctx; batch_end = corrector_batch_end) : nothing)
+        corrector_output = fuse_corrector ? corrector_outputs(ctx) : nothing)
 
     @phase HourGlass "09 External Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
         gpu.Acceleration, position_half, velocity_half, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
@@ -2199,6 +2187,8 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
 
     # The last final-integration block can commit the step and select the next
     # timestep when nothing else of the step follows it.
+    open_boundary = get(ctx,:open_boundary,nothing)
+    density_observer = get(ctx, :density_observer, nothing)
     fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !timed
     batch_end = !fused_end ? nothing : (; done = state.blocks_done,
         finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
@@ -2239,7 +2229,7 @@ function enqueue_step!(ctx, timed::Bool; finish_current::Bool = true, finish_nex
     launch_open_boundary_events!(open_boundary,gpu,sup,cl,SimKernel,SimConstants,state)
     launch_open_boundary_values!(open_boundary,gpu.Position,gpu.Velocity,gpu.Density,
         gpu.Type,gpu.GroupMarker,CellStart,grid,SimKernel,SimConstants,state)
-    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector) && !fused_end && !fused_corrector_end
+    if (red.nblocks != 1 || open_boundary !== nothing || fuse_corrector) && !fused_end
         if finish_next
             launch_finish!(state, red, SimKernel, SimConstants;
                 diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,

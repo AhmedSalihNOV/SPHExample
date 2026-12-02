@@ -350,5 +350,42 @@ using LinearAlgebra
                 rm(dir; recursive = true, force = true)
             end
         end
+
+        @testset "finish_squared_kernel! parity across SingleWarp and multi-warp grids" begin
+            K = SPHExampleGPU.GPUKernels
+            S = SPHExampleGPU.GPUStepState
+            for T in (Float32, Float64), nb in (1, 32, 96, 256, 300), commit in (false, true),
+                scenario in (:active, :zero_acc, :output, :rebuild, :stopped)
+                consts = SimulationConstants{T}(dx = T(0.02), c₀ = T(25), CFL = T(0.5))
+                kern = SPHKernelInstance{2, T}(WendlandC2(); dx = consts.dx)
+                red = SPHExampleGPU.GPUReductions.ReductionWorkspace{SVector{3, T}}(256)
+                host_partials = fill(SVector{4, T}(zero(T), zero(T), zero(T), zero(T)), nb)
+                a2 = scenario === :zero_acc ? zero(T) : T(144.0)
+                d2 = scenario === :rebuild ? T(0.25) : T(1e-6)
+                host_partials[1] = SVector{4, T}(T(1.5), zero(T), T(1e-8), T(0.2))
+                host_partials[end] = SVector{4, T}(T(9.0), a2, d2, T(3.5))
+                sq = CuArray(host_partials)
+
+                function make_state()
+                    st = S.StepState{T}(dt = T(0.001), time = 0.25, iteration = 17)
+                    S.set_output_time!(st, scenario === :output ? 0.2505 : 1.0)
+                    st.ih[S.I_PHASE] = commit ? S.PHASE_DT_READY : S.PHASE_NEED_DT
+                    scenario === :stopped && (st.ih[S.I_STOP] = S.STOP_OUTPUT)
+                    copyto!(st.i, st.ih)
+                    return st
+                end
+
+                st_ref = make_state()
+                st_sq = make_state()
+                ref_args = K.finish_arguments(red, kern, consts; commit_previous = commit,
+                    squared_partials = sq, squared_nblocks = nb)
+                @cuda threads=256 blocks=1 K.finish_kernel!(st_ref, ref_args...)
+                K.launch_finish!(st_sq, red, kern, consts; commit_previous = commit,
+                    squared_partials = sq, squared_nblocks = nb)
+
+                @test isequal(Array(st_sq.f), Array(st_ref.f))
+                @test Array(st_sq.i) == Array(st_ref.i)
+            end
+        end
     end
 end

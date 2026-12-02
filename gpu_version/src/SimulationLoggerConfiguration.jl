@@ -57,6 +57,7 @@ module SimulationLoggerConfiguration
         LoggerIo::IOStream           # handle to the log file
         Logger::AbstractLogger       # may be a TeeLogger or FormatLogger
         FormatStr::String            # format used for progress lines
+        Format::Any                  # pre-parsed Printf.Format matching FormatStr
         ValuesToPrint::String        # header line describing logged values
         ValuesToPrintC::String       # separator line below the header
         CurrentDate::DateTime        # start time of the simulation
@@ -83,7 +84,7 @@ module SimulationLoggerConfiguration
             CurrentDate    = now()
             CurrentDataStr = Dates.format(CurrentDate, "dd-mm-yyyy HH:MM:SS")
 
-            new(io_logger, file_logger, format_string, ValuesToPrint, ValuesToPrintC,
+            new(io_logger, file_logger, format_string, fmt, ValuesToPrint, ValuesToPrintC,
                 CurrentDate, CurrentDataStr, RuntimeClock(time_ns(), 0.0))
         end
     end
@@ -318,19 +319,25 @@ module SimulationLoggerConfiguration
     the values belong to the current frame, independently of disk output.
     """
     function step_log_line(SimLogger::SimulationLogger, @nospecialize(SimMetaData), HourGlass)
-        PartNumber               = "Part_" * lpad(SimMetaData.OutputIterationCounter, 4, "0")
-        PartTime                 = string(@sprintf("%-.6f", SimMetaData.TotalTime))
-        PartTotalSteps           = string(SimMetaData.Iteration)
-        CurrentSteps             = string(SimMetaData.Iteration - SimMetaData.StepsTakenForLastOutput)
+        output_counter           = Int(SimMetaData.OutputIterationCounter)
+        total_time               = Float64(SimMetaData.TotalTime)
+        iteration                = Int(SimMetaData.Iteration)
+        last_steps               = Int(SimMetaData.StepsTakenForLastOutput)
+        sim_time                 = Float64(SimMetaData.SimulationTime)
+
+        PartNumber               = "Part_" * lpad(output_counter, 4, "0")
+        PartTime                 = @sprintf("%-.6f", total_time)
+        PartTotalSteps           = string(iteration)
+        CurrentSteps             = string(iteration - last_steps)
 
         elapsed_time_            = elapsed_wall_time(SimLogger)
-        TimeUptillNow            = string(@sprintf("%-.3f", elapsed_time_))
-        physical_progress        = Float64(SimMetaData.TotalTime) - SimLogger.clock.initial_time
+        TimeUptillNow            = @sprintf("%-.3f", elapsed_time_)
+        physical_progress        = total_time - SimLogger.clock.initial_time
         time_per_physical_second = physical_progress > 0 ? elapsed_time_ / physical_progress : NaN
         TimePerPhysicalSecond    = isfinite(time_per_physical_second) ?
                                    @sprintf("%-.2f", time_per_physical_second) : missing
 
-        SecondsToFinish          = max(0.0, Float64(SimMetaData.SimulationTime) - Float64(SimMetaData.TotalTime)) * time_per_physical_second
+        SecondsToFinish          = max(0.0, sim_time - total_time) * time_per_physical_second
         if !isfinite(SecondsToFinish)
             ExpectedFinishTimeString = missing
         else
@@ -339,7 +346,7 @@ module SimulationLoggerConfiguration
         end
 
         return Printf.format(
-            Printf.Format(SimLogger.FormatStr),
+            SimLogger.Format,
             PartNumber,
             PartTime,
             PartTotalSteps,

@@ -101,6 +101,10 @@ mutable struct StepState{T}
     # Blocks of a multi-block final integration that have finished; the last
     # one completes the step and resets it to zero.
     blocks_done::CuVector{Int32}
+    # Host-only loop-context reuse across consecutive RunSimulation output
+    # intervals when no callback/observer can mutate SimMetaData options.
+    reuse_loop_context::Bool
+    cached_loop_state::Any
 end
 
 function StepState{T}(; dt = zero(T), time = zero(T), dx = zero(T), iteration::Integer = 0) where {T}
@@ -117,7 +121,7 @@ function StepState{T}(; dt = zero(T), time = zero(T), dx = zero(T), iteration::I
     f = unsafe_wrap(CuArray, CuPtr{Float64}(pointer(raw_dev)), NUM_F; own = false)
     i = unsafe_wrap(CuArray, CuPtr{Int32}(pointer(raw_dev, STATE_F_BYTES + 1)), NUM_I; own = false)
     return StepState{T}(raw_dev, raw_host, f, i, fh, ih, false, 0, false, false, false, false, false, false, nothing, 0, 0, 0, false, nothing,
-                        Dict{Tuple{UInt, Int, Int}, CUDA.CuGraphExec}(), CUDA.zeros(Int32, 1))
+                        Dict{Tuple{UInt, Int, Int}, CUDA.CuGraphExec}(), CUDA.zeros(Int32, 1), false, nothing)
 end
 
 """
@@ -326,6 +330,7 @@ Drop all cached graphs (after a device buffer they refer to was reallocated).
 function invalidate_graphs!(s::StepState)
     empty!(s.graphs)
     s.graph_kernels_prepared = false
+    s.cached_loop_state = nothing
     return nothing
 end
 

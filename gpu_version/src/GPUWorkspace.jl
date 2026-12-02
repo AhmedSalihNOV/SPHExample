@@ -215,6 +215,8 @@ function reset_workspace!(buffers, host, meta, kernel)
     state.interaction_always_inline = state.interaction_fastmath = false
     state.graph_capture_error = nothing
     state.configuration = nothing
+    state.reuse_loop_context = false
+    state.cached_loop_state = nothing
     return nothing
 end
 

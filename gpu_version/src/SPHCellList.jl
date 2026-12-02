@@ -1749,7 +1749,7 @@ mutable struct StepContext
     symmetric_interactions::Bool
     interaction_always_inline::Bool
     interaction_fastmath::Bool
-    HourGlass::Any
+    HourGlass::TimerOutput
     boundary_mode::Any
     mdbc_threads::Any
     mdbc_lanes::Any
@@ -2452,65 +2452,78 @@ prepares kernels outside capture, then captures and instantiates the graph.
 A capture that fails falls back to direct launches for that batch, retaining
 the underlying error when CUDA invalidation would otherwise suppress it.
 """
-function launch_step_graph!(@nospecialize(ctx), steps::Int = 1; @nospecialize(capture = CUDA.capture))
-    state = ctx.state
-    key   = (UInt(pointer(ctx.gpu.Position)), ctx.cl.generation, steps)
-    exec  = get(state.graphs, key, nothing)
-    if exec === nothing
-        prepare_step_graph!(ctx)
-        capture_error = Ref{Union{Nothing, String}}(nothing)
-        # Output workers query events recorded outside this capture on their
-        # own streams. Global capture mode would reject those concurrent calls.
-        graph = capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED,
-                               throw_error = false) do
-            try
-                for index in 1:steps
-                    # Interior graph steps share a commit/next-timestep launch.
-                    # Keep both ends complete so every batch remains standalone.
-                    if (ctx isa StepContext || ctx isa NamedTuple) && (ctx.red.nblocks > 1 || get(ctx, :fuse_corrector, false))
-                        enqueue_step!(ctx, false; finish_current = index == 1, finish_next = index < steps)
-                    else
-                        enqueue_step!(ctx, false)
-                    end
-                end
-            catch err
-                # CUDA.capture may return from its finally block on invalidation,
-                # suppressing the exception that caused the failure.
-                capture_error[] = sprint(showerror, err)
-                rethrow()
-            end
-        end
-        if graph === nothing
-            state.graph_capture_failures += 1
-            state.direct_batches += 1
-            if state.graph_capture_error === nothing
-                state.graph_capture_error = capture_error[]
-            end
-            if state.graph_capture_failures == 1
-                cause = something(capture_error[], "CUDA invalidated capture without exposing an underlying exception.")
-                message = "CUDA graph capture failed for a $steps-step batch; this batch will use direct kernel launches. " *
-                    "Graphs remain enabled and later batches may capture successfully. Cause: $cause " *
-                    "configuration.fallbacks retains this event; configuration.execution reports actual graph/direct batch counts."
-                logger = hasproperty(ctx, :logger) ? ctx.logger : nothing
-                if logger === nothing
-                    @warn message
+@inline function _launch_cached_graph!(state::StepState, pos_ptr::UInt, generation::Int, steps::Int)::Bool
+    exec = get(state.graphs, (pos_ptr, generation, steps), nothing)
+    exec === nothing && return false
+    CUDA.launch(exec)
+    state.graph_batches += 1
+    return true
+end
+
+@noinline function _capture_step_graph!(@nospecialize(ctx), steps::Int, @nospecialize(capture))
+    state = ctx.state::StepState
+    key = (UInt(pointer(ctx.gpu.Position)), Int(ctx.cl.generation), steps)
+    prepare_step_graph!(ctx)
+    capture_error = Ref{Union{Nothing, String}}(nothing)
+    # Output workers query events recorded outside this capture on their
+    # own streams. Global capture mode would reject those concurrent calls.
+    graph = capture(; flags = CUDA.STREAM_CAPTURE_MODE_RELAXED,
+                           throw_error = false) do
+        try
+            for index in 1:steps
+                # Interior graph steps share a commit/next-timestep launch.
+                # Keep both ends complete so every batch remains standalone.
+                if (ctx isa StepContext || ctx isa NamedTuple) && (ctx.red.nblocks > 1 || get(ctx, :fuse_corrector, false))
+                    enqueue_step!(ctx, false; finish_current = index == 1, finish_next = index < steps)
                 else
-                    with_logger(logger.Logger) do
-                        @warn message
-                    end
+                    enqueue_step!(ctx, false)
                 end
             end
-            for _ in 1:steps
-                enqueue_step!(ctx, false)
-            end
-            return nothing
+        catch err
+            # CUDA.capture may return from its finally block on invalidation,
+            # suppressing the exception that caused the failure.
+            capture_error[] = sprint(showerror, err)
+            rethrow()
         end
-        exec = CUDA.instantiate(graph)
-        state.graphs[key] = exec
     end
+    if graph === nothing
+        state.graph_capture_failures += 1
+        state.direct_batches += 1
+        if state.graph_capture_error === nothing
+            state.graph_capture_error = capture_error[]
+        end
+        if state.graph_capture_failures == 1
+            cause = something(capture_error[], "CUDA invalidated capture without exposing an underlying exception.")
+            message = "CUDA graph capture failed for a $steps-step batch; this batch will use direct kernel launches. " *
+                "Graphs remain enabled and later batches may capture successfully. Cause: $cause " *
+                "configuration.fallbacks retains this event; configuration.execution reports actual graph/direct batch counts."
+            logger = hasproperty(ctx, :logger) ? ctx.logger : nothing
+            if logger === nothing
+                @warn message
+            else
+                with_logger(logger.Logger) do
+                    @warn message
+                end
+            end
+        end
+        for _ in 1:steps
+            enqueue_step!(ctx, false)
+        end
+        return nothing
+    end
+    exec = CUDA.instantiate(graph)
+    state.graphs[key] = exec
     CUDA.launch(exec)
     state.graph_batches += 1
     return nothing
+end
+
+function launch_step_graph!(@nospecialize(ctx), steps::Int = 1; @nospecialize(capture = CUDA.capture))
+    state = ctx.state::StepState
+    pos_ptr = UInt(pointer(ctx.gpu.Position))
+    gen = Int(ctx.cl.generation)
+    _launch_cached_graph!(state, pos_ptr, gen, steps) && return nothing
+    return _capture_step_graph!(ctx, steps, capture)
 end
 
 """
@@ -2623,23 +2636,60 @@ end
 Enqueue `K` steps, optionally followed by the conditional cell-grid preparation
 whose header the next step-state readback publishes.
 """
-function launch_step_batch!(@nospecialize(ctx), K::Int, use_graph::Bool, timed::Bool; prepare_grid::Bool = true)
-    (; gpu, cl, state, SimKernel, floating, open_boundary, HourGlass) = ctx
+@noinline function _launch_direct_batch!(@nospecialize(ctx), state::StepState, K::Int, timed::Bool)
+    state.direct_batches += 1
+    for _ in 1:K
+        enqueue_step!(ctx, timed)
+    end
+    return nothing
+end
+
+@noinline function _prepare_batch_grid!(@nospecialize(ctx), state::StepState)
+    (; gpu, cl, SimKernel, floating, open_boundary) = ctx
+    prepare_cell_grid!(cl, gpu.Position, SimKernel.H⁻¹; step = state,
+        freeze_state = cl.fixed_grid || open_boundary !== nothing ? grid_freeze_state(gpu, floating) : nothing,
+        periodic_state = periodic_particle_state(gpu, floating))
+    return nothing
+end
+
+function _launch_step_batch_fast!(ctx::StepContext, state::StepState{T}, pos_ptr::UInt, generation::Int,
+                                  K::Int, use_graph::Bool, timed::Bool, prepare_grid::Bool,
+                                  HourGlass::TimerOutput) where {T}
     @timeit HourGlass "03 Launch Steps" begin
         if use_graph
-            # Reuse a small set of graph sizes instead of launching one graph
-            # per step. Device stop flags still guard every individual step.
             remaining = K
             while remaining > 0
                 steps = prevpow(2, min(remaining, 32))
-                launch_step_graph!(ctx, steps)
+                _launch_cached_graph!(state, pos_ptr, generation, steps) ||
+                    _capture_step_graph!(ctx, steps, CUDA.capture)
                 remaining -= steps
             end
         else
-            state.direct_batches += 1
-            for _ in 1:K
-                enqueue_step!(ctx, timed)
+            _launch_direct_batch!(ctx, state, K, timed)
+        end
+    end
+    if prepare_grid
+        @timeit HourGlass "02a Prepare Cell Grid" _prepare_batch_grid!(ctx, state)
+    end
+    return nothing
+end
+
+function launch_step_batch!(@nospecialize(ctx), K::Int, use_graph::Bool, timed::Bool; prepare_grid::Bool = true)
+    state = ctx.state::StepState
+    HourGlass = ctx.HourGlass::TimerOutput
+    pos_ptr = UInt(pointer(ctx.gpu.Position))
+    generation = Int(ctx.cl.generation)
+    @timeit HourGlass "03 Launch Steps" begin
+        if use_graph
+            remaining = K
+            while remaining > 0
+                steps = prevpow(2, min(remaining, 32))
+                _launch_cached_graph!(state, pos_ptr, generation, steps) ||
+                    _capture_step_graph!(ctx, steps, CUDA.capture)
+                remaining -= steps
             end
+        else
+            _launch_direct_batch!(ctx, state, K, timed)
         end
     end
 
@@ -2647,20 +2697,22 @@ function launch_step_batch!(@nospecialize(ctx), K::Int, use_graph::Bool, timed::
     # escapes here and request a rebuild before further steps or output.
     # Publish the grid header in the existing timestep readback when needed.
     if prepare_grid
-        @timeit HourGlass "02a Prepare Cell Grid" prepare_cell_grid!(cl, gpu.Position, SimKernel.H⁻¹; step = state,
-            freeze_state = cl.fixed_grid || open_boundary !== nothing ? grid_freeze_state(gpu, floating) : nothing,
-            periodic_state = periodic_particle_state(gpu, floating))
+        @timeit HourGlass "02a Prepare Cell Grid" _prepare_batch_grid!(ctx, state)
     end
     return nothing
 end
 
 # Mirror the device state into the meta data after a read back.
-function sync_meta_data!(SimMetaData, state::StepState)
-    SimMetaData.Iteration = Int(state.ih[I_ITER])
-    SimMetaData.TotalTime = state.fh[F_TIME]
-    if state.ih[I_PHASE] == PHASE_NEED_DT
-        # otherwise `dt` belongs to the step that still has to run
-        SimMetaData.CurrentTimeStep = state.fh[F_DT]
+function sync_meta_data!(@nospecialize(SimMetaData), state::StepState)
+    ih = state.ih
+    fh = state.fh
+    @inbounds begin
+        SimMetaData.Iteration = Int(ih[I_ITER])
+        SimMetaData.TotalTime = fh[F_TIME]
+        if ih[I_PHASE] == PHASE_NEED_DT
+            # otherwise `dt` belongs to the step that still has to run
+            SimMetaData.CurrentTimeStep = fh[F_DT]
+        end
     end
     return nothing
 end
@@ -2740,10 +2792,264 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
     return _simulation_loop_body!(a)
 end
 
+struct _CachedLoopState{T}
+    ctx::StepContext
+    batch_rebuild_limit::T
+    rebuild_skin::T
+    kmax::Int
+    use_graph::Bool
+    timed::Bool
+    use_net_disp_rebuild::Bool
+    simple_grid_prep::Bool
+    skip_wall_outputs::Bool
+    SingleNeighbor::Bool
+    cache_final_state::Bool
+    fuse_corrector::Bool
+    use_symmetric::Bool
+    clip_to_output::Bool
+end
+
+@noinline function _handle_step_rebuild!(
+        ctx::StepContext, state::StepState{T}, @nospecialize(SimMetaData),
+        batch_prepared::Bool, skip_wall_outputs::Bool, initialize_external_forces::Bool,
+        SingleNeighbor::Bool, cache_final_state::Bool, fuse_corrector::Bool, use_symmetric::Bool,
+        timed::Bool, generation::Int, image_generation::Int) where {T}
+    (; gpu, cl, sup, red, floating, rotation, divergence_cleaning, open_boundary,
+       SimKernel, SimConstants, boundary_mode, logger, pair_signal, diagnostics,
+       ghost_cache, l2_policy) = ctx
+    if batch_prepared
+        consume_cell_grid!(cl, state.ih) || error("A requested cell-list rebuild has no prepared grid.")
+    else
+        prepare_cell_grid!(cl, gpu.Position, SimKernel.H⁻¹;
+            freeze_state = cl.fixed_grid || open_boundary !== nothing ? grid_freeze_state(gpu, floating) : nothing,
+            periodic_state = periodic_particle_state(gpu, floating))
+        sync_cell_grid!(cl)
+    end
+    froze_particles = cl.newly_frozen > 0
+    if froze_particles && ctx.frozen_particles isa Val{false}
+        # Keep the original pair arithmetic until exclusions exist.
+        # Cached graphs captured that specialization and must change.
+        invalidate_graphs!(state)
+        ctx.frozen_particles = Val(true)
+    end
+    if cl.generation != generation
+        # Capacity growth changed device pointers. Drop cached
+        # graphs before any subsequent launches or replay.
+        invalidate_graphs!(state)
+        generation = cl.generation
+    end
+    rebuild_cell_list!(gpu, cl, SimKernel.H⁻¹; prepared = true, support = sup, floating, rotation, divergence_cleaning,
+        constants = SimConstants, boundary_mode, discard_acceleration = true,
+        preserve_pressure = cl.nrebuilds == 0, kernel = SimKernel,
+        logger, time = SimMetaData.TotalTime, iteration = SimMetaData.Iteration,
+        inactive_particles = open_boundary !== nothing, sort_inactive = open_boundary === nothing)
+    reset_persisting_l2!(l2_policy)
+    if cl.generation != generation
+        # Fluid freezing changed the partitioned fluid/wall launch split.
+        invalidate_graphs!(state)
+        generation = cl.generation
+        if pair_signal isa PairSignalPartials
+            fill!(pair_signal.values, zero(eltype(pair_signal.values)))
+        end
+    end
+    if skip_wall_outputs && (cl.nrebuilds == 1 || froze_particles || open_boundary !== nothing)
+        if open_boundary !== nothing && cl.partitioned
+            cl.n_fluid = Int(only(Array(cl.n_fluid_dev)))
+        end
+        if 0 <= cl.n_fluid < length(gpu)
+            wall_range = (cl.n_fluid + 1):length(gpu)
+            !isempty(gpu.Acceleration) && fill!(view(gpu.Acceleration, wall_range), zero(eltype(gpu.Acceleration)))
+            !isempty(sup.dρdtI) && fill!(view(sup.dρdtI, wall_range), zero(eltype(sup.dρdtI)))
+            !isempty(sup.∇Cᵢ) && fill!(view(sup.∇Cᵢ, wall_range), zero(eltype(sup.∇Cᵢ)))
+        end
+    end
+    refresh_ghost_query_cache!(ghost_cache, gpu, cl, sup, SimKernel)
+    if sup.PeriodicImages !== nothing
+        configure_periodic_images!(sup.PeriodicImages, cl.periodicity, cl.grid, SimKernel)
+        if image_generation != sup.PeriodicImages.cl.generation
+            invalidate_graphs!(state)
+            image_generation = sup.PeriodicImages.cl.generation
+        end
+    end
+    resume_after_rebuild!(state)
+    if cache_final_state
+        prepare_state_caches!(ctx, state)
+    end
+    if SingleNeighbor || froze_particles || cl.periodicity !== nothing || initialize_external_forces
+        enqueue_state_derivative!(ctx, state, timed, "02b Rebuild MDBC", "02c Rebuild NeighborLoop";
+            total_acceleration = SingleNeighbor || cl.periodicity !== nothing || initialize_external_forces)
+    end
+    if froze_particles || cl.periodicity !== nothing || initialize_external_forces
+        launch_step_reduction!(red, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position, SimKernel;
+            diagnostics, particle_ids = gpu.ID, cleaning_state = divergence_cleaning, density = gpu.Density,
+            types = gpu.Type, constants = SimConstants, pair_signal)
+        if fuse_corrector
+            launch_squared_step_reduction!(sup.FusedStepPartials, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position; pair_signal)
+        end
+        GPUStepState.set_slot!(state.i, state.ih, I_PHASE, PHASE_NEED_DT)
+        initialize_external_forces = false
+    elseif fuse_corrector && cl.partitioned && cl.generation != generation
+        fill!(sup.FusedStepPartials, zero(eltype(sup.FusedStepPartials)))
+    end
+    if use_symmetric
+        fill!(sup.N3LAcc, zero(eltype(sup.N3LAcc)))
+        SingleNeighbor || fill!(sup.dρdtI, zero(eltype(sup.dρdtI)))
+        if pair_signal isa PairSignalPartials
+            sym_blocks = symmetric_interaction_blocks(length(gpu), SYMMETRIC_DEFAULT_THREADS)
+            if length(pair_signal.values) > sym_blocks
+                fill!(view(pair_signal.values, (sym_blocks + 1):length(pair_signal.values)), zero(eltype(pair_signal.values)))
+            end
+        end
+    end
+    pos_ptr = UInt(pointer(gpu.Position))
+    grid_init = cl.grid_initialized::Bool
+    return pos_ptr, Int(generation), Int(image_generation), initialize_external_forces, grid_init
+end
+
+function _advance_output_interval!(
+        ctx::StepContext, state::StepState{T}, @nospecialize(SimMetaData),
+        pipeline::Union{Nothing, OutputPipeline}, HourGlass::TimerOutput,
+        t_out::Float64, batch_rebuild_limit::T, rebuild_skin::T, kmax::Int,
+        use_graph::Bool, timed::Bool, use_net_disp_rebuild::Bool, clip_to_output::Bool,
+        simple_grid_prep::Bool, skip_wall_outputs::Bool, initialize_external_forces::Bool,
+        SingleNeighbor::Bool, cache_final_state::Bool, fuse_corrector::Bool, use_symmetric::Bool,
+        pos_ptr::UInt, generation::Int, image_generation::Int, grid_initialized::Bool) where {T}
+    fh = state.fh
+    ih = state.ih
+    skin_needs_prep = rebuild_skin > zero(T) && !use_net_disp_rebuild
+    while true
+        batch_prepared = true
+        if pipeline === nothing
+            K = batch_size(state, batch_rebuild_limit, t_out, kmax)
+            dx_curr = fh[F_DX]
+            d4 = fh[F_DISP]
+            batch_prepared = if simple_grid_prep && grid_initialized && !skin_needs_prep
+                !(dx_curr + 2 * K * d4 < batch_rebuild_limit)
+            else
+                needs_batch_grid_prepare(ctx.cl, ctx.open_boundary, dx_curr, K, d4, batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
+            end
+            _launch_step_batch_fast!(ctx, state, pos_ptr, generation, K, use_graph, timed, batch_prepared, HourGlass)
+            @timeit HourGlass "13 Read Back State" begin
+                readback!(state)
+                sync_meta_data!(SimMetaData, state)
+            end
+        else
+            start = fh[F_TIME]
+            dt = fh[F_DT]
+            d4 = fh[F_DISP]
+            dx_curr = fh[F_DX]
+            if pipeline.queued != 0
+                slot = pipeline.queued
+                K = pipeline.queued_steps
+                batch_prepared = pipeline.queued_prepared
+                pipeline.queued = 0
+            else
+                K = batch_size(state, batch_rebuild_limit, t_out, kmax)
+                batch_prepared = if simple_grid_prep && grid_initialized && !skin_needs_prep
+                    !(dx_curr + 2 * K * d4 < batch_rebuild_limit)
+                else
+                    needs_batch_grid_prepare(ctx.cl, ctx.open_boundary, dx_curr, K, d4, batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
+                end
+                _launch_step_batch_fast!(ctx, state, pos_ptr, generation, K, use_graph, timed, batch_prepared, HourGlass)
+                slot = queue_readback!(pipeline, state)
+            end
+            dx_end = dx_curr + K * d4
+            if dt > 0 && dx_end < batch_rebuild_limit
+                reaches = start + K * dt > t_out
+                queue_next = !reaches || isfinite(pipeline.deadline)
+                if reaches && queue_next
+                    pipeline.download === nothing || error("An output download is still pending.")
+                    dl = pipeline.acquire()
+                    pipeline.enqueue(dl)
+                    pipeline.download = dl
+                    launch_advance_output!(state, pipeline.deadline)
+                    pipeline.advanced = pipeline.deadline
+                    pipeline.queued_steps = queued_batch_size(t_out, pipeline.deadline, dt, dx_end, d4, batch_rebuild_limit, kmax)
+                elseif queue_next
+                    pipeline.queued_steps = queued_batch_size(start + K * dt, t_out, dt, dx_end, d4, batch_rebuild_limit, kmax)
+                end
+                if queue_next
+                    pipeline.queued_next = reaches
+                    qK = pipeline.queued_steps
+                    qprep = if simple_grid_prep && grid_initialized && !skin_needs_prep
+                        !(dx_end + 2 * qK * d4 < batch_rebuild_limit)
+                    else
+                        needs_batch_grid_prepare(ctx.cl, ctx.open_boundary, dx_end, qK, d4, batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
+                    end
+                    pipeline.queued_prepared = qprep
+                    _launch_step_batch_fast!(ctx, state, pos_ptr, generation, qK, use_graph, timed, qprep, HourGlass)
+                    pipeline.queued = queue_readback!(pipeline, state)
+                end
+            end
+            @timeit HourGlass "13 Read Back State" begin
+                wait_readback!(pipeline, state, slot)
+                sync_meta_data!(SimMetaData, state)
+            end
+        end
+
+        stop = ih[I_STOP]
+        cur_time = fh[F_TIME]
+        if pipeline !== nothing
+            reached = stop == STOP_OUTPUT || (stop == STOP_NONE &&
+                GPUStepState.output_time_reached(cur_time, t_out, clip_to_output))
+            reached || discard_download!(pipeline)
+            if pipeline.queued != 0
+                if reached ? !pipeline.queued_next : stop != STOP_NONE
+                    CUDA.synchronize()
+                    pipeline.queued = 0
+                elseif !reached
+                    pipeline.queued_next = false
+                end
+            end
+        end
+        if stop == STOP_REBUILD
+            @timeit HourGlass "02a Actual Calculate IndexCounter" begin
+                pos_ptr, generation, image_generation, initialize_external_forces, grid_initialized =
+                    _handle_step_rebuild!(ctx, state, SimMetaData, batch_prepared, skip_wall_outputs,
+                        initialize_external_forces, SingleNeighbor, cache_final_state, fuse_corrector,
+                        use_symmetric, timed, generation, image_generation)
+            end
+        elseif stop == STOP_PERIODIC_IMAGES
+            throw(ArgumentError("An active periodic force source became nonfinite or left its grid; inspect particle motion and domain bounds"))
+        elseif stop == STOP_OUTPUT || GPUStepState.output_time_reached(cur_time, t_out, clip_to_output)
+            break
+        end
+    end
+    return nothing
+end
+
 @noinline function _simulation_loop_body!(a::_SimLoopArgs)
-    (; SimDensityDiffusion, SimViscosity, SimKernel, SimMetaData, SimConstants, gpu, cl, sup, red, motion, state,
+    state = a.state::StepState
+    SimMetaData = a.SimMetaData
+    pipeline = a.pipeline::Union{Nothing, OutputPipeline}
+    if state.reuse_loop_context && state.primed && state.cached_loop_state !== nothing
+        cs = state.cached_loop_state
+        ctx = cs.ctx
+        HourGlass = ctx.HourGlass
+        frame_time = Float64(next_output_time(SimMetaData))
+        t_out = min(frame_time, a.sample_deadline)
+        output_clip_times = a.output_clip_times
+        clip_time = output_clip_times === nothing ? frame_time : Float64(output_clip_times[searchsortedfirst(output_clip_times, frame_time)])
+        a.clip_to_sample && (clip_time = min(clip_time, a.sample_deadline))
+        if pipeline !== nothing && pipeline.queued != 0
+            pipeline.queued_next && pipeline.advanced == t_out ||
+                error("A queued step batch does not start the requested output interval.")
+        else
+            set_output_time!(state, t_out; clip_timestep = cs.clip_to_output, clip_time)
+        end
+        pos_ptr = UInt(pointer(ctx.gpu.Position))
+        cl = ctx.cl
+        return _advance_output_interval!(
+            ctx, state, SimMetaData, pipeline, HourGlass,
+            t_out, cs.batch_rebuild_limit, cs.rebuild_skin, cs.kmax,
+            cs.use_graph, cs.timed, cs.use_net_disp_rebuild, cs.clip_to_output,
+            cs.simple_grid_prep, cs.skip_wall_outputs, false,
+            cs.SingleNeighbor, cs.cache_final_state, cs.fuse_corrector, cs.use_symmetric,
+            pos_ptr, Int(cl.generation), 0, cl.grid_initialized::Bool)
+    end
+    (; SimDensityDiffusion, SimViscosity, SimKernel, SimConstants, gpu, cl, sup, red, motion,
        floating, external_forces, damping, rotation, open_boundary, logger, diagnostics, divergence_cleaning,
-       density_observer, output_clip_times, sample_deadline, clip_to_sample, pair_signal, pipeline,
+       density_observer, output_clip_times, sample_deadline, clip_to_sample, pair_signal,
        stationary_walls, ghost_cache, wall_dispatch, l2_policy) = a
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     validate_shifting(SMode, SimMetaData.TimeSteppingMode, SimMetaData.VariableResolution)
@@ -2996,192 +3302,25 @@ end
         state.primed = true
     end
 
-    generation = cl.generation
-    image_generation = sup.PeriodicImages === nothing ? 0 : sup.PeriodicImages.cl.generation
-    while true
-        batch_prepared = true
-        if pipeline === nothing
-            K = batch_size(state, batch_rebuild_limit, t_out, kmax)
-            batch_prepared = needs_batch_grid_prepare(cl, open_boundary, state.fh[F_DX], K, state.fh[F_DISP], batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
-            launch_step_batch!(ctx, K, use_graph, timed; prepare_grid = batch_prepared)
-            @timeit HourGlass "13 Read Back State" begin
-                readback!(state)
-                sync_meta_data!(SimMetaData, state)
-            end
-        else
-            # The mirror holds the state at the end of the preceding batch,
-            # which is where a queued batch starts.
-            start = state.fh[F_TIME]
-            dt = state.fh[F_DT]
-            d4 = state.fh[F_DISP]
-            if pipeline.queued != 0
-                slot = pipeline.queued
-                K = pipeline.queued_steps
-                batch_prepared = pipeline.queued_prepared
-                pipeline.queued = 0
-            else
-                K = batch_size(state, batch_rebuild_limit, t_out, kmax)
-                batch_prepared = needs_batch_grid_prepare(cl, open_boundary, state.fh[F_DX], K, d4, batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
-                launch_step_batch!(ctx, K, use_graph, timed; prepare_grid = batch_prepared)
-                slot = queue_readback!(pipeline, state)
-            end
-            # Keep the device busy while the host waits, unless the batch is
-            # expected to end in a rebuild, which the host must perform.
-            dx_end = state.fh[F_DX] + K * d4
-            if dt > 0 && dx_end < batch_rebuild_limit
-                reaches = start + K * dt > t_out
-                queue_next = !reaches || isfinite(pipeline.deadline)
-                if reaches && queue_next
-                    pipeline.download === nothing || error("An output download is still pending.")
-                    dl = pipeline.acquire()
-                    pipeline.enqueue(dl)
-                    pipeline.download = dl
-                    launch_advance_output!(state, pipeline.deadline)
-                    pipeline.advanced = pipeline.deadline
-                    pipeline.queued_steps = queued_batch_size(t_out, pipeline.deadline, dt, dx_end, d4, batch_rebuild_limit, kmax)
-                elseif queue_next
-                    pipeline.queued_steps = queued_batch_size(start + K * dt, t_out, dt, dx_end, d4, batch_rebuild_limit, kmax)
-                end
-                if queue_next
-                    pipeline.queued_next = reaches
-                    pipeline.queued_prepared = needs_batch_grid_prepare(cl, open_boundary, dx_end, pipeline.queued_steps, d4, batch_rebuild_limit, rebuild_skin, use_net_disp_rebuild)
-                    launch_step_batch!(ctx, pipeline.queued_steps, use_graph, timed; prepare_grid = pipeline.queued_prepared)
-                    pipeline.queued = queue_readback!(pipeline, state)
-                end
-            end
-            @timeit HourGlass "13 Read Back State" begin
-                wait_readback!(pipeline, state, slot)
-                sync_meta_data!(SimMetaData, state)
-            end
-        end
-
-        stop = state.ih[I_STOP]
-        if pipeline !== nothing
-            reached = stop == STOP_OUTPUT || (stop == STOP_NONE &&
-                GPUStepState.output_time_reached(SimMetaData.TotalTime, t_out, SimMetaData.GPUClipTimeStepToOutput))
-            # A queued download holds a frame only when this batch reached the deadline.
-            reached || discard_download!(pipeline)
-            if pipeline.queued != 0
-                if reached ? !pipeline.queued_next : stop != STOP_NONE
-                    # The queued steps met a stop flag, or set one at their first
-                    # timestep decision, and did nothing. Let them finish before
-                    # the host changes device state or buffers.
-                    CUDA.synchronize()
-                    pipeline.queued = 0
-                elseif !reached
-                    # No deadline advance happened: the batch continues this interval.
-                    pipeline.queued_next = false
-                end
-            end
-        end
-        if stop == STOP_REBUILD
-            @timeit HourGlass "02a Actual Calculate IndexCounter" begin
-                if batch_prepared
-                    consume_cell_grid!(cl, state.ih) || error("A requested cell-list rebuild has no prepared grid.")
-                else
-                    prepare_cell_grid!(cl, gpu.Position, SimKernel.H⁻¹;
-                        freeze_state = cl.fixed_grid || open_boundary !== nothing ? grid_freeze_state(gpu, floating) : nothing,
-                        periodic_state = periodic_particle_state(gpu, floating))
-                    sync_cell_grid!(cl)
-                end
-                froze_particles = cl.newly_frozen > 0
-                if froze_particles && ctx.frozen_particles isa Val{false}
-                    # Keep the original pair arithmetic until exclusions exist.
-                    # Cached graphs captured that specialization and must change.
-                    invalidate_graphs!(state)
-                    ctx.frozen_particles = Val(true)
-                end
-                if cl.generation != generation
-                    # Capacity growth changed device pointers. Drop cached
-                    # graphs before any subsequent launches or replay.
-                    invalidate_graphs!(state)
-                    generation = cl.generation
-                end
-                rebuild_cell_list!(gpu, cl, SimKernel.H⁻¹; prepared = true, support = sup, floating, rotation,divergence_cleaning,
-                    constants = SimConstants, boundary_mode, discard_acceleration = true,
-                    preserve_pressure = cl.nrebuilds == 0, kernel = SimKernel,
-                    logger, time = SimMetaData.TotalTime, iteration = SimMetaData.Iteration,
-                    inactive_particles = open_boundary !== nothing, sort_inactive = open_boundary === nothing)
-                reset_persisting_l2!(l2_policy)
-                if cl.generation != generation
-                    # Fluid freezing changed the partitioned fluid/wall launch split.
-                    invalidate_graphs!(state)
-                    generation = cl.generation
-                    if pair_signal isa PairSignalPartials
-                        fill!(pair_signal.values, zero(eltype(pair_signal.values)))
-                    end
-                end
-                if skip_wall_outputs && (cl.nrebuilds == 1 || froze_particles || open_boundary !== nothing)
-                    if open_boundary !== nothing && cl.partitioned
-                        # Refresh host fluid count for wall-output zeroing without
-                        # bumping `cl.generation`: open boundaries keep full-domain
-                        # launch counts so cached CUDA graphs stay valid.
-                        cl.n_fluid = Int(only(Array(cl.n_fluid_dev)))
-                    end
-                    if 0 <= cl.n_fluid < length(gpu)
-                        wall_range = (cl.n_fluid + 1):length(gpu)
-                        !isempty(gpu.Acceleration) && fill!(view(gpu.Acceleration, wall_range), zero(eltype(gpu.Acceleration)))
-                        !isempty(sup.dρdtI) && fill!(view(sup.dρdtI, wall_range), zero(eltype(sup.dρdtI)))
-                        !isempty(sup.∇Cᵢ) && fill!(view(sup.∇Cᵢ, wall_range), zero(eltype(sup.∇Cᵢ)))
-                    end
-                end
-                refresh_ghost_query_cache!(ghost_cache, gpu, cl, sup, SimKernel)
-                if sup.PeriodicImages !== nothing
-                    configure_periodic_images!(sup.PeriodicImages,cl.periodicity,cl.grid,SimKernel)
-                    if image_generation != sup.PeriodicImages.cl.generation
-                        invalidate_graphs!(state)
-                        image_generation = sup.PeriodicImages.cl.generation
-                    end
-                end
-                resume_after_rebuild!(state)
-                if cache_final_state
-                    prepare_state_caches!(ctx, state)
-                end
-
-                # The single neighbour scheme carries `dρdtI` and the
-                # acceleration from the previous step, but the rebuild has
-                # reordered the particles (and `dρdtI` is not permuted with
-                # them): re-evaluate both at the accepted full state, as the
-                # CPU does ("03a Rebuild MDBC" .. "03c Rebuild NeighborLoop").
-                # Before the first step this is the CPU "00 Init" evaluation,
-                # because the initial displacement bound forces a rebuild.
-                if SingleNeighbor || froze_particles || cl.periodicity !== nothing || initialize_external_forces
-                    enqueue_state_derivative!(ctx, state, timed, "02b Rebuild MDBC", "02c Rebuild NeighborLoop";
-                        total_acceleration = SingleNeighbor || cl.periodicity !== nothing || initialize_external_forces)
-                end
-                if froze_particles || cl.periodicity !== nothing || initialize_external_forces
-                    # Removal changes forces; wrapping also changes the coordinates
-                    # used by the timestep criterion. Initial external forces must
-                    # also limit the first step. Reduce the accepted state.
-                    launch_step_reduction!(red, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position, SimKernel;
-                        diagnostics, particle_ids = gpu.ID,cleaning_state=divergence_cleaning,density=gpu.Density,types=gpu.Type,constants=SimConstants,pair_signal)
-                    if fuse_corrector
-                        launch_squared_step_reduction!(sup.FusedStepPartials, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position; pair_signal)
-                    end
-                    GPUStepState.set_slot!(state.i, state.ih, I_PHASE, PHASE_NEED_DT)
-                    initialize_external_forces = false
-                elseif fuse_corrector && cl.partitioned && cl.generation != generation
-                    fill!(sup.FusedStepPartials, zero(eltype(sup.FusedStepPartials)))
-                end
-                if use_symmetric
-                    fill!(sup.N3LAcc, zero(eltype(sup.N3LAcc)))
-                    SingleNeighbor || fill!(sup.dρdtI, zero(eltype(sup.dρdtI)))
-                    if pair_signal isa PairSignalPartials
-                        sym_blocks = symmetric_interaction_blocks(length(gpu), SYMMETRIC_DEFAULT_THREADS)
-                        if length(pair_signal.values) > sym_blocks
-                            fill!(view(pair_signal.values, (sym_blocks + 1):length(pair_signal.values)), zero(eltype(pair_signal.values)))
-                        end
-                    end
-                end
-            end
-        elseif stop == STOP_PERIODIC_IMAGES
-            throw(ArgumentError("An active periodic force source became nonfinite or left its grid; inspect particle motion and domain bounds"))
-        elseif stop == STOP_OUTPUT || GPUStepState.output_time_reached(SimMetaData.TotalTime, t_out, SimMetaData.GPUClipTimeStepToOutput)
-            break
-        end
+    generation = Int(cl.generation)
+    image_generation = sup.PeriodicImages === nothing ? 0 : Int(sup.PeriodicImages.cl.generation)
+    simple_grid_prep = !cl.fixed_grid && cl.periodicity === nothing && open_boundary === nothing
+    clip_to_output = SimMetaData.GPUClipTimeStepToOutput::Bool
+    if state.reuse_loop_context && sup.PeriodicImages === nothing
+        state.cached_loop_state = _CachedLoopState{FloatType}(
+            ctx, FloatType(batch_rebuild_limit), FloatType(rebuild_skin), Int(kmax),
+            Bool(use_graph), Bool(timed), Bool(use_net_disp_rebuild), simple_grid_prep,
+            skip_wall_outputs, SingleNeighbor, cache_final_state, fuse_corrector, use_symmetric,
+            clip_to_output)
     end
-
-    return nothing
+    pos_ptr = UInt(pointer(gpu.Position))
+    return _advance_output_interval!(
+        ctx, state, SimMetaData, pipeline, HourGlass::TimerOutput,
+        Float64(t_out), FloatType(batch_rebuild_limit), FloatType(rebuild_skin), Int(kmax),
+        Bool(use_graph), Bool(timed), Bool(use_net_disp_rebuild), clip_to_output,
+        simple_grid_prep, skip_wall_outputs, initialize_external_forces,
+        SingleNeighbor, cache_final_state, fuse_corrector, use_symmetric,
+        pos_ptr, generation, image_generation, cl.grid_initialized::Bool)
 end
 
 #---------------------------------------------------------------
@@ -3295,7 +3434,7 @@ mutable struct _RunOutputState
     SimParticles::Any
     SimKernel::Any
     SimLogger::SimulationLogger
-    HourGlass::Any
+    HourGlass::TimerOutput
     StoreLogOutput::Bool
     NumberOfPoints::Int
     initial_steps::Int
@@ -3319,11 +3458,11 @@ mutable struct _RunOutputState
     ready::Any
     writer::Any
     collector::Any
-    pipeline::Any
+    pipeline::Union{Nothing, OutputPipeline}
     measurement_fields::Any
     direct_writer_slabs::Bool
     reuse_output_order::Bool
-    occ_ws::Any
+    occ_ws::Union{Nothing, OccupiedCellsWorkspace}
     export_scale::Any
     current_grid_due::Bool
     write_time::Float64
@@ -4221,6 +4360,10 @@ end
     active_l2_policy, saved_l2_limit = activate_l2_set_aside!(SimL2Policy)
 
     final_floating = nothing
+    state.reuse_loop_context = SimStateSampling === nothing && SimDensityObserver === nothing &&
+        cl.periodicity === nothing && sup.PeriodicImages === nothing &&
+        !(SimTimeStepping isa DualSPHysicsSymplectic)
+    state.cached_loop_state = nothing
     try
         diagnostic_path = joinpath(SimMetaData.SaveLocation, SimMetaData.SimulationName * "_Timestep.csv")
         if diagnostics !== nothing
@@ -4343,6 +4486,8 @@ end
             run_status = "failed"
             rethrow()
         finally
+            state.reuse_loop_context = false
+            state.cached_loop_state = nothing
             restore_l2_set_aside!(saved_l2_limit)
             _run_finalize_output!(os, run_status, exit_finalizer)
         end

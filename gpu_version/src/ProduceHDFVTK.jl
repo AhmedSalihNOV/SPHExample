@@ -2304,8 +2304,8 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         vec_bufs::Dict{String, Matrix}
         type_buf::Any
         press_buf::Any
-        frame_writer::Any
-        grid_writer::Any
+        frame_writer::Union{Nothing, PolyDataFrameWriter}
+        grid_writer::Union{Nothing, GridFrameWriter}
         measurement_writer::Any
         damping_writer::Any
         damping_geometry::Any
@@ -2351,29 +2351,51 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         return components!(buf, src)
     end
 
+    @inline function _vtk_find_field(fields::AbstractVector{Symbol}, sym::Symbol)::Int
+        @inbounds for i in eachindex(fields)
+            fields[i] === sym && return i
+        end
+        return 0
+    end
+
     function _vtk_stage_particle_slot(s::VTKOutputState, @nospecialize(download))
         fw = s.frame_writer
         fw === nothing && return nothing
-        fidx = _vtk_download_field_index(download)
-        positions = download.buffers[fidx[:Position]]
+        fields = download.fields::Vector{Symbol}
+        buffers = download.buffers::AbstractVector
+        pos_idx = _vtk_find_field(fields, :Position)
+        positions = buffers[pos_idx]
         owners = download.ghost_index
-        dl_origin = download.origin
+        dl_origin = hasproperty(download, :origin) ? download.origin : nothing
         cols = next_columns(fw)
-        fill_shifted_field!(view(fw.positions, :, cols), positions, dl_origin)
+        if dl_origin === nothing
+            fill_field!(view(fw.positions, :, cols), positions)
+        else
+            fill_shifted_field!(view(fw.positions, :, cols), positions, dl_origin)
+        end
+        dens_idx = 0
+        type_idx = 0
         for (buf, name) in zip(fw.data, s.output_vars)
             sym = Symbol(name)
-            if sym === :Pressure && !haskey(fidx, :Pressure)
-                density = download.buffers[fidx[:Density]]
-                types = s.boundary_mode isa ClonedPressureBoundary ? download.buffers[fidx[:Type]] : nothing
+            idx = _vtk_find_field(fields, sym)
+            if sym === :Pressure && idx == 0
+                dens_idx == 0 && (dens_idx = _vtk_find_field(fields, :Density))
+                density = buffers[dens_idx]
+                types = if s.boundary_mode isa ClonedPressureBoundary
+                    type_idx == 0 && (type_idx = _vtk_find_field(fields, :Type))
+                    buffers[type_idx]
+                else
+                    nothing
+                end
                 fill_pressure!(view(buf, cols), density, s.c₀, s.ρ₀, s.boundary_mode, types, s.p_bg)
                 continue
             end
-            src = download.buffers[fidx[sym]]
+            src = buffers[idx]
             if buf isa AbstractMatrix
                 dest = view(buf, :, cols)
                 if owners !== nothing && sym in (:GhostPoints, :GhostNormals)
                     fill_boundary_field!(dest, src, owners; origin = sym === :GhostPoints ? dl_origin : nothing)
-                elseif sym === :GhostPoints && !iszero(dl_origin)
+                elseif sym === :GhostPoints && dl_origin !== nothing && !iszero(dl_origin)
                     fill_shifted_field!(dest, src, dl_origin; skip_zero = true)
                 else
                     fill_field!(dest, src)

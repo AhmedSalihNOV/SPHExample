@@ -387,5 +387,85 @@ using LinearAlgebra
                 @test Array(st_sq.i) == Array(st_ref.i)
             end
         end
+
+        @testset "Floating UpdatedMDBC + Laminar + Damping fused corrector parity (3D, Symplectic & SingleNeighbor)" begin
+            T = Float32
+            dx = T(0.05)
+            consts = SimulationConstants{T}(3; dx, ρ₀ = T(1000), g = T(9.81), c₀ = T(25), ν₀ = T(1e-6), CFL = T(0.2), δᵩ = T(0.1))
+            kern = SPHKernelInstance{3, T}(WendlandC2(); h = T(2.0 * dx))
+            hw, depth = 0.30, 0.25
+            nx, nz = round(Int, 2hw / dx), round(Int, depth / dx)
+            wall, wall_ghost, water, body, body_ghost = SVector{3, Float64}[], SVector{3, Float64}[], SVector{3, Float64}[], SVector{3, Float64}[], SVector{3, Float64}[]
+            for iz in -1:nz, iy in -1:nx, ix in -1:nx
+                p = SVector((ix + 0.5 - nx / 2) * dx, (iy + 0.5 - nx / 2) * dx, (iz + 0.5) * dx - depth)
+                if iz < 0 || !(0 <= ix < nx && 0 <= iy < nx)
+                    surf = SVector(clamp(p[1], -hw, hw), clamp(p[2], -hw, hw), max(p[3], -depth))
+                    push!(wall, p); push!(wall_ghost, 2surf - p)
+                elseif hypot(p[1], p[2]) <= 0.08 && -0.10 <= p[3] <= 0.05
+                    push!(body, p); push!(body_ghost, p + SVector(0.0, 0.0, -0.05))
+                elseif iz < nz
+                    push!(water, p)
+                end
+            end
+            dens(pts) = hydrostatic_density(pts, consts; water_level = 0.0)
+            geom = [
+                SPHGeometry{3, T}(Particles = StructArray((; Position = wall, Density = T.(dens(wall)),
+                    GhostPoints = wall_ghost, GhostNormals = wall_ghost .- wall)), GroupMarker = 1, Type = Fixed),
+                SPHGeometry{3, T}(water; Density = dens(water), GroupMarker = 2, Type = Fluid),
+                SPHGeometry{3, T}(Particles = StructArray((; Position = body, Density = T.(dens(body)),
+                    GhostPoints = body_ghost, GhostNormals = body_ghost .- body)), GroupMarker = 3, Type = Floating,
+                    Floating = FloatingDetails{T}(RelativeWeight = 0.5)),
+            ]
+            damp = DampingCylinder((0.0, 0.0, -depth), (0.0, 0.0, 0.1), 0.18, hw; rate = 12.0)
+
+            function run_float(fc::Bool; scheme, bf::Bool, double_pos::Bool, damping_arg)
+                dir = mktempdir()
+                logger = SimulationLogger(dir)
+                try
+                    meta = SimulationMetaData{3, T, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
+                        SimulationName = "FCFloat", SaveLocation = dir,
+                        SimulationTime = 0.015, OutputTimes = 0.005,
+                        VisualizeInParaview = false, ExportSingleVTKHDF = true, ExportGridCells = false,
+                        OpenLogFile = false, GPUDoublePosition = double_pos, GPUOriginShift = !double_pos,
+                        GPURadialInteractions = false, GPUFuseCorrector = fc,
+                        GPUBoundaryForces = bf, GPUClipTimeStepToOutput = true, GPUAsyncOutput = false,
+                    )
+                    parts = AllocateDataStructures(geom, meta)
+                    res = redirect_stdout(devnull) do
+                        RunSimulation(; SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
+                            SimKernel = kern, SimLogger = logger, SimParticles = parts,
+                            SimViscosity = Laminar(), SimDensityDiffusion = LinearDensityDiffusion(),
+                            SimTimeStepping = scheme, SimDamping = damping_arg)
+                    end
+                    return parts, res
+                finally
+                    close(logger.LoggerIo)
+                    rm(dir; recursive = true, force = true)
+                end
+            end
+
+            for (scheme, bf, double_pos, damping_arg) in (
+                (SingleNeighborTimeStepping(), false, true,  damp),
+                (SingleNeighborTimeStepping(), true,  true,  damp),
+                (SymplecticTimeStepping(),     false, false, ()),
+                (SingleNeighborTimeStepping(), false, false, damp),
+            )
+                pb, rb = run_float(false; scheme, bf, double_pos, damping_arg)
+                pf, rf = run_float(true;  scheme, bf, double_pos, damping_arg)
+                @test !rb.configuration.effective.fuse_corrector
+                @test rf.configuration.effective.fuse_corrector
+                @test rf.configuration.effective.force_fusion
+                @test rf.configuration.execution.graph_batches > 0
+                @test rf.configuration.execution.graph_capture_failures == 0
+                @test abs(rf.performance.steps - rb.performance.steps) <= 1
+                ib = sortperm(pb.ID); if_ = sortperm(pf.ID)
+                @test pb.ID[ib] == pf.ID[if_]
+                @test maximum(k -> norm(pb.Position[ib[k]] - pf.Position[if_[k]]), eachindex(ib)) < 1e-4
+                @test maximum(k -> norm(pb.Velocity[ib[k]] - pf.Velocity[if_[k]]), eachindex(ib)) < 1e-3
+                @test maximum(k -> abs(pb.Density[ib[k]] - pf.Density[if_[k]]), eachindex(ib)) < 5f-2
+                @test norm(rf.final_state.floating.center[1] - rb.final_state.floating.center[1]) < 1e-5
+                @test norm(rf.final_state.floating.velocity[1] - rb.final_state.floating.velocity[1]) < 1e-3
+            end
+        end
     end
 end

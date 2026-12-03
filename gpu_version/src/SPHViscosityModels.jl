@@ -122,6 +122,11 @@ end
     return term * v
 end
 
+@inline function radial_viscosity(::Laminar, kernel, constants, d²::Real, v, radial_factor::Real, ρᵢ, ρⱼ, inverse_distance)
+    term = (4 * constants.m₀ * constants.ν₀ * (radial_factor * d²)) * inverse_distance / (ρᵢ + ρⱼ)
+    return term * v
+end
+
 # LaminarSPS: with sub-grid scale stresses.
 @inline function compute_viscosity(::LaminarSPS, SimKernel, SimConstants, SimParticles,
                                    xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j,

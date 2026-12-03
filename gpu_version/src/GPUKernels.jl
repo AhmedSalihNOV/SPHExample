@@ -666,14 +666,18 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                     if xᵢⱼ² <= H² && boundary_enabled(boundary_data, slotⱼ) && !skip_wall_pair && !skip_solid_pair
                         dᵢⱼ   = sqrt(xᵢⱼ²)
                         q     = dᵢⱼ * h⁻¹ # in [0, 2]: the guard above enforces xᵢⱼ² <= H² = (2h)²
-                        if Radial || viscous_dt !== nothing
+                        laminar_radial = (Radial || FuseReferenceForces) && SimViscosity isa Laminar &&
+                            SPHKernels.has_radial_gradient(SimKernel)
+                        if Radial || viscous_dt !== nothing || laminar_radial
                             if FlagKernel
-                                kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q)
+                                kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
                             else
-                                radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q)
+                                radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
                             end
                             ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
-                            inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
+                            if Radial || viscous_dt !== nothing
+                                inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
+                            end
                         elseif FlagKernel
                             kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
                         else
@@ -794,6 +798,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             elseif (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
                                 visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                                     xᵢⱼ, viscous_velocity, one(T), ρᵢ, ρⱼ, inverse_distance)
+                            elseif laminar_radial
+                                visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
+                                    xᵢⱼ², viscous_velocity, radial_factor, ρᵢ, ρⱼ, inverse_distance)
                             elseif ScalarSPS
                                 v1 = SPHViscosityModels.scalar_sps_viscosity(SimKernel, SimConstants,
                                     sgn * xᵢⱼ, sgn * viscous_velocity, sgn * ∇ᵢWᵢⱼ, xᵢⱼ²,
@@ -1020,14 +1027,18 @@ preserving reference pair orientation after sorting periodic sources.
     (; h⁻¹) = SimKernel
     dᵢⱼ = sqrt(xᵢⱼ²)
     q   = dᵢⱼ * h⁻¹
-    if Radial
+    laminar_radial = (Radial || FuseReferenceForces) && SimViscosity isa Laminar &&
+        SPHKernels.has_radial_gradient(SimKernel)
+    if Radial || laminar_radial
         if FlagKernel
-            kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q)
+            kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
         else
-            radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q)
+            radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
         end
         ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
-        inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
+        if Radial
+            inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
+        end
     elseif FlagKernel
         kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
     else
@@ -1091,6 +1102,9 @@ preserving reference pair orientation after sorting periodic sources.
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
         visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
             xᵢⱼ, vᵢⱼ, one(T), ρᵢ, ρⱼ, inverse_distance)
+    elseif laminar_radial
+        visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
+            xᵢⱼ², vᵢⱼ, radial_factor, ρᵢ, ρⱼ, inverse_distance)
     elseif ScalarSPS
         v1 = SPHViscosityModels.scalar_sps_viscosity(SimKernel, SimConstants,
             sgn * xᵢⱼ, sgn * vᵢⱼ, sgn * ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, inverse_distance)
@@ -1112,6 +1126,9 @@ preserving reference pair orientation after sorting periodic sources.
         tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
         acc += (-m₀ * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
+    elseif laminar_radial && Radial && !FlagKernel && FlagShift === false && cleaning === nothing &&
+            !(SimDensityDiffusion isa AbstractFourtakasDiffusion)
+        acc += (-m₀ * (Pfac + f_ab) * radial_factor) * xᵢⱼ + visc
     else
         acc += -m₀ * (Pfac + f_ab) * ∇ᵢWᵢⱼ + visc
     end
@@ -1145,14 +1162,18 @@ end
     (; h⁻¹) = SimKernel
     dᵢⱼ = sqrt(xᵢⱼ²)
     q   = dᵢⱼ * h⁻¹
-    if Radial
+    laminar_radial = (Radial || FuseReferenceForces) && SimViscosity isa Laminar &&
+        SPHKernels.has_radial_gradient(SimKernel)
+    if Radial || laminar_radial
         if FlagKernel
-            kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q)
+            kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
         else
-            radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q)
+            radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
         end
         ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
-        inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
+        if Radial
+            inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
+        end
     elseif FlagKernel
         kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
     else
@@ -1254,6 +1275,9 @@ end
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                 xᵢⱼ, viscous_velocity, one(T), ρᵢ, ρⱼ, inverse_distance)
+        elseif laminar_radial
+            visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
+                xᵢⱼ², viscous_velocity, radial_factor, ρᵢ, ρⱼ, inverse_distance)
         elseif ScalarSPS
             v1 = SPHViscosityModels.scalar_sps_viscosity(SimKernel, SimConstants,
                 sgn * xᵢⱼ, sgn * viscous_velocity, sgn * ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, inverse_distance)
@@ -3953,6 +3977,7 @@ end
             v = v_old + acc * dt
             x = load_vec(out.position, i) + vₙ⁺ * dt
             store_vec!(out.position, i, x)
+            v = damped_velocity(get(out, :damping, ()), x, v, type, dt, step_time(step) + dt)
             if canonical_dst
                 store_vel_rho_state!(out.vel_rho, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
             else
@@ -3969,6 +3994,12 @@ end
                 store_vel_rho_state!(out.vel_rho, i, v_old, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
             else
                 out.density[i] = ρ
+            end
+            if get(out, :has_floating, Val(false)) isa Val{true} && type == Floating
+                v2 = dot(v_old, v_old)
+                diff_x = SVector{length(v_old), T}(load_vec(out.position_half, i) - load_vec(out.position, i))
+                d2 = dot(diff_x, diff_x)
+                return acc, v2, a2, d2, zero(T)
             end
             return acc, zero(T), a2, zero(T), zero(T)
         end
@@ -4614,11 +4645,13 @@ statistics `(max ‖v‖², max ‖a‖², max ‖xₙ⁺ - x‖², max pair_sig
 rebuilds, and fused-corrector steps.
 """
 function launch_squared_step_reduction!(partials::CuVector{SVector{4, T}}, Position, Velocity, Acceleration,
-                                        Positionₙ⁺; pair_signal = nothing) where {T}
+                                        Positionₙ⁺; pair_signal = nothing,
+                                        max_blocks::Integer = length(partials)) where {T}
     n = length(Position)
     fill!(partials, zero(SVector{4, T}))
     n == 0 && return nothing
-    nb = min(length(partials), max(1, cld(n, ELEMENTWISE_THREADS)))
+    cap = clamp(Int(max_blocks), 1, length(partials))
+    nb = min(cap, max(1, cld(n, ELEMENTWISE_THREADS)))
     @cuda threads=ELEMENTWISE_THREADS blocks=nb squared_step_reduction_kernel!(
         partials, Position, Velocity, Acceleration, Positionₙ⁺, pair_signal, Int32(n))
     return nothing

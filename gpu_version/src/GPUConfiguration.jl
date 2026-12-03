@@ -6,7 +6,8 @@ using LoggingExtras: FormatLogger
 using ..SimulationMetaDataConfiguration
 using ..SimulationMetaDataConfiguration: periodic_images_enabled
 using ..SPHDensityDiffusionModels: ZeroDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, TaylorComplexDensityDiffusion, AbstractFourtakasDiffusion
-using ..SPHViscosityModels: ZeroViscosity, LaminarSPS, ArtificialViscosity
+using ..SPHKernels: has_radial_gradient
+using ..SPHViscosityModels: ZeroViscosity, Laminar, LaminarSPS, ArtificialViscosity
 using ..GPUKernels: choose_lanes, interaction_options, symmetric_interactions_supported
 
 export effective_configuration
@@ -126,7 +127,9 @@ end
             options.radial ? :symmetric_reciprocal_density : :reference,
         viscosity_model = typeof(viscosity),
         boundary_viscosity_factor = viscosity isa ArtificialViscosity ? viscosity.boundary_factor : nothing,
-        force_fusion = viscosity isa ArtificialViscosity && (options.radial || meta.GPUInteractionFastMath) &&
+        force_fusion = (viscosity isa ArtificialViscosity ||
+            (viscosity isa Laminar && has_radial_gradient(kernel))) &&
+            (options.radial || meta.GPUInteractionFastMath) &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         viscosity_path = viscosity isa ZeroViscosity ? :disabled : options.scalar_sps ? :scalar_sps :
             options.radial && !(viscosity isa LaminarSPS) ? :radial_symmetric : :reference_ordered,
@@ -195,7 +198,8 @@ end
     if meta.VariableResolution !== nothing
         is_reference = meta.TimeSteppingMode isa DualSPHysicsSymplectic
         vr_fastmath = !is_reference && meta.GPUInteractionFastMath
-        vr_force_fusion = !is_reference && viscosity isa ArtificialViscosity && vr_fastmath
+        vr_force_fusion = !is_reference && (viscosity isa ArtificialViscosity ||
+            (viscosity isa Laminar && has_radial_gradient(kernel))) && vr_fastmath
         effective = merge(effective,(;position_type=Float64,
             cell_subdivision=1,x_cell_subdivision=meta.GPUXCellSubdivision,
             interaction_fastmath=vr_fastmath,radial_interactions=false,symmetric_interactions=false,fuse_corrector=false,scalar_sps_viscosity=false,preload_interaction_types=false,force_fusion=vr_force_fusion,

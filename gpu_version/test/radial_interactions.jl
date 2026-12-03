@@ -132,6 +132,12 @@ end
                 actual = VM.radial_viscosity(viscosity, kernel, constants, x, v, gradient,
                     T(1007), T(995), inverse_distance)
                 @test isapprox(actual, expected; rtol = tolerance, atol = tolerance)
+                if viscosity isa Laminar
+                    actual_scalar = VM.radial_viscosity(viscosity, kernel, constants, d², v, factor,
+                        T(1007), T(995), inverse_distance)
+                    @test isapprox(actual_scalar, expected; rtol = tolerance, atol = tolerance)
+                    @test all(isfinite, actual_scalar)
+                end
                 reversed, _ = compute_viscosity(viscosity, kernel, constants, nothing,
                     -x, -v, -gradient, d², T(995), T(1007), inv(T(995)), inv(T(1007)), 2, 1)
                 @test isapprox(actual, -reversed; rtol = tolerance, atol = tolerance)

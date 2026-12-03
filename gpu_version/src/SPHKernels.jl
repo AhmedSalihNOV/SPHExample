@@ -85,6 +85,9 @@ end
     return αD * s² * s² * muladd(T(2), q, one(T))
 end
 
+@inline has_radial_gradient(::SPHKernelInstance{<:Union{WendlandC2, CubicSpline}}) = true
+@inline has_radial_gradient(::Any) = false
+
 @inline function radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC2}, q::T) where {T}
     # Subhan Allah, if this math is correct, then η² can be avoided
     # denom = (q * h + η²)
@@ -93,6 +96,8 @@ end
     qₘ₂ = q - T(2)
     return kernel.αD_grad * (qₘ₂ * qₘ₂ * qₘ₂)
 end
+@inline radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC2}, q, dᵢⱼ) =
+    radial_gradient_factor(kernel, q)
 
 @inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC2}, q, xᵢⱼ) = radial_gradient_factor(kernel, q) * xᵢⱼ
 
@@ -107,7 +112,7 @@ end
     return ifelse(in_inner, w_in, ifelse(in_outer, w_out, zero(T)))
 end
 
-@inline function ∇Wᵢⱼ(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ, dᵢⱼ) where {T}
+@inline function radial_gradient_factor(kernel::SPHKernelInstance{<:CubicSpline}, q::T, dᵢⱼ::T) where {T}
     (; h⁻¹, αD, η²) = kernel
     dWdq_in = αD * q * muladd(T(9//4), q, T(-3))
     q₂ = T(2) - q
@@ -117,8 +122,11 @@ end
     dWdq = ifelse(in_inner, dWdq_in, ifelse(in_outer, dWdq_out, zero(T)))
     # Chain rule: ∇W = (dW/dq) * (∇q), where ∇q = xᵢⱼ / ((r + η²) * h).
     # Divide once in scalar form before scaling the displacement vector.
-    return (dWdq * h⁻¹ / (dᵢⱼ + η²)) * xᵢⱼ
+    return dWdq * h⁻¹ / (dᵢⱼ + η²)
 end
+
+@inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ, dᵢⱼ) where {T} =
+    radial_gradient_factor(kernel, q, dᵢⱼ) * xᵢⱼ
 
 @inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ) where {T} =
     ∇Wᵢⱼ(kernel, q, xᵢⱼ, norm(xᵢⱼ))
@@ -132,13 +140,15 @@ end
     factor = kernel.αD_grad_fused * (s² * s)
     return value, factor
 end
+@inline kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandC2}, q, dᵢⱼ) =
+    kernel_value_and_radial_factor(kernel, q)
 
 @inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:WendlandC2}, q, xᵢⱼ)
     value, factor = kernel_value_and_radial_factor(kernel, q)
     return value, factor * xᵢⱼ
 end
 
-@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ, dᵢⱼ) where {T}
+@inline function kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:CubicSpline}, q::T, dᵢⱼ::T) where {T}
     (; h⁻¹, αD, η²) = kernel
     q² = q * q
     w_in = αD * muladd(muladd(T(3//4), q, T(-3//2)), q², one(T))
@@ -151,7 +161,12 @@ end
     in_outer = (one(T) < q) & (q <= T(2))
     value = ifelse(in_inner, w_in, ifelse(in_outer, w_out, zero(T)))
     dWdq = ifelse(in_inner, dWdq_in, ifelse(in_outer, dWdq_out, zero(T)))
-    return value, (dWdq * h⁻¹ / (dᵢⱼ + η²)) * xᵢⱼ
+    return value, dWdq * h⁻¹ / (dᵢⱼ + η²)
+end
+
+@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ, dᵢⱼ) where {T}
+    value, factor = kernel_value_and_radial_factor(kernel, q, dᵢⱼ)
+    return value, factor * xᵢⱼ
 end
 
 @inline kernel_value_and_gradient(kernel::SPHKernelInstance{<:CubicSpline}, q::T, xᵢⱼ) where {T} =

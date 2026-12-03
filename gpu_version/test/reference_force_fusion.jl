@@ -68,33 +68,42 @@ end
             evaluate(f, model, viscosity; fastmath = false, fused = false))
         check_close(evaluate(f, model, viscosity; fastmath = false, fused = true),
             evaluate(f, model, viscosity; fastmath = false, fused = false), T)
-        for viscosity in (ZeroViscosity(), Laminar())
-            @test isequal(evaluate(f, model, viscosity; fused = false), evaluate(f, model, viscosity; fused = true))
-        end
+        @test isequal(evaluate(f, model, ZeroViscosity(); fused = false),
+            evaluate(f, model, ZeroViscosity(); fused = true))
+        check_close(evaluate(f, model, Laminar(); fused = true),
+            evaluate(f, model, Laminar(); fused = false), T)
+        check_close(evaluate(f, model, Laminar(); fused = true, lanes = 4),
+            evaluate(f, model, Laminar(); fused = false, lanes = 4), T)
+        check_close(evaluate(f, model, Laminar(); fused = true, boundary_forces = false),
+            evaluate(f, model, Laminar(); fused = false, boundary_forces = false), T)
         reference = evaluate(f, model, ArtificialViscosity(); fused = false, boundary_forces = false)
         actual = evaluate(f, model, ArtificialViscosity(); fused = true, boundary_forces = false)
         check_close(actual, reference, T)
         mass = (; values = CuArray(T[2 * f.constants.m₀]), groups = f.gpu.GroupMarker)
         check_close(evaluate(f, ZeroDensityDiffusion(), ArtificialViscosity(); fused = true, interaction_mass = mass),
             evaluate(f, ZeroDensityDiffusion(), ArtificialViscosity(); fused = false, interaction_mass = mass), T)
+        check_close(evaluate(f, ZeroDensityDiffusion(), Laminar(); fused = true, interaction_mass = mass),
+            evaluate(f, ZeroDensityDiffusion(), Laminar(); fused = false, interaction_mass = mass), T)
         cubic = fixture(D, T; cached, kind = CubicSpline{T}())
         check_close(evaluate(cubic, model, ArtificialViscosity(); fused = true),
             evaluate(cubic, model, ArtificialViscosity(); fused = false), T)
+        check_close(evaluate(cubic, model, Laminar(); fused = true),
+            evaluate(cubic, model, Laminar(); fused = false), T)
     end
 end
 
 @testset "effective force fusion is independent of reference diffusion" begin
-    for T in (Float32, Float64), fastmath in (false, true)
+    for T in (Float32, Float64), fastmath in (false, true), visc in (ArtificialViscosity(), Laminar())
         meta = SimulationMetaData{2,T}(SimulationName = "ReferenceForceFusion", SaveLocation = tempdir(),
             GPUInteractionFastMath = fastmath, GPURadialInteractions = false, GPULanesPerParticle = 1)
         kernel = SPHKernelInstance{2,T}(WendlandC2(); dx = T(0.02))
-        config = effective_configuration(meta, kernel, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 1)
+        config = effective_configuration(meta, kernel, LinearDensityDiffusion(), visc; particle_count = 1)
         @test config.effective.density_diffusion_operator === :reference
         @test config.effective.force_fusion == fastmath
         meta.GPURadialInteractions = true
-        @test effective_configuration(meta, kernel, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 1).effective.force_fusion
+        @test effective_configuration(meta, kernel, LinearDensityDiffusion(), visc; particle_count = 1).effective.force_fusion
         meta.TimeSteppingMode = DualSPHysicsSymplectic()
-        @test !effective_configuration(meta, kernel, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 1).effective.force_fusion
+        @test !effective_configuration(meta, kernel, LinearDensityDiffusion(), visc; particle_count = 1).effective.force_fusion
     end
 end
 

@@ -1831,6 +1831,8 @@ function corrector_outputs(@nospecialize(ctx))
     density_half = predictor_density(sup, gpu)
     use_vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu))
     cache_final = get(ctx, :cache_final_state, false)
+    floating = get(ctx, :floating, nothing)
+    has_floating = floating !== nothing && floating.active
     return (; position = gpu.Position, velocity = gpu.Velocity, density = gpu.Density,
         position_half, velocity_half, density_half,
         vel_rho = use_vel_rho ? accepted_vel_rho(gpu) : nothing,
@@ -1842,6 +1844,8 @@ function corrector_outputs(@nospecialize(ctx))
         cell_overflow = get(ctx, :cell_overflow, nothing),
         partials = sup.FusedStepPartials,
         boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
+        damping = get(ctx, :damping, ()),
+        has_floating = Val(has_floating),
         store_rate = Val(SingleNeighbor))
 end
 
@@ -1891,12 +1895,13 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                                   damping = (), divergence_cleaning = nothing,
                                   density_observer = nothing, diagnostics = nothing,
                                   symmetric_interactions::Bool = false) where {D,T,S,K,B}
+    ordinary_floating = floating === nothing || !floating.active || !hasproperty(floating, :mechanics)
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
         !meta.GPULegacyTimestep && S === NoShifting && (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
         (meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
-        !motion.active && (floating === nothing || !floating.active) && isempty(external_forces) &&
-        rotation === nothing && open_boundary === nothing && isempty(damping) &&
+        !motion.active && ordinary_floating && isempty(external_forces) &&
+        rotation === nothing && open_boundary === nothing &&
         divergence_cleaning === nothing && density_observer === nothing &&
         diagnostics === nothing && meta.GPUTimestepDiagnosticsEvery == 0
 end
@@ -2779,30 +2784,6 @@ mutable struct _SimLoopArgs
     _SimLoopArgs() = new()
 end
 
-function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::SPHViscosity, SimKernel,
-                        SimMetaData::SimulationMetaData{Dimensions, FloatType},
-                        SimConstants, gpu::GPUParticles{Dimensions, FloatType},
-                        cl::CellListWorkspace, sup::GPUSupportArrays, red::ReductionWorkspace,
-                        motion, state::StepState{FloatType};
-                        floating = nothing, external_forces = (), damping = (), rotation = nothing, open_boundary = nothing, logger = nothing, diagnostics = nothing,
-                        divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
-                        sample_deadline = Inf, clip_to_sample::Bool = false, pair_signal = sup.PairSignal,
-                        pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false,
-                        ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing) where {Dimensions, FloatType}
-    a = _SimLoopArgs()
-    a.SimDensityDiffusion = SimDensityDiffusion; a.SimViscosity = SimViscosity; a.SimKernel = SimKernel
-    a.SimMetaData = SimMetaData; a.SimConstants = SimConstants; a.gpu = gpu; a.cl = cl; a.sup = sup
-    a.red = red; a.motion = motion; a.state = state; a.floating = floating
-    a.external_forces = external_forces; a.damping = damping; a.rotation = rotation
-    a.open_boundary = open_boundary; a.logger = logger; a.diagnostics = diagnostics
-    a.divergence_cleaning = divergence_cleaning; a.density_observer = density_observer
-    a.output_clip_times = output_clip_times; a.sample_deadline = Float64(sample_deadline)
-    a.clip_to_sample = clip_to_sample; a.pair_signal = pair_signal; a.pipeline = pipeline
-    a.stationary_walls = stationary_walls; a.ghost_cache = ghost_cache; a.wall_dispatch = wall_dispatch
-    a.l2_policy = l2_policy
-    return _simulation_loop_body!(a)
-end
-
 struct _CachedLoopState{T}
     ctx::StepContext
     batch_rebuild_limit::T
@@ -2818,6 +2799,63 @@ struct _CachedLoopState{T}
     fuse_corrector::Bool
     use_symmetric::Bool
     clip_to_output::Bool
+end
+
+function _simulation_loop_cached!(
+        cs::_CachedLoopState{T}, state::StepState{T}, @nospecialize(SimMetaData),
+        gpu::GPUParticles, cl::CellListWorkspace,
+        pipeline::Union{Nothing, OutputPipeline}, output_clip_times,
+        sample_deadline::Float64, clip_to_sample::Bool) where {T}
+    ctx = cs.ctx
+    HourGlass = ctx.HourGlass
+    frame_time = Float64(next_output_time(SimMetaData))
+    t_out = min(frame_time, sample_deadline)
+    clip_time = output_clip_times === nothing ? frame_time :
+        Float64(output_clip_times[searchsortedfirst(output_clip_times, frame_time)])
+    clip_to_sample && (clip_time = min(clip_time, sample_deadline))
+    if pipeline !== nothing && pipeline.queued != 0
+        pipeline.queued_next && pipeline.advanced == t_out ||
+            error("A queued step batch does not start the requested output interval.")
+    else
+        set_output_time!(state, t_out; clip_timestep = cs.clip_to_output, clip_time)
+    end
+    pos_ptr = UInt(pointer(gpu.Position))
+    return _advance_output_interval!(
+        ctx, state, SimMetaData, pipeline, HourGlass,
+        t_out, cs.batch_rebuild_limit, cs.rebuild_skin, cs.kmax,
+        cs.use_graph, cs.timed, cs.use_net_disp_rebuild, cs.clip_to_output,
+        cs.simple_grid_prep, cs.skip_wall_outputs, false,
+        cs.SingleNeighbor, cs.cache_final_state, cs.fuse_corrector, cs.use_symmetric,
+        pos_ptr, Int(cl.generation), 0, cl.grid_initialized)
+end
+
+function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::SPHViscosity, SimKernel,
+                        SimMetaData::SimulationMetaData{Dimensions, FloatType},
+                        SimConstants, gpu::GPUParticles{Dimensions, FloatType},
+                        cl::CellListWorkspace, sup::GPUSupportArrays, red::ReductionWorkspace,
+                        motion, state::StepState{FloatType};
+                        floating = nothing, external_forces = (), damping = (), rotation = nothing, open_boundary = nothing, logger = nothing, diagnostics = nothing,
+                        divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
+                        sample_deadline = Inf, clip_to_sample::Bool = false, pair_signal = sup.PairSignal,
+                        pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false,
+                        ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing) where {Dimensions, FloatType}
+    if state.reuse_loop_context && state.primed && state.cached_loop_state isa _CachedLoopState{FloatType}
+        return _simulation_loop_cached!(
+            state.cached_loop_state::_CachedLoopState{FloatType}, state, SimMetaData, gpu, cl,
+            pipeline, output_clip_times, Float64(sample_deadline), clip_to_sample)
+    end
+    a = _SimLoopArgs()
+    a.SimDensityDiffusion = SimDensityDiffusion; a.SimViscosity = SimViscosity; a.SimKernel = SimKernel
+    a.SimMetaData = SimMetaData; a.SimConstants = SimConstants; a.gpu = gpu; a.cl = cl; a.sup = sup
+    a.red = red; a.motion = motion; a.state = state; a.floating = floating
+    a.external_forces = external_forces; a.damping = damping; a.rotation = rotation
+    a.open_boundary = open_boundary; a.logger = logger; a.diagnostics = diagnostics
+    a.divergence_cleaning = divergence_cleaning; a.density_observer = density_observer
+    a.output_clip_times = output_clip_times; a.sample_deadline = Float64(sample_deadline)
+    a.clip_to_sample = clip_to_sample; a.pair_signal = pair_signal; a.pipeline = pipeline
+    a.stationary_walls = stationary_walls; a.ghost_cache = ghost_cache; a.wall_dispatch = wall_dispatch
+    a.l2_policy = l2_policy
+    return _simulation_loop_body!(a)
 end
 
 @noinline function _handle_step_rebuild!(
@@ -2895,7 +2933,9 @@ end
             diagnostics, particle_ids = gpu.ID, cleaning_state = divergence_cleaning, density = gpu.Density,
             types = gpu.Type, constants = SimConstants, pair_signal)
         if fuse_corrector
-            launch_squared_step_reduction!(sup.FusedStepPartials, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position; pair_signal)
+            fc_max = cl.partitioned ? max(1, cld(length(gpu) * typeof(ctx.lanes).parameters[1], ctx.threads)) : length(sup.FusedStepPartials)
+            launch_squared_step_reduction!(sup.FusedStepPartials, gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Position;
+                pair_signal, max_blocks = fc_max)
         end
         GPUStepState.set_slot!(state.i, state.ih, I_PHASE, PHASE_NEED_DT)
         initialize_external_forces = false
@@ -3303,7 +3343,9 @@ end
         launch_step_reduction!(red, gpu.Position, gpu.Velocity, gpu.Acceleration, position_half, SimKernel;
             diagnostics, particle_ids = gpu.ID,cleaning_state=divergence_cleaning,density=gpu.Density,types=gpu.Type,constants=SimConstants,pair_signal)
         if fuse_corrector
-            launch_squared_step_reduction!(sup.FusedStepPartials, gpu.Position, gpu.Velocity, gpu.Acceleration, position_half; pair_signal)
+            fc_max = cl.partitioned ? max(1, cld(length(gpu) * typeof(lanes).parameters[1], threads)) : length(sup.FusedStepPartials)
+            launch_squared_step_reduction!(sup.FusedStepPartials, gpu.Position, gpu.Velocity, gpu.Acceleration, position_half;
+                pair_signal, max_blocks = fc_max)
         end
         if use_symmetric && pair_signal isa PairSignalPartials
             sym_blocks = symmetric_interaction_blocks(length(gpu), SYMMETRIC_DEFAULT_THREADS)

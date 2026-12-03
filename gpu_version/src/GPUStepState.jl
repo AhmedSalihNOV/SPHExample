@@ -182,10 +182,25 @@ Queue both device-state downloads into the pinned host mirror (`state.fh`,
 `state.ih`) on the current stream, then wait once for completion. Both mirrors
 are complete on return, including prior work producing the device state.
 """
+@noinline function _readback_in_context!(s::StepState, dev_ctx)
+    CUDA.context!(dev_ctx) do
+        GC.@preserve s begin
+            stream = CUDA.stream()
+            try
+                unsafe_copyto!(pointer(s.raw_host), pointer(s.raw_dev), STATE_RAW_BYTES; stream, async = true)
+            finally
+                CUDA.synchronize(stream)
+            end
+        end
+    end
+    return nothing
+end
+
 function readback!(s::StepState)
     checkbounds(s.fh, eachindex(s.f))
     checkbounds(s.ih, eachindex(s.i))
-    CUDA.context!(CUDA.context(s.raw_dev)) do
+    dev_ctx = CUDA.context(s.raw_dev)
+    if CUDA.context() === dev_ctx
         GC.@preserve s begin
             stream = CUDA.stream()
             try
@@ -195,19 +210,35 @@ function readback!(s::StepState)
                 CUDA.synchronize(stream)
             end
         end
+    else
+        _readback_in_context!(s, dev_ctx)
     end
     s.readbacks += 1
     return s
 end
 
-function enqueue_readback!(s::StepState, raw::Vector{UInt8}, event::CuEvent)
-    length(raw) >= STATE_RAW_BYTES || throw(DimensionMismatch("pinned readback buffer must hold at least $STATE_RAW_BYTES bytes"))
-    CUDA.context!(CUDA.context(s.raw_dev)) do
+@noinline function _enqueue_readback_in_context!(s::StepState, raw::Vector{UInt8}, event::CuEvent, dev_ctx)
+    CUDA.context!(dev_ctx) do
         stream = CUDA.stream()
         GC.@preserve s raw begin
             unsafe_copyto!(pointer(raw), pointer(s.raw_dev), STATE_RAW_BYTES; stream, async = true)
         end
         CUDA.record(event, stream)
+    end
+    return nothing
+end
+
+function enqueue_readback!(s::StepState, raw::Vector{UInt8}, event::CuEvent)
+    length(raw) >= STATE_RAW_BYTES || throw(DimensionMismatch("pinned readback buffer must hold at least $STATE_RAW_BYTES bytes"))
+    dev_ctx = CUDA.context(s.raw_dev)
+    if CUDA.context() === dev_ctx
+        stream = CUDA.stream()
+        GC.@preserve s raw begin
+            unsafe_copyto!(pointer(raw), pointer(s.raw_dev), STATE_RAW_BYTES; stream, async = true)
+        end
+        CUDA.record(event, stream)
+    else
+        _enqueue_readback_in_context!(s, raw, event, dev_ctx)
     end
     return nothing
 end
@@ -286,11 +317,11 @@ function launch_advance_output!(s::StepState, deadline::Real)
     return nothing
 end
 
-# Write one slot of a device vector; the staging array outlives the copy.
+# Write one slot of a device vector directly from its pinned host mirror.
 function set_slot!(dev::CuVector{T}, host::Vector{T}, idx::Integer, val) where {T}
     v = convert(T, val)
-    host[idx] = v
-    copyto!(dev, idx, T[v], 1, 1)
+    @inbounds host[idx] = v
+    copyto!(dev, idx, host, idx, 1)
     return nothing
 end
 

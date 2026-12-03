@@ -363,7 +363,8 @@ end
 end
 
 @inline function brick_row_bricks(grid::LoadedBrickGrid{3, R, Rx}, nb::BrickNeighborhood{R, Rx},
-                                  dy::Int32, dz::Int32) where {R, Rx}
+                                  dy::Int32, dz::Int32,
+                                  dx_lo::Int32 = -Int32(Rx), dx_hi::Int32 = Int32(Rx)) where {R, Rx}
     Sx = brick_shift_x(Val(Rx))
     Sy = brick_shift_yz(Val(R))
     Bx = brick_dim_x(Val(Rx))
@@ -380,15 +381,21 @@ end
     bd = grid.meta.brick_dims
     n1 = bd[1]
     d_center = nb.d_self + db_y * n1 + db_z * (n1 * bd[2])
-    side_dx = ifelse(lx < (Bx >> Int32(1)), Int32(-1), Int32(1))
     b_center = @inbounds grid.dir[d_center]
-    b_side   = @inbounds grid.dir[d_center + side_dx]
+    need_side = (lx + dx_lo < Int32(0)) | (lx + dx_hi >= Bx)
+    b_side = if need_side
+        side_dx = ifelse(lx < (Bx >> Int32(1)), Int32(-1), Int32(1))
+        @inbounds grid.dir[d_center + side_dx]
+    else
+        Int32(0)
+    end
     row_local_off = (ly_n + By * lz_n) << Sx
     return b_center, b_side, row_local_off
 end
 
 @inline function brick_row_bricks(grid::LoadedBrickGrid{3, R, Rx}, nb::GhostBrickNeighborhood{R, Rx},
-                                  dy::Int32, dz::Int32) where {R, Rx}
+                                  dy::Int32, dz::Int32,
+                                  dx_lo::Int32 = -Int32(Rx), dx_hi::Int32 = Int32(Rx)) where {R, Rx}
     Sx = brick_shift_x(Val(Rx))
     Sy = brick_shift_yz(Val(R))
     Bx = brick_dim_x(Val(Rx))
@@ -403,15 +410,22 @@ end
     ly_n = ny & (By - Int32(1))
     lz_n = nz & (By - Int32(1))
     bd = grid.meta.brick_dims
-    side_dx = ifelse(lx < (Bx >> Int32(1)), Int32(-1), Int32(1))
-    b_center = _lookup_brick_checked(grid.dir, nb.lbx,           nb.lby + db_y, nb.lbz + db_z, bd)
-    b_side   = _lookup_brick_checked(grid.dir, nb.lbx + side_dx, nb.lby + db_y, nb.lbz + db_z, bd)
+    b_center = _lookup_brick_checked(grid.dir, nb.lbx, nb.lby + db_y, nb.lbz + db_z, bd)
+    need_side = (lx + dx_lo < Int32(0)) | (lx + dx_hi >= Bx)
+    b_side = if need_side
+        side_dx = ifelse(lx < (Bx >> Int32(1)), Int32(-1), Int32(1))
+        _lookup_brick_checked(grid.dir, nb.lbx + side_dx, nb.lby + db_y, nb.lbz + db_z, bd)
+    else
+        Int32(0)
+    end
     row_local_off = (ly_n + By * lz_n) << Sx
     return b_center, b_side, row_local_off
 end
 
 @inline brick_row_bricks(grid::LoadedBrickGrid{3, R, Rx}, nb::Union{BrickNeighborhood{R, Rx}, GhostBrickNeighborhood{R, Rx}}, row) where {R, Rx} =
     brick_row_bricks(grid, nb, row.dy, row.dz)
+@inline brick_row_bricks(grid::LoadedBrickGrid{3, R, Rx}, nb::Union{BrickNeighborhood{R, Rx}, GhostBrickNeighborhood{R, Rx}}, row, dx_lo::Int32, dx_hi::Int32) where {R, Rx} =
+    brick_row_bricks(grid, nb, row.dy, row.dz, dx_lo, dx_hi)
 
 @inline function brick_piece_range(::LoadedBrickGrid{3, R, Rx}, CellStart,
                                    nb::Union{BrickNeighborhood{R, Rx}, GhostBrickNeighborhood{R, Rx}},
@@ -454,7 +468,9 @@ end
 # For dense `CellGrid`, `-1` has both BRICK_FLUID_BIT and BRICK_WALL_BIT set so
 # partition-presence checks constant-fold to `true` with zero emitted instructions.
 @inline row_active_bricks(::CellGrid, nb, row) = (Int32(-1), Int32(0), Int32(0))
+@inline row_active_bricks(::CellGrid, nb, row, dx_lo::Int32, dx_hi::Int32) = (Int32(-1), Int32(0), Int32(0))
 @inline row_active_bricks(grid::LoadedBrickGrid{3}, nb, row) = brick_row_bricks(grid, nb, row)
+@inline row_active_bricks(grid::LoadedBrickGrid{3}, nb, row, dx_lo::Int32, dx_hi::Int32) = brick_row_bricks(grid, nb, row, dx_lo, dx_hi)
 @inline row_has_fluid_bricks(b0::Int32, b1::Int32) = ((b0 | b1) & BRICK_FLUID_BIT) != Int32(0)
 @inline row_has_wall_bricks(b0::Int32, b1::Int32) = (b0 | b1) < Int32(0)
 
@@ -679,10 +695,10 @@ end
 
 @inline function wall_row_mask_type(D::Int, R::Int)
     nrows = (2 * R + 1)^(D - 1)
-    return nrows <= 8 ? UInt8 : nrows <= 16 ? UInt16 : UInt32
+    return nrows <= 8 ? UInt8 : nrows <= 16 ? UInt16 : nrows <= 32 ? UInt32 : UInt64
 end
 
-@inline wall_row_mask_supported(D::Int, R::Int) = (D == 2 || D == 3) && (2 * R + 1)^(D - 1) <= 32
+@inline wall_row_mask_supported(D::Int, R::Int) = (D == 2 || D == 3) && (2 * R + 1)^(D - 1) <= 64
 
 """
     wall_mask_row(grid, bit) -> CellRow
@@ -706,6 +722,16 @@ end
     n1 = grid.dims[1]
     n12 = n1 * grid.dims[2]
     return CellRow(dy * n1 + dz * n12, dy, dz)
+end
+
+@inline function wall_mask_row(::LoadedBrickGrid{3, R}, bit::Int32) where {R}
+    W = UInt32(2R + 1)
+    u = reinterpret(UInt32, bit)
+    dz_u = Base.udiv_int(u, W)
+    dy_u = u - dz_u * W
+    dy = reinterpret(Int32, dy_u) - Int32(R)
+    dz = reinterpret(Int32, dz_u) - Int32(R)
+    return CellRow(Int32(0), dy, dz)
 end
 
 """
@@ -765,7 +791,8 @@ end
     if r_y² > H²
         return Int32(1), Int32(0)
     end
-    rx_max = sqrt(max(zero(T), H² - r_y²)) + T(0.5) * sx + δ + ε
+    rx_span = r_y² == zero(T) ? H : sqrt(max(zero(T), H² - r_y²))
+    rx_max = rx_span + T(0.5) * sx + δ + ε
     inv_sx = T(Rx) * H⁻¹
     rx_f = T(Rx)
     lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
@@ -788,7 +815,8 @@ end
     if r_yz² > H²
         return Int32(1), Int32(0)
     end
-    rx_max = sqrt(max(zero(T), H² - r_yz²)) + T(0.5) * sx + δ + ε
+    rx_span = r_yz² == zero(T) ? H : sqrt(max(zero(T), H² - r_yz²))
+    rx_max = rx_span + T(0.5) * sx + δ + ε
     inv_sx = T(Rx) * H⁻¹
     rx_f = T(Rx)
     lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
@@ -824,7 +852,8 @@ in `dx_lo:dx_hi`. Non-finite inputs fall back to the full `[-Rx, Rx]` range so
     if r_y² > H²
         return Int32(1), Int32(0)
     end
-    rx_max = sqrt(max(zero(T), H² - r_y²)) + T(0.5) * sx + δ + ε
+    rx_span = r_y² == zero(T) ? H : sqrt(max(zero(T), H² - r_y²))
+    rx_max = rx_span + T(0.5) * sx + δ + ε
     inv_sx = T(Rx) * H⁻¹
     rx_f = T(Rx)
     lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
@@ -853,7 +882,8 @@ end
     if r_yz² > H²
         return Int32(1), Int32(0)
     end
-    rx_max = sqrt(max(zero(T), H² - r_yz²)) + T(0.5) * sx + δ + ε
+    rx_span = r_yz² == zero(T) ? H : sqrt(max(zero(T), H² - r_yz²))
+    rx_max = rx_span + T(0.5) * sx + δ + ε
     inv_sx = T(Rx) * H⁻¹
     rx_f = T(Rx)
     lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
@@ -2125,7 +2155,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
     counts = CuVector{Int32}(undef, partitioned ? 2 * counts_capacity : counts_capacity)
     wall_start = WallCellStartView(cell_start, grid_dev, partitioned ? counts_capacity + 1 : 0)
     M = wall_row_mask_type(D, R)
-    wall_mask = (partitioned && !sparse && wall_row_mask_supported(D, R)) ? CuVector{M}(undef, counts_capacity) : CuVector{M}(undef, 0)
+    wall_mask = (partitioned && wall_row_mask_supported(D, R)) ? CuVector{M}(undef, counts_capacity) : CuVector{M}(undef, 0)
     sparse_ws = sparse ? SparseBrickWorkspace{D, R, Rx}(cell_start, counts_capacity, partitioned) : nothing
     grid_state = GridBuildState{D, R, Rx}(grid, GRID_NOT_NEEDED)
     return CellListWorkspace{D, T, R, Rx, M}(
@@ -2718,12 +2748,20 @@ end
 # an 8-element shared-memory warp-total scan (2 barriers, 32 B shared memory),
 # stores the block totals, and writes either the exclusive or inclusive result.
 # A second scan over the block totals supplies the offsets for all following blocks.
-function scan_block_kernel!(out, input, sums, n::Int32, inclusive::Bool)
+function scan_block_kernel!(out, input, sums, n::Int32, inclusive::Bool,
+                            ::Val{ClearInput} = Val(false), zero_head = nothing, zero_count = nothing) where {ClearInput}
     tid = threadIdx().x
     i = (blockIdx().x - Int32(1)) * blockDim().x + tid
+    if blockIdx().x == Int32(1) && tid == Int32(1)
+        zero_head === nothing || (@inbounds zero_head[1] = Int32(0))
+        zero_count === nothing || (@inbounds zero_count[1] = Int32(0))
+    end
     value = Int32(0)
     if i <= n
         @inbounds value = input[i]
+        if ClearInput
+            @inbounds input[i] = Int32(0)
+        end
     end
     tid0 = tid - Int32(1)
     lane = tid0 & Int32(31)
@@ -2807,12 +2845,18 @@ function scan_add_offsets_kernel!(out::CuDeviceArray{Int32, N, AS}, offsets, n::
     return nothing
 end
 
-function scan_level!(ws::IntScanWorkspace, out, input, n::Int, level::Int, inclusive::Bool)
+function scan_level!(ws::IntScanWorkspace, out, input, n::Int, level::Int, inclusive::Bool;
+                     clear_input::Bool = false, zero_head = nothing, zero_count = nothing)
     n == 0 && return nothing
     blocks = cld(n, SCAN_THREADS)
     sums = ws.sums[level]
-    @cuda threads=SCAN_THREADS blocks=blocks scan_block_kernel!(out, input, sums,
-                                                                Int32(n), inclusive)
+    if clear_input || zero_head !== nothing || zero_count !== nothing
+        @cuda threads=SCAN_THREADS blocks=blocks scan_block_kernel!(out, input, sums,
+                                                                    Int32(n), inclusive, Val(clear_input), zero_head, zero_count)
+    else
+        @cuda threads=SCAN_THREADS blocks=blocks scan_block_kernel!(out, input, sums,
+                                                                    Int32(n), inclusive)
+    end
     if blocks > 1
         offsets = ws.offsets[level]
         scan_level!(ws, offsets, sums, blocks, level + 1, false)
@@ -2821,12 +2865,13 @@ function scan_level!(ws::IntScanWorkspace, out, input, n::Int, level::Int, inclu
     return nothing
 end
 
-function scan_int32!(ws::IntScanWorkspace, out, input; inclusive::Bool = false)
+function scan_int32!(ws::IntScanWorkspace, out, input; inclusive::Bool = false,
+                     clear_input::Bool = false, zero_head = nothing, zero_count = nothing)
     n = length(input)
     length(out) == n || throw(DimensionMismatch("scan input and output lengths differ"))
     n == 0 && return out
     ensure_scan_capacity!(ws, n)
-    scan_level!(ws, out, input, n, 1, inclusive)
+    scan_level!(ws, out, input, n, 1, inclusive; clear_input, zero_head, zero_count)
     return out
 end
 
@@ -3080,8 +3125,11 @@ end
 Permute every array in `srcs` into the matching array of `dsts` following
 `perm` (`dst[i] = src[perm[i]]`). One launch for all fields.
 """
-function gather_kernel!(perm, srcs::Tuple, dsts::Tuple, n::Int32)
+function gather_kernel!(perm, srcs::Tuple, dsts::Tuple, n::Int32, cell_overflow = nothing)
     i = thread_index()
+    if cell_overflow !== nothing && i <= Int32(length(cell_overflow))
+        @inbounds cell_overflow[i] = UInt32(0)
+    end
     i > n && return nothing
     @inbounds old = perm[i]
     gather_fields!(i, old, srcs, dsts)
@@ -3677,10 +3725,47 @@ end
     return nothing
 end
 
+@inline function _build_wall_row_mask!(WallRowMask, WallCellStart, grid::LoadedBrickGrid{3, R, Rx}, c::Int32) where {R, Rx}
+    M = eltype(WallRowMask)
+    if c <= Int32(1)
+        @inbounds WallRowMask[c] = zero(M)
+        return nothing
+    end
+    r = Int32(R)
+    rx = Int32(Rx)
+    nb = brick_neighborhood(grid, c)
+    WallStart = resolve_wall_cell_start(WallCellStart, grid)
+    @inbounds wfz = WallStart[Int32(2)] + Int32(1)
+    mask = zero(M)
+    bit = one(M)
+    @inbounds for dz in -r:r
+        for dy in -r:r
+            b0, b1, row_local_off = brick_row_bricks(grid, nb, dy, dz)
+            if row_has_wall_bricks(b0, b1)
+                wlo0, whi0, _ = brick_piece_range(grid, WallStart, nb, b0, b1, row_local_off, -rx, rx, Int32(0), Val(2))
+                wlo0 = max(wlo0, wfz)
+                has_w = wlo0 <= whi0
+                if !has_w && b1 != Int32(0)
+                    wlo1, whi1, _ = brick_piece_range(grid, WallStart, nb, b0, b1, row_local_off, -rx, rx, Int32(1), Val(2))
+                    wlo1 = max(wlo1, wfz)
+                    has_w = wlo1 <= whi1
+                end
+                if has_w
+                    mask |= bit
+                end
+            end
+            bit <<= 1
+        end
+    end
+    @inbounds WallRowMask[c] = mask
+    return nothing
+end
+
 function build_wall_row_mask_kernel!(WallRowMask, WallCellStart, gridarg)
     grid = load_grid(gridarg)
     c = thread_index()
-    c > grid.ncells && return nothing
+    nc = grid isa LoadedBrickGrid ? grid.meta.ncells : grid.ncells
+    c > nc && return nothing
     _build_wall_row_mask!(WallRowMask, WallCellStart, grid, c)
     return nothing
 end
@@ -3786,10 +3871,13 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
             @cuda threads=threads blocks=blocks sparse_partitioned_hist_kernel!(
                 ws.CellIDScratch, ws.Counts, ws.Perm, sp.dir, particle_types,
                 Int32(n_slots), Val(R), Val(Rx), Int32(n))
-            fill!(view(ws.CellStart, 1:1), Int32(0))
-            scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(total_cells + 1)), all_counts; inclusive = true)
-            fill!(all_counts, Int32(0))
-            ws.deterministic && fill!(ws.MultiCellCount, Int32(0))
+            scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(total_cells + 1)), all_counts;
+                inclusive = true, clear_input = true, zero_head = ws.CellStart,
+                zero_count = ws.deterministic ? ws.MultiCellCount : nothing)
+            if !isempty(ws.WallRowMask)
+                @cuda threads=threads blocks=cld(n_slots, threads) build_wall_row_mask_kernel!(
+                    ws.WallRowMask, sp.WallCellStart, sparse_grid_view(sp))
+            end
             @cuda threads=threads blocks=blocks partitioned_scatter_kernel!(
                 ws.Perm, ws.Counts, ws.CellStart,
                 ws.CellIDScratch, particle_types, ws.n_fluid_dev, sp.meta_dev,
@@ -3811,10 +3899,9 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
             fill!(Counts, Int32(0))
             @cuda threads=threads blocks=blocks sparse_hist_kernel!(
                 ws.CellIDScratch, ws.Counts, ws.Perm, sp.dir, Val(R), Val(Rx), Int32(n))
-            fill!(view(ws.CellStart, 1:1), Int32(0))
-            scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(n_slots + 1)), Counts; inclusive = true)
-            fill!(Counts, Int32(0))
-            ws.deterministic && fill!(ws.MultiCellCount, Int32(0))
+            scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(n_slots + 1)), Counts;
+                inclusive = true, clear_input = true, zero_head = ws.CellStart,
+                zero_count = ws.deterministic ? ws.MultiCellCount : nothing)
             @cuda threads=threads blocks=blocks scatter_kernel!(
                 ws.Perm, ws.Counts, ws.CellStart, ws.CellIDScratch, multi_cells, multi_count,
                 Val(sort_inactive), Int32(n))
@@ -3834,17 +3921,17 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
 
         # Single inclusive prefix scan over `2 * ncells`: produces `FluidCellStart`
         # in `1:(ncells+1)` and already-shifted `WallCellStart` in `(ncells+1):(2*ncells+1)`
-        # with `n_fluid = CellStart[ncells + 1]`.
-        fill!(view(ws.CellStart, 1:1), Int32(0))
-        scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(total_cells + 1)), all_counts; inclusive = true)
+        # with `n_fluid = CellStart[ncells + 1]`, while fusing `Counts` clearing,
+        # `CellStart[1] = 0`, and `MultiCellCount[1] = 0` into level-1 scan blocks.
+        scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(total_cells + 1)), all_counts;
+            inclusive = true, clear_input = true, zero_head = ws.CellStart,
+            zero_count = ws.deterministic ? ws.MultiCellCount : nothing)
 
         if !isempty(ws.WallRowMask)
             @cuda threads=threads blocks=cld(Int(ncells), threads) build_wall_row_mask_kernel!(
                 ws.WallRowMask, ws.WallCellStart, ws.grid_dev)
         end
 
-        fill!(all_counts, Int32(0))
-        ws.deterministic && fill!(ws.MultiCellCount, Int32(0))
         @cuda threads=threads blocks=blocks partitioned_scatter_kernel!(
             ws.Perm, ws.Counts, ws.CellStart,
             ws.CellIDScratch, particle_types, ws.n_fluid_dev, ws.grid_dev,
@@ -3872,12 +3959,11 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
         @cuda threads=threads blocks=blocks cellid_hist_kernel!(ws.CellIDScratch, ws.Counts, Position, types,
                                                                  inv_cell, ws.grid_dev, Int32(n))
 
-        # Exclusive prefix sum with leading zero.
-        fill!(view(ws.CellStart, 1:1), Int32(0))
-        scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(ncells + 1)), Counts; inclusive = true)
+        # Exclusive prefix sum with leading zero, fusing `Counts`/`MultiCellCount` clears.
+        scan_int32!(ws.scan_ws, view(ws.CellStart, 2:(ncells + 1)), Counts;
+            inclusive = true, clear_input = true, zero_head = ws.CellStart,
+            zero_count = ws.deterministic ? ws.MultiCellCount : nothing)
 
-        fill!(Counts, Int32(0))
-        ws.deterministic && fill!(ws.MultiCellCount, Int32(0))
         @cuda threads=threads blocks=blocks scatter_kernel!(ws.Perm, ws.Counts, ws.CellStart,
                                                              ws.CellIDScratch, multi_cells, multi_count,
                                                              Val(sort_inactive), Int32(n))
@@ -3889,8 +3975,12 @@ function update_cell_list!(ws::CellListWorkspace{D, T, R, Rx}, Position::Abstrac
         end
     end
 
-    @cuda threads=threads blocks=blocks gather_kernel!(ws.Perm, srcs, dsts, Int32(n))
-    fill!(ws.cell_overflow, UInt32(0))
+    if n >= length(ws.cell_overflow)
+        @cuda threads=threads blocks=blocks gather_kernel!(ws.Perm, srcs, dsts, Int32(n), ws.cell_overflow)
+    else
+        n > 0 && @cuda threads=threads blocks=blocks gather_kernel!(ws.Perm, srcs, dsts, Int32(n))
+        fill!(ws.cell_overflow, UInt32(0))
+    end
 
     ws.nrebuilds += 1
     return grid

@@ -2087,6 +2087,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
     hybrid_ghost_cache = Val(ghost_cache !== nothing && !get(ctx, :stationary_walls, false))
     fluid_only = Val(cl.partitioned && get(ctx, :open_boundary, nothing) === nothing)
     l2_policy = get(ctx, :l2_policy, nothing)
+    wall_dispatch = get(ctx, :wall_dispatch, nothing)
     inv_density = half ? sup.InvDensityₙ⁺ : sup.InvDensity
     pressure_cache = half ? sup.Pressureₙ⁺ : sup.Pressure
     if boundary_mode isa ClonedPressureBoundary
@@ -2100,7 +2101,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
-            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy)
+            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch)
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
             cl.CellStart, kernel_grid(cl), step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
@@ -2109,7 +2110,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = inv_density,
             pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
-            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy)
+            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch)
     end
     return nothing
 end

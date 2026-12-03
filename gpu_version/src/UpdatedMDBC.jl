@@ -323,7 +323,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
     lane = (t - Int32(1)) % Int32(K)
     valid = idx <= nghost
     N = D + 1
-    A = zero(SMatrix{N, N, T, N * N})
+    A = _mdbc_init_matrix(Val(D), T, Val(SPHKernels.has_radial_gradient(SimKernel)))
     b = zero(UpdatedMDBCRHS{D, N, T})
     owner = Int32(1)
     i = Int32(1)
@@ -331,17 +331,18 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
     gp = zero(SVector{D, TP})
     @inbounds if valid
         owner = _ghost_owner_index(owner_subset, idx)
-        i = GhostIndex[owner]
-        slot = Compact ? owner : i
-        valid = ParticleType[i] != Frozen
+        i_tmp = GhostIndex[owner]
+        valid = ParticleType[i_tmp] != Frozen
         if valid
-            s = cell_size(grid, SimKernel.H)
             if ghost_cache !== nothing
                 meta = ghost_cache.meta[owner]
                 if meta.row_mask == GHOST_CACHE_DYNAMIC_MASK
                     valid = false
                 end
             else
+                i = i_tmp
+                slot = Compact ? owner : i
+                s = cell_size(grid, SimKernel.H)
                 gp = GhostPoints[slot]
                 # Normals in this package store the boundary-to-ghost displacement.
                 # Reconstruct translating ghosts from the evaluated particle position.
@@ -371,16 +372,21 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         A = lanes_sum(A, Val(K))
     end
     @inbounds if valid && lane == Int32(0)
+        if ghost_cache !== nothing
+            i = GhostIndex[owner]
+            slot = Compact ? owner : i
+        end
+        A_mat = _mdbc_to_smatrix(A)
         (; ρ₀, c₀, g) = SimConstants
         # Sum Vj (xj-xg) dot grad(Wgj), the divergence of position.
         divergence = zero(T)
         for k in 2:N
-            divergence += A[k, k]
+            divergence += A_mat[k, k]
         end
-        active = isfinite(divergence) && divergence > zero(T) && A[1, 1] > zero(T)
+        active = isfinite(divergence) && divergence > zero(T) && A_mat[1, 1] > zero(T)
         state_slot = data.slots === nothing ? i : owner
         data.active[state_slot] = active
-        density = updated_ghost_density(A, b.density, ρ₀, SimConstants.dx)
+        density = updated_ghost_density(A_mat, b.density, ρ₀, SimConstants.dx)
         normal = ghost_cache === nothing && ParticleType[i] == Floating ? SVector{D,T}(gp - Position[i]) : GhostNormals[slot]
         offsets = contact_offsets(data)
         offsets === nothing || (offsets[state_slot] = normal)
@@ -400,7 +406,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         diff = ghost_cache !== nothing ? ghost_cache.diff[owner] : SVector{D, T}(Position[i] - gp)
         ρ, pressure = cloned_boundary_state(density, normal, diff,
                                             gravity, acceleration, c₀, ρ₀)
-        ghost_velocity = active ? (b.velocity / A[1, 1]) : zero(normal)
+        ghost_velocity = active ? (b.velocity / A_mat[1, 1]) : zero(normal)
         wall_velocity = Velocity[i]
         if NormalImpedance && active
             pressure += approaching_wall_pressure(wall_velocity, ghost_velocity, normal, c₀, ρ₀)
@@ -440,7 +446,8 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                periodicity = nothing, periodic_bounds = nothing, mirror_viscosity::Bool = true,
                                normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false),
                                vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false),
-                               ghost_cache = nothing, hybrid_ghost_cache::Val = Val(false), l2_policy = nothing)
+                               ghost_cache = nothing, hybrid_ghost_cache::Val = Val(false), l2_policy = nothing,
+                               wall_dispatch = nothing)
     n = length(GhostIndex)
     n == 0 && return nothing
     canonical_vr = vel_rho_pair(Velocity, Density)
@@ -456,6 +463,35 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
     K = typeof(lanes).parameters[1]
     pairs = pos_cells === nothing ? Position : pos_cells
     l2_win = resolve_l2_window(l2_policy, pairs, Velocity, vel_rho, CellStart, nothing, nothing; mdbc = true)
+    has_dyn = ghost_cache !== nothing && ghost_cache.dynamic_owners !== nothing && !isempty(ghost_cache.dynamic_owners)
+    if has_dyn && wall_dispatch !== nothing
+        s1 = CUDA.stream()
+        s2 = wall_dispatch.stream
+        ndyn = length(ghost_cache.dynamic_owners)
+        CUDA.record(wall_dispatch.fork, s1)
+        CUDA.wait(wall_dispatch.fork, s2)
+        with_l2_window(s1, l2_win) do
+            @cuda threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
+                Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
+                CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
+                inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
+                Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
+                spherical_row_clip, ghost_cache, nothing)
+        end
+        dyn_raw_args = (Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
+            CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
+            inverse_density, pressure, lanes, compact_ghosts, Int32(ndyn), periodicity, periodic_bounds,
+            Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
+            spherical_row_clip, nothing, ghost_cache.dynamic_owners)
+        dyn_dev_args = map(CUDA.cudaconvert, dyn_raw_args)
+        k_dyn = @cuda launch=false updated_mdbc_kernel!(dyn_dev_args...)
+        with_l2_window(s2, l2_win) do
+            GC.@preserve dyn_raw_args k_dyn(dyn_dev_args...; threads = threads, blocks = cld(ndyn * K, threads), stream = s2)
+        end
+        CUDA.record(wall_dispatch.join, s2)
+        CUDA.wait(wall_dispatch.join, s1)
+        return nothing
+    end
     with_l2_window(CUDA.stream(), l2_win) do
         @cuda threads=threads blocks=cld(n * K, threads) updated_mdbc_kernel!(
             Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
@@ -463,7 +499,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
             inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
             Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
             spherical_row_clip, ghost_cache, nothing)
-        if ghost_cache !== nothing && ghost_cache.dynamic_owners !== nothing && !isempty(ghost_cache.dynamic_owners)
+        if has_dyn
             ndyn = length(ghost_cache.dynamic_owners)
             @cuda threads=threads blocks=cld(ndyn * K, threads) updated_mdbc_kernel!(
                 Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,

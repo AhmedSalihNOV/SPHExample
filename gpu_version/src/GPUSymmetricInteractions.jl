@@ -205,6 +205,12 @@ end
     return m
 end
 
+@inline function _sym_sub_or(m::UInt64, ::Val{P}) where {P}
+    lo = _sym_sub_or(unsafe_trunc(UInt32, m), Val(P))
+    hi = _sym_sub_or(unsafe_trunc(UInt32, m >> 32), Val(P))
+    return UInt64(lo) | (UInt64(hi) << 32)
+end
+
 @inline function _sym_sub_minmax(lo::Int32, hi::Int32, ::Val{4})
     lo = min(lo, CUDA.shfl_xor_sync(FULL_MASK, lo, Int32(2)))
     hi = max(hi, CUDA.shfl_xor_sync(FULL_MASK, hi, Int32(2)))
@@ -1130,26 +1136,27 @@ function symmetric_partitioned_fw_kernel!(
     valid_i = i <= nf
 
     c = Int32(1)
-    wmask_p = UInt32(0)
+    M_wm = WallRowMask === nothing ? UInt32 : (eltype(WallRowMask) === UInt64 ? UInt64 : UInt32)
+    wmask_p = zero(M_wm)
     if valid_i
         @inbounds c = CellID[i]
         if FrozenParticles && c <= Int32(1)
             valid_i = false
         elseif WallRowMask !== nothing
-            @inbounds wmask_p = UInt32(WallRowMask[c])
+            @inbounds wmask_p = M_wm(WallRowMask[c])
         end
     end
 
     pr_i = 0.0f0
     # Fast warp exit for bulk interior fluid (~70-75% of warps touch no wall rows)
-    wmask_any = WallRowMask === nothing ? UInt32(1) : _sym_sub_or(wmask_p, Val(P))
-    if wmask_any != UInt32(0)
-        rem_mask = _sym_sub_or((valid_i & (c > Int32(1)) & (WallRowMask === nothing || wmask_p != UInt32(0))) ? (UInt32(1) << p) : UInt32(0), Val(P))
+    wmask_any = WallRowMask === nothing ? one(M_wm) : _sym_sub_or(wmask_p, Val(P))
+    if wmask_any != zero(M_wm)
+        rem_mask = _sym_sub_or((valid_i & (c > Int32(1)) & (WallRowMask === nothing || wmask_p != zero(M_wm))) ? (UInt32(1) << p) : UInt32(0), Val(P))
         if rem_mask != UInt32(0)
             xᵢ = zero(SVector{D, Float32})
             vᵢ = zero(SVector{D, Float32})
             ρᵢ = ρ₀; ρᵢ⁻¹ = ρ₀⁻¹; Pᵢ = 0.0f0
-            if valid_i && (WallRowMask === nothing || wmask_p != UInt32(0))
+            if valid_i && (WallRowMask === nothing || wmask_p != zero(M_wm))
                 xᵢ = load_vec(Position, i)
                 if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
                     vrᵢ = load_vel_rho(vel_rho, i)
@@ -1180,10 +1187,10 @@ function symmetric_partitioned_fw_kernel!(
 
                 running_w_hi = wfz - Int32(1)
                 if WallRowMask !== nothing
-                    wmask_u = _sym_sub_or(in_cluster ? wmask_p : UInt32(0), Val(P))
-                    while wmask_u != UInt32(0)
+                    wmask_u = _sym_sub_or(in_cluster ? wmask_p : zero(M_wm), Val(P))
+                    while wmask_u != zero(M_wm)
                         bit = Int32(trailing_zeros(wmask_u))
-                        wmask_u &= wmask_u - UInt32(1)
+                        wmask_u &= wmask_u - one(M_wm)
                         row = wall_mask_row(grid, bit)
                         @inbounds begin
                             wlo = max(WallStart[c_min + row.off - Rx] + Int32(1), running_w_hi + Int32(1))

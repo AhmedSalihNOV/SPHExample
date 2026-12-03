@@ -666,18 +666,20 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                     if xᵢⱼ² <= H² && boundary_enabled(boundary_data, slotⱼ) && !skip_wall_pair && !skip_solid_pair
                         dᵢⱼ   = sqrt(xᵢⱼ²)
                         q     = dᵢⱼ * h⁻¹ # in [0, 2]: the guard above enforces xᵢⱼ² <= H² = (2h)²
-                        laminar_radial = (Radial || FuseReferenceForces) && SimViscosity isa Laminar &&
+                        radial_grad = viscous_dt === nothing &&
+                            (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
                             SPHKernels.has_radial_gradient(SimKernel)
-                        if Radial || viscous_dt !== nothing || laminar_radial
+                        laminar_radial = radial_grad && SimViscosity isa Laminar
+                        defer_grad = radial_grad && !FlagKernel && FlagShift === false && cleaning === nothing &&
+                            SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
+                            SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
+                        if radial_grad || viscous_dt !== nothing
                             if FlagKernel
                                 kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
                             else
                                 radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
                             end
-                            ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
-                            if Radial || viscous_dt !== nothing
-                                inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
-                            end
+                            ∇ᵢWᵢⱼ = defer_grad ? zero(xᵢⱼ) : radial_factor * xᵢⱼ
                         elseif FlagKernel
                             kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
                         else
@@ -698,13 +700,16 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
                         volume_j = mass_j * ρⱼ⁻¹
                         vᵢⱼ  = vᵢ - vⱼ
-                        if viscous_dt !== nothing
-                            pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) * inverse_distance)
+                        need_v_dot_x = (viscous_dt !== nothing) || (pair_signal !== nothing) || (corrector_output !== nothing) ||
+                            radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosity)
+                        v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
+                        need_inv_d2 = (viscous_dt !== nothing) || (pair_signal !== nothing) || (corrector_output !== nothing) ||
+                            !(SimDensityDiffusion isa ZeroDensityDiffusion) || !(SimViscosity isa ZeroViscosity)
+                        inverse_distance = need_inv_d2 ? one(T) / (xᵢⱼ² + SimKernel.η²) : zero(T)
+                        if viscous_dt !== nothing || pair_signal !== nothing || corrector_output !== nothing
+                            pair_rate = max(pair_rate, v_dot_x * inverse_distance)
                         end
-                        if pair_signal !== nothing || corrector_output !== nothing
-                            pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) / (xᵢⱼ² + SimKernel.η²))
-                        end
-                        density_symmetric_term = Radial ? radial_factor * dot(vᵢⱼ, xᵢⱼ) : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
+                        density_symmetric_term = radial_grad ? radial_factor * v_dot_x : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
                         if cleaning !== nothing && typeᵢ == Fluid
                             # Keep this divergence separate from density diffusion.
                             divergence_sum += volume_j * density_symmetric_term
@@ -739,13 +744,15 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         ρb   = i_first ? ρⱼ : ρᵢ
                         ρa⁻¹ = i_first ? ρᵢ⁻¹ : ρⱼ⁻¹
                         ρb⁻¹ = i_first ? ρⱼ⁻¹ : ρᵢ⁻¹
-                        if !(Radial || viscous_dt !== nothing)
-                            inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
-                        end
                         if SimDensityDiffusion isa AbstractFourtakasDiffusion
                             if typeᵢ == Fluid && ParticleType[j] == Fluid
-                                inner_diffusion += SPHDensityDiffusionModels.fourtakas_diffusion(
-                                    SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
+                                if radial_grad
+                                    inner_diffusion += SPHDensityDiffusionModels.fourtakas_diffusion(
+                                        SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ[end], radial_factor, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
+                                else
+                                    inner_diffusion += SPHDensityDiffusionModels.fourtakas_diffusion(
+                                        SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
+                                end
                             end
                         elseif Radial
                             D1, _ = SPHDensityDiffusionModels.radial_density_diffusion(SimDensityDiffusion,
@@ -753,21 +760,37 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 source_i, j, ParticleType, radial_factor, inverse_distance)
                             dρdt += D1
                         elseif SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion}
-                            diffusion_types = PreloadTypes && SimDensityDiffusion isa LinearDensityDiffusion ?
-                                (typeᵢ == Fluid) & (ParticleType[j] == Fluid) : ParticleType
-                            D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
-                                                              SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ²,
-                                                              ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, diffusion_types, inverse_distance)
-                            dρdt += D1
-                            if density_budget !== nothing
-                                diffusion_budget += D1
-                                absolute_budget += abs(D1)
+                            if radial_grad && !(SimDensityDiffusion isa ZeroDensityDiffusion) && density_budget === nothing
+                                both_fluid = SimDensityDiffusion isa LinearDensityDiffusion ?
+                                    ((typeᵢ == Fluid) & (ParticleType[j] == Fluid)) : true
+                                dρdt += SPHDensityDiffusionModels.reference_radial_density_diffusion(
+                                    SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρb⁻¹,
+                                    radial_factor, inverse_distance, both_fluid)
+                            elseif !(SimDensityDiffusion isa ZeroDensityDiffusion)
+                                diffusion_types = PreloadTypes && SimDensityDiffusion isa LinearDensityDiffusion ?
+                                    (typeᵢ == Fluid) & (ParticleType[j] == Fluid) : ParticleType
+                                D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
+                                                                  SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ²,
+                                                                  ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, diffusion_types, inverse_distance)
+                                dρdt += D1
+                                if density_budget !== nothing
+                                    diffusion_budget += D1
+                                    absolute_budget += abs(D1)
+                                end
                             end
                         elseif SimDensityDiffusion isa AbstractComplexDiffusion
-                            D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
-                                                               SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ²,
-                                                               ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, ParticleType, sgn * xᵢⱼ[end], inverse_distance)
-                            dρdt += i_first ? D1 : D2
+                            if radial_grad
+                                both_fluid = (typeᵢ == Fluid) & (ParticleType[j] == Fluid)
+                                D1, D2 = SPHDensityDiffusionModels.reference_radial_complex_diffusion(
+                                    SimDensityDiffusion, SimKernel, SimConstants, sgn * xᵢⱼ[end], xᵢⱼ²,
+                                    ρa, ρb, ρb⁻¹, radial_factor, inverse_distance, both_fluid)
+                                dρdt += i_first ? D1 : D2
+                            else
+                                D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
+                                                                   SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ²,
+                                                                   ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, ParticleType, sgn * xᵢⱼ[end], inverse_distance)
+                                dρdt += i_first ? D1 : D2
+                            end
                         else
                             D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
                                                                SimParticles, sgn * xᵢⱼ, sgn * ∇ᵢWᵢⱼ, xᵢⱼ²,
@@ -790,14 +813,15 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             viscous_velocity = boundary_data === nothing ? vᵢⱼ :
                                 viscous_vᵢ - boundary_viscous_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
                             if viscous_dt !== nothing && SimViscosity isa ArtificialViscosity
-                                dot_velocity = dot(viscous_velocity, xᵢⱼ)
+                                dot_velocity = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
                                 mu = SimKernel.h * dot_velocity * inverse_distance
                                 coefficient = dot_velocity < zero(T) ?
                                     (-SimConstants.α * c₀ * mu / ((ρᵢ + ρⱼ) / 2)) * m₀ : zero(T)
                                 visc = -coefficient * ∇ᵢWᵢⱼ
                             elseif (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
+                                visc_v_dot_x = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
                                 visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
-                                    xᵢⱼ, viscous_velocity, one(T), ρᵢ, ρⱼ, inverse_distance)
+                                    visc_v_dot_x, ρᵢ, ρⱼ, inverse_distance)
                             elseif laminar_radial
                                 visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                                     xᵢⱼ², viscous_velocity, radial_factor, ρᵢ, ρⱼ, inverse_distance)
@@ -831,8 +855,13 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
                                 tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
                             if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity && viscous_dt === nothing
-                                # Combine the collinear forces before applying their shared gradient.
-                                acc += (-mass_j * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
+                                if defer_grad
+                                    acc += ((-mass_j * (Pfac + f_ab) + visc) * radial_factor) * xᵢⱼ
+                                else
+                                    acc += (-mass_j * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
+                                end
+                            elseif defer_grad
+                                acc += ((-mass_j * (Pfac + f_ab)) * radial_factor) * xᵢⱼ + visc
                             else
                                 dvdt = -mass_j * (Pfac + f_ab) * ∇ᵢWᵢⱼ
                                 acc += dvdt + visc
@@ -1027,18 +1056,19 @@ preserving reference pair orientation after sorting periodic sources.
     (; h⁻¹) = SimKernel
     dᵢⱼ = sqrt(xᵢⱼ²)
     q   = dᵢⱼ * h⁻¹
-    laminar_radial = (Radial || FuseReferenceForces) && SimViscosity isa Laminar &&
+    radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
-    if Radial || laminar_radial
+    laminar_radial = radial_grad && SimViscosity isa Laminar
+    defer_grad = radial_grad && !FlagKernel && FlagShift === false && cleaning === nothing &&
+        SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
+        SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
+    if radial_grad
         if FlagKernel
             kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
         else
             radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
         end
-        ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
-        if Radial
-            inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
-        end
+        ∇ᵢWᵢⱼ = defer_grad ? zero(xᵢⱼ) : radial_factor * xᵢⱼ
     elseif FlagKernel
         kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
     else
@@ -1052,10 +1082,14 @@ preserving reference pair orientation after sorting periodic sources.
         volume_j = m₀ * ρⱼ⁻¹
     end
     vᵢⱼ = vᵢ - vⱼ
+    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (SimViscosity isa ArtificialViscosity)
+    v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
+    need_inv_d2 = (pair_signal !== nothing) || !(SimDensityDiffusion isa ZeroDensityDiffusion) || !(SimViscosity isa ZeroViscosity)
+    inverse_distance = need_inv_d2 ? one(T) / (xᵢⱼ² + SimKernel.η²) : zero(T)
     if pair_signal !== nothing
-        pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) / (xᵢⱼ² + SimKernel.η²))
+        pair_rate = max(pair_rate, v_dot_x * inverse_distance)
     end
-    density_symmetric_term = Radial ? radial_factor * dot(vᵢⱼ, xᵢⱼ) : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
+    density_symmetric_term = radial_grad ? radial_factor * v_dot_x : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
     if cleaning !== nothing
         divergence_sum += volume_j * density_symmetric_term
         psi_j = cleaning_psi(cleaning, j, Fluid, T)
@@ -1073,12 +1107,14 @@ preserving reference pair orientation after sorting periodic sources.
     ρb   = i_first ? ρⱼ : ρᵢ
     ρa⁻¹ = i_first ? ρᵢ⁻¹ : ρⱼ⁻¹
     ρb⁻¹ = i_first ? ρⱼ⁻¹ : ρᵢ⁻¹
-    if !Radial
-        inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
-    end
     if SimDensityDiffusion isa AbstractFourtakasDiffusion
-        inner_diffusion += SPHDensityDiffusionModels.fourtakas_diffusion(
-            SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
+        if radial_grad
+            inner_diffusion += SPHDensityDiffusionModels.fourtakas_diffusion(
+                SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ[end], radial_factor, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
+        else
+            inner_diffusion += SPHDensityDiffusionModels.fourtakas_diffusion(
+                SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
+        end
     elseif Radial
         # Both endpoints are statically Fluid; bypass ParticleType reads.
         D1, _ = SPHDensityDiffusionModels.radial_density_diffusion(SimDensityDiffusion,
@@ -1086,13 +1122,26 @@ preserving reference pair orientation after sorting periodic sources.
             i, j, true, radial_factor, inverse_distance)
         dρdt += D1
     elseif SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion}
-        D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
-            SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, true, inverse_distance)
-        dρdt += D1
+        if radial_grad && !(SimDensityDiffusion isa ZeroDensityDiffusion)
+            dρdt += SPHDensityDiffusionModels.reference_radial_density_diffusion(
+                SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρb⁻¹,
+                radial_factor, inverse_distance, true)
+        elseif !(SimDensityDiffusion isa ZeroDensityDiffusion)
+            D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
+                SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, true, inverse_distance)
+            dρdt += D1
+        end
     elseif SimDensityDiffusion isa AbstractComplexDiffusion
-        D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
-            SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, true, sgn * xᵢⱼ[end], inverse_distance)
-        dρdt += i_first ? D1 : D2
+        if radial_grad
+            D1, D2 = SPHDensityDiffusionModels.reference_radial_complex_diffusion(
+                SimDensityDiffusion, SimKernel, SimConstants, sgn * xᵢⱼ[end], xᵢⱼ²,
+                ρa, ρb, ρb⁻¹, radial_factor, inverse_distance, true)
+            dρdt += i_first ? D1 : D2
+        else
+            D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
+                SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, true, sgn * xᵢⱼ[end], inverse_distance)
+            dρdt += i_first ? D1 : D2
+        end
     else
         D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
             SimParticles, sgn * xᵢⱼ, sgn * ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, ParticleType, inverse_distance)
@@ -1101,7 +1150,7 @@ preserving reference pair orientation after sorting periodic sources.
 
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
         visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
-            xᵢⱼ, vᵢⱼ, one(T), ρᵢ, ρⱼ, inverse_distance)
+            v_dot_x, ρᵢ, ρⱼ, inverse_distance)
     elseif laminar_radial
         visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
             xᵢⱼ², vᵢⱼ, radial_factor, ρᵢ, ρⱼ, inverse_distance)
@@ -1125,10 +1174,13 @@ preserving reference pair orientation after sorting periodic sources.
     f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
         tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
-        acc += (-m₀ * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
-    elseif laminar_radial && Radial && !FlagKernel && FlagShift === false && cleaning === nothing &&
-            !(SimDensityDiffusion isa AbstractFourtakasDiffusion)
-        acc += (-m₀ * (Pfac + f_ab) * radial_factor) * xᵢⱼ + visc
+        if defer_grad
+            acc += ((-m₀ * (Pfac + f_ab) + visc) * radial_factor) * xᵢⱼ
+        else
+            acc += (-m₀ * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
+        end
+    elseif defer_grad
+        acc += ((-m₀ * (Pfac + f_ab)) * radial_factor) * xᵢⱼ + visc
     else
         acc += -m₀ * (Pfac + f_ab) * ∇ᵢWᵢⱼ + visc
     end
@@ -1162,18 +1214,19 @@ end
     (; h⁻¹) = SimKernel
     dᵢⱼ = sqrt(xᵢⱼ²)
     q   = dᵢⱼ * h⁻¹
-    laminar_radial = (Radial || FuseReferenceForces) && SimViscosity isa Laminar &&
+    radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
-    if Radial || laminar_radial
+    laminar_radial = radial_grad && SimViscosity isa Laminar
+    defer_grad = radial_grad && !FlagKernel && FlagShift === false && cleaning === nothing &&
+        SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
+        SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
+    if radial_grad
         if FlagKernel
             kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
         else
             radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
         end
-        ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
-        if Radial
-            inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
-        end
+        ∇ᵢWᵢⱼ = defer_grad ? zero(xᵢⱼ) : radial_factor * xᵢⱼ
     elseif FlagKernel
         kernel_value, ∇ᵢWᵢⱼ = SPHKernels.kernel_value_and_gradient(SimKernel, q, xᵢⱼ, dᵢⱼ)
     else
@@ -1196,10 +1249,16 @@ end
         volume_j = mass_j * ρⱼ⁻¹
     end
     vᵢⱼ = vᵢ - vⱼ
+    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosity)
+    v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
+    need_inv_d2 = (pair_signal !== nothing) ||
+        !(SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractComplexDiffusion, AbstractFourtakasDiffusion}) ||
+        !(SimViscosity isa ZeroViscosity)
+    inverse_distance = need_inv_d2 ? one(T) / (xᵢⱼ² + SimKernel.η²) : zero(T)
     if pair_signal !== nothing
-        pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) / (xᵢⱼ² + SimKernel.η²))
+        pair_rate = max(pair_rate, v_dot_x * inverse_distance)
     end
-    density_symmetric_term = Radial ? radial_factor * dot(vᵢⱼ, xᵢⱼ) : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
+    density_symmetric_term = radial_grad ? radial_factor * v_dot_x : dot(vᵢⱼ, ∇ᵢWᵢⱼ)
     if cleaning !== nothing && typeᵢ == Fluid
         divergence_sum += volume_j * density_symmetric_term
         psi_j = cleaning_psi(cleaning, j, typeⱼ, T)
@@ -1236,9 +1295,6 @@ end
     ρb   = i_first ? ρⱼ : ρᵢ
     ρa⁻¹ = i_first ? ρᵢ⁻¹ : ρⱼ⁻¹
     ρb⁻¹ = i_first ? ρⱼ⁻¹ : ρᵢ⁻¹
-    if !Radial
-        inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
-    end
     if SimDensityDiffusion isa AbstractFourtakasDiffusion
         diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
     elseif SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractComplexDiffusion}
@@ -1249,9 +1305,15 @@ end
             i, j, ParticleType, radial_factor, inverse_distance)
         dρdt += D1
     elseif SimDensityDiffusion isa ZeroGravityLinearDensityDiffusion
-        D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
-            SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, ParticleType, inverse_distance)
-        dρdt += D1
+        if radial_grad
+            dρdt += SPHDensityDiffusionModels.reference_radial_density_diffusion(
+                SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρb⁻¹,
+                radial_factor, inverse_distance, true)
+        else
+            D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
+                SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, ParticleType, inverse_distance)
+            dρdt += D1
+        end
     else
         D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
             SimParticles, sgn * xᵢⱼ, sgn * ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, ParticleType, inverse_distance)
@@ -1273,8 +1335,9 @@ end
         viscous_velocity = boundary_data === nothing ? vᵢⱼ :
             viscous_vᵢ - boundary_viscous_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
+            visc_v_dot_x = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
-                xᵢⱼ, viscous_velocity, one(T), ρᵢ, ρⱼ, inverse_distance)
+                visc_v_dot_x, ρᵢ, ρⱼ, inverse_distance)
         elseif laminar_radial
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                 xᵢⱼ², viscous_velocity, radial_factor, ρᵢ, ρⱼ, inverse_distance)
@@ -1304,7 +1367,13 @@ end
         f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
             tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
-            acc += (-mass_j * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
+            if defer_grad
+                acc += ((-mass_j * (Pfac + f_ab) + visc) * radial_factor) * xᵢⱼ
+            else
+                acc += (-mass_j * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
+            end
+        elseif defer_grad
+            acc += ((-mass_j * (Pfac + f_ab)) * radial_factor) * xᵢⱼ + visc
         else
             acc += -mass_j * (Pfac + f_ab) * ∇ᵢWᵢⱼ + visc
         end
@@ -1422,12 +1491,12 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                             dx_lo > dx_hi && continue
                         end
                         row = CellRow(dy * n1_g + dz * n12_g, dy, dz)
-                        b0, b1, row_local_off = row_active_bricks(grid, nb, row)
+                        b0, b1, row_local_off = row_active_bricks(grid, nb, row, dx_lo, dx_hi)
                         row_has_fluid_bricks(b0, b1) || continue
                         jlo0, jhi0, rc0 = use_clip ?
                             row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
                             row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
-                        jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
+                        jlo1, jhi1, rc1 = (max_row_piece(grid) > Int32(0) && b1 != Int32(0)) ?
                             (use_clip ?
                                 row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
                                 row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
@@ -1558,7 +1627,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             end
 
             # Pass 2: Fluid–Wall pairs, skipped completely when WallRowMask[c] == 0.
-            if WallRowMask !== nothing && periodicity === nothing && grid isa CellGrid
+            if WallRowMask !== nothing && periodicity === nothing
                 wmask = WallRowMask[c]
                 if wmask != zero(wmask)
                     WallStart = resolve_wall_cell_start(WallCellStart, grid)
@@ -1575,19 +1644,39 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                             dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                             dx_lo > dx_hi && continue
                         end
-                        wlo, whi, rowcell = use_clip ?
-                            row_piece_range(grid, WallStart, c, nb, row, Int32(0), Int32(0), Int32(0), dx_lo, dx_hi, Int32(0), Val(true), Val(2)) :
-                            row_piece_range(grid, WallStart, c, nb, row, Int32(0), Int32(0), Int32(0), dx_lo, dx_hi, Int32(0), Val(false), Val(2))
+                        b0, b1, row_local_off = row_active_bricks(grid, nb, row, dx_lo, dx_hi)
+                        row_has_wall_bricks(b0, b1) || continue
+                        wlo0, whi0, wrc0 = use_clip ?
+                            row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(2)) :
+                            row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(2))
+                        wlo1, whi1, wrc1 = (max_row_piece(grid) > Int32(0) && b1 != Int32(0)) ?
+                            (use_clip ?
+                                row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(2)) :
+                                row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(2))) :
+                            (Int32(1), Int32(0), Int32(0))
                         if FrozenParticles
-                            wlo = max(wlo, wfz)
+                            wlo0 = max(wlo0, wfz)
+                            wlo1 = max(wlo1, wfz)
                         end
-                        if wlo <= whi
-                            walk_bits_w = ShortRowBitWalk && K <= 32 && 32 % K == 0 && whi - wlo < 32
+                        whas0 = wlo0 <= whi0
+                        whas1 = wlo1 <= whi1
+                        if whas0 | whas1
+                            wlo = whas0 ? wlo0 : wlo1
+                            whi = whas0 ? whi0 : whi1
+                            rowcell = whas0 ? wrc0 : wrc1
+                            wrem_lo = (whas0 & whas1) ? wlo1 : Int32(1)
+                            wrem_hi = (whas0 & whas1) ? whi1 : Int32(0)
+                            walk_bits_w = ShortRowBitWalk && (grid isa CellGrid) && K <= 32 && 32 % K == 0 && whi - wlo < 32
                             pending_w = UInt32(0)
                             j = wlo + lane
                             if walk_bits_w
                                 pending_w = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
                                 j = wlo + Int32(trailing_zeros(pending_w))
+                            elseif j > whi && wrem_lo <= wrem_hi
+                                j = wrem_lo + lane
+                                whi = wrem_hi
+                                rowcell = wrc1
+                                wrem_hi = Int32(0)
                             end
                             while j <= whi
                                 typeⱼ = ParticleType[j]
@@ -1621,6 +1710,12 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                     j = wlo + Int32(trailing_zeros(pending_w))
                                 else
                                     j += Int32(K)
+                                    if j > whi && wrem_lo <= wrem_hi
+                                        j = wrem_lo + lane
+                                        whi = wrem_hi
+                                        rowcell = wrc1
+                                        wrem_hi = Int32(0)
+                                    end
                                 end
                             end
                         end
@@ -1907,12 +2002,14 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                     vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
                                     ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
                                     vᵢⱼ = vᵢ - vⱼ
+                                    radial_grad_w = (Radial || FuseReferenceForces) && SPHKernels.has_radial_gradient(SimKernel)
+                                    v_dot_x_w = (pair_signal !== nothing || corrector_output !== nothing || radial_grad_w) ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
                                     if pair_signal !== nothing || corrector_output !== nothing
-                                        pair_rate = max(pair_rate, dot(vᵢⱼ, xᵢⱼ) / (xᵢⱼ² + SimKernel.η²))
+                                        pair_rate = max(pair_rate, v_dot_x_w / (xᵢⱼ² + SimKernel.η²))
                                     end
-                                    if Radial
-                                        radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q)
-                                        dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * (radial_factor * dot(vᵢⱼ, xᵢⱼ))
+                                    if radial_grad_w
+                                        radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
+                                        dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * (radial_factor * v_dot_x_w)
                                     else
                                         ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
                                         dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * dot(vᵢⱼ, ∇ᵢWᵢⱼ)
@@ -2262,12 +2359,12 @@ function unified_partitioned_interaction_kernel!(
                         dx_lo > dx_hi && continue
                     end
                     row = CellRow(dy * n1_g + dz * n12_g, dy, dz)
-                    b0, b1, row_local_off = row_active_bricks(grid, nb, row)
+                    b0, b1, row_local_off = row_active_bricks(grid, nb, row, dx_lo, dx_hi)
                     row_has_fluid_bricks(b0, b1) || continue
                     jlo0, jhi0, rc0 = use_clip ?
                         row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
                         row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
-                    jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
+                    jlo1, jhi1, rc1 = (max_row_piece(grid) > Int32(0) && b1 != Int32(0)) ?
                         (use_clip ?
                             row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
                             row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
@@ -2327,7 +2424,7 @@ function unified_partitioned_interaction_kernel!(
             end
 
             # Pass 2: Fluid–Wall pairs, skipped completely when WallRowMask[c] == 0.
-            if WallRowMask !== nothing && grid isa CellGrid
+            if WallRowMask !== nothing
                 wmask = WallRowMask[c]
                 if wmask != zero(wmask)
                     WallStart = resolve_wall_cell_start(WallCellStart, grid)
@@ -2343,14 +2440,35 @@ function unified_partitioned_interaction_kernel!(
                             dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                             dx_lo > dx_hi && continue
                         end
-                        wlo, whi, rowcell = use_clip ?
-                            row_piece_range(grid, WallStart, c, nb, row, Int32(0), Int32(0), Int32(0), dx_lo, dx_hi, Int32(0), Val(true), Val(2)) :
-                            row_piece_range(grid, WallStart, c, nb, row, Int32(0), Int32(0), Int32(0), dx_lo, dx_hi, Int32(0), Val(false), Val(2))
+                        b0, b1, row_local_off = row_active_bricks(grid, nb, row, dx_lo, dx_hi)
+                        row_has_wall_bricks(b0, b1) || continue
+                        wlo0, whi0, wrc0 = use_clip ?
+                            row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(2)) :
+                            row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(2))
+                        wlo1, whi1, wrc1 = (max_row_piece(grid) > Int32(0) && b1 != Int32(0)) ?
+                            (use_clip ?
+                                row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(2)) :
+                                row_piece_range(grid, WallStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(2))) :
+                            (Int32(1), Int32(0), Int32(0))
                         if FrozenParticles
-                            wlo = max(wlo, wfz)
+                            wlo0 = max(wlo0, wfz)
+                            wlo1 = max(wlo1, wfz)
                         end
-                        if wlo <= whi
+                        whas0 = wlo0 <= whi0
+                        whas1 = wlo1 <= whi1
+                        if whas0 | whas1
+                            wlo = whas0 ? wlo0 : wlo1
+                            whi = whas0 ? whi0 : whi1
+                            rowcell = whas0 ? wrc0 : wrc1
+                            wrem_lo = (whas0 & whas1) ? wlo1 : Int32(1)
+                            wrem_hi = (whas0 & whas1) ? whi1 : Int32(0)
                             j = wlo + lane
+                            if j > whi && wrem_lo <= wrem_hi
+                                j = wrem_lo + lane
+                                whi = wrem_hi
+                                rowcell = wrc1
+                                wrem_hi = Int32(0)
+                            end
                             while j <= whi
                                 typeⱼ = ParticleType[j]
                                 if !FrozenParticles || typeⱼ != Frozen
@@ -2376,6 +2494,12 @@ function unified_partitioned_interaction_kernel!(
                                     end
                                 end
                                 j += Int32(K)
+                                if j > whi && wrem_lo <= wrem_hi
+                                    j = wrem_lo + lane
+                                    whi = wrem_hi
+                                    rowcell = wrc1
+                                    wrem_hi = Int32(0)
+                                end
                             end
                         end
                     end
@@ -2536,12 +2660,12 @@ function unified_partitioned_interaction_kernel!(
                         dx_lo > dx_hi && continue
                     end
                     row = CellRow(dy * n1_w + dz * n12_w, dy, dz)
-                    b0, b1, row_local_off = row_active_bricks(grid, nb, row)
+                    b0, b1, row_local_off = row_active_bricks(grid, nb, row, dx_lo, dx_hi)
                     row_has_fluid_bricks(b0, b1) || continue
                     jlo0, jhi0, rc0 = use_clip ?
                         row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
                         row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
-                    jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
+                    jlo1, jhi1, rc1 = (max_row_piece(grid) > Int32(0) && b1 != Int32(0)) ?
                         (use_clip ?
                             row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
                             row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
@@ -2570,8 +2694,8 @@ function unified_partitioned_interaction_kernel!(
                                     vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
                                     ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
                                     vᵢⱼ = vᵢ - vⱼ
-                                    if Radial
-                                        radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q)
+                                    if (Radial || FuseReferenceForces) && SPHKernels.has_radial_gradient(SimKernel)
+                                        radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
                                         dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * (radial_factor * dot(vᵢⱼ, xᵢⱼ))
                                     else
                                         ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
@@ -3046,12 +3170,126 @@ end
 @inline mdbc_reference(::AbstractVector{<:PosCell}, gp::SVector{D, TP}, cg::NTuple{D, Int32}, s) where {D, TP} =
     pos_cell(gp, cg, s)
 
+struct MDBCSymMatrix{D, S, T}
+    a11::T
+    row1::SVector{D, T}
+    col1::SVector{D, T}
+    sym::SVector{S, T}
+end
+
+@inline Base.zero(::Type{MDBCSymMatrix{D, S, T}}) where {D, S, T} =
+    MDBCSymMatrix{D, S, T}(zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(SVector{S, T}))
+
+@inline function lanes_sum(A::MDBCSymMatrix{D, S, T}, ::Val{K}) where {D, S, T, K}
+    return MDBCSymMatrix{D, S, T}(
+        lanes_sum(A.a11, Val(K)),
+        lanes_sum(A.row1, Val(K)),
+        lanes_sum(A.col1, Val(K)),
+        lanes_sum(A.sym, Val(K)),
+    )
+end
+
+@inline _mdbc_init_matrix(::Val{2}, ::Type{T}, ::Val{true}) where {T} = zero(MDBCSymMatrix{2, 3, T})
+@inline _mdbc_init_matrix(::Val{3}, ::Type{T}, ::Val{true}) where {T} = zero(MDBCSymMatrix{3, 6, T})
+@inline _mdbc_init_matrix(::Val{D}, ::Type{T}, ::Val{false}) where {D, T} = zero(SMatrix{D + 1, D + 1, T, (D + 1) * (D + 1)})
+
+@inline _mdbc_to_smatrix(A::SMatrix) = A
+@inline function _mdbc_to_smatrix(A::MDBCSymMatrix{2, 3, T}) where {T}
+    @inbounds return SMatrix{3, 3, T, 9}(
+        A.a11, A.col1[1], A.col1[2],
+        A.row1[1], A.sym[1], A.sym[2],
+        A.row1[2], A.sym[2], A.sym[3],
+    )
+end
+@inline function _mdbc_to_smatrix(A::MDBCSymMatrix{3, 6, T}) where {T}
+    @inbounds return SMatrix{4, 4, T, 16}(
+        A.a11, A.col1[1], A.col1[2], A.col1[3],
+        A.row1[1], A.sym[1], A.sym[2], A.sym[3],
+        A.row1[2], A.sym[2], A.sym[4], A.sym[5],
+        A.row1[3], A.sym[3], A.sym[5], A.sym[6],
+    )
+end
+
+@inline function _mdbc_accum_sym(A::MDBCSymMatrix{2, 3, T}, VⱼWᵢⱼ, Vⱼf, x::SVector{2}) where {T}
+    xT = SVector{2, T}(x)
+    vw = T(VⱼWᵢⱼ)
+    g = T(Vⱼf) * xT
+    @inbounds return MDBCSymMatrix{2, 3, T}(
+        A.a11 + vw,
+        A.row1 - vw * xT,
+        A.col1 + g,
+        SVector{3, T}(
+            A.sym[1] - g[1] * xT[1],
+            A.sym[2] - g[1] * xT[2],
+            A.sym[3] - g[2] * xT[2],
+        ),
+    )
+end
+
+@inline function _mdbc_accum_sym(A::MDBCSymMatrix{3, 6, T}, VⱼWᵢⱼ, Vⱼf, x::SVector{3}) where {T}
+    xT = SVector{3, T}(x)
+    vw = T(VⱼWᵢⱼ)
+    g = T(Vⱼf) * xT
+    @inbounds return MDBCSymMatrix{3, 6, T}(
+        A.a11 + vw,
+        A.row1 - vw * xT,
+        A.col1 + g,
+        SVector{6, T}(
+            A.sym[1] - g[1] * xT[1],
+            A.sym[2] - g[1] * xT[2],
+            A.sym[3] - g[1] * xT[3],
+            A.sym[4] - g[2] * xT[2],
+            A.sym[5] - g[2] * xT[3],
+            A.sym[6] - g[3] * xT[3],
+        ),
+    )
+end
+
 # Accumulate the contributions of the fluid particles in the (1-based) index
 # range `jlo:jhi` (every `K`-th starting at `lane`) to the ghost node `ref`,
 # which lies in the stencil row `row` with `rowcell` the linear index of the
 # cell of that row with the node's first coordinate (see `pair_vector`).
 # Testing the fluid type before the support predicate lets the compiler
 # schedule the type load independently of the distance calculation.
+@inline function mdbc_range(b, A::MDBCSymMatrix{D, S, T}, jlo::Int32, jhi::Int32, lane::Int32, ::Val{K}, ref,
+                            Pairs, rowcell::Int32, row, s, Density, ParticleType, SimKernel,
+                            m₀, Velocity = nothing, InvDensity = nothing, ::Val{FluidOnly} = Val(false),
+                            vel_rho = nothing) where {D, S, T, K, FluidOnly}
+    (; h⁻¹, H²) = SimKernel
+    j = jlo + lane
+    @inbounds while j <= jhi
+        xᵢⱼ  = pair_vector(Pairs, ref, j, rowcell, row, s)
+        xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+        if FluidOnly || ParticleType[j] == Fluid
+            if xᵢⱼ² <= H²
+                dᵢⱼ = sqrt(xᵢⱼ²)
+                q   = dᵢⱼ * h⁻¹ # in [0, 2]: the guard above enforces xᵢⱼ² <= H² = (2h)²
+                if Velocity !== nothing && vel_rho !== nothing
+                    vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
+                else
+                    ρⱼ = Density[j]
+                end
+
+                Wᵢⱼ, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
+                ∇ᵢWᵢⱼ = radial_factor * xᵢⱼ
+
+                Vⱼ    = divide_by_density(m₀, InvDensity, j, ρⱼ)
+                VⱼWᵢⱼ = Vⱼ * Wᵢⱼ
+
+                if Velocity !== nothing && vel_rho !== nothing
+                    b = mdbc_accumulate_vel(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, vⱼ)
+                else
+                    b = mdbc_accumulate(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Velocity, j)
+                end
+
+                A = _mdbc_accum_sym(A, VⱼWᵢⱼ, Vⱼ * radial_factor, xᵢⱼ)
+            end
+        end
+        j += Int32(K)
+    end
+    return b, A
+end
+
 @inline function mdbc_range(b, A::SMatrix{DP, DP, T}, jlo::Int32, jhi::Int32, lane::Int32, ::Val{K}, ref,
                             Pairs, rowcell::Int32, row, s, Density, ParticleType, SimKernel,
                             m₀, Velocity = nothing, InvDensity = nothing, ::Val{FluidOnly} = Val(false),
@@ -3468,9 +3706,6 @@ end
     W_u = UInt32(2 * R + 1)
     use_clip = SphClip && cell_overflow !== nothing
     rel = use_clip ? cached_ghost_rel(ref, lg, grid, s, T) : zero(SVector{3, T})
-    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
-    xlo_box = max(lg[1] - Int32(Rx), Int32(0))
-    xhi_box = min(lg[1] + Int32(Rx), n1 - Int32(1))
     # Walk the union mask across the warp so all 32 lanes evaluate the same
     # (dy, dz) plane in lockstep (preserving L1/L2 spatial locality), while
     # each lane still skips rows absent from its own `row_mask`.
@@ -3485,15 +3720,17 @@ end
             dy = reinterpret(Int32, dy_u) - Int32(R)
             ly = lg[2] + dy
             lz = lg[3] + dz
-            xlo = xlo_box
-            xhi = xhi_box
             if use_clip
-                dx_lo, dx_hi = spherical_row_xbounds(grid, CellRow(Int32(0), dy, dz), rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_ov)
+                δ_row = load_slab_overflow(cell_overflow, lz, T, Val(false))
+                dx_lo, dx_hi = spherical_row_xbounds(grid, CellRow(Int32(0), dy, dz), rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_row)
                 dx_lo > dx_hi && continue
                 xlo = max(lg[1] + dx_lo, Int32(0))
                 xhi = min(lg[1] + dx_hi, n1 - Int32(1))
-                xlo <= xhi || continue
+            else
+                xlo = max(lg[1] - Int32(Rx), Int32(0))
+                xhi = min(lg[1] + Int32(Rx), n1 - Int32(1))
             end
+            xlo <= xhi || continue
             row0 = Int32(1) + xlo + n1 * (ly + n2 * lz)
             jlo = CellStart[row0] + Int32(1)
             jhi = CellStart[row0 + (xhi - xlo) + Int32(1)]
@@ -3517,32 +3754,39 @@ end
     W_u = UInt32(2 * R + 1)
     use_clip = SphClip && cell_overflow !== nothing
     rel = use_clip ? cached_ghost_rel(ref, lg, grid, s, T) : zero(SVector{3, T})
-    δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
     orig = grid.meta.origin
     cg = (lg[1] + orig[1], lg[2] + orig[2], lg[3] + orig[3])
     nb = ghost_brick_neighborhood(grid, cg)
-    mask = row_mask
-    @inbounds while mask != UInt32(0)
-        bit_u = UInt32(trailing_zeros(mask))
-        mask &= mask - UInt32(1)
-        dz_u = Base.udiv_int(bit_u, W_u)
-        dy_u = bit_u - dz_u * W_u
-        dz = reinterpret(Int32, dz_u) - Int32(R)
-        dy = reinterpret(Int32, dy_u) - Int32(R)
-        b0, b1, row_local_off = brick_row_bricks(grid, nb, dy, dz)
-        row_has_fluid_bricks(b0, b1) || continue
-        dx_lo = -Int32(Rx)
-        dx_hi = Int32(Rx)
-        row = CellRow(Int32(0), dy, dz)
-        if use_clip
-            dx_lo, dx_hi = spherical_row_xbounds(grid, row, rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_ov)
-            dx_lo > dx_hi && continue
-        end
-        for piece in Int32(0):Int32(1)
-            jlo, jhi, rowcell = brick_piece_range(grid, CellStart, nb, b0, b1, row_local_off, dx_lo, dx_hi, piece, Val(1))
-            if jlo <= jhi
-                b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, ref, Pairs, rowcell, row,
+    wmask = _warp_or_u32(row_mask)
+    @inbounds while wmask != UInt32(0)
+        bit_u = UInt32(trailing_zeros(wmask))
+        wmask &= wmask - UInt32(1)
+        if (row_mask & (UInt32(1) << bit_u)) != UInt32(0)
+            dz_u = Base.udiv_int(bit_u, W_u)
+            dy_u = bit_u - dz_u * W_u
+            dz = reinterpret(Int32, dz_u) - Int32(R)
+            dy = reinterpret(Int32, dy_u) - Int32(R)
+            dx_lo = -Int32(Rx)
+            dx_hi = Int32(Rx)
+            row = CellRow(Int32(0), dy, dz)
+            if use_clip
+                δ_row = load_slab_overflow(cell_overflow, lg[3] + dz, T, Val(false))
+                dx_lo, dx_hi = spherical_row_xbounds(grid, row, rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_row)
+                dx_lo > dx_hi && continue
+            end
+            b0, b1, row_local_off = brick_row_bricks(grid, nb, dy, dz, dx_lo, dx_hi)
+            row_has_fluid_bricks(b0, b1) || continue
+            jlo0, jhi0, rowcell0 = brick_piece_range(grid, CellStart, nb, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(1))
+            if jlo0 <= jhi0
+                b, A = mdbc_range(b, A, jlo0, jhi0, lane, lanes, ref, Pairs, rowcell0, row,
                                   s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
+            end
+            if b1 != Int32(0)
+                jlo1, jhi1, rowcell1 = brick_piece_range(grid, CellStart, nb, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(1))
+                if jlo1 <= jhi1
+                    b, A = mdbc_range(b, A, jlo1, jhi1, lane, lanes, ref, Pairs, rowcell1, row,
+                                      s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
+                end
             end
         end
     end
@@ -3571,7 +3815,7 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
     s = cell_size(grid, SimKernel.H)
 
     b = zero(SVector{DP, T})
-    A = zero(SMatrix{DP, DP, T, DP * DP})
+    A = _mdbc_init_matrix(Val(D), T, Val(SPHKernels.has_radial_gradient(SimKernel)))
 
     g     = Int32(1)
     i     = Int32(1)
@@ -3620,16 +3864,17 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
     # Density correction (mirrors ApplyMDBCCorrection of the CPU code)
     # https://github.com/DualSPHysics/DualSPHysics/blob/f4fa76ad5083873fa1c6dd3b26cdce89c55a9aeb/src/source/JSphCpu_mdbc.cpp#L347
     @inbounds if valid & (lane == Int32(0))
+        A_mat = _mdbc_to_smatrix(A)
         ρ = ResetDry ? ρ₀ : Density[i]
-        solved, sol = _mdbc_solve(A, b)
+        solved, sol = _mdbc_solve(A_mat, b)
         if solved
             # in the position precision, then rounded: the two points are close
             diff = ghost_cache !== nothing ? ghost_cache.diff[g] : SVector{D, T}(Position[i] - gp)
             grad = SVector{D, T}(ntuple(k -> sol[k + 1], Val(D)))
             v1   = sol[1] + dot(grad, diff)
             ρ    = isnan(v1) ? ρ₀ : v1
-        elseif A[1, 1] > zero(T)
-            v = b[1] / A[1, 1]
+        elseif A_mat[1, 1] > zero(T)
+            v = b[1] / A_mat[1, 1]
             ρ = isnan(v) ? ρ₀ : v
         end
         ρ₀⁻¹ = inv(ρ₀)
@@ -3685,7 +3930,8 @@ This keeps translation and rotation on the GPU, including graph replay.
                       @nospecialize(ghost_normals = nothing), @nospecialize(periodic_bounds = nothing), @nospecialize(reset_dry::Val = Val(false)), @nospecialize(floating_pose = nothing),
                       @nospecialize(fluid_only::Val = Val(false)), @nospecialize(vel_rho = nothing), @nospecialize(Velocity = nothing),
                       @nospecialize(cell_overflow = nothing), @nospecialize(spherical_row_clip::Val = Val(false)), @nospecialize(ghost_cache = nothing),
-                      @nospecialize(hybrid_ghost_cache::Val = Val(false)), @nospecialize(l2_policy = nothing))
+                      @nospecialize(hybrid_ghost_cache::Val = Val(false)), @nospecialize(l2_policy = nothing),
+                      @nospecialize(wall_dispatch = nothing))
     n = length(GhostIndex)
     n == 0 && return nothing
     vel_rho === nothing || Density isa VelRhoRhoView || Velocity !== nothing ||
@@ -3693,13 +3939,41 @@ This keeps translation and rotation on the GPU, including graph replay.
     K = typeof(lanes).parameters[1]
     Pairs = pos_cells === nothing ? Position : pos_cells
     l2_win = resolve_l2_window(l2_policy, Pairs, Velocity, vel_rho, CellStart, nothing, nothing; mdbc = true)
+    has_dyn = ghost_cache !== nothing && ghost_cache.dynamic_owners !== nothing && !isempty(ghost_cache.dynamic_owners)
     s1 = CUDA.stream()
+    if has_dyn && wall_dispatch !== nothing
+        s2 = wall_dispatch.stream
+        ndyn = length(ghost_cache.dynamic_owners)
+        CUDA.record(wall_dispatch.fork, s1)
+        CUDA.wait(wall_dispatch.fork, s2)
+        l2_win === nothing || set_stream_access_policy!(s1, l2_win)
+        try
+            @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
+                Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
+                SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache, nothing)
+        finally
+            l2_win === nothing || reset_stream_access_policy!(s1)
+        end
+        dyn_raw_args = (Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
+            SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(ndyn), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, nothing, ghost_cache.dynamic_owners)
+        dyn_dev_args = map(CUDA.cudaconvert, dyn_raw_args)
+        k_dyn = @cuda launch=false mdbc_kernel!(dyn_dev_args...)
+        l2_win === nothing || set_stream_access_policy!(s2, l2_win)
+        try
+            GC.@preserve dyn_raw_args k_dyn(dyn_dev_args...; threads = threads, blocks = cld(ndyn * K, threads), stream = s2)
+        finally
+            l2_win === nothing || reset_stream_access_policy!(s2)
+        end
+        CUDA.record(wall_dispatch.join, s2)
+        CUDA.wait(wall_dispatch.join, s1)
+        return nothing
+    end
     l2_win === nothing || set_stream_access_policy!(s1, l2_win)
     try
         @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
             Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
             SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache, nothing)
-        if ghost_cache !== nothing && ghost_cache.dynamic_owners !== nothing && !isempty(ghost_cache.dynamic_owners)
+        if has_dyn
             ndyn = length(ghost_cache.dynamic_owners)
             @cuda threads=threads blocks=cld(ndyn * K, threads) mdbc_kernel!(
                 Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,

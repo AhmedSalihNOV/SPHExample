@@ -278,7 +278,7 @@ using LinearAlgebra
             SPHGeometry{3, Float32}(mask_wall_pos; Density = c3.ρ₀, GroupMarker = 1, Type = Fixed),
             SPHGeometry{3, Float32}(mask_fluid_pos; Density = c3.ρ₀, GroupMarker = 2, Type = Fluid),
         ]
-        for (R, Rx, ExpectedM) in ((1, 4, UInt16), (2, 4, UInt32))
+        for (R, Rx, ExpectedM) in ((1, 4, UInt16), (2, 4, UInt32), (3, 4, UInt64))
             meta = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
                 SimulationName = "mask3d", SaveLocation = mktempdir(), SimulationTime = 0.001,
                 OutputTimes = 1.0, VisualizeInParaview = false, OpenLogFile = false,
@@ -357,6 +357,24 @@ using LinearAlgebra
             @test !occursin("trap;", ptx)
             @test !occursin("div.s32", ptx)
             @test !occursin(r"\bcall\b", ptx)
+        end
+
+        # Sparse 2-level brick grid per-cell WallRowMask (3D R=2, UInt32)
+        let meta_sp = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "mask3d_sparse", SaveLocation = mktempdir(), SimulationTime = 0.001,
+                OutputTimes = 1.0, VisualizeInParaview = false, OpenLogFile = false,
+                GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSparseGrid = true)
+            p_sp = AllocateDataStructures(geom3_mask, meta_sp)
+            gpu_sp = SPHExampleGPU.SPHCellList.upload_particles(p_sp, meta_sp)
+            cl_sp = SPHExampleGPU.GPUCellGrid.CellListWorkspace{3, Float32}(length(p_sp); reach = 2, x_reach = 4, partitioned = true, sparse = true)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu_sp, cl_sp, kern3.H⁻¹; constants = c3, kernel = kern3)
+            @test eltype(cl_sp.WallRowMask) === UInt32
+            @test !isempty(cl_sp.WallRowMask)
+            nslots = Int(cl_sp.sparse.meta.ncells)
+            wmask_sp = Array(view(cl_sp.WallRowMask, 1:nslots))
+            fluid_cids_sp = Array(gpu_sp.CellID)[1:cl_sp.n_fluid]
+            @test any(c -> wmask_sp[c] == UInt32(0), fluid_cids_sp)
+            @test any(c -> wmask_sp[c] != UInt32(0), fluid_cids_sp)
         end
 
         # 3D end-to-end parity across NoMDBC, SimpleMDBC, UpdatedMDBC, bf=false/true, R=1/2

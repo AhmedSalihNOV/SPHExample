@@ -212,6 +212,28 @@ Base.@propagate_inbounds function radial_density_diffusion(model::Union{LinearDe
     return Dᵢ, -Dᵢ
 end
 
+@inline function _reference_radial_linear_diff(::ZeroGravityLinearDensityDiffusion, constants, x, ρᵢ, ρⱼ)
+    return ρⱼ - ρᵢ
+end
+
+@inline function _reference_radial_linear_diff(::LinearDensityDiffusion, constants, x, ρᵢ, ρⱼ)
+    hydro_coeff = ((constants.ρ₀ * constants.ρ₀) * constants.g) * (constants.Cb⁻¹ * constants.γ⁻¹)
+    return (ρⱼ - ρᵢ) - hydro_coeff * x[end]
+end
+
+@inline function reference_radial_density_diffusion(
+        model::Union{LinearDensityDiffusion, ZeroGravityLinearDensityDiffusion},
+        kernel, constants, x, d²::T, ρᵢ, ρⱼ, ρb⁻¹, radial_factor, inverse_distance,
+        both_fluid::Bool) where {T}
+    difference = _reference_radial_linear_diff(model, constants, x, ρᵢ, ρⱼ)
+    # Keep `T(-2) * δᵩ` grouped so LLVM does not rewrite `2 * (a * b)` into
+    # `fma(a, b, a * b)` inconsistently across `SphClip` specializations.
+    coeff = ((T(-2) * constants.δᵩ) * (kernel.h * constants.c₀)) * constants.m₀
+    value = coeff * ((difference * inverse_distance) * (radial_factor * d²) * ρb⁻¹)
+    enabled = !(model isa LinearDensityDiffusion) || both_fluid
+    return enabled ? value : zero(T)
+end
+
 #---------------------------------------------------------------
 # 3) LinearDensityDiffusion(): Linear approach, uses gravity from
 # SimConstants.g
@@ -282,6 +304,15 @@ end
     return fourtakas_diffusion(kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, Val(Fast), inv_distance)
 end
 
+@inline function fourtakas_diffusion(::FourtakasDensityDiffusion, kernel, constants, z::T, radial_factor::T, distance_squared::T, density_i::T, density_j::T, inverse_j::T, ::Val{Fast}=Val(false), inv_distance::T = one(T) / (distance_squared + kernel.η²)) where {T <: Real, Fast}
+    base = muladd((constants.ρ₀ * constants.g) * constants.Cb⁻¹, z, one(T))
+    root = Fast ? Base.FastMath.pow_fast(base, constants.γ⁻¹) : base^constants.γ⁻¹
+    hydrostatic = constants.ρ₀ * root - constants.ρ₀
+    coefficient = constants.δᵩ * kernel.H * constants.c₀ *
+        ((density_j - density_i) - hydrostatic) * inv_distance
+    return -coefficient * (radial_factor * distance_squared) * (constants.m₀ * inverse_j)
+end
+
 @inline function fourtakas_diffusion(::TaylorFourtakasDensityDiffusion, kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, ::Val{Fast}=Val(false), inv_distance = one(density_i) / (distance_squared + kernel.η²)) where {Fast}
     T = typeof(density_i)
     u = ((constants.ρ₀ * constants.g) * constants.Cb⁻¹) * x[end]
@@ -295,6 +326,20 @@ end
     coefficient = constants.δᵩ * kernel.H * constants.c₀ *
         ((density_j - density_i) - hydrostatic) * inv_distance
     return -coefficient * dot(x, gradient) * (constants.m₀ * inverse_j)
+end
+
+@inline function fourtakas_diffusion(::TaylorFourtakasDensityDiffusion, kernel, constants, z::T, radial_factor::T, distance_squared::T, density_i::T, density_j::T, inverse_j::T, ::Val{Fast}=Val(false), inv_distance::T = one(T) / (distance_squared + kernel.η²)) where {T <: Real, Fast}
+    u = ((constants.ρ₀ * constants.g) * constants.Cb⁻¹) * z
+    hydrostatic = if constants.γ == T(7) && abs(u) <= T(0.05)
+        constants.ρ₀ * taylor_root7_minus_one(u)
+    else
+        base = one(T) + u
+        root = Fast ? Base.FastMath.pow_fast(base, constants.γ⁻¹) : base^constants.γ⁻¹
+        constants.ρ₀ * root - constants.ρ₀
+    end
+    coefficient = constants.δᵩ * kernel.H * constants.c₀ *
+        ((density_j - density_i) - hydrostatic) * inv_distance
+    return -coefficient * (radial_factor * distance_squared) * (constants.m₀ * inverse_j)
 end
 
 Base.@propagate_inbounds function compute_density_diffusion(model::AbstractFourtakasDiffusion, kernel, constants, particles,
@@ -348,6 +393,20 @@ Base.@propagate_inbounds function compute_density_diffusion(
         Dⱼ  = -Dᵢ
 
         return Dᵢ, Dⱼ
+end
+
+@inline function reference_radial_complex_diffusion(
+        model::AbstractComplexDiffusion, kernel, constants, z::T, d²::T,
+        ρa::T, ρb::T, ρb⁻¹::T, radial_factor::T, inverse_distance::T, both_fluid::Bool) where {T}
+    (; ρ₀, m₀, c₀, δᵩ, Cb⁻¹, g) = constants
+    Pᵢⱼᴴ = ρ₀ * (-g) * -z
+    ρᵢⱼᴴ = model isa TaylorComplexDensityDiffusion ?
+        TaylorInverseHydrostaticEquationOfState(ρ₀, Pᵢⱼᴴ, Cb⁻¹) :
+        InverseHydrostaticEquationOfState(ρ₀, Pᵢⱼᴴ, Cb⁻¹)
+    contraction = -(T(2) * ((ρb - ρa) - ρᵢⱼᴴ) * inverse_distance) * (radial_factor * d²)
+    value = δᵩ * kernel.h * c₀ * (m₀ * ρb⁻¹) * contraction
+    Dᵢ = both_fluid ? value : zero(T)
+    return Dᵢ, -Dᵢ
 end
 
 end #module SPHDensityDiffusionModels

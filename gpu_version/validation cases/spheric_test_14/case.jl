@@ -105,9 +105,14 @@ function run_case(release, case; output, vertical_axis = 3, state_sampling = not
     (; dx, half_width, depth, duration) = case
     isfile(joinpath(save, "FreeHeave.vtkhdf")) && error("Run already exists at $save")
     reference_path = joinpath(@__DIR__, "reference", release.file)
-    reference = readdlm(reference_path, Float64)
-    size(reference, 2) == 2 && all(isfinite, reference) &&
-        all(isapprox.(diff(reference[:,1]), 0.005; atol = 1e-10)) || error("Invalid reference history")
+    has_reference = isfile(reference_path)
+    if has_reference
+        reference = readdlm(reference_path, Float64)
+        size(reference, 2) == 2 && all(isfinite, reference) &&
+            all(isapprox.(diff(reference[:,1]), 0.005; atol = 1e-10)) || error("Invalid reference history")
+    else
+        @warn "SPHERIC Test 14 reference file not found at $reference_path; running simulation without experimental comparison plot."
+    end
     mkpath(save)
     logger = SimulationLogger(save)
     host = AllocateDataStructures(case.geometry, case.metadata)
@@ -179,8 +184,8 @@ function run_case(release, case; output, vertical_axis = 3, state_sampling = not
         end
         TOML.print(io, config)
     end
-    save_plot && save_heave_plot(output, release.name)
-    return (; particles = joinpath(save, "FreeHeave.vtkhdf"), history, reference = reference_path)
+    save_plot && has_reference && save_heave_plot(output, release.name)
+    return (; particles = joinpath(save, "FreeHeave.vtkhdf"), history, reference = has_reference ? reference_path : nothing)
 end
 
 function save_heave_plot(output, release_name)
@@ -195,6 +200,7 @@ end
 """Write a launcher that builds and saves the comparison inside ParaView."""
 function write_heave_state(release, output; layout = "side-by-side", screenshot = false, planar = false)
     (; particles, history, reference) = output
+    reference === nothing && error("ParaView comparison state requires the SPHERIC Test 14 reference file.")
     script = joinpath(@__DIR__, "paraview_heave.py")
     state = joinpath(dirname(particles), "FreeHeave_Comparison.py")
     python_path(path) = repr(replace(abspath(path), '\\' => '/'))

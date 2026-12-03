@@ -340,7 +340,7 @@ function resolution_standard_predictor_kernel!(xp,vp,rp,x,v,rho,a,rate,types,gro
         is_buf = types[i] == Fluid && buffer_particle(x[i],limits,fine)
         acc_in = is_buf ? zero(eltype(a)) : a[i]
         rate_in = is_buf ? zero(eltype(rate)) : rate[i]
-        acc = GPUKernels.predict_particle!(i,xp,vp,rp,x,v,rho,types,acc_in,rate_in,step,constants,
+        acc, _ = GPUKernels.predict_particle!(i,xp,vp,rp,x,v,rho,types,acc_in,rate_in,step,constants,
             nothing,nothing,nothing,zero(constants.dx),boundary_mode,nothing,nothing,Val(false),Val(false))
         types[i] == Frozen || (a[i] = acc)
     end

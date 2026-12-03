@@ -64,8 +64,11 @@ export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGr
        OffsetCellStart, WallCellStartView, resolve_wall_cell_start,
        CellRow, cell_rows, cell_size, cell_anchor, global_coords, pos_cell, load_pos_cell, pair_vector,
        load_vel_rho, store_vel_rho!, store_vel_rho_p!, spherical_row_xbounds, clipped_row_range,
+       sph_clip_dz_r2, sph_clip_row_xbounds,
+       CELL_OVERFLOW_SLABS, CELL_OVERFLOW_SLAB_LEN, cell_local_z,
        cell_overflow_distance, overflow_bits, load_cell_overflow, load_cell_overflow_accepted,
-       load_cell_overflow_coherent, update_cell_overflow!, block_update_cell_overflow!,
+       load_cell_overflow_coherent, load_slab_overflow, update_cell_overflow!, block_update_cell_overflow!,
+       update_slab_overflow!,
        prepare_cell_grid!, sync_cell_grid!, consume_cell_grid!, GRID_OK, GRID_NOT_NEEDED, GRID_CAPACITY,
        GRID_NONFINITE, GRID_COORD_OVERFLOW, GRID_CELL_OVERFLOW, GRID_MAX_CELLS, GRID_FIXED_BOUNDS
 
@@ -735,6 +738,67 @@ end
 @inline _is_finite_bits(x::Float64) = (reinterpret(UInt64, x) & UInt64(0x7ff0000000000000)) != UInt64(0x7ff0000000000000)
 @inline _is_finite_bits(x::Real) = isfinite(x)
 
+@inline _rel_finite(rel::SVector{2, T}) where {T} = _is_finite_bits(rel[1]) & _is_finite_bits(rel[2])
+@inline _rel_finite(rel::SVector{3, T}) where {T} = _is_finite_bits(rel[1]) & _is_finite_bits(rel[2]) & _is_finite_bits(rel[3])
+
+# Register-lean hoisted 3D dz-plane + inner dy-row SphClip helpers:
+# keep only (r_z², δ_dz) live across the inner dy loop instead of caching
+# derived cell scales (sx, sy, sz, inv_sx) in per-thread vector registers.
+@inline function sph_clip_dz_r2(rel::SVector{3, T}, rel_ok::Bool, s, H::T, δ::T, dz::Int32) where {T}
+    ok = rel_ok & _is_finite_bits(δ)
+    ok || return zero(T), false
+    sz = axis_scale(s, 3)
+    mz = T(0.5) * sz + δ + T(1e-4) * H
+    min_dz = max(zero(T), abs(rel[3] - T(dz) * sz) - mz)
+    return min_dz * min_dz, true
+end
+
+@inline function sph_clip_row_xbounds(::AbstractCellGrid{2, R, Rx}, rel::SVector{2, T}, rel_ok::Bool,
+                                      s, H::T, H²::T, H⁻¹::T, δ::T, dy::Int32, ::T, ::Bool) where {R, Rx, T}
+    rx_i = Int32(Rx)
+    (rel_ok & _is_finite_bits(δ)) || return -rx_i, rx_i
+    ε = T(1e-4) * H
+    sx = axis_scale(s, 1)
+    sy = axis_scale(s, 2)
+    min_dy = max(zero(T), abs(rel[2] - T(dy) * sy) - (T(0.5) * sy + δ + ε))
+    r_y² = min_dy * min_dy
+    if r_y² > H²
+        return Int32(1), Int32(0)
+    end
+    rx_max = sqrt(max(zero(T), H² - r_y²)) + T(0.5) * sx + δ + ε
+    inv_sx = T(Rx) * H⁻¹
+    rx_f = T(Rx)
+    lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
+    hi_f = clamp((rel[1] + rx_max) * inv_sx, -rx_f - one(T), rx_f)
+    (_is_finite_bits(lo_f) & _is_finite_bits(hi_f)) || return -rx_i, rx_i
+    dx_lo = clamp(unsafe_trunc(Int32, ceil(lo_f)), -rx_i, rx_i + Int32(1))
+    dx_hi = clamp(unsafe_trunc(Int32, floor(hi_f)), -rx_i - Int32(1), rx_i)
+    return dx_lo, dx_hi
+end
+
+@inline function sph_clip_row_xbounds(::AbstractCellGrid{3, R, Rx}, rel::SVector{3, T}, ::Bool,
+                                      s, H::T, H²::T, H⁻¹::T, δ::T, dy::Int32, r_z²::T, ok::Bool) where {R, Rx, T}
+    rx_i = Int32(Rx)
+    ok || return -rx_i, rx_i
+    ε = T(1e-4) * H
+    sx = axis_scale(s, 1)
+    sy = axis_scale(s, 2)
+    min_dy = max(zero(T), abs(rel[2] - T(dy) * sy) - (T(0.5) * sy + δ + ε))
+    r_yz² = muladd(min_dy, min_dy, r_z²)
+    if r_yz² > H²
+        return Int32(1), Int32(0)
+    end
+    rx_max = sqrt(max(zero(T), H² - r_yz²)) + T(0.5) * sx + δ + ε
+    inv_sx = T(Rx) * H⁻¹
+    rx_f = T(Rx)
+    lo_f = clamp((rel[1] - rx_max) * inv_sx, -rx_f, rx_f + one(T))
+    hi_f = clamp((rel[1] + rx_max) * inv_sx, -rx_f - one(T), rx_f)
+    (_is_finite_bits(lo_f) & _is_finite_bits(hi_f)) || return -rx_i, rx_i
+    dx_lo = clamp(unsafe_trunc(Int32, ceil(lo_f)), -rx_i, rx_i + Int32(1))
+    dx_hi = clamp(unsafe_trunc(Int32, floor(hi_f)), -rx_i - Int32(1), rx_i)
+    return dx_lo, dx_hi
+end
+
 """
     spherical_row_xbounds(grid, row, rel, s, H, H², H⁻¹, δ) -> (dx_lo, dx_hi)
 
@@ -821,10 +885,32 @@ end
     return reinterpret(UInt32, Float64(f) < x ? nextfloat(f) : f)
 end
 
-# `cell_overflow` holds two UInt32 slots:
-#   slot 1: monotonic max overflow for accepted positions (and unfused predictor/motion writes)
-#   slot 2: monotonic max overflow written exclusively by fused gather+predict (`GPUFusePredictor`)
-# Keeping slot 1 read-only while fused prediction writes slot 2 avoids concurrent read/atomic-write races.
+# `cell_overflow` layout:
+#   slot 1: global monotonic max overflow for accepted positions (and unfused predictor/motion writes)
+#   slot 2: global monotonic max overflow written exclusively by fused gather+predict (`GPUFusePredictor`)
+# For 3D grids with `R >= 2` (`length(ov) >= CELL_OVERFLOW_SLAB_LEN`):
+#   slots `3 : 2 + S`       (`S = 64`): per-z-slab accepted overflow
+#   slots `3 + S : 2 + 2*S`:            per-z-slab fused-predictor overflow
+# Keeping accepted and fused-predictor slots disjoint avoids read/write races
+# while letting calm bulk z-slabs keep tight `SphClip` bounds even when fast
+# splashing droplets drift in upper z-slabs.
+const CELL_OVERFLOW_SLABS = Int32(64)
+const CELL_OVERFLOW_SLAB_LEN = 2 + 2 * Int(CELL_OVERFLOW_SLABS)
+
+@inline cell_local_z(grid::CellGrid{2}, c::Int32) = Int32(0)
+@inline function cell_local_z(grid::CellGrid{3}, c::Int32)
+    c <= Int32(1) && return Int32(0)
+    n12 = reinterpret(UInt32, grid.dims[1] * grid.dims[2])
+    return reinterpret(Int32, Base.udiv_int(reinterpret(UInt32, c - Int32(1)), n12))
+end
+@inline function cell_local_z(grid::LoadedBrickGrid{3}, c::Int32)
+    c <= Int32(1) && return Int32(0)
+    return global_coords(grid, c)[3] - grid.meta.origin[3]
+end
+
+@inline _overflow_slab_index(lz::Int32, slot::Int32) =
+    Int32(3) + (slot == Int32(2) ? CELL_OVERFLOW_SLABS : Int32(0)) + clamp(lz, Int32(0), CELL_OVERFLOW_SLABS - Int32(1))
+
 @inline load_cell_overflow_accepted(::Nothing, ::Type{T}) where {T} = zero(T)
 @inline load_cell_overflow_accepted(ov::AbstractVector{UInt32}, ::Type{T}) where {T} =
     T(reinterpret(Float32, @inbounds ov[1]))
@@ -833,6 +919,30 @@ end
 @inline function load_cell_overflow(ov::AbstractVector{UInt32}, ::Type{T}) where {T}
     @inbounds bits = length(ov) >= 2 ? max(ov[1], ov[2]) : ov[1]
     return T(reinterpret(Float32, bits))
+end
+
+@inline load_slab_overflow(::Nothing, lz::Int32, ::Type{T}, ::Val{AcceptedOnly} = Val(false)) where {T, AcceptedOnly} = zero(T)
+@inline function load_slab_overflow(ov::AbstractVector{UInt32}, lz::Int32, ::Type{T}, ::Val{AcceptedOnly} = Val(false)) where {T, AcceptedOnly}
+    if length(ov) < CELL_OVERFLOW_SLAB_LEN
+        return AcceptedOnly ? load_cell_overflow_accepted(ov, T) : load_cell_overflow(ov, T)
+    end
+    s = clamp(lz, Int32(0), CELL_OVERFLOW_SLABS - Int32(1))
+    @inbounds begin
+        b1 = ov[Int32(3) + s]
+        bits = AcceptedOnly ? b1 : max(b1, ov[Int32(3) + CELL_OVERFLOW_SLABS + s])
+    end
+    return T(reinterpret(Float32, bits))
+end
+
+@inline update_slab_overflow!(::Nothing, ov, lz::Int32, slot::Int32 = Int32(1)) = nothing
+@inline function update_slab_overflow!(ov_dev::AbstractVector{UInt32}, ov, lz::Int32, slot::Int32 = Int32(1))
+    length(ov_dev) < CELL_OVERFLOW_SLAB_LEN && return nothing
+    bits = overflow_bits(ov)
+    bits == UInt32(0) && return nothing
+    idx = _overflow_slab_index(lz, slot)
+    @inbounds ov_dev[idx] >= bits && return nothing
+    CUDA.atomic_max!(pointer(ov_dev, idx), bits)
+    return nothing
 end
 
 # L2-coherent read for `finish_kernel!` (including inside fused `complete_final_step!`
@@ -2040,7 +2150,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         wall_mask,
         partitioned ? CUDA.zeros(Int32, 1) : CuVector{Int32}(undef, 0),
         -1,
-        CUDA.zeros(UInt32, 2),
+        CUDA.zeros(UInt32, (D == 3 && R >= 2) ? CELL_OVERFLOW_SLAB_LEN : 2),
         CuVector{Int32}(undef, n),
         CuVector{Int32}(undef, n),
         deterministic ? CuVector{Int32}(undef, max(1, cld(n, 2))) : CuVector{Int32}(undef, 0),

@@ -4074,6 +4074,40 @@ density-diffusion pair orientation; keep `GPUCellSubdivision = 1` and
     171k) and `R = 2` (`-48.0%` to `-87.8%` on 55k and 171k), because `K = 1`
     gather already achieves natural L1/L2 reuse across 32 consecutive cell-sorted
     particles with per-particle `SphClip` and zero `c_min..c_max` candidate bloat.
+- **Localized per-z-slab `cell_overflow` and hoisted `dz`-plane pruning (`GPUSphericalRowClip`):**
+  For 3D grids with `GPUCellSubdivision >= 2`, `CellListWorkspace.cell_overflow`
+  expands from 2 to `CELL_OVERFLOW_SLAB_LEN = 130` `UInt32`s (`slots 1:2` global
+  accepted / fused-predictor max, `slots 3:66` per-z-slab accepted overflow,
+  `slots 67:130` per-z-slab fused-predictor overflow; 2-slot fallback buffers
+  remain supported cleanly via `load_slab_overflow`). `store_pos_cell_overflow!`
+  populates the local z-slab slot across all particle-moving kernels, while
+  nonperiodic `partitioned_fluid_interaction_kernel!` and
+  `unified_partitioned_interaction_kernel!` replace the stateful `CellRows{3, R}`
+  iterator with nested `for dz in -R:R ... for dy in -R:R` loops that hoist
+  `_rel_finite(relᵢ)`, read `load_slab_overflow(cell_overflow, lzᵢ + dz, ...)`,
+  and skip whole out-of-sphere `dz` planes in one branch via `sph_clip_dz_r2` /
+  `sph_clip_row_xbounds` before touching `dy` rows or brick directories.
+  - Replacing `CellRows{3, R}` with nested `(dz, dy)` loops also cuts
+    `unified_partitioned_interaction_kernel!` register usage on `sm_86` from
+    `59/62/64 → 56/56/56` regs (`SphClip = false`, unlocking 9 blocks/SM = 75%
+    occupancy) and `62/64/64 → 61/63/62` regs (`SphClip = true`, `0` spills),
+    with bit-exact (`0.00e+00`) particle-state parity across all tested cases.
+  - On the RTX A1000 Laptop GPU (`sm_86`, 3D `Float32`, `R = 2, Rx = 4`, CUDA
+    graphs, warmed alternating A/B):
+    - **High-speed splash + calm bulk tank** (`N = 47,727`, 0.5% surface
+      droplets drifted `0.35 H` in top z-slabs while 99.5% bulk stays at
+      `0.005 H`, 7 cooled rounds): global 2-slot `SphClip` degrades to
+      `1.5464 ms` (`0.916×` vs `NoClip` `1.4158 ms`), whereas localized 130-slot
+      per-z-slab `SphClip` runs in **`1.3715 ms/launch`** (**`+12.7%` /
+      `1.127×` vs global 2-slot**, **`+3.2%` / `1.032×` vs `NoClip`**, **7/7
+      wins**, `max |Δa| = 0.0`, `max |Δρ̇| = 0.0`).
+    - **End-to-end 3D benchmarks vs `b3f61817` baseline** (5 cooled rounds,
+      `GPUFusePredictor = GPUFuseCorrector = true`): `NoClip` improves
+      **+2.4%** on `DamBreak3D_dp0.02` (`17k`, `3.0487 → 2.9785 s`), **+9.7%**
+      on `Duckling3D_MDBC_dp0.01` (`55k`, `2.1101 → 1.9228 s`), and **+2.1%**
+      on `DamBreak3D_dp0.0085` (`171k`, `14.4774 → 14.1780 s`); `SphClip`
+      improves **+0.5% to +0.8%** on these moderate-drift cases while protecting
+      against violent splash degradation.
 
 ### Sparse 2-level brick grid (`GPUSparseGrid = true`)
 

@@ -353,7 +353,9 @@ end
         host = AllocateDataStructures(kw.SimGeometry, meta)
         gpu = upload_particles(host, meta)
         cl = CellListWorkspace{3, Float64}(length(host); reach = 2, x_reach = 4, partitioned = true)
-        @test length(cl.cell_overflow) == 2
+        @test length(cl.cell_overflow) == G.CELL_OVERFLOW_SLAB_LEN
+        cl_r1 = CellListWorkspace{3, Float64}(length(host); reach = 1, x_reach = 4, partitioned = true)
+        @test length(cl_r1.cell_overflow) == 2
         sup = GPUSupportArrays{3, Float32}(gpu, meta; fuse_predictor = true)
         @test gpu.VelRho !== nothing && gpu.scratch.VelRho !== nothing
         @test sup.VelRho === nothing && sup.VelRhoₙ⁺ === nothing && isempty(sup.ρₙ⁺)
@@ -390,6 +392,54 @@ end
         CUDA.synchronize()
         ov_slots = Array(cl.cell_overflow)
         @test ov_slots[1] == UInt32(0)
+        @test all(iszero, @view ov_slots[3:66])
+
+        # Hoisted dz-plane pruning matches spherical_row_xbounds across all (dy, dz) rows.
+        grid3 = cl.grid
+        H3 = Float32(kw.SimKernel.H)
+        H3² = H3 * H3
+        H3⁻¹ = inv(H3)
+        s3 = G.cell_size(grid3, H3)
+        for rel in (SVector{3, Float32}(0.001f0, 0.002f0, 0.001f0),
+                    SVector{3, Float32}(G.axis_scale(s3, 1) * 0.95f0, G.axis_scale(s3, 2) * 0.05f0, G.axis_scale(s3, 3) * 0.98f0),
+                    SVector{3, Float32}(NaN32, 0.0f0, 0.0f0)),
+            δ in (0.0f0, 0.004f0, 0.02f0, NaN32)
+            rel_ok = G._rel_finite(rel)
+            for dz in Int32(-2):Int32(2)
+                r_z², ok_dz = G.sph_clip_dz_r2(rel, rel_ok, s3, H3, δ, dz)
+                if ok_dz && r_z² > H3²
+                    for dy in Int32(-2):Int32(2)
+                        row = G.CellRow(Int32(0), dy, dz)
+                        lo_ref, hi_ref = G.spherical_row_xbounds(grid3, row, rel, s3, H3, H3², H3⁻¹, δ)
+                        @test lo_ref > hi_ref
+                    end
+                else
+                    for dy in Int32(-2):Int32(2)
+                        row = G.CellRow(Int32(0), dy, dz)
+                        lo_ref, hi_ref = G.spherical_row_xbounds(grid3, row, rel, s3, H3, H3², H3⁻¹, δ)
+                        lo_h, hi_h = G.sph_clip_row_xbounds(grid3, rel, rel_ok, s3, H3, H3², H3⁻¹, δ, dy, r_z², ok_dz)
+                        @test (lo_h > hi_h) == (lo_ref > hi_ref)
+                        if lo_ref <= hi_ref
+                            @test lo_h == lo_ref && hi_h == hi_ref
+                        end
+                    end
+                end
+            end
+        end
+
+        # Localized per-z-slab overflow isolates distant splashes from calm slabs,
+        # while 2-slot fallback arrays still return the global overflow.
+        ov_slab = zeros(UInt32, G.CELL_OVERFLOW_SLAB_LEN)
+        ov_slab[1] = reinterpret(UInt32, 0.03f0)
+        ov_slab[3 + (25 & 63)] = reinterpret(UInt32, 0.03f0)
+        @test G.load_slab_overflow(ov_slab, Int32(25), Float32, Val(false)) == 0.03f0
+        @test G.load_slab_overflow(ov_slab, Int32(2), Float32, Val(false)) == 0.0f0
+        ov_slab[67 + (2 & 63)] = reinterpret(UInt32, 0.01f0)
+        @test G.load_slab_overflow(ov_slab, Int32(2), Float32, Val(true)) == 0.0f0
+        @test G.load_slab_overflow(ov_slab, Int32(2), Float32, Val(false)) == 0.01f0
+        ov_fallback = UInt32[reinterpret(UInt32, 0.02f0), reinterpret(UInt32, 0.05f0)]
+        @test G.load_slab_overflow(ov_fallback, Int32(2), Float32, Val(true)) == 0.02f0
+        @test G.load_slab_overflow(ov_fallback, Int32(2), Float32, Val(false)) == 0.05f0
 
         # Canonical OutputDownload stages VelRho in a single pinned buffer and unpacks cleanly.
         dl = SPHExampleGPU.SPHCellList.OutputDownload(gpu, (:ID, :Velocity, :Density); cells = false)

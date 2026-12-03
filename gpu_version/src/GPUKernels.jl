@@ -375,10 +375,10 @@ end
     return nothing
 end
 
-@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::Nothing) where {D, TP} = 0.0f0
-@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::T) where {D, TP, T <: Real} = zero(T)
+@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::Nothing, ov_slot::Int32 = Int32(1)) where {D, TP} = 0.0f0
+@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::T, ov_slot::Int32 = Int32(1)) where {D, TP, T <: Real} = zero(T)
 @inline function store_pos_cell_overflow!(PosCells, cell_overflow, i, x::SVector{D, TP},
-                                          CellID, gridarg, H::T) where {D, TP, T <: Real}
+                                          CellID, gridarg, H::T, ov_slot::Int32 = Int32(1)) where {D, TP, T <: Real}
     if PosCells === nothing && cell_overflow === nothing
         return zero(T)
     end
@@ -391,7 +391,14 @@ end
     s = cell_size(grid, H)
     pc = pos_cell(x, c, grid, s)
     PosCells === nothing || (@inbounds PosCells[i] = pc)
-    return cell_overflow === nothing ? zero(T) : cell_overflow_distance(pc.rel, s)
+    if cell_overflow === nothing
+        return zero(T)
+    end
+    ov = cell_overflow_distance(pc.rel, s)
+    if D == 3 && ov > zero(T) && length(cell_overflow) >= CELL_OVERFLOW_SLAB_LEN
+        update_slab_overflow!(cell_overflow, ov, cell_local_z(grid, c), ov_slot)
+    end
+    return ov
 end
 
 @inline function load_neighbor_vel_rho(::Nothing, Velocity, Density, j::Int32)
@@ -446,6 +453,20 @@ end
 @inline function pair_rel(x::SVector{D, T}, c::Int32, grid::AbstractCellGrid{D}, s) where {D, T}
     return SVector{D, T}(x - cell_anchor(global_coords(grid, c), s, T))
 end
+
+@inline pair_rel_and_lz(p::PosCell{2, T}, c::Int32, grid, s) where {T} = (p.rel, Int32(0))
+@inline pair_rel_and_lz(p::PosCell{3, T}, c::Int32, grid, s) where {T} = (p.rel, cell_local_z(grid, c))
+@inline pair_rel_and_lz(x::SVector{2, T}, c::Int32, grid::AbstractCellGrid{2}, s) where {T} = (pair_rel(x, c, grid, s), Int32(0))
+@inline function pair_rel_and_lz(x::SVector{3, T}, c::Int32, grid::CellGrid{3}, s) where {T}
+    l = GPUCellGrid.local_coords(grid, c)
+    cg = (grid.origin[1] + l[1], grid.origin[2] + l[2], grid.origin[3] + l[3])
+    return SVector{3, T}(x - cell_anchor(cg, s, T)), l[3]
+end
+@inline function pair_rel_and_lz(x::SVector{3, T}, c::Int32, grid::LoadedBrickGrid{3}, s) where {T}
+    cg = global_coords(grid, c)
+    return SVector{3, T}(x - cell_anchor(cg, s, T)), cg[3] - grid.meta.origin[3]
+end
+@inline pair_rel_and_lz(p, c::Int32, grid, s) = (pair_rel(p, c, grid, s), Int32(0))
 
 # Reuse the linear cell index already loaded inside `PosCell` (and `PeriodicCellPoint`)
 # instead of issuing a second global load from `CellID`.
@@ -1315,7 +1336,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     (; H²) = SimKernel
     s = cell_size(grid, SimKernel.H)
     use_clip = SphClip && periodicity === nothing && cell_overflow !== nothing
-    δ_ov = use_clip ? (predictor_output === nothing ?
+    δ_ov = (use_clip && (D != 3 || periodicity !== nothing)) ? (predictor_output === nothing ?
         load_cell_overflow(cell_overflow, T) :
         load_cell_overflow_accepted(cell_overflow, T)) : zero(T)
 
@@ -1346,74 +1367,166 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             own_hi = FluidCellStart[c + Int32(1)]
             owner_i = pair_order === nothing ? source_i : pair_order.owners[source_i]
             anchor_i = pair_order === nothing ? c : pair_order.cells[source_i]
-            relᵢ = use_clip ? pair_rel(pᵢ, c, grid, s) : zero(SVector{D, T})
+            relᵢ, lzᵢ = use_clip ? pair_rel_and_lz(pᵢ, c, grid, s) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? GPUCellGrid._rel_finite(relᵢ) : false
             nb = row_neighborhood(grid, c)
 
             # Pass 1: Fluid–Fluid pairs only (keeps wall pointers/boundary_data out of live registers).
-            for row in neighbor_rows(periodicity, grid, c, s, pair_position(pᵢ), periodic_bounds, source_i)
-                b0, b1, row_local_off = row_active_bricks(grid, nb, row)
-                row_has_fluid_bricks(b0, b1) || continue
-                dx_lo = -x_reach(grid)
-                dx_hi = x_reach(grid)
-                if use_clip
-                    dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
-                    dx_lo > dx_hi && continue
-                end
-                jlo0, jhi0, rc0 = use_clip ?
-                    row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
-                    row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
-                jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
-                    (use_clip ?
-                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
-                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
-                    (Int32(1), Int32(0), Int32(0))
-                has0 = jlo0 <= jhi0
-                has1 = jlo1 <= jhi1
-                if has0 | has1
-                    jlo = has0 ? jlo0 : jlo1
-                    jhi = has0 ? jhi0 : jhi1
-                    rowcell = has0 ? rc0 : rc1
-                    rem_lo = (has0 & has1) ? jlo1 : Int32(1)
-                    rem_hi = (has0 & has1) ? jhi1 : Int32(0)
-                    walk_bits = ShortRowBitWalk && (grid isa CellGrid) && K <= 32 && 32 % K == 0 && jhi - jlo < 32
-                    pending = UInt32(0)
-                    j = jlo + lane
-                    if walk_bits
-                        pending = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
-                        j = jlo + Int32(trailing_zeros(pending))
-                    elseif j > jhi && rem_lo <= rem_hi
-                        j = rem_lo + lane
-                        jhi = rem_hi
-                        rowcell = rc1
-                        rem_hi = Int32(0)
-                    end
-                    while j <= jhi
-                        if j != source_i && (!FrozenParticles || ParticleType[j] != Frozen)
-                            xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
-                            xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
-                            if xᵢⱼ² <= H²
-                                dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
-                                    partitioned_fluid_fluid_pair(
-                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
-                                        source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
-                                        Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
-                                        SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                                        Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
-                                        Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
-                                        pair_signal === nothing ? corrector_output : pair_signal,
-                                        vel_rho, owner_i, anchor_i, pair_order)
-                            end
+            if periodicity === nothing
+                R_g = reach(grid)
+                Rx_g = x_reach(grid)
+                n1_g = grid isa CellGrid ? grid.dims[1] : Int32(0)
+                n12_g = grid isa CellGrid{3} ? n1_g * grid.dims[2] : Int32(0)
+                dz_lo_g = D == 3 ? -R_g : Int32(0)
+                dz_hi_g = D == 3 ? R_g : Int32(0)
+                for dz in dz_lo_g:dz_hi_g
+                    δ_dz = δ_ov
+                    r_z² = zero(T)
+                    ok_dz = rel_ok
+                    if use_clip && D == 3
+                        δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(predictor_output !== nothing))
+                        r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s, SimKernel.H, δ_dz, dz)
+                        if ok_dz && r_z² > H²
+                            continue
                         end
-                        if walk_bits
-                            pending &= pending - UInt32(1)
-                            j = jlo + Int32(trailing_zeros(pending))
-                        else
-                            j += Int32(K)
-                            if j > jhi && rem_lo <= rem_hi
+                    end
+                    for dy in -R_g:R_g
+                        dx_lo = -Rx_g
+                        dx_hi = Rx_g
+                        if use_clip
+                            dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s, SimKernel.H, H², SimKernel.H⁻¹, δ_dz, dy, r_z², ok_dz)
+                            dx_lo > dx_hi && continue
+                        end
+                        row = CellRow(dy * n1_g + dz * n12_g, dy, dz)
+                        b0, b1, row_local_off = row_active_bricks(grid, nb, row)
+                        row_has_fluid_bricks(b0, b1) || continue
+                        jlo0, jhi0, rc0 = use_clip ?
+                            row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
+                            row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
+                        jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
+                            (use_clip ?
+                                row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
+                                row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
+                            (Int32(1), Int32(0), Int32(0))
+                        has0 = jlo0 <= jhi0
+                        has1 = jlo1 <= jhi1
+                        if has0 | has1
+                            jlo = has0 ? jlo0 : jlo1
+                            jhi = has0 ? jhi0 : jhi1
+                            rowcell = has0 ? rc0 : rc1
+                            rem_lo = (has0 & has1) ? jlo1 : Int32(1)
+                            rem_hi = (has0 & has1) ? jhi1 : Int32(0)
+                            walk_bits = ShortRowBitWalk && (grid isa CellGrid) && K <= 32 && 32 % K == 0 && jhi - jlo < 32
+                            pending = UInt32(0)
+                            j = jlo + lane
+                            if walk_bits
+                                pending = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
+                                j = jlo + Int32(trailing_zeros(pending))
+                            elseif j > jhi && rem_lo <= rem_hi
                                 j = rem_lo + lane
                                 jhi = rem_hi
                                 rowcell = rc1
                                 rem_hi = Int32(0)
+                            end
+                            while j <= jhi
+                                if j != source_i && (!FrozenParticles || ParticleType[j] != Frozen)
+                                    xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
+                                    xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                                    if xᵢⱼ² <= H²
+                                        dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
+                                            partitioned_fluid_fluid_pair(
+                                                dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
+                                                source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
+                                                Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
+                                                SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                                Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                                Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
+                                                pair_signal === nothing ? corrector_output : pair_signal,
+                                                vel_rho, owner_i, anchor_i, pair_order)
+                                    end
+                                end
+                                if walk_bits
+                                    pending &= pending - UInt32(1)
+                                    j = jlo + Int32(trailing_zeros(pending))
+                                else
+                                    j += Int32(K)
+                                    if j > jhi && rem_lo <= rem_hi
+                                        j = rem_lo + lane
+                                        jhi = rem_hi
+                                        rowcell = rc1
+                                        rem_hi = Int32(0)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            else
+                for row in neighbor_rows(periodicity, grid, c, s, pair_position(pᵢ), periodic_bounds, source_i)
+                    b0, b1, row_local_off = row_active_bricks(grid, nb, row)
+                    row_has_fluid_bricks(b0, b1) || continue
+                    dx_lo = -x_reach(grid)
+                    dx_hi = x_reach(grid)
+                    if use_clip
+                        dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                        dx_lo > dx_hi && continue
+                    end
+                    jlo0, jhi0, rc0 = use_clip ?
+                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
+                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
+                    jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
+                        (use_clip ?
+                            row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
+                            row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
+                        (Int32(1), Int32(0), Int32(0))
+                    has0 = jlo0 <= jhi0
+                    has1 = jlo1 <= jhi1
+                    if has0 | has1
+                        jlo = has0 ? jlo0 : jlo1
+                        jhi = has0 ? jhi0 : jhi1
+                        rowcell = has0 ? rc0 : rc1
+                        rem_lo = (has0 & has1) ? jlo1 : Int32(1)
+                        rem_hi = (has0 & has1) ? jhi1 : Int32(0)
+                        walk_bits = ShortRowBitWalk && (grid isa CellGrid) && K <= 32 && 32 % K == 0 && jhi - jlo < 32
+                        pending = UInt32(0)
+                        j = jlo + lane
+                        if walk_bits
+                            pending = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
+                            j = jlo + Int32(trailing_zeros(pending))
+                        elseif j > jhi && rem_lo <= rem_hi
+                            j = rem_lo + lane
+                            jhi = rem_hi
+                            rowcell = rc1
+                            rem_hi = Int32(0)
+                        end
+                        while j <= jhi
+                            if j != source_i && (!FrozenParticles || ParticleType[j] != Frozen)
+                                xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
+                                xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                                if xᵢⱼ² <= H²
+                                    dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate =
+                                        partitioned_fluid_fluid_pair(
+                                            dρdt, acc, Wsum, ∇Wsum, ∇C, ∇r, divergence_sum, inner_diffusion, pair_rate,
+                                            source_i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, psi_i,
+                                            Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
+                                            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                            Val(FlagKernel), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                            Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
+                                            pair_signal === nothing ? corrector_output : pair_signal,
+                                            vel_rho, owner_i, anchor_i, pair_order)
+                                end
+                            end
+                            if walk_bits
+                                pending &= pending - UInt32(1)
+                                j = jlo + Int32(trailing_zeros(pending))
+                            else
+                                j += Int32(K)
+                                if j > jhi && rem_lo <= rem_hi
+                                    j = rem_lo + lane
+                                    jhi = rem_hi
+                                    rowcell = rc1
+                                    rem_hi = Int32(0)
+                                end
                             end
                         end
                     end
@@ -1434,7 +1547,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                         dx_lo = -x_reach(grid)
                         dx_hi = x_reach(grid)
                         if use_clip
-                            dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                            δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(predictor_output !== nothing)) : δ_ov
+                            dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                             dx_lo > dx_hi && continue
                         end
                         wlo, whi, rowcell = use_clip ?
@@ -1497,7 +1611,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                     dx_lo = -x_reach(grid)
                     dx_hi = x_reach(grid)
                     if use_clip
-                        dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                        δ_row = (D == 3 && periodicity === nothing) ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(predictor_output !== nothing)) : δ_ov
+                        dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                         dx_lo > dx_hi && continue
                     end
                     wlo0, whi0, wrc0 = use_clip ?
@@ -2059,7 +2174,7 @@ function unified_partitioned_interaction_kernel!(
     (; H², h⁻¹) = SimKernel
     s = cell_size(grid, SimKernel.H)
     use_clip = SphClip && cell_overflow !== nothing
-    δ_ov = use_clip ? (predictor_output === nothing ?
+    δ_ov = (use_clip && D != 3) ? (predictor_output === nothing ?
         load_cell_overflow(cell_overflow, T) :
         load_cell_overflow_accepted(cell_overflow, T)) : zero(T)
 
@@ -2087,74 +2202,94 @@ function unified_partitioned_interaction_kernel!(
             c = pair_cell(pᵢ, CellID, i)
             own_lo = FluidCellStart[c] + Int32(1)
             own_hi = FluidCellStart[c + Int32(1)]
-            relᵢ = use_clip ? pair_rel(pᵢ, c, grid, s) : zero(SVector{D, T})
+            relᵢ, lzᵢ = use_clip ? pair_rel_and_lz(pᵢ, c, grid, s) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? GPUCellGrid._rel_finite(relᵢ) : false
             nb = row_neighborhood(grid, c)
 
-            # Pass 1: Fluid–Fluid pairs only (no WallStart live in this loop).
-            for row in neighbor_rows(nothing, grid, c, s, pair_position(pᵢ), nothing, i)
-                b0, b1, row_local_off = row_active_bricks(grid, nb, row)
-                row_has_fluid_bricks(b0, b1) || continue
-                dx_lo = -x_reach(grid)
-                dx_hi = x_reach(grid)
-                if use_clip
-                    dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
-                    dx_lo > dx_hi && continue
-                end
-                jlo0, jhi0, rc0 = use_clip ?
-                    row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
-                    row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
-                jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
-                    (use_clip ?
-                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
-                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
-                    (Int32(1), Int32(0), Int32(0))
-                has0 = jlo0 <= jhi0
-                has1 = jlo1 <= jhi1
-                if has0 | has1
-                    jlo = has0 ? jlo0 : jlo1
-                    jhi = has0 ? jhi0 : jhi1
-                    rowcell = has0 ? rc0 : rc1
-                    rem_lo = (has0 & has1) ? jlo1 : Int32(1)
-                    rem_hi = (has0 & has1) ? jhi1 : Int32(0)
-                    walk_bits = ShortRowBitWalk && (grid isa CellGrid) && K <= 32 && 32 % K == 0 && jhi - jlo < 32
-                    pending = UInt32(0)
-                    j = jlo + lane
-                    if walk_bits
-                        pending = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
-                        j = jlo + Int32(trailing_zeros(pending))
-                    elseif j > jhi && rem_lo <= rem_hi
-                        j = rem_lo + lane
-                        jhi = rem_hi
-                        rowcell = rc1
-                        rem_hi = Int32(0)
+            # Pass 1: Fluid–Fluid pairs only (hoisted dz-plane pruning + localized z-slab overflow in 3D).
+            R_g = reach(grid)
+            Rx_g = x_reach(grid)
+            n1_g = grid isa CellGrid ? grid.dims[1] : Int32(0)
+            n12_g = grid isa CellGrid{3} ? n1_g * grid.dims[2] : Int32(0)
+            dz_lo_g = D == 3 ? -R_g : Int32(0)
+            dz_hi_g = D == 3 ? R_g : Int32(0)
+            for dz in dz_lo_g:dz_hi_g
+                δ_dz = δ_ov
+                r_z² = zero(T)
+                ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(predictor_output !== nothing))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s, SimKernel.H, δ_dz, dz)
+                    if ok_dz && r_z² > H²
+                        continue
                     end
-                    while j <= jhi
-                        if j != i && (!FrozenParticles || ParticleType[j] != Frozen)
-                            xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
-                            xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
-                            if xᵢⱼ² <= H²
-                                dρdt, acc, _, _, _, _, _, inner_diffusion, pair_rate =
-                                    partitioned_fluid_fluid_pair(
-                                        dρdt, acc, zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), inner_diffusion, pair_rate,
-                                        i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, zero(T),
-                                        Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
-                                        SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                                        Val(false), Val(false), Val(Radial), Val(ScalarSPS),
-                                        Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, nothing,
-                                        pair_signal === nothing ? corrector_output : pair_signal,
-                                        vel_rho, i, c, nothing)
-                            end
-                        end
+                end
+                for dy in -R_g:R_g
+                    dx_lo = -Rx_g
+                    dx_hi = Rx_g
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s, SimKernel.H, H², SimKernel.H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                    end
+                    row = CellRow(dy * n1_g + dz * n12_g, dy, dz)
+                    b0, b1, row_local_off = row_active_bricks(grid, nb, row)
+                    row_has_fluid_bricks(b0, b1) || continue
+                    jlo0, jhi0, rc0 = use_clip ?
+                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
+                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
+                    jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
+                        (use_clip ?
+                            row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
+                            row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
+                        (Int32(1), Int32(0), Int32(0))
+                    has0 = jlo0 <= jhi0
+                    has1 = jlo1 <= jhi1
+                    if has0 | has1
+                        jlo = has0 ? jlo0 : jlo1
+                        jhi = has0 ? jhi0 : jhi1
+                        rowcell = has0 ? rc0 : rc1
+                        rem_lo = (has0 & has1) ? jlo1 : Int32(1)
+                        rem_hi = (has0 & has1) ? jhi1 : Int32(0)
+                        walk_bits = ShortRowBitWalk && (grid isa CellGrid) && K <= 32 && 32 % K == 0 && jhi - jlo < 32
+                        pending = UInt32(0)
+                        j = jlo + lane
                         if walk_bits
-                            pending &= pending - UInt32(1)
+                            pending = (typemax(UInt32) ÷ ((UInt32(1) << K) - UInt32(1))) << lane
                             j = jlo + Int32(trailing_zeros(pending))
-                        else
-                            j += Int32(K)
-                            if j > jhi && rem_lo <= rem_hi
-                                j = rem_lo + lane
-                                jhi = rem_hi
-                                rowcell = rc1
-                                rem_hi = Int32(0)
+                        elseif j > jhi && rem_lo <= rem_hi
+                            j = rem_lo + lane
+                            jhi = rem_hi
+                            rowcell = rc1
+                            rem_hi = Int32(0)
+                        end
+                        while j <= jhi
+                            if j != i && (!FrozenParticles || ParticleType[j] != Frozen)
+                                xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
+                                xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                                if xᵢⱼ² <= H²
+                                    dρdt, acc, _, _, _, _, _, inner_diffusion, pair_rate =
+                                        partitioned_fluid_fluid_pair(
+                                            dρdt, acc, zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), inner_diffusion, pair_rate,
+                                            i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, zero(T),
+                                            Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
+                                            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                            Val(false), Val(false), Val(Radial), Val(ScalarSPS),
+                                            Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, nothing,
+                                            pair_signal === nothing ? corrector_output : pair_signal,
+                                            vel_rho, i, c, nothing)
+                                end
+                            end
+                            if walk_bits
+                                pending &= pending - UInt32(1)
+                                j = jlo + Int32(trailing_zeros(pending))
+                            else
+                                j += Int32(K)
+                                if j > jhi && rem_lo <= rem_hi
+                                    j = rem_lo + lane
+                                    jhi = rem_hi
+                                    rowcell = rc1
+                                    rem_hi = Int32(0)
+                                end
                             end
                         end
                     end
@@ -2174,7 +2309,8 @@ function unified_partitioned_interaction_kernel!(
                         dx_lo = -x_reach(grid)
                         dx_hi = x_reach(grid)
                         if use_clip
-                            dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                            δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(predictor_output !== nothing)) : δ_ov
+                            dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                             dx_lo > dx_hi && continue
                         end
                         wlo, whi, rowcell = use_clip ?
@@ -2222,7 +2358,8 @@ function unified_partitioned_interaction_kernel!(
                     dx_lo = -x_reach(grid)
                     dx_hi = x_reach(grid)
                     if use_clip
-                        dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
+                        δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(predictor_output !== nothing)) : δ_ov
+                        dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                         dx_lo > dx_hi && continue
                     end
                     wlo0, whi0, wrc0 = use_clip ?
@@ -2340,65 +2477,85 @@ function unified_partitioned_interaction_kernel!(
             pᵢ = load_pair_point(Pairs, i)
             vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, i)
             c = pair_cell(pᵢ, CellID, i)
-            relᵢ = use_clip ? pair_rel(pᵢ, c, grid, s) : zero(SVector{D, T})
+            relᵢ, lzᵢ = use_clip ? pair_rel_and_lz(pᵢ, c, grid, s) : (zero(SVector{D, T}), Int32(0))
+            rel_ok = use_clip ? GPUCellGrid._rel_finite(relᵢ) : false
             nb = row_neighborhood(grid, c)
 
-            for row in neighbor_rows(nothing, grid, c, s, pair_position(pᵢ), nothing, i)
-                b0, b1, row_local_off = row_active_bricks(grid, nb, row)
-                row_has_fluid_bricks(b0, b1) || continue
-                dx_lo = -x_reach(grid)
-                dx_hi = x_reach(grid)
-                if use_clip
-                    dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_ov)
-                    dx_lo > dx_hi && continue
-                end
-                jlo0, jhi0, rc0 = use_clip ?
-                    row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
-                    row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
-                jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
-                    (use_clip ?
-                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
-                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
-                    (Int32(1), Int32(0), Int32(0))
-                has0 = jlo0 <= jhi0
-                has1 = jlo1 <= jhi1
-                if has0 | has1
-                    j = (has0 ? jlo0 : jlo1) + lane
-                    jhi = has0 ? jhi0 : jhi1
-                    rowcell = has0 ? rc0 : rc1
-                    rem_lo = (has0 & has1) ? jlo1 : Int32(1)
-                    rem_hi = (has0 & has1) ? jhi1 : Int32(0)
-                    if j > jhi && rem_lo <= rem_hi
-                        j = rem_lo + lane
-                        jhi = rem_hi
-                        rowcell = rc1
-                        rem_hi = Int32(0)
+            R_w = reach(grid)
+            Rx_w = x_reach(grid)
+            n1_w = grid isa CellGrid ? grid.dims[1] : Int32(0)
+            n12_w = grid isa CellGrid{3} ? n1_w * grid.dims[2] : Int32(0)
+            dz_lo_w = D == 3 ? -R_w : Int32(0)
+            dz_hi_w = D == 3 ? R_w : Int32(0)
+            for dz in dz_lo_w:dz_hi_w
+                δ_dz = δ_ov
+                r_z² = zero(T)
+                ok_dz = rel_ok
+                if use_clip && D == 3
+                    δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(predictor_output !== nothing))
+                    r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s, SimKernel.H, δ_dz, dz)
+                    if ok_dz && r_z² > H²
+                        continue
                     end
-                    while j <= jhi
-                        if !FrozenParticles || ParticleType[j] != Frozen
-                            xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
-                            xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
-                            if xᵢⱼ² <= H²
-                                dᵢⱼ = sqrt(xᵢⱼ²)
-                                q = dᵢⱼ * h⁻¹
-                                vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
-                                ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
-                                vᵢⱼ = vᵢ - vⱼ
-                                if Radial
-                                    radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q)
-                                    dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * (radial_factor * dot(vᵢⱼ, xᵢⱼ))
-                                else
-                                    ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
-                                    dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * dot(vᵢⱼ, ∇ᵢWᵢⱼ)
-                                end
-                            end
-                        end
-                        j += Int32(K)
+                end
+                for dy in -R_w:R_w
+                    dx_lo = -Rx_w
+                    dx_hi = Rx_w
+                    if use_clip
+                        dx_lo, dx_hi = sph_clip_row_xbounds(grid, relᵢ, rel_ok, s, SimKernel.H, H², SimKernel.H⁻¹, δ_dz, dy, r_z², ok_dz)
+                        dx_lo > dx_hi && continue
+                    end
+                    row = CellRow(dy * n1_w + dz * n12_w, dy, dz)
+                    b0, b1, row_local_off = row_active_bricks(grid, nb, row)
+                    row_has_fluid_bricks(b0, b1) || continue
+                    jlo0, jhi0, rc0 = use_clip ?
+                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(true), Val(1)) :
+                        row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(0), Val(false), Val(1))
+                    jlo1, jhi1, rc1 = max_row_piece(grid) > Int32(0) ?
+                        (use_clip ?
+                            row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(true), Val(1)) :
+                            row_piece_range(grid, FluidCellStart, c, nb, row, b0, b1, row_local_off, dx_lo, dx_hi, Int32(1), Val(false), Val(1))) :
+                        (Int32(1), Int32(0), Int32(0))
+                    has0 = jlo0 <= jhi0
+                    has1 = jlo1 <= jhi1
+                    if has0 | has1
+                        j = (has0 ? jlo0 : jlo1) + lane
+                        jhi = has0 ? jhi0 : jhi1
+                        rowcell = has0 ? rc0 : rc1
+                        rem_lo = (has0 & has1) ? jlo1 : Int32(1)
+                        rem_hi = (has0 & has1) ? jhi1 : Int32(0)
                         if j > jhi && rem_lo <= rem_hi
                             j = rem_lo + lane
                             jhi = rem_hi
                             rowcell = rc1
                             rem_hi = Int32(0)
+                        end
+                        while j <= jhi
+                            if !FrozenParticles || ParticleType[j] != Frozen
+                                xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
+                                xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
+                                if xᵢⱼ² <= H²
+                                    dᵢⱼ = sqrt(xᵢⱼ²)
+                                    q = dᵢⱼ * h⁻¹
+                                    vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
+                                    ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
+                                    vᵢⱼ = vᵢ - vⱼ
+                                    if Radial
+                                        radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q)
+                                        dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * (radial_factor * dot(vᵢⱼ, xᵢⱼ))
+                                    else
+                                        ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
+                                        dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * dot(vᵢⱼ, ∇ᵢWᵢⱼ)
+                                    end
+                                end
+                            end
+                            j += Int32(K)
+                            if j > jhi && rem_lo <= rem_hi
+                                j = rem_lo + lane
+                                jhi = rem_hi
+                                rowcell = rc1
+                                rem_hi = Int32(0)
+                            end
                         end
                     end
                 end
@@ -3569,7 +3726,8 @@ end
                                    PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure,
                                    ::Val{ReusePredictors}, ::Val{Carried},
                                    vel_rho_half = nothing, cell_overflow = nothing,
-                                   vel_rho_src = nothing, known_type = nothing) where {ReusePredictors, Carried}
+                                   vel_rho_src = nothing, known_type = nothing,
+                                   ov_slot::Int32 = Int32(1)) where {ReusePredictors, Carried}
     dt₂       = step_dt(step) / 2
     (; g, ρ₀, c₀) = SimConstants
     T = eltype(Density)
@@ -3635,7 +3793,7 @@ end
         store_inverse_density!(InvDensity, i, ρ)
         store_pressure!(Pressure, i, particle_pressure(ρ, type, c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
 
-        ov = store_pos_cell_overflow!(PosCellsₙ⁺, cell_overflow, i, xₙ⁺, CellID, gridarg, H)
+        ov = store_pos_cell_overflow!(PosCellsₙ⁺, cell_overflow, i, xₙ⁺, CellID, gridarg, H, ov_slot)
     end
     return acc, ov
 end
@@ -3653,7 +3811,7 @@ end
         out.source_position, out.source_velocity, out.source_density, out.types, acc, rate, step, constants,
         out.pos_cells, out.cell_ids, out.grid, out.H, get(out, :boundary_mode, NoMDBC()), out.inverse_density, out.pressure,
         out.reuse_predictors, Val(false), get(out, :vel_rho, nothing), cell_overflow,
-        get(out, :source_vel_rho, nothing), known_type)
+        get(out, :source_vel_rho, nothing), known_type, Int32(2))
 end
 
 # Lightweight wall predictor sync for stationary ClonedPressureBoundary when

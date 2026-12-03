@@ -4058,6 +4058,23 @@ Paired alternating end-to-end `RunSimulation` timings (`NVIDIA RTX A1000 Laptop 
 density-diffusion pair orientation; keep `GPUCellSubdivision = 1` and
 `GPUXCellSubdivision = 1` for strict CPU reference comparisons.)*
 
+- **Evaluated and rejected gather scheduling variants (`sm_86`):** Two additional
+  3D Fluid–Fluid gather ideas were prototyped and measured with warmed
+  CUDA-graph alternating A/B comparisons on the RTX A1000 (`sm_86`, 1.50 MiB L2)
+  and rejected:
+  - **2D CTA block swizzling (`tw ∈ {4, 8, 16}, th ∈ {2, 4, 8}`):** Remapping
+    `blockIdx().x` across `(x-tile, z-slice)` tiles to improve `z ± 1` L2 reuse
+    was neutral to slightly negative (`0.988×–1.000×`, `-0.2%` to `-1.2%`)
+    across `DamBreak3D_dp0.02` (`17k`), `Duckling3D_MDBC_dp0.01` (`55k`),
+    `DamBreak3D_dp0.0085` (`171k`, `R=1` and `R=2`), and a `518k` 3D cube
+    (`slice_blks = 110`, `0.994×–0.997×` across 9 cooled alternating rounds).
+  - **Register-only warp-broadcast same-cell gather (`P ∈ {4, 8, 32}`, zero
+    atomics, zero shared memory):** Grouping `P` consecutive particles across
+    `(c_min, c_max)` regressed severely on 3D `R = 1` (`-19.9%` to `-37.6%` on
+    171k) and `R = 2` (`-48.0%` to `-87.8%` on 55k and 171k), because `K = 1`
+    gather already achieves natural L1/L2 reuse across 32 consecutive cell-sorted
+    particles with per-particle `SphClip` and zero `c_min..c_max` candidate bloat.
+
 ### Sparse 2-level brick grid (`GPUSparseGrid = true`)
 
 In 3D domains where most of the bounding box is empty air (wave flumes, ship hulls, free-surface splash, or fine `GPUCellSubdivision = 2, GPUXCellSubdivision = 4` grids), a dense bounding-box cell list allocates `CellStart`/`Counts` for millions of empty air cells and can exhaust VRAM or hit `GPUMaxCells`.

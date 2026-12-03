@@ -11,6 +11,7 @@ export  SPHDensityDiffusion,
         LinearDensityDiffusion,
         ZeroGravityComplexDensityDiffusion,
         ComplexDensityDiffusion,
+        TaylorComplexDensityDiffusion,
         compute_density_diffusion
 
 
@@ -151,8 +152,17 @@ hydrostatic equation of state.
 """
 struct ComplexDensityDiffusion <: SPHDensityDiffusion end
 
+"""
+        TaylorComplexDensityDiffusion()
+
+Fast 7th-root polynomial variant of `ComplexDensityDiffusion` using the
+Horner degree-3 Taylor expansion of `(1 + u)^(1/7) - 1` for `|u| <= 0.05`,
+falling back to `Estimate7thRoot` outside that range.
+"""
+struct TaylorComplexDensityDiffusion <: SPHDensityDiffusion end
+
 @inline function compute_density_diffusion(
-        ::ComplexDensityDiffusion,
+        model::Union{ComplexDensityDiffusion, TaylorComplexDensityDiffusion},
         SimKernel,
         SimConstants,
         SimParticles,
@@ -175,7 +185,9 @@ struct ComplexDensityDiffusion <: SPHDensityDiffusion end
         # In practice it is 'good' enough and saves a lot of time to
         # not do it the mathematically correct way.
         Pᵢⱼᴴ  = ρ₀ * (-g) * -xᵢⱼ[end]
-        ρᵢⱼᴴ  = InverseHydrostaticEquationOfState(ρ₀, Pᵢⱼᴴ, Cb⁻¹)
+        ρᵢⱼᴴ  = model isa TaylorComplexDensityDiffusion ?
+            TaylorInverseHydrostaticEquationOfState(ρ₀, Pᵢⱼᴴ, Cb⁻¹) :
+            InverseHydrostaticEquationOfState(ρ₀, Pᵢⱼᴴ, Cb⁻¹)
         # ρᵢⱼᴴ = ρ₀ * ( Estimate7thRoot( 1 + (Pᵢⱼᴴ * Cb⁻¹)) - 1)
         # ρⱼᵢᴴ  = InverseHydrostaticEquationOfState(ρ₀, Pⱼᵢᴴ, Cb⁻¹)
 

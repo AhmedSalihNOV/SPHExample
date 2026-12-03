@@ -3823,7 +3823,7 @@ end
     if custom_interaction_mass
         SimMetaData.Periodicity === nothing && SimMetaData.VariableResolution === nothing &&
             !(SimTimeStepping isa DualSPHysicsSymplectic) &&
-            (SimDensityDiffusion isa ZeroDensityDiffusion || SimDensityDiffusion isa FourtakasDensityDiffusion) ||
+            (SimDensityDiffusion isa ZeroDensityDiffusion || SimDensityDiffusion isa AbstractFourtakasDiffusion) ||
             throw(ArgumentError("custom floating InteractionMass requires nonperiodic single-resolution standard stepping and zero/Fourtakas diffusion"))
     end
     if SimRigidBodyDynamics !== nothing
@@ -3882,7 +3882,7 @@ end
     if SimTimeStepping isa DualSPHysicsSymplectic
         (BMode === NoMDBC && KMode === NoKernelOutput &&
             SimKernel.kernel isa WendlandC2 && SimViscosity isa Union{ArtificialViscosity,Laminar} &&
-            SimDensityDiffusion isa FourtakasDensityDiffusion && SimExternalForces === nothing &&
+            SimDensityDiffusion isa AbstractFourtakasDiffusion && SimExternalForces === nothing &&
             !SimMetaData.GPUUseGraph && !SimMetaData.GPUFixedGrid && !SimMetaData.GPUCacheInteractionFields &&
             !SimMetaData.GPUBoundaryForces && SimMetaData.GPULanesPerParticle == 1 &&
             SimMetaData.GPUTimestepDiagnosticsEvery == 0 &&

@@ -15,7 +15,7 @@ using ..SimulationMetaDataConfiguration: DualSPHysicsSymplectic, SymplecticTimeS
     SimpleMDBC, NoMDBC, UpdatedMDBC, ClonedPressureBoundary
 using ..VariableResolutionConfiguration: VariableResolutionBox, VariableResolutionConfig
 using ..SPHKernels
-using ..SPHDensityDiffusionModels: SPHDensityDiffusion, LinearDensityDiffusion, FourtakasDensityDiffusion
+using ..SPHDensityDiffusionModels: SPHDensityDiffusion, LinearDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, AbstractFourtakasDiffusion
 using ..SPHViscosityModels: ArtificialViscosity
 using ..PreProcess: AllocateDataStructures
 using ..SPHCellList: upload_particles, GPUSupportArrays, rebuild_cell_list!, dual_time_step
@@ -445,6 +445,7 @@ function run_variable_resolution_simulation(; coarse_geometry, fine_geometry, co
                 graph_batches = device_state === nothing ? 0 : device_state.graph_batches,
                 direct_batches = device_state === nothing ? 0 : device_state.direct_batches,
                 density_diffusion = density_diffusion isa LinearDensityDiffusion ? :linear :
+                    density_diffusion isa TaylorFourtakasDensityDiffusion ? (density_diffusion.full ? :taylor_fourtakas_full : :taylor_fourtakas_inner) :
                     density_diffusion isa FourtakasDensityDiffusion ? (density_diffusion.full ? :fourtakas_full : :fourtakas_inner) : nameof(typeof(density_diffusion)),
                 boundary = :mdbc, cell_subdivision = 2,
                 coarse_spacing = coarse_constants.dx, fine_spacing = fine_constants.dx,

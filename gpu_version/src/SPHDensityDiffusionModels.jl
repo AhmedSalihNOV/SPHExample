@@ -12,7 +12,11 @@ export  SPHDensityDiffusion,
         LinearDensityDiffusion,
         ZeroGravityComplexDensityDiffusion,
         ComplexDensityDiffusion,
+        TaylorComplexDensityDiffusion,
         FourtakasDensityDiffusion,
+        TaylorFourtakasDensityDiffusion,
+        AbstractFourtakasDiffusion,
+        AbstractComplexDiffusion,
         compute_density_diffusion
 
 
@@ -221,6 +225,16 @@ hydrostatic equation of state.
 struct ComplexDensityDiffusion <: SPHDensityDiffusion end
 
 """
+    TaylorComplexDensityDiffusion()
+
+Fast 7th-root polynomial variant of `ComplexDensityDiffusion`. Evaluates
+`(1 + u)^(1/7) - 1` via Horner degree-3 Taylor expansion
+`u * (1/7 + u * (-3/49 + u * (13/343)))` for `|u| <= 0.05` (3 FMAs, 0 SFUs,
+0 divisions) and falls back to `Estimate7thRoot` for larger `|u|`.
+"""
+struct TaylorComplexDensityDiffusion <: SPHDensityDiffusion end
+
+"""
     FourtakasDensityDiffusion(; full = false)
 
 Target-oriented Fourtakas inner density diffusion (DualSPHysics DDT2).
@@ -236,6 +250,25 @@ struct FourtakasDensityDiffusion <: SPHDensityDiffusion
 end
 FourtakasDensityDiffusion(; full = false) = FourtakasDensityDiffusion(full)
 
+"""
+    TaylorFourtakasDensityDiffusion(; full = false)
+
+Fast 7th-root polynomial variant of `FourtakasDensityDiffusion` (DualSPHysics
+DDT2 when `full = false`, DDT3 when `full = true`). For `γ == 7` and
+`|u| <= 0.05` (where `u = (ρ₀ * g * Cb⁻¹) * x[end]`), replaces
+`pow(1 + u, 1/7) - 1` with the degree-3 Horner Taylor polynomial
+`u * (1/7 + u * (-3/49 + u * (13/343)))` (3 FMAs, 0 SFUs, 0 divisions, and no
+catastrophic cancellation near `u = 0`), falling back to `pow` / `pow_fast`
+outside that range or for `γ != 7`.
+"""
+struct TaylorFourtakasDensityDiffusion <: SPHDensityDiffusion
+    full::Bool
+end
+TaylorFourtakasDensityDiffusion(; full = false) = TaylorFourtakasDensityDiffusion(full)
+
+const AbstractFourtakasDiffusion = Union{FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion}
+const AbstractComplexDiffusion = Union{ComplexDensityDiffusion, TaylorComplexDensityDiffusion}
+
 @inline function fourtakas_diffusion(kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, ::Val{Fast}=Val(false), inv_distance = one(density_i) / (distance_squared + kernel.η²)) where {Fast}
     base = muladd((constants.ρ₀ * constants.g) * constants.Cb⁻¹, x[end], one(density_i))
     root = Fast ? Base.FastMath.pow_fast(base, constants.γ⁻¹) : base^constants.γ⁻¹
@@ -245,17 +278,36 @@ FourtakasDensityDiffusion(; full = false) = FourtakasDensityDiffusion(full)
     return -coefficient * dot(x, gradient) * (constants.m₀ * inverse_j)
 end
 
-Base.@propagate_inbounds function compute_density_diffusion(::FourtakasDensityDiffusion, kernel, constants, particles,
+@inline function fourtakas_diffusion(::FourtakasDensityDiffusion, kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, ::Val{Fast}=Val(false), inv_distance = one(density_i) / (distance_squared + kernel.η²)) where {Fast}
+    return fourtakas_diffusion(kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, Val(Fast), inv_distance)
+end
+
+@inline function fourtakas_diffusion(::TaylorFourtakasDensityDiffusion, kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, ::Val{Fast}=Val(false), inv_distance = one(density_i) / (distance_squared + kernel.η²)) where {Fast}
+    T = typeof(density_i)
+    u = ((constants.ρ₀ * constants.g) * constants.Cb⁻¹) * x[end]
+    hydrostatic = if constants.γ == T(7) && abs(u) <= T(0.05)
+        constants.ρ₀ * taylor_root7_minus_one(u)
+    else
+        base = one(T) + u
+        root = Fast ? Base.FastMath.pow_fast(base, constants.γ⁻¹) : base^constants.γ⁻¹
+        constants.ρ₀ * root - constants.ρ₀
+    end
+    coefficient = constants.δᵩ * kernel.H * constants.c₀ *
+        ((density_j - density_i) - hydrostatic) * inv_distance
+    return -coefficient * dot(x, gradient) * (constants.m₀ * inverse_j)
+end
+
+Base.@propagate_inbounds function compute_density_diffusion(model::AbstractFourtakasDiffusion, kernel, constants, particles,
         x, gradient, distance_squared, density_i, density_j, inverse_i, inverse_j, i, j, types,
         inv_distance = one(density_i) / (distance_squared + kernel.η²))
     (types[i] == Fluid && types[j] == Fluid) || return zero(density_i), zero(density_j)
-    first = fourtakas_diffusion(kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, Val(false), inv_distance)
-    second = fourtakas_diffusion(kernel, constants, -x, -gradient, distance_squared, density_j, density_i, inverse_i, Val(false), inv_distance)
+    first = fourtakas_diffusion(model, kernel, constants, x, gradient, distance_squared, density_i, density_j, inverse_j, Val(false), inv_distance)
+    second = fourtakas_diffusion(model, kernel, constants, -x, -gradient, distance_squared, density_j, density_i, inverse_i, Val(false), inv_distance)
     return first, second
 end
 
 Base.@propagate_inbounds function compute_density_diffusion(
-        ::ComplexDensityDiffusion,
+        model::AbstractComplexDiffusion,
         SimKernel,
         SimConstants,
         SimParticles,
@@ -280,7 +332,9 @@ Base.@propagate_inbounds function compute_density_diffusion(
         # In practice it is 'good' enough and saves a lot of time to
         # not do it the mathematically correct way.
         Pᵢⱼᴴ  = ρ₀ * (-g) * -z
-        ρᵢⱼᴴ  = InverseHydrostaticEquationOfState(ρ₀, Pᵢⱼᴴ, Cb⁻¹)
+        ρᵢⱼᴴ  = model isa TaylorComplexDensityDiffusion ?
+            TaylorInverseHydrostaticEquationOfState(ρ₀, Pᵢⱼᴴ, Cb⁻¹) :
+            InverseHydrostaticEquationOfState(ρ₀, Pᵢⱼᴴ, Cb⁻¹)
         # ρᵢⱼᴴ = ρ₀ * ( Estimate7thRoot( 1 + (Pᵢⱼᴴ * Cb⁻¹)) - 1)
         # ρⱼᵢᴴ  = InverseHydrostaticEquationOfState(ρ₀, Pⱼᵢᴴ, Cb⁻¹)
 

@@ -69,7 +69,7 @@ module SPHExampleGPU
     export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, LaminarSPS, compute_viscosity
 
     using .SPHDensityDiffusionModels
-    export SPHDensityDiffusion, ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, ZeroGravityComplexDensityDiffusion, ComplexDensityDiffusion, FourtakasDensityDiffusion, compute_density_diffusion
+    export SPHDensityDiffusion, ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, ZeroGravityComplexDensityDiffusion, ComplexDensityDiffusion, TaylorComplexDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, compute_density_diffusion
 
     using .Constraints
     export Constraints, axial_spring_force, axial_coulomb_force, BallJoint, HingeJoint, PointLineJoint, PulleyJoint, RigidMaterial, RigidContacts, RigidBodyDynamics, VelocitySeries, RigidVelocity, BodySpring
@@ -122,7 +122,7 @@ module SPHExampleGPU
     export Δt
 
     using .SimulationEquations
-    export EquationOfState, EquationOfStateGamma7, Pressure!, particle_pressure, DensityEpsi!, LimitDensityAtBoundary!, ConstructGravitySVector, InverseHydrostaticEquationOfState, Estimate7thRoot
+    export EquationOfState, EquationOfStateGamma7, Pressure!, particle_pressure, DensityEpsi!, LimitDensityAtBoundary!, ConstructGravitySVector, InverseHydrostaticEquationOfState, TaylorInverseHydrostaticEquationOfState, Estimate7thRoot, taylor_root7_minus_one
 
     using .SimulationLoggerConfiguration
     export SimulationLogger, generate_format_string, InitializeLogger, LogSimulationDetails, LogStep, step_log_line, log_line, LogFinal

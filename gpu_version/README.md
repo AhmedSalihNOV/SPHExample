@@ -3062,7 +3062,9 @@ the standard *gather* formulation:
   correction, and suppresses the whole diffusion sum when a prescribed wall
   lies within the support radius. `FourtakasDensityDiffusion(full = true)`
   selects DDT3, retaining fluid-fluid diffusion near walls while excluding
-  wall pairs. `ComplexDensityDiffusion()` retains its
+  wall pairs. `TaylorFourtakasDensityDiffusion(; full = false)` and
+  `TaylorComplexDensityDiffusion()` provide fast degree-3 Horner Taylor 7th-root
+  polynomial variants (see below). `ComplexDensityDiffusion()` retains its
   existing CPU pair orientation and fluid-fluid diffusion near walls.
 * **Fluid gating of density diffusion by select, not early exit.** The
   `LinearDensityDiffusion` and `ComplexDensityDiffusion` terms act only between
@@ -4139,6 +4141,38 @@ Paired warmed alternating 5-round A/B measurements on `NVIDIA RTX A1000 Laptop G
 | `DamBreak3D_dp0.0085` (0.02 s, >1.5 MiB L2) | `true` | Symplectic | 171,496 | `982.48 ms` | **`810.27 ms`** | `1089.90 ms` (-9.8% / -25.7%) | `1069.13 ms` (-8.0% / -24.2%) |
 
 `GPUSymmetricInteractions` defaults to `false` in `SimulationMetaData` (and can be enabled in [example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) via `run_still_wedge(symmetric_interactions = true)`). Focused tests live in [test/symmetric_interactions.jl](test/symmetric_interactions.jl).
+
+### Fast 7th-root Taylor polynomial density diffusion (`TaylorFourtakasDensityDiffusion` & `TaylorComplexDensityDiffusion`)
+
+`FourtakasDensityDiffusion` evaluates `pow_fast(1 + u, 1/γ)` (`exp2(log2(1 + u)/7)`) on every accepted fluid–fluid pair (two SFU transcendentals + domain guards per neighbor), and `ComplexDensityDiffusion` runs `Estimate7thRoot` (bit-hack + 2 Newton iterations with 2 divisions per pair). Across one smoothing length `H`, `u = (ρ₀ * g * Cb⁻¹) * x[end]` is typically `1e-4` to `1e-2`.
+
+Two opt-in density-diffusion models replace that per-pair 7th root with a guarded degree-3 Horner Taylor polynomial around `u = 0`:
+
+```julia
+# (1 + u)^(1/7) - 1 ≈ u * (1/7 + u * (-3/49 + u * (13/343)))
+# 4th-order remainder ≈ -(65/2401) * u^4 (< 3e-10 for |u| <= 0.01; ~1.7e-7 at |u| = 0.05)
+```
+
+- `TaylorFourtakasDensityDiffusion(; full = false)`: mirrors `FourtakasDensityDiffusion` (DDT2 inner when `full = false`, DDT3 full when `full = true`), using 3 FMAs / 0 SFUs / 0 divisions and avoiding `root - 1` cancellation for `γ == 7` and `|u| <= 0.05`, falling back to `pow` / `pow_fast` outside that range or for `γ != 7`.
+- `TaylorComplexDensityDiffusion()`: mirrors `ComplexDensityDiffusion` (available in both `SPHExample` and `SPHExampleGPU`), falling back to `Estimate7thRoot` for `|u| > 0.05`.
+
+Paired warmed alternating 5-round A/B timings (`NVIDIA RTX A1000 Laptop GPU`, `sm_86`, `Float32`, `GPUOriginShift = true`, `GPUBoundaryForces = false`, `Rx = 4`, CUDA graphs, matching step and rebuild counts):
+
+| Case (`N`) | Grid | Comparison (`A → B`) | Loop Time (`A → B`) | Speed-Up (`B/A` IQR, wins) | `max \|Δx\|` | `max \|Δρ\|` |
+| --- | :---: | --- | ---: | ---: | ---: | ---: |
+| `DamBreak3D_dp0.02` (`17,446`, 0.15 s, 735 steps) | `R=2+Sph` | `Fourtakas(inner) → TaylorFourtakas(inner)` | `418.02 → 313.67 ms` | **1.326× (+32.6%)**, `[0.734, 0.755]`, 5/5 | `5.0e-6` | `9.9e-3` |
+| `DamBreak3D_dp0.02` (`17,446`, 0.15 s, 731 steps) | `R=2+Sph` | `Fourtakas(full) → TaylorFourtakas(full)` | `416.03 → 316.11 ms` | **1.316× (+31.6%)**, `[0.759, 0.764]`, 5/5 | `2.6e-6` | `1.0e-3` |
+| `DamBreak3D_dp0.02` (`17,446`, 0.15 s, 731 steps) | `R=2+Sph` | `Complex → TaylorComplex` | `360.41 → 335.66 ms` | **1.070× (+7.0%)**, `[0.928, 0.939]`, 5/5 | `2.0e-6` | `1.4e-3` |
+| `Duckling3D_MDBC_dp0.01` (`54,817`, 0.06 s, 470 steps) | `R=2+Sph` | `Fourtakas(inner) → TaylorFourtakas(inner)` | `373.69 → 321.09 ms` | **1.160× (+16.0%)**, `[0.856, 0.868]`, 5/5 | `4.1e-5` | `2.1e-1` |
+| `Duckling3D_MDBC_dp0.01` (`54,817`, 0.06 s, 470 steps) | `R=2+Sph` | `Fourtakas(full) → TaylorFourtakas(full)` | `373.42 → 319.52 ms` | **1.168× (+16.8%)**, `[0.856, 0.857]`, 5/5 | `4.8e-5` | `1.0e-1` |
+| `Duckling3D_MDBC_dp0.01` (`54,817`, 0.06 s, 470 steps) | `R=2+Sph` | `Complex → TaylorComplex` | `339.70 → 336.48 ms` | **1.014× (+1.4%)**, `[0.976, 0.998]`, 5/5 | `3.3e-5` | `1.7e-1` |
+| `DamBreak3D_dp0.0085` (`171,496`, 0.02 s, 227 steps) | `R=1` | `Fourtakas(inner) → TaylorFourtakas(inner)` | `1562.03 → 1076.60 ms` | **1.452× (+45.2%)**, `[0.689, 0.689]`, 5/5 | `3.7e-7` | `1.1e-3` |
+| `DamBreak3D_dp0.0085` (`171,496`, 0.02 s, 227 steps) | `R=1` | `Complex → TaylorComplex` | `1288.36 → 1148.75 ms` | **1.122× (+12.2%)**, `[0.890, 0.892]`, 5/5 | `2.4e-7` | `9.2e-4` |
+| `DamBreak3D_dp0.0085` (`171,496`, 0.02 s, 227 steps) | `R=2+Sph` | `Fourtakas(inner) → TaylorFourtakas(inner)` | `1166.86 → 852.86 ms` | **1.368× (+36.8%)**, `[0.730, 0.731]`, 5/5 | `4.2e-7` | `1.1e-3` |
+| `DamBreak3D_dp0.0085` (`171,496`, 0.02 s, 227 steps) | `R=2+Sph` | `Fourtakas(full) → TaylorFourtakas(full)` | `1168.92 → 854.38 ms` | **1.367× (+36.7%)**, `[0.731, 0.732]`, 5/5 | `3.0e-7` | `7.3e-4` |
+| `DamBreak3D_dp0.0085` (`171,496`, 0.02 s, 227 steps) | `R=2+Sph` | `Complex → TaylorComplex` | `976.81 → 935.04 ms` | **1.044× (+4.4%)**, `[0.957, 0.958]`, 5/5 | `3.0e-7` | `6.7e-4` |
+
+Focused tests live in [test/taylor_density_diffusion.jl](test/taylor_density_diffusion.jl).
 
 ### Fused corrector integration via `max ‖a‖²` (`GPUFuseCorrector`, opt-in)
 

@@ -5,7 +5,7 @@ using Logging
 using LoggingExtras: FormatLogger
 using ..SimulationMetaDataConfiguration
 using ..SimulationMetaDataConfiguration: periodic_images_enabled
-using ..SPHDensityDiffusionModels: ZeroDensityDiffusion, FourtakasDensityDiffusion
+using ..SPHDensityDiffusionModels: ZeroDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, TaylorComplexDensityDiffusion, AbstractFourtakasDiffusion
 using ..SPHViscosityModels: ZeroViscosity, LaminarSPS, ArtificialViscosity
 using ..GPUKernels: choose_lanes, interaction_options, symmetric_interactions_supported
 
@@ -120,7 +120,9 @@ end
         interaction_fastmath = meta.GPUInteractionFastMath,
         density_diffusion_model = typeof(diffusion),
         density_diffusion_operator = diffusion isa ZeroDensityDiffusion ? :disabled :
+            diffusion isa TaylorFourtakasDensityDiffusion ? (diffusion.full ? :taylor_fourtakas_full : :taylor_fourtakas_inner) :
             diffusion isa FourtakasDensityDiffusion ? (diffusion.full ? :fourtakas_full : :fourtakas_inner) :
+            diffusion isa TaylorComplexDensityDiffusion ? :taylor_complex :
             options.radial ? :symmetric_reciprocal_density : :reference,
         viscosity_model = typeof(viscosity),
         boundary_viscosity_factor = viscosity isa ArtificialViscosity ? viscosity.boundary_factor : nothing,

@@ -1,6 +1,6 @@
 module SimulationEquations
 
-export EquationOfState, EquationOfStateGamma7, Pressure!, particle_pressure, DensityEpsi!, LimitDensityAtBoundary!, ConstructGravitySVector, InverseHydrostaticEquationOfState, Estimate7thRoot
+export EquationOfState, EquationOfStateGamma7, Pressure!, particle_pressure, DensityEpsi!, LimitDensityAtBoundary!, ConstructGravitySVector, InverseHydrostaticEquationOfState, TaylorInverseHydrostaticEquationOfState, Estimate7thRoot, taylor_root7_minus_one
 
 using StaticArrays
 using FastPow
@@ -75,5 +75,22 @@ end
     t
 end
 @inline InverseHydrostaticEquationOfState(ρ₀, P, invCb) = ρ₀ * ( Estimate7thRoot( 1 + (P * invCb)) - 1)
+
+# Horner degree-3 Taylor expansion of (1 + u)^(1/7) - 1 around u = 0:
+# u * (1/7 + u * (-3/49 + u * (13/343))).
+# 4th-order remainder is -(65/2401)*u^4 (~0.0271*u^4): < 3e-10 for |u| <= 0.01
+# and ~1.7e-7 at |u| = 0.05, using 3 FMAs, 0 SFUs, and 0 divisions.
+@inline function taylor_root7_minus_one(u::T) where {T <: AbstractFloat}
+    return u * muladd(u, muladd(u, T(13 / 343), T(-3 / 49)), T(1 / 7))
+end
+
+@inline function TaylorInverseHydrostaticEquationOfState(ρ₀, P, invCb)
+    u = P * invCb
+    T = typeof(u)
+    if abs(u) <= T(0.05)
+        return ρ₀ * taylor_root7_minus_one(u)
+    end
+    return ρ₀ * (Estimate7thRoot(one(T) + u) - one(T))
+end
 
 end

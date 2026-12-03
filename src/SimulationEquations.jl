@@ -1,6 +1,6 @@
 module SimulationEquations
 
-export EquationOfState, EquationOfStateGamma7, Pressure!, DensityEpsi!, LimitDensityAtBoundary!, ConstructGravitySVector, InverseHydrostaticEquationOfState, Estimate7thRoot
+export EquationOfState, EquationOfStateGamma7, Pressure!, DensityEpsi!, LimitDensityAtBoundary!, ConstructGravitySVector, InverseHydrostaticEquationOfState, TaylorInverseHydrostaticEquationOfState, Estimate7thRoot, taylor_root7_minus_one
 
 using StaticArrays
 using FastPow
@@ -61,5 +61,18 @@ end
     t
 end
 @inline InverseHydrostaticEquationOfState(ρ₀, P, invCb) = ρ₀ * ( Estimate7thRoot( 1 + (P * invCb)) - 1)
+
+@inline function taylor_root7_minus_one(u::T) where {T <: AbstractFloat}
+    return u * muladd(u, muladd(u, T(13 / 343), T(-3 / 49)), T(1 / 7))
+end
+
+@inline function TaylorInverseHydrostaticEquationOfState(ρ₀, P, invCb)
+    u = P * invCb
+    T = typeof(u)
+    if abs(u) <= T(0.05)
+        return ρ₀ * taylor_root7_minus_one(u)
+    end
+    return ρ₀ * (Estimate7thRoot(one(T) + u) - one(T))
+end
 
 end

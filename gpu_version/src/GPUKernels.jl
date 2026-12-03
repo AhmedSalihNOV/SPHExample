@@ -636,7 +636,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                     xᵢⱼ  = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                     xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                     slotⱼ = xᵢⱼ² <= H² ? boundary_slot(boundary_data, ParticleType, j) : Int32(0)
-                    if SimDensityDiffusion isa FourtakasDensityDiffusion
+                    if SimDensityDiffusion isa AbstractFourtakasDiffusion
                         diffusion_blocked |= !SimDensityDiffusion.full && xᵢⱼ² <= H² && is_wall(ParticleType[j])
                     end
                     skip_wall_pair = viscous_dt !== nothing && wallᵢ && is_wall(ParticleType[j])
@@ -717,10 +717,10 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         if !(Radial || viscous_dt !== nothing)
                             inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
                         end
-                        if SimDensityDiffusion isa FourtakasDensityDiffusion
+                        if SimDensityDiffusion isa AbstractFourtakasDiffusion
                             if typeᵢ == Fluid && ParticleType[j] == Fluid
                                 inner_diffusion += SPHDensityDiffusionModels.fourtakas_diffusion(
-                                    SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
+                                    SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
                             end
                         elseif Radial
                             D1, _ = SPHDensityDiffusionModels.radial_density_diffusion(SimDensityDiffusion,
@@ -738,7 +738,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 diffusion_budget += D1
                                 absolute_budget += abs(D1)
                             end
-                        elseif SimDensityDiffusion isa ComplexDensityDiffusion
+                        elseif SimDensityDiffusion isa AbstractComplexDiffusion
                             D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
                                                                SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ²,
                                                                ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, ParticleType, sgn * xᵢⱼ[end], inverse_distance)
@@ -854,7 +854,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         if viscous_dt !== nothing
             pair_rate = lanes_max(pair_rate, Val(K))
         end
-        if SimDensityDiffusion isa FourtakasDensityDiffusion
+        if SimDensityDiffusion isa AbstractFourtakasDiffusion
             inner_diffusion = lanes_sum(inner_diffusion, Val(K))
             diffusion_blocked = lanes_sum(diffusion_blocked ? one(T) : zero(T), Val(K)) > zero(T)
         end
@@ -889,7 +889,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             cleaning_derivative!(cleaning,i,ParticleType[source_i],divergence_sum,pressure_i,density_i,c₀,SimKernel.h)
             predictor_output === nothing || cleaning_predict!(cleaning,i,ParticleType[source_i],step_dt(step))
         end
-        if SimDensityDiffusion isa FourtakasDensityDiffusion && !diffusion_blocked
+        if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
             dρdt += inner_diffusion
         end
         if IncludeGravity
@@ -1044,9 +1044,9 @@ preserving reference pair orientation after sorting periodic sources.
     if !Radial
         inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
     end
-    if SimDensityDiffusion isa FourtakasDensityDiffusion
+    if SimDensityDiffusion isa AbstractFourtakasDiffusion
         inner_diffusion += SPHDensityDiffusionModels.fourtakas_diffusion(
-            SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
+            SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρⱼ⁻¹, Val(FastMath), inverse_distance)
     elseif Radial
         # Both endpoints are statically Fluid; bypass ParticleType reads.
         D1, _ = SPHDensityDiffusionModels.radial_density_diffusion(SimDensityDiffusion,
@@ -1057,7 +1057,7 @@ preserving reference pair orientation after sorting periodic sources.
         D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
             SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, true, inverse_distance)
         dρdt += D1
-    elseif SimDensityDiffusion isa ComplexDensityDiffusion
+    elseif SimDensityDiffusion isa AbstractComplexDiffusion
         D1, D2 = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
             SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, true, sgn * xᵢⱼ[end], inverse_distance)
         dρdt += i_first ? D1 : D2
@@ -1170,7 +1170,7 @@ end
 
     # Fluid-Wall and Wall-Wall pairs never contribute to Linear/Complex/Fourtakas
     # density diffusion; only models that act across boundaries need `i_first`.
-    need_order = !(SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, ComplexDensityDiffusion, FourtakasDensityDiffusion}) ||
+    need_order = !(SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractComplexDiffusion, AbstractFourtakasDiffusion}) ||
                  !(SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar})
     i_first = if need_order
         if pair_order !== nothing
@@ -1197,9 +1197,9 @@ end
     if !Radial
         inverse_distance = one(T) / (xᵢⱼ² + SimKernel.η²)
     end
-    if SimDensityDiffusion isa FourtakasDensityDiffusion
+    if SimDensityDiffusion isa AbstractFourtakasDiffusion
         diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
-    elseif SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, ComplexDensityDiffusion}
+    elseif SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractComplexDiffusion}
         # Zero for every pair where at least one particle is non-Fluid.
     elseif Radial
         D1, _ = SPHDensityDiffusionModels.radial_density_diffusion(SimDensityDiffusion,
@@ -1459,7 +1459,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                     if xᵢⱼ² <= H²
                                         slotⱼ = boundary_slot(boundary_data, ParticleType, j)
                                         wallⱼ = is_wall(typeⱼ)
-                                        if SimDensityDiffusion isa FourtakasDensityDiffusion
+                                        if SimDensityDiffusion isa AbstractFourtakasDiffusion
                                             diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
                                         end
                                         if boundary_enabled(boundary_data, slotⱼ)
@@ -1541,7 +1541,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                 if xᵢⱼ² <= H²
                                     slotⱼ = boundary_slot(boundary_data, ParticleType, j)
                                     wallⱼ = is_wall(typeⱼ)
-                                    if SimDensityDiffusion isa FourtakasDensityDiffusion
+                                    if SimDensityDiffusion isa AbstractFourtakasDiffusion
                                         diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
                                     end
                                     if boundary_enabled(boundary_data, slotⱼ)
@@ -1583,7 +1583,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         if cleaning !== nothing
             divergence_sum = lanes_sum(divergence_sum, Val(K))
         end
-        if SimDensityDiffusion isa FourtakasDensityDiffusion
+        if SimDensityDiffusion isa AbstractFourtakasDiffusion
             inner_diffusion = lanes_sum(inner_diffusion, Val(K))
             diffusion_blocked = lanes_sum(diffusion_blocked ? one(T) : zero(T), Val(K)) > zero(T)
         end
@@ -1614,7 +1614,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             cleaning_derivative!(cleaning, i, type_out, divergence_sum, pressure_i, density_i, c₀, SimKernel.h)
             predictor_output === nothing || cleaning_predict!(cleaning, i, type_out, step_dt(step))
         end
-        if SimDensityDiffusion isa FourtakasDensityDiffusion && !diffusion_blocked
+        if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
             dρdt += inner_diffusion
         end
         if IncludeGravity
@@ -2192,7 +2192,7 @@ function unified_partitioned_interaction_kernel!(
                                     xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                     if xᵢⱼ² <= H²
                                         wallⱼ = is_wall(typeⱼ)
-                                        if SimDensityDiffusion isa FourtakasDensityDiffusion
+                                        if SimDensityDiffusion isa AbstractFourtakasDiffusion
                                             diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
                                         end
                                         dρdt, acc, _, _, _, _, _, diffusion_blocked, pair_rate =
@@ -2260,7 +2260,7 @@ function unified_partitioned_interaction_kernel!(
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
                                     wallⱼ = is_wall(typeⱼ)
-                                    if SimDensityDiffusion isa FourtakasDensityDiffusion
+                                    if SimDensityDiffusion isa AbstractFourtakasDiffusion
                                         diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
                                     end
                                     dρdt, acc, _, _, _, _, _, diffusion_blocked, pair_rate =
@@ -2291,7 +2291,7 @@ function unified_partitioned_interaction_kernel!(
         end
 
         if K > 1
-            if SimDensityDiffusion isa FourtakasDensityDiffusion
+            if SimDensityDiffusion isa AbstractFourtakasDiffusion
                 inner_diffusion = lanes_sum(inner_diffusion, Val(K))
                 diffusion_blocked = lanes_sum(diffusion_blocked ? one(T) : zero(T), Val(K)) > zero(T)
             end
@@ -2306,7 +2306,7 @@ function unified_partitioned_interaction_kernel!(
         corr_ov = zero(T)
         @inbounds if valid & (lane == Int32(0))
             type_out = FrozenParticles ? ParticleType[i] : Fluid
-            if SimDensityDiffusion isa FourtakasDensityDiffusion && !diffusion_blocked
+            if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
                 dρdt += inner_diffusion
             end
             if IncludeGravity
@@ -2555,7 +2555,7 @@ end
     vel_rho === nothing || length(vel_rho) == length(Density) ||
         throw(DimensionMismatch("Packed VelRho buffer must have one entry per evaluated particle"))
     interaction_mass === nothing || (length(interaction_mass.groups) == length(Density) &&
-        (SimDensityDiffusion isa ZeroDensityDiffusion || SimDensityDiffusion isa FourtakasDensityDiffusion)) ||
+        (SimDensityDiffusion isa ZeroDensityDiffusion || SimDensityDiffusion isa AbstractFourtakasDiffusion)) ||
         throw(ArgumentError("custom floating interaction masses require dense source group markers and zero/Fourtakas diffusion"))
     n = target_count
     target_indices === nothing ? (n == length(Position) || throw(DimensionMismatch("Unmapped targets must cover all sources"))) :
@@ -2673,7 +2673,7 @@ end
             has_floating isa Val{false} &&
             (pair_signal === nothing || stationary_walls isa Val{true}) &&
             cleaning === nothing &&
-            SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, FourtakasDensityDiffusion}
+            SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
         if n_fluid === nothing
             nf_launch = n
             nw_launch = n

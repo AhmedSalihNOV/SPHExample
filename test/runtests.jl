@@ -152,3 +152,17 @@ end
     @test particles.Velocity[1][1] == 0
     @test particles.Velocity[1][2] < 0
 end
+
+@testset "TaylorComplexDensityDiffusion" begin
+    T = Float64
+    sc = SimulationConstants{T}(dx = 0.02, c₀ = 33.14)
+    ker = SPHKernelInstance{2, T}(WendlandC2(); dx = sc.dx)
+    particles = (Density = T[1002.0, 999.5],)
+    x = SVector{2, T}(0.015, 0.02)
+    d2 = sum(abs2, x)
+    grad = ∇Wᵢⱼ(ker, sqrt(d2) * ker.h⁻¹, x)
+    d_ref = compute_density_diffusion(ComplexDensityDiffusion(), ker, sc, particles, x, grad, d2, 1, 2, T[1, 1])
+    d_tay = compute_density_diffusion(TaylorComplexDensityDiffusion(), ker, sc, particles, x, grad, d2, 1, 2, T[1, 1])
+    @test isapprox(d_tay[1], d_ref[1]; rtol = 1e-8)
+    @test d_tay[2] == -d_tay[1]
+end

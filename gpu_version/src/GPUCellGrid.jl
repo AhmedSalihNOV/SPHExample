@@ -3419,8 +3419,9 @@ function ensure_capacity!(ws::CellListWorkspace, ncells::Integer)
     index_limit = ws.partitioned ? (CELL_INDEX_LIMIT ÷ 2) : CELL_INDEX_LIMIT
     1 <= ncells <= min(ws.max_cells, index_limit) ||
         throw(ArgumentError("cell capacity must be between 1 and $(min(ws.max_cells, index_limit)), got $ncells"))
-    if ws.cell_capacity < ncells
-        old_capacity = ws.cell_capacity
+    actual_capacity = ws.partitioned ? (length(ws.Counts) ÷ 2) : length(ws.Counts)
+    if ws.cell_capacity < ncells || actual_capacity < ncells
+        old_capacity = min(ws.cell_capacity, actual_capacity)
         new_capacity = min(index_limit, max(Int(ncells), max(old_capacity + 1, (3 * old_capacity) ÷ 2)))
         total_cells = ws.partitioned ? 2 * new_capacity : new_capacity
         # The caller has synchronized the previous users. Allocate replacements

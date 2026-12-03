@@ -1,5 +1,5 @@
 module VariableResolutionSolverTests
-using Test, SPHExampleGPU, CUDA, StaticArrays, StructArrays, HDF5
+using Test, SPHExampleGPU, CUDA, StaticArrays, StructArrays, HDF5, LinearAlgebra
 const VR = SPHExampleGPU.VariableResolution
 include(joinpath(@__DIR__,"..","example","VResolutionDamBreak2d","Setup.jl"))
 
@@ -209,7 +209,8 @@ if CUDA.functional()
     @testset "normal timestep schemes reuse ordinary solver numerics" begin
         for T in (Float32,Float64), scheme in (SymplecticTimeStepping(),SingleNeighborTimeStepping())
             case = isolated_domains(T)
-            run = run_case(case;scheme,duration=0.0001,output_times=0.0001)
+            run = run_case(case;scheme,duration=0.0001,output_times=0.0001,
+                GPUXCellSubdivision=1,GPUInteractionFastMath=false)
             @test run.meta.Iteration == 1
             @test run.result.configuration.effective.time_stepping === typeof(scheme)
             for (actual,level) in zip(run.result.final_state.resolution,(case.coarse,case.fine))
@@ -284,8 +285,10 @@ if CUDA.functional()
         @test graph.result.configuration.effective.mdbc_threads == 64
         @test graph.result.configuration.effective.mdbc_lanes_per_ghost == 1
         @test graph.result.configuration.effective.interaction_threads == 128
-        @test !graph.result.configuration.effective.async_output
-        @test !graph.result.configuration.effective.interaction_fastmath
+        @test graph.result.configuration.effective.async_output
+        @test graph.result.configuration.effective.interaction_fastmath
+        @test graph.result.configuration.effective.x_cell_subdivision == 4
+        @test graph.result.configuration.effective.partitioned_cell_list
         @test graph.result.configuration.effective.position_type === Float64
         @test graph.result.diagnostics.frozen_particles == 0
         for field in (:Position,:Velocity,:Density,:ID,:Type,:Acceleration)
@@ -361,6 +364,142 @@ if CUDA.functional()
             @test times == read(file["VTKHDF/DampingZones/Steps/Values"])
             @test times == read(file["VTKHDF/DampingProfiles/Steps/Values"])
         end
+    end
+
+    @testset "variable-resolution fast-path configuration, parity, and async output" begin
+        case2d = moving_case()
+        config2d = VariableResolutionConfig(case2d.region; fine_geometry = case2d.fine.geometry,
+            fine_constants = case2d.fine.constants, fine_kernel = case2d.fine.kernel)
+        meta2d = SimulationMetaData{2,Float32,NoShifting,NoKernelOutput,SimpleMDBC,NoLog}(;
+            SimulationName = "VResCfg2D", SaveLocation = tempdir(), VariableResolution = config2d)
+        cfg2d = effective_configuration(meta2d, case2d.coarse.kernel, LinearDensityDiffusion(), ArtificialViscosity();
+            particle_count = 100)
+        @test cfg2d.effective.x_cell_subdivision == 4
+        @test cfg2d.effective.partitioned_cell_list
+        @test !cfg2d.effective.pack_vel_rho
+        @test cfg2d.effective.interaction_fastmath
+        @test cfg2d.effective.force_fusion
+        @test cfg2d.effective.async_output
+        @test !cfg2d.effective.boundary_forces
+
+        meta2d_ref = SimulationMetaData{2,Float32,NoShifting,NoKernelOutput,SimpleMDBC,NoLog}(;
+            SimulationName = "VResCfg2DRef", SaveLocation = tempdir(), VariableResolution = config2d,
+            TimeSteppingMode = DualSPHysicsSymplectic())
+        cfg2d_ref = effective_configuration(meta2d_ref, case2d.coarse.kernel, LinearDensityDiffusion(), ArtificialViscosity();
+            particle_count = 100)
+        @test cfg2d_ref.effective.x_cell_subdivision == 4
+        @test !cfg2d_ref.effective.partitioned_cell_list
+        @test !cfg2d_ref.effective.interaction_fastmath
+        @test cfg2d_ref.effective.async_output
+        @test any(f -> f.option === :GPUPartitionedCellList && f.reason === :variable_resolution_backend, cfg2d_ref.fallbacks)
+        @test any(f -> f.option === :GPUInteractionFastMath && f.reason === :variable_resolution_backend, cfg2d_ref.fallbacks)
+
+        box3d = VariableResolutionBox((-0.4,-0.4,-0.4),(0.4,0.4,0.4))
+        dummy3d = [SPHGeometry{3,Float32}([SVector(0f0,0f0,0f0)]; Density = 1000f0, Type = Fluid, GroupMarker = 2)]
+        cfg3d_vr = VariableResolutionConfig(box3d; fine_geometry = dummy3d)
+        meta3d = SimulationMetaData{3,Float32,NoShifting,NoKernelOutput,UpdatedMDBC,NoLog}(;
+            SimulationName = "VResCfg3D", SaveLocation = tempdir())
+        meta3d.VariableResolution = cfg3d_vr
+        k3d = SPHKernelInstance{3,Float32}(WendlandC2(); h = 0.05f0)
+        eff3d = effective_configuration(meta3d, k3d, LinearDensityDiffusion(), Laminar(); particle_count = 100).effective
+        @test eff3d.x_cell_subdivision == 4
+        @test eff3d.partitioned_cell_list
+        @test eff3d.pack_vel_rho
+        @test eff3d.interaction_fastmath
+        @test eff3d.async_output
+        @test !eff3d.boundary_forces
+
+        # 2D fast-path parity vs legacy toggles, and sync vs async bit-exactness
+        legacy2d = run_case(case2d; duration = 0.003, output_times = [0.001, 0.002],
+            GPUXCellSubdivision = 1, GPUPartitionedCellList = false, GPUInteractionFastMath = false, GPUAsyncOutput = false)
+        fast2d_sync = run_case(case2d; duration = 0.003, output_times = [0.001, 0.002],
+            GPUXCellSubdivision = 4, GPUPartitionedCellList = true, GPUInteractionFastMath = true, GPUAsyncOutput = false)
+        fast2d_async = run_case(case2d; duration = 0.003, output_times = [0.001, 0.002],
+            GPUXCellSubdivision = 4, GPUPartitionedCellList = true, GPUInteractionFastMath = true, GPUAsyncOutput = true)
+        @test !legacy2d.result.configuration.effective.partitioned_cell_list
+        @test legacy2d.result.configuration.effective.x_cell_subdivision == 1
+        @test !legacy2d.result.configuration.effective.interaction_fastmath
+        @test !legacy2d.result.configuration.effective.async_output
+        @test fast2d_async.result.configuration.effective.partitioned_cell_list
+        @test fast2d_async.result.configuration.effective.x_cell_subdivision == 4
+        @test fast2d_async.result.configuration.effective.interaction_fastmath
+        @test fast2d_async.result.configuration.effective.async_output
+        # Async output must be bit-exact with synchronous output.
+        for field in (:Position, :Velocity, :Density, :Acceleration, :ID, :Type)
+            @test getproperty(fast2d_async.particles, field) == getproperty(fast2d_sync.particles, field)
+        end
+        @test read(fast2d_async.result.diagnostics.resolution.history_path, String) ==
+              read(fast2d_sync.result.diagnostics.resolution.history_path, String)
+        # Fast-path physics closely matches legacy settings.
+        ord_l = sortperm(legacy2d.particles.ID)
+        ord_f = sortperm(fast2d_async.particles.ID)
+        @test legacy2d.particles.ID[ord_l] == fast2d_async.particles.ID[ord_f]
+        @test maximum(norm.(legacy2d.particles.Position[ord_l] .- fast2d_async.particles.Position[ord_f])) < 1e-6
+        @test maximum(norm.(legacy2d.particles.Velocity[ord_l] .- fast2d_async.particles.Velocity[ord_f])) < 1e-4
+        @test maximum(abs.(legacy2d.particles.Density[ord_l] .- fast2d_async.particles.Density[ord_f])) < 1e-2
+
+        # 3D UpdatedMDBC VRes with VelRho4, Rx=4, partitioned cell lists, GhostQueryCache, fastmath, and async output
+        function run_3d_vr(; fast::Bool, async::Bool)
+            dx_c = 0.08f0
+            dx_f = 0.04f0
+            c_c = SimulationConstants{Float32}(3; dx = dx_c, ρ₀ = 1000f0, g = 9.81f0, c₀ = 20f0, CFL = 0.2f0, ν₀ = 1f-6, δᵩ = 0.1f0)
+            k_c = SPHKernelInstance{3,Float32}(WendlandC2(); h = dx_c)
+            c_f = SimulationConstants{Float32}(3; dx = dx_f, ρ₀ = 1000f0, g = 9.81f0, c₀ = 20f0, CFL = 0.2f0, ν₀ = 1f-6, δᵩ = 0.1f0)
+            k_f = SPHKernelInstance{3,Float32}(WendlandC2(); h = dx_f)
+            region3 = VariableResolutionBox((-0.24, -0.24, -0.24), (0.24, 0.24, 0.24))
+            function make_3d_box(dx, lo, hi, wall_z)
+                fl = [SVector{3,Float64}(x, y, z) for x in lo:dx:hi for y in lo:dx:hi for z in (wall_z + dx):dx:0.16]
+                wl = [SVector{3,Float64}(x, y, wall_z) for x in (lo - dx):dx:(hi + dx) for y in (lo - dx):dx:(hi + dx)]
+                gp = [w + SVector(0.0, 0.0, 0.5 * Float64(dx)) for w in wl]
+                gn = fill(SVector{3,Float32}(0f0, 0f0, 0.5f0 * dx), length(wl))
+                return [
+                    SPHGeometry{3,Float32}(; Particles = particle_struct_array(wl, 1000f0; GhostPoints = gp, GhostNormals = gn), Type = Fixed, GroupMarker = 1),
+                    SPHGeometry{3,Float32}(fl; Density = 1000f0, Type = Fluid, GroupMarker = 2),
+                ]
+            end
+            g_c = make_3d_box(dx_c, -0.40, 0.40, -0.40)
+            g_f = make_3d_box(dx_f, -0.32, 0.32, -0.32)
+            cfg3 = VariableResolutionConfig(region3; fine_geometry = g_f, fine_constants = c_f, fine_kernel = k_f, particle_reserve = 2048)
+            dir = mktempdir()
+            m3 = SimulationMetaData{3,Float32,NoShifting,NoKernelOutput,UpdatedMDBC,NoLog}(;
+                SimulationName = "VRes3D", SaveLocation = dir, SimulationTime = 0.004, OutputTimes = [0.002, 0.004],
+                GPUUseGraph = true, GPUClipTimeStepToOutput = true, GPUMaxStepsPerSync = 8,
+                GPUXCellSubdivision = fast ? 4 : 1, GPUPartitionedCellList = fast, GPUPackVelRho = fast,
+                GPUInteractionFastMath = fast, GPUAsyncOutput = async,
+                ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                OutputVariables = ["Velocity", "Density", "Pressure", "Type", "ID", "Resolution"])
+            m3.VariableResolution = cfg3
+            p3 = AllocateDataStructures(g_c, m3)
+            log3 = SimulationLogger(dir)
+            r3 = try
+                redirect_stdout(devnull) do
+                    RunSimulation(; SimGeometry = g_c, SimMetaData = m3, SimConstants = c_c, SimKernel = k_c,
+                        SimParticles = p3, SimLogger = log3, SimViscosity = Laminar(),
+                        SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
+                end
+            finally
+                isopen(log3.LoggerIo) && close(log3.LoggerIo)
+            end
+            return (; result = r3, particles = p3)
+        end
+
+        r3_leg = run_3d_vr(; fast = false, async = false)
+        r3_sync = run_3d_vr(; fast = true, async = false)
+        r3_async = run_3d_vr(; fast = true, async = true)
+        @test r3_async.result.configuration.effective.x_cell_subdivision == 4
+        @test r3_async.result.configuration.effective.partitioned_cell_list
+        @test r3_async.result.configuration.effective.pack_vel_rho
+        @test r3_async.result.configuration.effective.interaction_fastmath
+        @test r3_async.result.configuration.effective.async_output
+        for field in (:Position, :Velocity, :Density, :ID, :Type)
+            @test getproperty(r3_async.particles, field) == getproperty(r3_sync.particles, field)
+        end
+        o_l = sortperm(r3_leg.particles.ID)
+        o_f = sortperm(r3_async.particles.ID)
+        @test r3_leg.particles.ID[o_l] == r3_async.particles.ID[o_f]
+        @test maximum(norm.(r3_leg.particles.Position[o_l] .- r3_async.particles.Position[o_f])) < 1e-6
+        @test maximum(norm.(r3_leg.particles.Velocity[o_l] .- r3_async.particles.Velocity[o_f])) < 1e-4
+        @test maximum(abs.(r3_leg.particles.Density[o_l] .- r3_async.particles.Density[o_f])) < 1e-2
     end
 end
 end

@@ -70,7 +70,7 @@ function validate_resolution_solver(meta::SimulationMetaData{D,T,S,K,B},geometry
             !isfinite(scheme.smoothing_length) && !isfinite(scheme.sound_speed) && !scheme.cache_periodic_queries ||
             throw(ArgumentError("variable resolution derives per-domain timestep lengths and uses its own domain/density retirement policy; custom reference bounds are unsupported"))
     end
-    meta.Periodicity === nothing && !meta.GPUFixedGrid && meta.GPUCellSubdivision == 1 && (meta.GPUXCellSubdivision in (1, 4)) ||
+    meta.Periodicity === nothing && !meta.GPUFixedGrid && meta.GPUCellSubdivision == 1 && meta.GPUXCellSubdivision >= 1 ||
         throw(ArgumentError("variable resolution requires nonperiodic expanding grids and GPUCellSubdivision=1"))
     meta.GPUTimestepDiagnosticsEvery == 0 || throw(ArgumentError("variable-resolution timestep-ID diagnostics are not supported"))
     measurements === nothing || !has_measurements(measurements) ||
@@ -135,23 +135,213 @@ function resolution_geometry(particles,::Type{T}; normals_path=nothing,spacing) 
     return geometry
 end
 
-function solver_resolution_snapshot(domain,region,limits; include_buffers=false,scheme=DualSPHysicsSymplectic())
-    p,c = domain.particles,domain.constants
-    x,types = Array(p.Position),Array(p.Type)
-    limits = resolution_host_limits(limits)
-    owned = [resolution_owned(position,limits,domain.fine) for position in x]
+function _build_resolution_snapshot(x, v, rho, acc, types, ids, groups, ghosts, normals, domain, host_limits;
+        include_buffers=false, scheme=DualSPHysicsSymplectic(), resolution_level::Int8=Int8(domain.fine))
+    c = domain.constants
+    owned = [resolution_owned(position,host_limits,domain.fine) for position in x]
     keep = findall(i -> types[i] != Frozen && (include_buffers || owned[i]),eachindex(types))
-    rho = Array(p.Density)[keep]
+    rho_k = rho[keep]
     return StructArray((;
-        Position=x[keep],Velocity=Array(p.Velocity)[keep],Density=rho,
-        Pressure=[scheme isa DualSPHysicsSymplectic ? eltype(rho)(Float64(c.Cb)*((Float64(r)/c.ρ₀)^c.γ-1)+Float64(c.BackgroundPressure)) :
+        Position=x[keep],Velocity=v[keep],Density=rho_k,
+        Pressure=[scheme isa DualSPHysicsSymplectic ? eltype(rho_k)(Float64(c.Cb)*((Float64(r)/c.ρ₀)^c.γ-1)+Float64(c.BackgroundPressure)) :
             GPUKernels.particle_pressure(r,types[i],c.c₀,c.ρ₀,domain.boundary_mode,inv(c.ρ₀),c.BackgroundPressure)
-            for (i,r) in zip(keep,rho)],
-        Acceleration=Array(p.Acceleration)[keep],Type=types[keep],ID=Array(p.ID)[keep],
-        GroupMarker=Array(p.GroupMarker)[keep],GhostPoints=Array(p.GhostPoints)[keep],GhostNormals=Array(p.GhostNormals)[keep],
-        Resolution=fill(Int8(domain.fine),length(keep)),Spacing=fill(c.dx,length(keep)),Mass=fill(c.m₀,length(keep)),
-        Owned=Int8.(owned[keep]),IsBuffer=Int8[types[i] == Fluid && buffer_particle(x[i],limits,domain.fine) for i in keep],
+            for (i,r) in zip(keep,rho_k)],
+        Acceleration=acc[keep],Type=types[keep],ID=ids[keep],
+        GroupMarker=groups[keep],GhostPoints=ghosts[keep],GhostNormals=normals[keep],
+        Resolution=fill(resolution_level,length(keep)),Spacing=fill(c.dx,length(keep)),Mass=fill(c.m₀,length(keep)),
+        Owned=Int8.(owned[keep]),IsBuffer=Int8[types[i] == Fluid && buffer_particle(x[i],host_limits,domain.fine) for i in keep],
         Cells=[CartesianIndex(Int.(cell_coords(position,domain.kernel.H⁻¹))) for position in x[keep]]))
+end
+
+function solver_resolution_snapshot(domain,region,limits; include_buffers=false,scheme=DualSPHysicsSymplectic(),
+        resolution_level::Int8=Int8(domain.fine))
+    p = domain.particles
+    x = Array(p.Position)
+    if p.VelRho !== nothing
+        vr = Array(p.VelRho)
+        v = [entry.vel for entry in vr]
+        rho = [entry.rho for entry in vr]
+    else
+        v = Array(p.Velocity)
+        rho = Array(p.Density)
+    end
+    acc = p.AccRate !== nothing ? [entry.acc for entry in Array(p.AccRate)] : Array(p.Acceleration)
+    return _build_resolution_snapshot(x, v, rho, acc, Array(p.Type), Array(p.ID),
+        Array(p.GroupMarker), Array(p.GhostPoints), Array(p.GhostNormals), domain, resolution_host_limits(limits);
+        include_buffers, scheme, resolution_level)
+end
+
+struct ResolutionDomainStaging{P,VR,V,R,AR,A,ID,GM,GN}
+    position::P
+    vel_rho::VR
+    velocity::V
+    density::R
+    acc_rate::AR
+    acceleration::A
+    type::Vector{ParticleType}
+    id::ID
+    group_marker::GM
+    ghost_points::P
+    ghost_normals::GN
+    events::Vector{Int64}
+end
+
+struct ResolutionOutputSlot{DS,FR,BD}
+    domains::DS
+    frames::FR
+    body::BD
+    event::CuEvent
+    memory::Vector{CUDA.HostMemory}
+end
+
+function _vr_pinned!(memory::Vector{CUDA.HostMemory}, ::Type{E}, n::Int) where E
+    n == 0 && return E[]
+    mem = CUDA.alloc(CUDA.HostMemory, n * sizeof(E))
+    push!(memory, mem)
+    return unsafe_wrap(Array, convert(Ptr{E}, mem), n)
+end
+
+function make_resolution_output_slot(domains, limits, floating, ::Val{D}) where D
+    memory = CUDA.HostMemory[]
+    try
+        dst = map(domains) do d
+            p = d.particles
+            n = length(p)
+            pos = _vr_pinned!(memory, eltype(p.Position), n)
+            if p.VelRho !== nothing
+                vr = _vr_pinned!(memory, eltype(p.VelRho), n)
+                vel, rho = nothing, nothing
+            else
+                vr = nothing
+                vel = _vr_pinned!(memory, eltype(p.Velocity), n)
+                rho = _vr_pinned!(memory, eltype(p.Density), n)
+            end
+            if p.AccRate !== nothing
+                ar = _vr_pinned!(memory, eltype(p.AccRate), n)
+                acc = nothing
+            else
+                ar = nothing
+                acc = _vr_pinned!(memory, eltype(p.Acceleration), n)
+            end
+            ResolutionDomainStaging(
+                pos, vr, vel, rho, ar, acc,
+                _vr_pinned!(memory, ParticleType, n),
+                _vr_pinned!(memory, eltype(p.ID), n),
+                _vr_pinned!(memory, eltype(p.GroupMarker), n),
+                _vr_pinned!(memory, eltype(p.GhostPoints), n),
+                _vr_pinned!(memory, eltype(p.GhostNormals), n),
+                _vr_pinned!(memory, Int64, length(d.events)),
+            )
+        end
+        frames = if limits isa AttachedResolutionLimits
+            _vr_pinned!(memory, eltype(limits.frames), length(limits.frames))
+        elseif limits isa ResolutionHierarchy && first(limits.pairs) isa AttachedResolutionLimits
+            f = first(limits.pairs).frames
+            _vr_pinned!(memory, eltype(f), length(f))
+        else
+            nothing
+        end
+        body = if floating === nothing
+            nothing
+        else
+            fields = D == 2 ? (:center, :velocity, :angle, :omega, :load_force, :load_torque) :
+                (:center, :velocity, :orientation, :omega, :load_force, :load_torque)
+            NamedTuple{fields}(map(fields) do name
+                src = getproperty(floating, name)
+                _vr_pinned!(memory, eltype(src), length(src))
+            end)
+        end
+        return ResolutionOutputSlot(dst, frames, body, CuEvent(CUDA.EVENT_DISABLE_TIMING), memory)
+    catch
+        foreach(CUDA.free, memory)
+        rethrow()
+    end
+end
+
+function free_resolution_slot!(slot::ResolutionOutputSlot)
+    foreach(CUDA.free, slot.memory)
+    empty!(slot.memory)
+    return nothing
+end
+
+function enqueue_resolution_download!(slot::ResolutionOutputSlot, domains, limits, floating)
+    for (ds, d) in zip(slot.domains, domains)
+        p = d.particles
+        SPHCellList.copy_async!(ds.position, p.Position)
+        if ds.vel_rho !== nothing
+            SPHCellList.copy_async!(ds.vel_rho, p.VelRho)
+        else
+            SPHCellList.copy_async!(ds.velocity, p.Velocity)
+            SPHCellList.copy_async!(ds.density, p.Density)
+        end
+        if ds.acc_rate !== nothing
+            SPHCellList.copy_async!(ds.acc_rate, p.AccRate)
+        else
+            SPHCellList.copy_async!(ds.acceleration, p.Acceleration)
+        end
+        SPHCellList.copy_async!(ds.type, p.Type)
+        SPHCellList.copy_async!(ds.id, p.ID)
+        SPHCellList.copy_async!(ds.group_marker, p.GroupMarker)
+        SPHCellList.copy_async!(ds.ghost_points, p.GhostPoints)
+        SPHCellList.copy_async!(ds.ghost_normals, p.GhostNormals)
+        SPHCellList.copy_async!(ds.events, d.events)
+    end
+    if slot.frames !== nothing
+        src_frames = limits isa AttachedResolutionLimits ? limits.frames : first(limits.pairs).frames
+        SPHCellList.copy_async!(slot.frames, src_frames)
+    end
+    if slot.body !== nothing && floating !== nothing
+        for (name, buf) in pairs(slot.body)
+            SPHCellList.copy_async!(buf, getproperty(floating, name))
+        end
+    end
+    CUDA.record(slot.event)
+    return slot
+end
+
+function _staged_host_limits(limits, frames)
+    limits isa AttachedResolutionLimits && return AttachedResolutionLimits(limits.reference, copy(frames))
+    return limits
+end
+
+function _staged_hierarchy_levels(h::ResolutionHierarchy, frames)
+    if frames === nothing
+        return map(resolution_host_limits, h.levels)
+    end
+    fcopy = copy(frames)
+    pairs_host = map(p -> AttachedResolutionLimits(p.reference, fcopy), h.pairs)
+    n = length(pairs_host) + 1
+    return ntuple(i -> ResolutionLevelLimits(i == 1 ? nothing : pairs_host[i-1], i == n ? nothing : pairs_host[i]), n)
+end
+
+function snapshot_from_staging(ds::ResolutionDomainStaging, domain, host_limits;
+        include_buffers=false, scheme=DualSPHysicsSymplectic(), resolution_level::Int8=Int8(domain.fine))
+    v = ds.vel_rho !== nothing ? [entry.vel for entry in ds.vel_rho] : ds.velocity
+    rho = ds.vel_rho !== nothing ? [entry.rho for entry in ds.vel_rho] : ds.density
+    acc = ds.acc_rate !== nothing ? [entry.acc for entry in ds.acc_rate] : ds.acceleration
+    return _build_resolution_snapshot(ds.position, v, rho, acc, ds.type, ds.id,
+        ds.group_marker, ds.ghost_points, ds.ghost_normals, domain, host_limits;
+        include_buffers, scheme, resolution_level)
+end
+
+function _staged_body_copy(body)
+    body === nothing && return nothing
+    return map(copy, body)
+end
+
+function _spring_records_from_state(body_state, springs, starts, nbodies::Int, ::Val{D}) where D
+    (body_state === nothing || isempty(springs)) && return NamedTuple[]
+    records = NamedTuple[]
+    for b in 1:nbodies, j in starts[b]:starts[b+1]-1
+        spring = springs[j]
+        orientation = D == 2 ? body_state.angle[b] : body_state.orientation[b]
+        point = body_state.center[b] + GPUFloating.spring_offset(spring.offset, orientation)
+        force, torque = GPUFloating.spring_load(spring, body_state.center[b], body_state.velocity[b], body_state.omega[b], orientation)
+        len = sqrt(sum(abs2, point - spring.anchor))
+        push!(records, (; body = b, spring = j, anchor = spring.anchor, attachment = point,
+            length = len, extension = len - spring.rest_length, force, torque))
+    end
+    return records
 end
 
 function replace_resolution_particles!(destination,source)
@@ -199,10 +389,15 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
     damping = prepare_damping(SimDamping,Val(D))
     meta.TimeSteppingMode = SimTimeStepping
     initial_time,initial_steps = meta.TotalTime,meta.Iteration
-    batch_steps = meta.GPUSyncTimers ? 1 : clamp(meta.GPUMaxStepsPerSync,1,256)
-    use_graphs = meta.GPUUseGraph && !meta.GPUSyncTimers
+    cfg = effective_configuration(meta,SimKernel,SimDensityDiffusion,SimViscosity;particle_count=length(SimParticles))
+    batch_steps = cfg.effective.max_steps_per_sync
+    use_graphs = cfg.effective.use_graph
+    async_output = cfg.effective.async_output
     mdbc = mdbc_launch_shape(meta, 1)
-    interaction = (; force = (; threads = meta.GPUInteractionThreads, always_inline = meta.GPUInteractionAlwaysInline),
+    interaction = (; force = (; threads = meta.GPUInteractionThreads,
+                                always_inline = meta.GPUInteractionAlwaysInline,
+                                fastmath = cfg.effective.interaction_fastmath,
+                                fuse_reference_forces = cfg.effective.force_fusion),
         mdbc = (; threads = mdbc.threads, lanes = Val(mdbc.lanes)))
     density_diffusion = SimDensityDiffusion
     viscosity = SimViscosity
@@ -215,6 +410,17 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
     frames,write_seconds = 0,0.0
     times,files = Float64[],String[]
     snapshots = nothing
+    staging_slots = ResolutionOutputSlot[]
+    free_slots = nothing
+    jobs = nothing
+    writer = nothing
+    writer_error = Ref{Any}(nothing)
+    latest_snapshots = Ref{Any}(nothing)
+    latest_grid_cells = Ref{Int}(0)
+    write_seconds_ref = Ref{Float64}(0.0)
+    host_springs = nothing
+    host_spring_starts = nothing
+    host_nbodies = 0
     local state,coarse,fine,domains,frame
     history_path = joinpath(meta.SaveLocation,meta.SimulationName*"_History.csv")
     store_log = typeof(meta).parameters[6] === StoreLog
@@ -234,9 +440,16 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             standard = !(scheme isa DualSPHysicsSymplectic)
             shifting = typeof(meta).parameters[3] === PlanarShifting
             prescribed_system = attachment_config === nothing ? nothing : attachment_config.boundary_motion
-            coarse = make_resolution_domain(coarse_geometry,SimConstants,SimKernel,limits,false,reserves[1];resident=true,standard,pairwise_timestep=standard && !meta.GPULegacyTimestep,shifting,boundary_mode,prescribed_system)
+            x_reach = cfg.effective.x_cell_subdivision
+            partitioned = cfg.effective.partitioned_cell_list
+            pack_vel_rho = cfg.effective.pack_vel_rho
+            use_ghost_cache = !(boundary_mode isa NoMDBC)
+            coarse = make_resolution_domain(coarse_geometry,SimConstants,SimKernel,limits,false,reserves[1];
+                resident=true,standard,pairwise_timestep=standard && !meta.GPULegacyTimestep,shifting,boundary_mode,
+                prescribed_system,x_reach,partitioned,pack_vel_rho,use_ghost_cache)
             fine = make_resolution_domain(config.fine_geometry,fine_constants,fine_kernel,limits,true,reserves[2];
-                resident=true,standard,pairwise_timestep=standard && !meta.GPULegacyTimestep,shifting,boundary_mode,attachment_config,prescribed_system,time=initial_time)
+                resident=true,standard,pairwise_timestep=standard && !meta.GPULegacyTimestep,shifting,boundary_mode,
+                attachment_config,prescribed_system,time=initial_time,x_reach,partitioned,pack_vel_rho,use_ghost_cache)
             if config.follow !== nothing
                 limits = AttachedResolutionLimits(limits,CuArray(fill(identity_resolution_pose(),2)))
             end
@@ -254,27 +467,41 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             initialize_resident_domains!(domains;state)
             exchange_buffers!(coarse,fine,limits)
             exchange_buffers!(fine,coarse,limits)
-            initialize_resolution_numerics!(domains,state,scheme;density_diffusion,viscosity)
+            initialize_resolution_numerics!(domains,state,scheme;density_diffusion,viscosity,interaction)
             prepare_resolution_graph!(domains,limits,state;batch_steps,use_graphs,density_diffusion,viscosity,scheme,damping,interaction)
-            state.configuration = effective_configuration(meta,SimKernel,SimDensityDiffusion,SimViscosity;
-                particle_count=length(SimParticles))
+            state.configuration = cfg
             refresh_resolution_output!(domains,state,interaction; density_diffusion,viscosity,scheme)
             snapshots = map(d -> solver_resolution_snapshot(d,config.region,limits;include_buffers=config.include_buffers,scheme),domains)
+            latest_snapshots[] = snapshots
             frame = vcat(snapshots...)
             replace_resolution_particles!(SimParticles,frame)
-            body = fine.attachment === nothing || fine.attachment.floating === nothing ? nothing : floating_state(fine.attachment.floating)
+            floating_dev = fine.attachment === nothing ? nothing : fine.attachment.floating
+            body = floating_dev === nothing ? nothing : floating_state(floating_dev)
             output = SetupVTKOutput(meta,frame,SimKernel,D;constants=SimConstants,damping,variable_count=true,
                 floating_state=body,floating_markers=body === nothing ? Int[] : [body_marker])
             history = open(history_path,"w")
             println(history,"time,iteration,coarse_fluid,fine_fluid,represented_fluid_mass,coarse_created,fine_created,coarse_retired,fine_retired,coarse_excluded,fine_excluded,coarse_nonfinite,fine_nonfinite")
-            if fine.attachment !== nothing && fine.attachment.floating !== nothing
+            if floating_dev !== nothing
                 floating_history = open(joinpath(meta.SaveLocation,meta.SimulationName*"_Floating.csv"),"w")
                 header = D == 2 ? "Time,Body,GroupMarker,Center:0,Center:1,Velocity:0,Velocity:1,Angle,Omega,Force:0,Force:1,Torque" :
                     "Time,Body,GroupMarker,Center:0,Center:1,Center:2,Velocity:0,Velocity:1,Velocity:2,Orientation:0,Orientation:1,Orientation:2,Orientation:3,Omega:0,Omega:1,Omega:2,Force:0,Force:1,Force:2,Torque:0,Torque:1,Torque:2"
                 println(floating_history,header)
-                if D == 2 && !isempty(fine.attachment.floating.springs)
+                if D == 2 && !isempty(floating_dev.springs)
                     spring_history = open(joinpath(meta.SaveLocation,meta.SimulationName*"_Springs.csv"),"w")
                     println(spring_history,"Time,Body,Spring,Anchor:0,Anchor:1,Attachment:0,Attachment:1,Length,Extension,Force:0,Force:1,Torque")
+                    host_springs = Array(floating_dev.springs)
+                    host_spring_starts = Array(floating_dev.spring_starts)
+                    host_nbodies = Int(floating_dev.nbodies)
+                end
+            end
+            if async_output
+                nslots = SPHCellList.OUTPUT_STAGING_FRAMES
+                free_slots = Channel{ResolutionOutputSlot}(nslots)
+                jobs = Channel{Any}(max(nslots, 8))
+                for _ in 1:nslots
+                    slot = make_resolution_output_slot(domains,limits,floating_dev,Val(D))
+                    push!(staging_slots,slot)
+                    put!(free_slots,slot)
                 end
             end
             if store_log
@@ -291,79 +518,164 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             end
             CUDA.synchronize()
         end
-        function write_body!(body)
+        function write_body!(body, t)
             orientation = D == 2 ? (body.angle[1],body.omega[1]) : (body.orientation[1]...,body.omega[1]...)
             torque = D == 2 ? (body.load_torque[1],) : Tuple(body.load_torque[1])
-            println(floating_history,join((meta.TotalTime,1,body_marker,body.center[1]...,body.velocity[1]...,
+            println(floating_history,join((t,1,body_marker,body.center[1]...,body.velocity[1]...,
                 orientation...,body.load_force[1]...,torque...),','))
             flush(floating_history)
         end
-        function write_frame!(; initial=false)
+        function write_frame_data!(counter, t, iter, events, cur_snapshots, body, write_body_flag; replace_frame::Bool=true)
             started = time_ns()
+            all(e -> e[4] == 0,events) || error("Non-finite variable-resolution particle state at t=$t")
+            if replace_frame
+                replace_resolution_particles!(frame,vcat(cur_snapshots...))
+            end
+            latest_snapshots[] = cur_snapshots
+            output.save_particles(counter,t;body_state=body)
+            if meta.ExportGridCells
+                cells = occupied_cells_host(frame.Position,SimKernel.H⁻¹)
+                output.save_grid(counter,cells,frame,t)
+                latest_grid_cells[] = length(cells)
+            end
+            counts = map(s -> count(==(Fluid),s.Type),cur_snapshots)
+            mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1;init=0.0)
+            println(history,join((t,iter,counts...,mass,events[1][1],events[2][1],events[1][2],events[2][2],events[1][3],events[2][3],events[1][4],events[2][4]),','))
+            flush(history)
+            if floating_history !== nothing && write_body_flag
+                write_body!(body, t)
+            end
+            if spring_history !== nothing
+                for spring in _spring_records_from_state(body, host_springs, host_spring_starts, host_nbodies, Val(D))
+                    println(spring_history,join((t,spring.body,spring.spring,spring.anchor...,
+                        spring.attachment...,spring.length,spring.extension,spring.force...,spring.torque),','))
+                end
+                flush(spring_history)
+            end
+            push!(times,t)
+            if !meta.ExportSingleVTKHDF
+                push!(files,meta.SimulationName*"_"*lpad(string(counter),6,'0')*".vtkhdf")
+                open(joinpath(meta.SaveLocation,meta.SimulationName*".vtkhdf.series"),"w") do io
+                    println(io,"{\"file-series-version\": \"1.0\", \"files\": [")
+                    for i in eachindex(files)
+                        println(io,"{\"name\": \"",files[i],"\", \"time\": ",times[i],"}",i == length(files) ? "" : ",")
+                    end
+                    println(io,"]}")
+                end
+            end
+            write_seconds_ref[] += (time_ns()-started)/1e9
+            return nothing
+        end
+        function write_frame_sync!(; initial=false)
             @timeit timer "13 Output Frame" begin
                 events = map(d -> Array(d.events),domains)
-                all(e -> e[4] == 0,events) || error("Non-finite variable-resolution particle state at t=$(meta.TotalTime)")
                 if !initial
                     refresh_resolution_output!(domains,state,interaction; density_diffusion,viscosity,scheme)
                     snapshots = map(d -> solver_resolution_snapshot(d,config.region,limits;include_buffers=config.include_buffers,scheme),domains)
-                    replace_resolution_particles!(frame,vcat(snapshots...))
                 end
                 meta.OutputIterationCounter = frames+1
-                body = fine.attachment === nothing || fine.attachment.floating === nothing ? nothing : floating_state(fine.attachment.floating)
-                output.save_particles(meta.OutputIterationCounter,meta.TotalTime;body_state=body)
+                floating_dev = fine.attachment === nothing ? nothing : fine.attachment.floating
+                body = floating_dev === nothing ? nothing : floating_state(floating_dev)
+                write_body_flag = isempty(sample_times) || initial || meta.TotalTime in sample_times
+                write_frame_data!(meta.OutputIterationCounter,meta.TotalTime,meta.Iteration,events,snapshots,body,write_body_flag;replace_frame=!initial)
                 if meta.ExportGridCells
-                    cells = occupied_cells_host(frame.Position,SimKernel.H⁻¹)
-                    output.save_grid(meta.OutputIterationCounter,cells,frame,meta.TotalTime)
-                    meta.IndexCounter = length(cells)
-                end
-                counts = map(s -> count(==(Fluid),s.Type),snapshots)
-                mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1;init=0.0)
-                println(history,join((meta.TotalTime,meta.Iteration,counts...,mass,events[1][1],events[2][1],events[1][2],events[2][2],events[1][3],events[2][3],events[1][4],events[2][4]),','))
-                flush(history)
-                if floating_history !== nothing && (isempty(sample_times) || initial || meta.TotalTime in sample_times)
-                    write_body!(body)
-                end
-                if spring_history !== nothing
-                    for spring in floating_spring_state(fine.attachment.floating)
-                        println(spring_history,join((meta.TotalTime,spring.body,spring.spring,spring.anchor...,
-                            spring.attachment...,spring.length,spring.extension,spring.force...,spring.torque),','))
-                    end
-                    flush(spring_history)
-                end
-                push!(times,meta.TotalTime)
-                if !meta.ExportSingleVTKHDF
-                    push!(files,meta.SimulationName*"_"*lpad(string(frames+1),6,'0')*".vtkhdf")
-                    open(joinpath(meta.SaveLocation,meta.SimulationName*".vtkhdf.series"),"w") do io
-                        println(io,"{\"file-series-version\": \"1.0\", \"files\": [")
-                        for i in eachindex(files)
-                            println(io,"{\"name\": \"",files[i],"\", \"time\": ",times[i],"}",i == length(files) ? "" : ",")
-                        end
-                        println(io,"]}")
-                    end
+                    meta.IndexCounter = latest_grid_cells[]
                 end
                 store_log && LogStep(SimLogger,meta,timer)
                 meta.StepsTakenForLastOutput = meta.Iteration
                 frames += 1
             end
-            write_seconds += (time_ns()-started)/1e9
             return nothing
         end
-        write_frame!(;initial=true)
+        write_frame_sync!(;initial=true)
+        if async_output
+            writer = SPHCellList.spawn_writer() do
+                try
+                    for job in jobs
+                        if job.kind === :body
+                            write_body!(job.body, job.time)
+                        else
+                            slot = job.slot
+                            try
+                                CUDA.synchronize(slot.event)
+                                events = map(ds -> copy(ds.events), slot.domains)
+                                h_limits = _staged_host_limits(limits, slot.frames)
+                                cur_snaps = map((ds, d) -> snapshot_from_staging(ds, d, h_limits;
+                                    include_buffers=config.include_buffers, scheme), slot.domains, domains)
+                                body_snap = _staged_body_copy(slot.body)
+                                write_frame_data!(job.counter, job.time, job.iteration, events, cur_snaps, body_snap, job.write_body)
+                            finally
+                                isopen(free_slots) && put!(free_slots, slot)
+                            end
+                        end
+                    end
+                catch err
+                    writer_error[] = err
+                    close(free_slots)
+                    rethrow()
+                end
+            end
+        end
         for deadline in sort!(union(deadlines,sample_times))
             GPUStepState.output_time_reached(meta.TotalTime,deadline,meta.GPUClipTimeStepToOutput) && continue
             @timeit timer "03 Launch Steps" advance_resolution!(domains,limits,state,deadline;
                 batch_steps,use_graphs,clip_timestep=meta.GPUClipTimeStepToOutput,density_diffusion,viscosity,scheme,damping,interaction)
             meta.TotalTime,meta.Iteration,meta.CurrentTimeStep = state.fh[2],Int(state.ih[3]),T(state.fh[1])
             if deadline in deadlines
-                write_frame!()
+                if async_output
+                    @timeit timer "13 Output Frame" begin
+                        writer_error[] === nothing || throw(writer_error[])
+                        slot = try
+                            take!(free_slots)
+                        catch
+                            writer_error[] !== nothing && throw(writer_error[])
+                            rethrow()
+                        end
+                        refresh_resolution_output!(domains,state,interaction; density_diffusion,viscosity,scheme)
+                        floating_dev = fine.attachment === nothing ? nothing : fine.attachment.floating
+                        enqueue_resolution_download!(slot,domains,limits,floating_dev)
+                        frames += 1
+                        meta.OutputIterationCounter = frames
+                        store_log && LogStep(SimLogger,meta,timer)
+                        meta.StepsTakenForLastOutput = meta.Iteration
+                        write_body_flag = isempty(sample_times) || meta.TotalTime in sample_times
+                        put!(jobs,(; kind=:frame, slot, counter=frames, time=meta.TotalTime, iteration=meta.Iteration, write_body=write_body_flag))
+                    end
+                else
+                    write_frame_sync!()
+                end
             elseif floating_history !== nothing
-                write_body!(floating_state(fine.attachment.floating))
+                body_now = floating_state(fine.attachment.floating)
+                if async_output
+                    writer_error[] === nothing || throw(writer_error[])
+                    put!(jobs,(; kind=:body, time=meta.TotalTime, body=body_now))
+                else
+                    write_body!(body_now, meta.TotalTime)
+                end
             end
         end
+        if writer !== nothing
+            close(jobs)
+            wait(writer)
+            writer = nothing
+            snapshots = latest_snapshots[]
+            if meta.ExportGridCells
+                meta.IndexCounter = latest_grid_cells[]
+            end
+        end
+        write_seconds = write_seconds_ref[]
         sync_resolution_counters!(domains)
         replace_resolution_particles!(SimParticles,frame)
         status = "finished"
     catch failure
+        if writer !== nothing
+            try
+                isopen(jobs) && close(jobs)
+                wait(writer)
+            catch
+            end
+            writer = nothing
+        end
         if failure isa InterruptException && output !== nothing && snapshots !== nothing
             GPUStepState.readback!(state)
             meta.TotalTime,meta.Iteration,meta.CurrentTimeStep = state.fh[2],Int(state.ih[3]),T(state.fh[1])
@@ -376,6 +688,15 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             rethrow()
         end
     finally
+        if writer !== nothing
+            try
+                isopen(jobs) && close(jobs)
+                wait(writer)
+            catch
+            end
+        end
+        foreach(free_resolution_slot!, staging_slots)
+        empty!(staging_slots)
         try
             try
                 output === nothing || output.close_files()

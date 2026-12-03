@@ -186,7 +186,7 @@ canonical_pos4_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
-    meta.GPUPackVelRho && D == 3 && T === Float32 && meta.VariableResolution === nothing &&
+    meta.GPUPackVelRho && D == 3 && T === Float32 &&
     !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T, S, K, B} =
@@ -1314,7 +1314,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         fuse_corrector,
         fused_corrector_blocks = fc_blocks,
         symmetric_interactions,
-        pack_vel_rho = pack_vel_rho && meta.VariableResolution === nothing,
+        pack_vel_rho = pack_vel_rho,
         pack_vel_rho_p = pack_vel_rho_p && meta.VariableResolution === nothing,
         pack_position = pack_position && meta.VariableResolution === nothing,
         acc_rate = gpu.AccRate,

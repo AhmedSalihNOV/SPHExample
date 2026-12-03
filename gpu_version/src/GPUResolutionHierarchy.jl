@@ -54,14 +54,15 @@ function hierarchy_dt_kernel!(partials,kernels,constants,step,signals=map(_ -> n
     return nothing
 end
 
-function hierarchy_transfer_kernel!(step,source_limits,stride,args...)
+function hierarchy_transfer_kernel!(step,source_limits,stride,target_wall_starts,source_wall_starts,args...)
     GPUStepState.step_active(step) || return nothing
-    interface_flux_kernel!(args...,GPUStepState.step_dt(step),Int32(length(args[1])),step.count,source_limits,stride)
+    interface_flux_kernel!(args...,GPUStepState.step_dt(step),Int32(length(args[1])),step.count,
+        source_limits,stride,target_wall_starts,source_wall_starts)
     return nothing
 end
-function hierarchy_exchange_kernel!(step,n,source_limits,args...)
+function hierarchy_exchange_kernel!(step,n,source_limits,source_wall_starts,args...)
     GPUStepState.step_active(step) || return nothing
-    reconstruct_buffers_kernel!(args...,GPUStepState.step_particle_count(step,n),source_limits)
+    reconstruct_buffers_kernel!(args...,GPUStepState.step_particle_count(step,n),source_limits,source_wall_starts)
     return nothing
 end
 
@@ -70,7 +71,8 @@ function exchange_hierarchy!(domains,h,state,phase)
         d,source = domains[edge.target],domains[edge.source]
         p,s,c = d.particles,source.particles,source.cells
         @cuda threads=128 blocks=cld(length(p),128) hierarchy_exchange_kernel!(ResolutionStep(state,d,phase),Int32(length(p)),
-            h.levels[edge.source],p.Position,p.Velocity,p.Density,p.Type,s.Position,s.Velocity,s.Density,s.Type,
+            h.levels[edge.source],c.partitioned ? wall_cell_start(c) : nothing,
+            p.Position,p.Velocity,p.Density,p.Type,s.Position,s.Velocity,s.Density,s.Type,
             c.CellStart,c.grid_dev,source.kernel,source.constants,h.levels[edge.target],d.fine,source.fine)
     end
     return nothing
@@ -87,7 +89,8 @@ function exchange_predictor_hierarchy!(domains,h,levels,state,phase)
         d,source = domains[edge.target],domains[edge.source]
         p,s,c = d.predictor.particles,source.predictor.particles,source.predictor.cells
         @cuda threads=128 blocks=cld(length(p),128) hierarchy_exchange_kernel!(ResolutionStep(state,d.predictor,phase),Int32(length(p)),
-            levels[edge.source],p.Position,p.Velocity,p.Density,p.Type,s.Position,s.Velocity,s.Density,s.Type,
+            levels[edge.source],c.partitioned ? wall_cell_start(c) : nothing,
+            p.Position,p.Velocity,p.Density,p.Type,s.Position,s.Velocity,s.Density,s.Type,
             c.CellStart,c.grid_dev,source.kernel,source.constants,levels[edge.target],d.fine,source.fine)
     end
     return nothing
@@ -113,7 +116,8 @@ function enqueue_resolution_step!(domains,h::ResolutionHierarchy,state;
         step = ResolutionStep(state,d,0)
         @cuda threads=128 blocks=cld(length(p),128) resolution_standard_predictor_kernel!(q.Position,q.Velocity,q.Density,
             p.Position,p.Velocity,p.Density,p.Acceleration,s.dρdtI,p.Type,p.GroupMarker,
-            ResolutionArithmeticStep{eltype(p.Density)}(step),d.constants,d.boundary_mode,h.levels[idx],d.fine,Int32(length(p)))
+            ResolutionArithmeticStep{eltype(p.Density)}(step),d.constants,d.boundary_mode,h.levels[idx],d.fine,Int32(length(p)),
+            q.VelRho,p.VelRho)
         @cuda threads=128 blocks=cld(length(p),128) resolution_predictor_metadata_kernel!(q.Type,q.ID,q.GroupMarker,
             q.GhostPoints,q.GhostNormals,d.predictor.pool.owners,d.predictor.pool.count,p.Type,p.GroupMarker,
             p.GhostPoints,p.GhostNormals,d.pool.owners,step,Int32(length(p)))
@@ -147,7 +151,8 @@ function enqueue_resolution_step!(domains,h::ResolutionHierarchy,state;
         red = d.pool.reduction
         @cuda threads=REDUCE_THREADS blocks=red.nblocks resolution_standard_corrector_kernel!(p.Position,p.Velocity,
             p.Acceleration,p.Density,s.dρdtI,s.ρₙ⁺,s.Positionₙ⁺,s.Velocityₙ⁺,p.Type,gradient,divergence,
-            ResolutionArithmeticStep{eltype(p.Density)}(step),d.kernel,d.constants,d.boundary_mode,red.partial,damping,Int32(length(p)),d.predictor.support.PairSignal)
+            ResolutionArithmeticStep{eltype(p.Density)}(step),d.kernel,d.constants,d.boundary_mode,red.partial,damping,Int32(length(p)),d.predictor.support.PairSignal,
+            p.VelRho,s.VelRhoₙ⁺)
     end
     if leaf.attachment !== nothing
         step = ResolutionStep(state,leaf,corrector)
@@ -177,7 +182,9 @@ function enqueue_resolution_step!(domains,h::ResolutionHierarchy,state;
         d,source,face = domains[edge.target],domains[edge.source],edge.face
         p,s,c = d.particles,source.particles,source.cells
         @cuda threads=128 blocks=cld(length(face.points),128) hierarchy_transfer_kernel!(ResolutionStep(state,d,flux),
-            h.levels[edge.source],d.id_stride,face.points,face.normals,face.widths,face.mass,
+            h.levels[edge.source],d.id_stride,d.cells.partitioned ? wall_cell_start(d.cells) : nothing,
+            c.partitioned ? wall_cell_start(c) : nothing,
+            face.points,face.normals,face.widths,face.mass,
             p.Position,p.Velocity,p.Density,p.Type,p.ID,p.GroupMarker,nothing,d.allocation,d.next_id,d.events,
             d.cells.CellStart,d.cells.grid_dev,d.kernel,s.Position,s.Velocity,s.Density,s.Type,c.CellStart,c.grid_dev,
             source.kernel,source.constants,d.constants,face.fluid_marker,h.pairs[edge.pair],source.fine)

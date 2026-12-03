@@ -1815,7 +1815,13 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
         source_i = target_indices === nothing ? i : target_indices[i]
         typeᵢ = ParticleType[source_i]
         slotᵢ = boundary_slot(boundary_data, ParticleType, source_i)
-        if (!FrozenParticles || typeᵢ != Frozen) && boundary_enabled(boundary_data, slotᵢ)
+        # Under ClonedPressureBoundary (UpdatedMDBC / DBCPlus) with
+        # BoundaryForces = false, Fixed wall densities are overwritten before
+        # every gather, Fixed walls do not move, and Fixed–Fluid pair signals
+        # are already accumulated symmetrically by the fluid kernel.
+        skip_cloned_fixed = boundary_data !== nothing && !BoundaryForces &&
+            !FlagKernel && FlagShift === false && cleaning === nothing && typeᵢ == Fixed
+        if (!FrozenParticles || typeᵢ != Frozen) && !skip_cloned_fixed && boundary_enabled(boundary_data, slotᵢ)
             pᵢ = load_pair_point(Pairs, source_i)
             Pᵢ_packed = zero(T)
             if vel_rho isa AbstractVector{VelRhoP{2, Float32}} && boundary_data === nothing

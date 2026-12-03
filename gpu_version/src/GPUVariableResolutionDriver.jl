@@ -115,20 +115,36 @@ function resolution_grid_status_kernel!(status, step)
     return nothing
 end
 
-function resolution_grid_metadata_kernel!(step,dimension,args...)
+function resolution_grid_metadata_kernel!(step,dimension,reach_val,x_reach_val,args...)
     GPUStepState.step_active(step) || return nothing
-    GPUCellGrid.finish_grid_metadata_kernel!(args...,step,dimension,Val(1))
+    GPUCellGrid.finish_grid_metadata_kernel!(args...,step,dimension,reach_val,x_reach_val)
     return nothing
 end
 
-function resolution_histogram_kernel!(ids, counts, positions, types, inverse, gridarg, step, n)
+function resolution_histogram_kernel!(ids, counts, positions, types, inv_cell, gridarg, step, n)
     GPUStepState.step_active(step) || return nothing
     i = thread_index()
     i > GPUStepState.step_particle_count(step,n) && return nothing
     @inbounds begin
-        c = types[i] == Frozen ? Int32(0) : linear_cell(load_grid(gridarg),cell_coords(positions[i],inverse))
+        c = types[i] == Frozen ? Int32(0) : linear_cell(load_grid(gridarg),cell_coords(positions[i],inv_cell))
         ids[i] = c
         c == 0 || CUDA.atomic_add!(pointer(counts,c),Int32(1))
+    end
+    return nothing
+end
+function resolution_partitioned_histogram_kernel!(ids, counts, positions, types, inv_cell, gridarg, step, n)
+    GPUStepState.step_active(step) || return nothing
+    i = thread_index()
+    i > GPUStepState.step_particle_count(step,n) && return nothing
+    @inbounds begin
+        grid = load_grid(gridarg)
+        t = types[i]
+        c = t == Frozen ? Int32(0) : linear_cell(grid,cell_coords(positions[i],inv_cell))
+        ids[i] = c
+        if c != 0
+            idx = t == Fluid ? c : grid.ncells + c
+            CUDA.atomic_add!(pointer(counts,idx),Int32(1))
+        end
     end
     return nothing
 end
@@ -145,9 +161,40 @@ function resolution_scatter_kernel!(perm, counts, starts, ids, step, n)
     end
     return nothing
 end
+function resolution_partitioned_scatter_kernel!(perm, counts, starts, ids, types, gridarg, step, n)
+    GPUStepState.step_active(step) || return nothing
+    i = thread_index()
+    i > GPUStepState.step_particle_count(step,n) && return nothing
+    @inbounds begin
+        c = ids[i]
+        if c != 0
+            idx = types[i] == Fluid ? c : load_grid(gridarg).ncells + c
+            slot = starts[idx] + CUDA.atomic_add!(pointer(counts,idx),Int32(1)) + Int32(1)
+            perm[slot] = i
+        end
+    end
+    return nothing
+end
 function resolution_sort_kernel!(perm, starts, grid, step)
     GPUStepState.step_active(step) || return nothing
     GPUCellGrid.cell_sort_kernel!(perm,starts,grid)
+    return nothing
+end
+function resolution_partitioned_sort_kernel!(perm, starts, gridarg, step)
+    GPUStepState.step_active(step) || return nothing
+    grid = load_grid(gridarg)
+    c = thread_index()
+    c > Int32(2) * grid.ncells && return nothing
+    @inbounds begin
+        lo = starts[c] + Int32(1)
+        hi = starts[c + Int32(1)]
+        GPUCellGrid.insertion_sort_range!(perm, lo, hi)
+    end
+    return nothing
+end
+function resolution_wall_row_mask_kernel!(mask, wall_starts, gridarg, step)
+    GPUStepState.step_active(step) || return nothing
+    GPUCellGrid.build_wall_row_mask_kernel!(mask, wall_starts, gridarg)
     return nothing
 end
 function resolution_gather_kernel!(perm, srcs, dsts, starts, step)
@@ -156,7 +203,8 @@ function resolution_gather_kernel!(perm, srcs, dsts, starts, step)
     return nothing
 end
 function resolution_copyback_kernel!(srcs, dsts, cellids, sorted_ids, owners, sorted_owners,
-        ghost_index, types, ghosts, normals, starts, step)
+        ghost_index, types, ghosts, normals, starts, step,
+        acc = nothing, rate = nothing, gridarg = nothing)
     GPUStepState.step_active(step) || return nothing
     i = thread_index()
     @inbounds begin
@@ -166,6 +214,10 @@ function resolution_copyback_kernel!(srcs, dsts, cellids, sorted_ids, owners, so
             slot = sorted_owners[i]
             owners[i] = slot
             slot == 0 || (ghost_index[slot] = i)
+            if acc !== nothing && i > starts[load_grid(gridarg).ncells + Int32(1)]
+                acc[i] = zero(eltype(acc))
+                rate[i] = zero(eltype(rate))
+            end
         elseif i <= step.count[1]
             types[i] = Frozen
             ghosts[i] = zero(eltype(ghosts))
@@ -175,44 +227,77 @@ function resolution_copyback_kernel!(srcs, dsts, cellids, sorted_ids, owners, so
     end
     return nothing
 end
-function resolution_rebuild_finish_kernel!(starts, step)
+function resolution_rebuild_finish_kernel!(starts, step, n_fluid_dev = nothing, gridarg = nothing)
     GPUStepState.step_active(step) || return nothing
     @inbounds begin
         step.count[1] = starts[end]
         step.count[3] += 1
+        n_fluid_dev === nothing || (n_fluid_dev[1] = starts[load_grid(gridarg).ncells + Int32(1)])
     end
+    return nothing
+end
+function resolution_refresh_ghost_cache_kernel!(cache, Position, Pairs, GhostPoints, GhostIndex,
+        ParticleType, CellStart, gridarg, SimKernel, compact, fluid_only, nghost, step)
+    GPUStepState.step_active(step) || return nothing
+    GPUKernels.refresh_ghost_query_cache_kernel!(cache, Position, Pairs, GhostPoints, GhostIndex,
+        ParticleType, CellStart, gridarg, SimKernel, compact, fluid_only, nghost)
     return nothing
 end
 
 const RESOLUTION_FIELDS = (:Position, :Velocity, :Density, :Type, :ID, :GroupMarker, :GhostPoints, :GhostNormals)
+const RESOLUTION_PACKED_FIELDS = (:Position, :VelRho, :Type, :ID, :GroupMarker, :GhostPoints, :GhostNormals)
 
 function enqueue_resolution_rebuild!(domain, step)
     p,c,pool = domain.particles,domain.cells,domain.pool
-    n,capacity = length(p),length(c.Counts)
-    D = length(eltype(p.Position))
+    n = length(p)
+    D, _, R, Rx = typeof(c).parameters[1:4]
     dimension = Val(D)
+    reach_val, x_reach_val = Val(R), Val(Rx)
+    inv_cell = bin_scale(CellGrid{D, R, Rx}(), domain.kernel.H⁻¹)
+    total_bins = length(c.Counts)
+    capacity = c.partitioned ? (total_bins ÷ 2) : total_bins
+    max_limit = Int64(c.partitioned ? min(c.max_cells, GPUCellGrid.CELL_INDEX_LIMIT ÷ 2) : c.max_cells)
     expansion = ntuple(_ -> (true,true), D)
     blocks = cld(n,256)
     @cuda threads=256 blocks=c.bbox_ws.nblocks resolution_bbox_kernel!(c.bbox_ws.partial,
         c.bbox_ws.invalid,reinterpret(Float64,p.Position),p.Type,Int32(n),step,dimension)
     # Retain allocated bounds and expand on the device. An empty pool retains
     # the last valid grid, so all-fluid domains can empty and refill safely.
-    @cuda threads=256 blocks=1 resolution_grid_metadata_kernel!(step,dimension,c.grid_dev,c.grid_state_dev,
-        c.bbox_ws.partial,c.bbox_ws.invalid,Int32(c.bbox_ws.nblocks),Inf,-Inf,domain.kernel.H⁻¹,
-        Int64(c.max_cells),Int64(capacity),true,expansion,true,nothing)
+    @cuda threads=256 blocks=1 resolution_grid_metadata_kernel!(step,dimension,reach_val,x_reach_val,
+        c.grid_dev,c.grid_state_dev,c.bbox_ws.partial,c.bbox_ws.invalid,Int32(c.bbox_ws.nblocks),
+        Inf,-Inf,inv_cell,max_limit,Int64(capacity),true,expansion,true,nothing)
     @cuda threads=1 resolution_grid_status_kernel!(c.grid_state_dev,step)
-    @cuda threads=256 blocks=cld(capacity,256) resolution_clear_kernel!(c.Counts,step)
+    @cuda threads=256 blocks=cld(total_bins,256) resolution_clear_kernel!(c.Counts,step)
     @cuda threads=1 resolution_clear_kernel!(view(c.CellStart,1:1),step)
-    @cuda threads=256 blocks=blocks resolution_histogram_kernel!(c.CellIDScratch,c.Counts,p.Position,p.Type,
-        domain.kernel.H⁻¹,c.grid_dev,step,Int32(n))
-    resolution_scan!(c.scan_ws,view(c.CellStart,2:capacity+1),c.Counts,capacity,step)
-    @cuda threads=256 blocks=cld(capacity,256) resolution_clear_kernel!(c.Counts,step)
-    @cuda threads=256 blocks=blocks resolution_scatter_kernel!(c.Perm,c.Counts,c.CellStart,c.CellIDScratch,step,Int32(n))
-    if c.deterministic
-        @cuda threads=256 blocks=cld(capacity,256) resolution_sort_kernel!(c.Perm,c.CellStart,c.grid_dev,step)
+    if c.partitioned
+        @cuda threads=256 blocks=blocks resolution_partitioned_histogram_kernel!(c.CellIDScratch,c.Counts,
+            p.Position,p.Type,inv_cell,c.grid_dev,step,Int32(n))
+    else
+        @cuda threads=256 blocks=blocks resolution_histogram_kernel!(c.CellIDScratch,c.Counts,
+            p.Position,p.Type,inv_cell,c.grid_dev,step,Int32(n))
     end
-    srcs = (map(f -> getproperty(p,f),RESOLUTION_FIELDS)...,c.CellIDScratch,pool.owners)
-    dsts = (map(f -> getproperty(p.scratch,f),RESOLUTION_FIELDS)...,p.CellID,pool.owner_scratch)
+    resolution_scan!(c.scan_ws,view(c.CellStart,2:total_bins+1),c.Counts,total_bins,step)
+    @cuda threads=256 blocks=cld(total_bins,256) resolution_clear_kernel!(c.Counts,step)
+    if c.partitioned
+        @cuda threads=256 blocks=blocks resolution_partitioned_scatter_kernel!(c.Perm,c.Counts,c.CellStart,
+            c.CellIDScratch,p.Type,c.grid_dev,step,Int32(n))
+    else
+        @cuda threads=256 blocks=blocks resolution_scatter_kernel!(c.Perm,c.Counts,c.CellStart,
+            c.CellIDScratch,step,Int32(n))
+    end
+    if c.deterministic
+        if c.partitioned
+            @cuda threads=256 blocks=cld(total_bins,256) resolution_partitioned_sort_kernel!(c.Perm,c.CellStart,c.grid_dev,step)
+        else
+            @cuda threads=256 blocks=cld(capacity,256) resolution_sort_kernel!(c.Perm,c.CellStart,c.grid_dev,step)
+        end
+    end
+    if c.partitioned && !isempty(c.WallRowMask)
+        @cuda threads=256 blocks=cld(capacity,256) resolution_wall_row_mask_kernel!(c.WallRowMask,c.WallCellStart,c.grid_dev,step)
+    end
+    fields = p.VelRho !== nothing ? RESOLUTION_PACKED_FIELDS : RESOLUTION_FIELDS
+    srcs = (map(f -> getproperty(p,f),fields)...,c.CellIDScratch,pool.owners)
+    dsts = (map(f -> getproperty(p.scratch,f),fields)...,p.CellID,pool.owner_scratch)
     if domain.attachment !== nothing
         srcs = (srcs...,domain.attachment.slots)
         dsts = (dsts...,domain.attachment.scratch)
@@ -224,9 +309,13 @@ function enqueue_resolution_rebuild!(domain, step)
     @cuda threads=256 blocks=blocks resolution_gather_kernel!(c.Perm,srcs,dsts,c.CellStart,step)
     # Stable pointers let one graph survive every reorder. Only the live prefix
     # is copied; capacity tails do not enter either sorting pass.
+    zero_wall_acc = c.partitioned && domain.boundary_mode isa ClonedPressureBoundary &&
+        domain.attachment === nothing && domain.prescribed === nothing
     @cuda threads=256 blocks=blocks resolution_copyback_kernel!(
-        map(f -> getproperty(p.scratch,f),RESOLUTION_FIELDS),map(f -> getproperty(p,f),RESOLUTION_FIELDS),
-        p.CellID,p.CellID,pool.owners,pool.owner_scratch,p.GhostIndex,p.Type,p.GhostPoints,p.GhostNormals,c.CellStart,step)
+        map(f -> getproperty(p.scratch,f),fields),map(f -> getproperty(p,f),fields),
+        p.CellID,p.CellID,pool.owners,pool.owner_scratch,p.GhostIndex,p.Type,p.GhostPoints,p.GhostNormals,c.CellStart,step,
+        zero_wall_acc ? p.Acceleration : nothing, zero_wall_acc ? domain.support.dρdtI : nothing,
+        zero_wall_acc ? c.grid_dev : nothing)
     if domain.attachment !== nothing
         a = domain.attachment
         @cuda threads=256 blocks=blocks resolution_body_indices_kernel!(a.slots,a.scratch,a.indices,c.CellStart,step)
@@ -235,7 +324,15 @@ function enqueue_resolution_rebuild!(domain, step)
         a = domain.prescribed
         @cuda threads=256 blocks=blocks resolution_body_indices_kernel!(a.slots,a.scratch,a.indices,c.CellStart,step)
     end
-    @cuda threads=1 resolution_rebuild_finish_kernel!(c.CellStart,step)
+    @cuda threads=1 resolution_rebuild_finish_kernel!(c.CellStart,step,
+        c.partitioned ? c.n_fluid_dev : nothing, c.partitioned ? c.grid_dev : nothing)
+    if domain.ghost_cache !== nothing && !isempty(p.GhostIndex)
+        ng = length(p.GhostIndex)
+        pairs = domain.support.PosCells === nothing ? p.Position : domain.support.PosCells
+        @cuda threads=256 blocks=cld(ng,256) resolution_refresh_ghost_cache_kernel!(
+            domain.ghost_cache, p.Position, pairs, p.GhostPoints, p.GhostIndex, p.Type,
+            c.CellStart, c.grid_dev, domain.kernel, Val(false), Val(c.partitioned), Int32(ng), step)
+    end
     return nothing
 end
 
@@ -256,18 +353,30 @@ function resident_force_stage!(domain, step; density_diffusion=LinearDensityDiff
         floating = SPHCellList.floating_mdbc_state((;gpu=p,floating=f),half)
         GPUKernels.launch_updated_mdbc!(p.Density,p.Position,p.Velocity,p.GhostPoints,p.GhostNormals,
             p.GhostIndex,p.Type,c.CellStart,c.grid_dev,step,k,domain.constants,s.boundary_data;
-            pos_cells=s.PosCells,floating_state=floating,mdbc...)
+            pos_cells=s.PosCells,floating_state=floating,
+            fluid_only=Val(c.partitioned),vel_rho=p.VelRho,ghost_cache=domain.ghost_cache,mdbc...)
     elseif correct_boundary && !(domain.boundary_mode isa NoMDBC)
         launch_mdbc!(p.Density,p.Position,p.GhostPoints,p.GhostIndex,p.Type,c.CellStart,c.grid_dev,step,k,domain.constants;
-            pos_cells=s.PosCells,mdbc...)
+            pos_cells=s.PosCells,fluid_only=Val(c.partitioned),
+            vel_rho=p.VelRho,Velocity=p.Velocity,ghost_cache=domain.ghost_cache,mdbc...)
     end
+    stationary_walls = Val(domain.attachment === nothing && domain.prescribed === nothing)
+    has_floating = Val(domain.attachment !== nothing && domain.attachment.floating !== nothing)
+    use_fastmath = !(scheme isa DualSPHysicsSymplectic) && get(force, :fastmath, false)
+    use_fuse_ref = !(scheme isa DualSPHysicsSymplectic) && get(force, :fuse_reference_forces, use_fastmath)
     launch_interactions!(s.dρdtI,p.Acceleration,p.Kernel,p.KernelGradient,s.∇Cᵢ,s.∇◌rᵢ,
         p.Position,p.Density,p.Velocity,p.Type,c.CellStart,p.CellID,c.grid_dev,step,
         density_diffusion,viscosity,k,domain.constants,Val(false),Val(compute_shifting && !isempty(s.∇Cᵢ));
-        boundary_forces=Val(domain.boundary_mode isa UpdatedMDBC),pos_cells=s.PosCells,boundary_data=s.boundary_data,
+        boundary_forces=Val(false),boundary_mode=domain.boundary_mode,pos_cells=s.PosCells,boundary_data=s.boundary_data,
         pair_signal=scheme isa DualSPHysicsSymplectic ? nothing : s.PairSignal,
         viscous_dt=scheme isa DualSPHysicsSymplectic ? s.dual_state.viscous : nothing,
-        include_gravity,fastmath=false,force...)
+        include_gravity,
+        wall_cell_start=c.partitioned ? wall_cell_start(c) : nothing,
+        wall_row_mask=c.partitioned ? wall_row_mask(c) : nothing,
+        n_fluid_dev=c.partitioned ? c.n_fluid_dev : nothing,
+        stationary_walls,has_floating,vel_rho=p.VelRho,
+        fastmath=use_fastmath,fuse_reference_forces=use_fuse_ref,
+        threads=get(force, :threads, 128),always_inline=get(force, :always_inline, true))
     scheme isa DualSPHysicsSymplectic || return nothing
     r = s.dual_state.reduction
     @cuda threads=REDUCE_THREADS blocks=r.nblocks resolution_criteria_kernel!(r.partial,p.Velocity,p.Acceleration,p.Type,
@@ -294,12 +403,12 @@ function resolution_standard_reduction_kernel!(partial,x,v,a,types,step,kernel,n
     return nothing
 end
 
-function initialize_resolution_numerics!(domains,state,scheme; density_diffusion=LinearDensityDiffusion(),viscosity=ArtificialViscosity())
+function initialize_resolution_numerics!(domains,state,scheme; density_diffusion=LinearDensityDiffusion(),viscosity=ArtificialViscosity(),interaction=(;))
     scheme isa DualSPHysicsSymplectic && return nothing
     for d in domains
         p,red = d.particles,d.pool.reduction
         if scheme isa SingleNeighborTimeStepping || d.support.PairSignal !== nothing
-            resident_force_stage!(d,ResolutionStep(state,d,0);density_diffusion,viscosity,scheme,include_gravity=Val(true))
+            resident_force_stage!(d,ResolutionStep(state,d,0);density_diffusion,viscosity,scheme,include_gravity=Val(true),interaction)
         end
         @cuda threads=REDUCE_THREADS blocks=red.nblocks resolution_standard_reduction_kernel!(
             red.partial,p.Position,p.Velocity,p.Acceleration,p.Type,ResolutionStep(state,d,0),d.kernel,Int32(length(p)),d.support.PairSignal)
@@ -331,7 +440,8 @@ end
 @inline predictor_limits(limits, _) = limits
 @inline predictor_limits(limits::AttachedResolutionLimits, a) = AttachedResolutionLimits(limits.reference, a.pose)
 
-function resolution_standard_predictor_kernel!(xp,vp,rp,x,v,rho,a,rate,types,groups,step,constants,boundary_mode,limits,fine,n)
+function resolution_standard_predictor_kernel!(xp,vp,rp,x,v,rho,a,rate,types,groups,step,constants,boundary_mode,limits,fine,n,
+        vel_rho_half=nothing,vel_rho_src=nothing)
     GPUStepState.step_active(step) || return nothing
     i = thread_index()
     count = GPUStepState.step_particle_count(step,n)
@@ -341,17 +451,19 @@ function resolution_standard_predictor_kernel!(xp,vp,rp,x,v,rho,a,rate,types,gro
         acc_in = is_buf ? zero(eltype(a)) : a[i]
         rate_in = is_buf ? zero(eltype(rate)) : rate[i]
         acc, _ = GPUKernels.predict_particle!(i,xp,vp,rp,x,v,rho,types,acc_in,rate_in,step,constants,
-            nothing,nothing,nothing,zero(constants.dx),boundary_mode,nothing,nothing,Val(false),Val(false))
+            nothing,nothing,nothing,zero(constants.dx),boundary_mode,nothing,nothing,Val(false),Val(false),
+            vel_rho_half,nothing,vel_rho_src)
         types[i] == Frozen || (a[i] = acc)
     end
     return nothing
 end
 
 function resolution_standard_corrector_kernel!(x,v,a,rho,rate,rp,xp,vp,types,gradient,divergence,
-        step,kernel,constants,boundary_mode,partial,damping,n,signal=nothing)
+        step,kernel,constants,boundary_mode,partial,damping,n,signal=nothing,vel_rho=nothing,vel_rho_half=nothing)
     GPUKernels.final_step_kernel!(x,v,a,rho,rate,rp,xp,vp,types,gradient,divergence,step,kernel,constants,
         partial,Val(gradient !== nothing),boundary_mode,nothing,nothing,nothing,nothing,nothing,nothing,
-        nothing,nothing,nothing,nothing,nothing,damping,Val(false),GPUStepState.step_particle_count(step,n),nothing,signal)
+        nothing,nothing,nothing,nothing,nothing,damping,Val(false),GPUStepState.step_particle_count(step,n),nothing,signal,
+        nothing,vel_rho,nothing,vel_rho_half)
     return nothing
 end
 
@@ -442,9 +554,10 @@ function resolution_retire_kernel!(x,v,rho,types,events,limits,fine,reference,st
     retire_particles_kernel!(x,v,rho,types,events,limits,fine,reference,GPUStepState.step_particle_count(step,n))
     return nothing
 end
-function resolution_transfer_kernel!(step,args...)
+function resolution_transfer_kernel!(step,source_limits,stride,target_wall_starts,source_wall_starts,args...)
     GPUStepState.step_active(step) || return nothing
-    interface_flux_kernel!(args...,GPUStepState.step_dt(step),Int32(length(args[1])),step.count)
+    interface_flux_kernel!(args...,GPUStepState.step_dt(step),Int32(length(args[1])),step.count,
+        source_limits,stride,target_wall_starts,source_wall_starts)
     return nothing
 end
 function resolution_allocation_finish_kernel!(allocation, events, capacity, step)
@@ -459,9 +572,9 @@ function resolution_allocation_finish_kernel!(allocation, events, capacity, step
     end
     return nothing
 end
-function resolution_exchange_kernel!(step,n,args...)
+function resolution_exchange_kernel!(step,n,source_limits,source_wall_starts,args...)
     GPUStepState.step_active(step) || return nothing
-    reconstruct_buffers_kernel!(args...,GPUStepState.step_particle_count(step,n))
+    reconstruct_buffers_kernel!(args...,GPUStepState.step_particle_count(step,n),source_limits,source_wall_starts)
     return nothing
 end
 function resolution_commit_kernel!(step)
@@ -509,7 +622,8 @@ function enqueue_resolution_step!(domains,limits,state; density_diffusion=Linear
         else
             @cuda threads=128 blocks=cld(length(p),128) resolution_standard_predictor_kernel!(q.Position,q.Velocity,q.Density,
                 p.Position,p.Velocity,p.Density,p.Acceleration,s.dρdtI,p.Type,p.GroupMarker,
-                ResolutionArithmeticStep{eltype(p.Density)}(step),d.constants,d.boundary_mode,limits,d.fine,Int32(length(p)))
+                ResolutionArithmeticStep{eltype(p.Density)}(step),d.constants,d.boundary_mode,limits,d.fine,Int32(length(p)),
+                q.VelRho,p.VelRho)
         end
         @cuda threads=128 blocks=cld(length(p),128) resolution_predictor_metadata_kernel!(q.Type,q.ID,q.GroupMarker,
             q.GhostPoints,q.GhostNormals,d.predictor.pool.owners,d.predictor.pool.count,p.Type,p.GroupMarker,
@@ -536,6 +650,7 @@ function enqueue_resolution_step!(domains,limits,state; density_diffusion=Linear
         for (d,source) in ((coarse,fine),(fine,coarse))
             qp,sp,sc = d.predictor.particles,source.predictor.particles,source.predictor.cells
             @cuda threads=128 blocks=cld(length(qp),128) resolution_exchange_kernel!(ResolutionStep(state,d.predictor,3),Int32(length(qp)),
+                half_limits,sc.partitioned ? wall_cell_start(sc) : nothing,
                 qp.Position,qp.Velocity,qp.Density,qp.Type,sp.Position,sp.Velocity,sp.Density,sp.Type,sc.CellStart,sc.grid_dev,
                 source.kernel,source.constants,half_limits,d.fine,source.fine)
         end
@@ -573,7 +688,8 @@ function enqueue_resolution_step!(domains,limits,state; density_diffusion=Linear
             red = d.pool.reduction
             @cuda threads=REDUCE_THREADS blocks=red.nblocks resolution_standard_corrector_kernel!(p.Position,p.Velocity,
                 p.Acceleration,p.Density,s.dρdtI,s.ρₙ⁺,s.Positionₙ⁺,s.Velocityₙ⁺,p.Type,gradient,divergence,
-                ResolutionArithmeticStep{eltype(p.Density)}(step),d.kernel,d.constants,d.boundary_mode,red.partial,damping,Int32(length(p)),d.predictor.support.PairSignal)
+                ResolutionArithmeticStep{eltype(p.Density)}(step),d.kernel,d.constants,d.boundary_mode,red.partial,damping,Int32(length(p)),d.predictor.support.PairSignal,
+                p.VelRho,s.VelRhoₙ⁺)
         end
     end
     if fine.attachment !== nothing
@@ -603,6 +719,8 @@ function enqueue_resolution_step!(domains,limits,state; density_diffusion=Linear
         step = ResolutionStep(state,d,6)
         @cuda threads=2 resolution_clear_kernel!(d.allocation,step)
         @cuda threads=128 blocks=cld(length(face.points),128) resolution_transfer_kernel!(step,
+            limits,d.id_stride,d.cells.partitioned ? wall_cell_start(d.cells) : nothing,
+            c.partitioned ? wall_cell_start(c) : nothing,
             face.points,face.normals,face.widths,face.mass,p.Position,p.Velocity,p.Density,p.Type,p.ID,p.GroupMarker,
             nothing,d.allocation,d.next_id,d.events,d.cells.CellStart,d.cells.grid_dev,d.kernel,
             s.Position,s.Velocity,s.Density,s.Type,c.CellStart,c.grid_dev,source.kernel,source.constants,
@@ -616,6 +734,7 @@ function enqueue_resolution_step!(domains,limits,state; density_diffusion=Linear
     for (d,source) in ((coarse,fine),(fine,coarse))
         p,s,c = d.particles,source.particles,source.cells
         @cuda threads=128 blocks=cld(length(p),128) resolution_exchange_kernel!(ResolutionStep(state,d,6),Int32(length(p)),
+            limits,c.partitioned ? wall_cell_start(c) : nothing,
             p.Position,p.Velocity,p.Density,p.Type,s.Position,s.Velocity,s.Density,s.Type,c.CellStart,c.grid_dev,
             source.kernel,source.constants,limits,d.fine,source.fine)
     end

@@ -87,7 +87,7 @@ function interface_points(limits, fine, dx)
     return (; points, normals, widths)
 end
 
-struct ResolutionDomain{P,C,S,K,F,I,PP,POOL,B,A,M}
+struct ResolutionDomain{P,C,S,K,F,I,PP,POOL,B,A,M,GC}
     particles::P
     cells::C
     support::S
@@ -105,11 +105,29 @@ struct ResolutionDomain{P,C,S,K,F,I,PP,POOL,B,A,M}
     attachment::A
     prescribed::M
     id_stride::Int64
+    ghost_cache::GC
+end
+
+function _make_resolution_ghost_cache(host, gpu, boundary_mode, ::Val{D}, ::Type{T}, pos_cells::Bool) where {D, T}
+    (boundary_mode isa NoMDBC || isempty(gpu.GhostIndex)) && return nothing
+    owners = findall(!iszero, host.GhostPoints)
+    dyn_owners = Int32[]
+    n_fixed = 0
+    for (slot_g, pid) in enumerate(owners)
+        if host.Type[pid] == Fixed
+            n_fixed += 1
+        else
+            push!(dyn_owners, Int32(slot_g))
+        end
+    end
+    n_fixed == 0 && return nothing
+    return GPUKernels.GhostQueryCache{D, T}(length(owners);
+        pos_cells, dynamic_owners = isempty(dyn_owners) ? nothing : dyn_owners)
 end
 
 function make_resolution_domain(geometry, constants::SimulationConstants{T}, kernel::SPHKernelInstance{K,D}, limits, fine, reserve;
         resident = false, standard = false, pairwise_timestep = standard, shifting = false, boundary_mode = SimpleMDBC(), attachment_config=nothing, prescribed_system=nothing, time=0.0,
-        id_stride=2, id_offset=fine ? 2 : 1) where {T,K,D}
+        id_stride=2, id_offset=fine ? 2 : 1, x_reach = 1, partitioned = false, pack_vel_rho = false, use_ghost_cache = false) where {T,K,D}
     geometry isa AbstractVector && !isempty(geometry) && all(g -> g isa SPHGeometry{D,T},geometry) ||
         throw(ArgumentError("each domain needs a nonempty vector of $D-dimensional geometries matching its constants' precision"))
     geometry = SPHGeometry{D,T}[geometry...]
@@ -152,29 +170,37 @@ function make_resolution_domain(geometry, constants::SimulationConstants{T}, ker
     # The two-level default preserves the original odd/even namespaces.
     maximum(host.ID) <= typemax(Int64) ÷ (2id_stride) || throw(ArgumentError("particle IDs exceed the supported domain namespace"))
     host.ID .= id_stride .* (host.ID .- 1) .+ id_offset
-    gpu = upload_particles(host; position_type = Float64, kernel_output = false)
+    use_vr = pack_vel_rho && D == 3 && T === Float32 && standard
+    gpu = upload_particles(host; position_type = Float64, kernel_output = false, pack_vel_rho = use_vr)
     n = length(gpu)
-    cells = CellListWorkspace{D,Float64}(n)
+    cells = CellListWorkspace{D,Float64}(n; reach = 1, x_reach, partitioned)
     # Dormant pool slots are excluded from grid bounds and all force sums.
     cells.frozen_total = reserve
     support = GPUSupportArrays{D,T}(n; position_type = Float64, shifting, dual_time_stepping = !standard, pairwise_timestep,
-        updated_mdbc = boundary_mode isa ClonedPressureBoundary)
+        updated_mdbc = boundary_mode isa ClonedPressureBoundary, pack_vel_rho = use_vr, acc_rate = gpu.AccRate)
     attachment = make_resolution_attachment(attachment_config,geometry,host,constants;time)
     prescribed = make_resolution_prescribed(prescribed_system,geometry,host)
     # Predictor neighbors are sorted independently. Keep their inputs dense and
     # scatter only the evaluated derivatives back to the accepted-state order.
-    predictor = (; particles = upload_particles(host; position_type = Float64, kernel_output = false),
-        cells = CellListWorkspace{D,Float64}(n),
-        support = GPUSupportArrays{D,T}(n; position_type = Float64, shifting, dual_time_stepping = !standard, pairwise_timestep,
-            updated_mdbc = boundary_mode isa ClonedPressureBoundary),
+    pred_gpu = upload_particles(host; position_type = Float64, kernel_output = false, pack_vel_rho = use_vr)
+    pred_support = GPUSupportArrays{D,T}(n; position_type = Float64, shifting, dual_time_stepping = !standard, pairwise_timestep,
+        updated_mdbc = boundary_mode isa ClonedPressureBoundary, pack_vel_rho = use_vr, acc_rate = pred_gpu.AccRate)
+    use_pos_cells = support.PosCells !== nothing
+    ghost_cache = use_ghost_cache ? _make_resolution_ghost_cache(host, gpu, boundary_mode, Val(D), T, use_pos_cells) : nothing
+    pred_ghost_cache = (use_ghost_cache && (boundary_mode isa UpdatedMDBC || !standard)) ?
+        _make_resolution_ghost_cache(host, pred_gpu, boundary_mode, Val(D), T, use_pos_cells) : nothing
+    predictor = (; particles = pred_gpu,
+        cells = CellListWorkspace{D,Float64}(n; reach = 1, x_reach, partitioned),
+        support = pred_support,
         kernel, constants, boundary_mode, attachment=predictor_attachment(attachment),prescribed=predictor_attachment(prescribed),
-        pool = resident ? ResolutionPool(host, initial_count) : nothing)
+        pool = resident ? ResolutionPool(host, initial_count) : nothing,
+        ghost_cache = pred_ghost_cache)
     faces = interface_points(limits, fine, Float64(constants.dx))
     interface = (; points = CuArray(faces.points), normals = CuArray(faces.normals),
         widths = CuArray(faces.widths), mass = CUDA.zeros(Float64, length(faces.points)), fluid_marker)
     return ResolutionDomain(gpu, cells, support, kernel, constants, interface, predictor,
         CUDA.zeros(Int32, resident ? 0 : n), CUDA.zeros(Int32, 2), CuArray([Int64(maximum(host.ID) + id_stride)]), CUDA.zeros(Int64, 4), fine,
-        resident ? ResolutionPool(host, initial_count; standard) : nothing,boundary_mode,attachment,prescribed,Int64(id_stride))
+        resident ? ResolutionPool(host, initial_count; standard) : nothing,boundary_mode,attachment,prescribed,Int64(id_stride),ghost_cache)
 end
 
 include("GPUVariableResolution.jl")
@@ -224,7 +250,8 @@ function exchange_buffers!(target, source, limits)
     p, s, c = target.particles, source.particles, source.cells
     @cuda threads=128 blocks=cld(length(p),128) reconstruct_buffers_kernel!(
         p.Position, p.Velocity, p.Density, p.Type, s.Position, s.Velocity, s.Density, s.Type,
-        c.CellStart, c.grid_dev, source.kernel, source.constants, limits, target.fine, source.fine, Int32(length(p)))
+        c.CellStart, c.grid_dev, source.kernel, source.constants, limits, target.fine, source.fine, Int32(length(p)),
+        limits, c.partitioned ? wall_cell_start(c) : nothing)
 end
 
 function transfer_particles!(target, source, limits, dt)
@@ -239,7 +266,10 @@ function transfer_particles!(target, source, limits, dt)
         target.free_slots, target.allocation, target.next_id, target.events,
         target.cells.CellStart, target.cells.grid_dev, target.kernel,
         s.Position, s.Velocity, s.Density, s.Type, c.CellStart, c.grid_dev,
-        source.kernel, source.constants, target.constants, face.fluid_marker, limits, source.fine, dt, Int32(length(face.points)))
+        source.kernel, source.constants, target.constants, face.fluid_marker, limits, source.fine, dt, Int32(length(face.points)),
+        nothing, limits, target.id_stride,
+        target.cells.partitioned ? wall_cell_start(target.cells) : nothing,
+        c.partitioned ? wall_cell_start(c) : nothing)
     allocation = Array(target.allocation)
     allocation[2] == 0 || error("Variable-resolution particle reserve exhausted; increase particle_reserve (no buffer particles were silently dropped)")
     return allocation[1] > 0

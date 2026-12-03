@@ -55,11 +55,16 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
     damping = prepare_damping(SimDamping,Val(2))
     scheme,density_diffusion,viscosity = SimTimeStepping,SimDensityDiffusion,SimViscosity
     boundary_mode = typeof(meta).parameters[5]()
+    cfg = effective_configuration(meta,SimKernel,density_diffusion,viscosity;particle_count=sum(length(g.Particles) for g in vcat(geometries...)))
     mdbc = mdbc_launch_shape(meta, 1)
-    interaction = (; force = (; threads = meta.GPUInteractionThreads, always_inline = meta.GPUInteractionAlwaysInline),
+    interaction = (; force = (; threads = meta.GPUInteractionThreads,
+                                always_inline = meta.GPUInteractionAlwaysInline,
+                                fastmath = cfg.effective.interaction_fastmath,
+                                fuse_reference_forces = cfg.effective.force_fusion),
         mdbc = (; threads = mdbc.threads, lanes = Val(mdbc.lanes)))
-    batch_steps = meta.GPUSyncTimers ? 1 : clamp(meta.GPUMaxStepsPerSync,1,256)
-    use_graphs = meta.GPUUseGraph && !meta.GPUSyncTimers
+    batch_steps = cfg.effective.max_steps_per_sync
+    use_graphs = cfg.effective.use_graph
+    async_output = cfg.effective.async_output
     initial_time,initial_steps = meta.TotalTime,meta.Iteration
     LOGGER.start_runtime!(SimLogger,initial_time)
     timer = meta.HourGlass
@@ -67,12 +72,26 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
     output,history,floating_history,spring_history = nothing,nothing,nothing,nothing
     status,frames,write_seconds = "failed",0,0.0
     snapshots = nothing
+    staging_slots = ResolutionOutputSlot[]
+    free_slots = nothing
+    jobs = nothing
+    writer = nothing
+    writer_error = Ref{Any}(nothing)
+    latest_snapshots = Ref{Any}(nothing)
+    write_seconds_ref = Ref{Float64}(0.0)
+    host_springs = nothing
+    host_spring_starts = nothing
+    host_nbodies = 0
     local domains,h,state,frame
     history_path = joinpath(meta.SaveLocation,meta.SimulationName*"_History.csv")
     try
         @timeit timer "00 Initialization" begin
             poses = config.follow === nothing ? nothing : CuArray(fill(identity_resolution_pose(),2))
             pairs = poses === nothing ? plan.references : map(l -> AttachedResolutionLimits(l,poses),plan.references)
+            x_reach = cfg.effective.x_cell_subdivision
+            partitioned = cfg.effective.partitioned_cell_list
+            pack_vel_rho = cfg.effective.pack_vel_rho
+            use_ghost_cache = !(boundary_mode isa NoMDBC)
             domains = ntuple(n) do i
                 ci = plan.configs[max(1,i-1)]
                 pair = pairs[max(1,i-1)]
@@ -81,7 +100,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                 make_resolution_domain(geometries[i],plan.constants[i],plan.kernels[i],pair,i>1,reserve;
                     resident=true,standard=true,pairwise_timestep=!meta.GPULegacyTimestep,
                     shifting=typeof(meta).parameters[3] === PlanarShifting,boundary_mode,attachment_config=i == n ? attachment : nothing,
-                    time=initial_time,id_stride=n,id_offset=i)
+                    time=initial_time,id_stride=n,id_offset=i,x_reach,partitioned,pack_vel_rho,use_ghost_cache)
             end
             h = resolution_hierarchy(pairs,domains)
             for d in (domains...,map(d -> d.predictor,domains)...)
@@ -95,24 +114,39 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
             end
             initialize_resident_domains!(domains;state)
             exchange_hierarchy!(domains,h,state,0)
-            initialize_resolution_numerics!(domains,state,scheme;density_diffusion,viscosity)
+            initialize_resolution_numerics!(domains,state,scheme;density_diffusion,viscosity,interaction)
             state.configuration = effective_configuration(meta,SimKernel,density_diffusion,viscosity;particle_count=sum(length(d.particles) for d in domains))
             refresh_resolution_output!(domains,state,interaction;density_diffusion,viscosity,scheme)
             snapshots = hierarchy_snapshots(domains,h,config,scheme)
+            latest_snapshots[] = snapshots
             frame = vcat(snapshots...)
             replace_resolution_particles!(SimParticles,frame)
-            body = last(domains).attachment === nothing ? nothing : floating_state(last(domains).attachment.floating)
+            floating_dev = last(domains).attachment === nothing ? nothing : last(domains).attachment.floating
+            body = floating_dev === nothing ? nothing : floating_state(floating_dev)
             output = SetupVTKOutput(meta,frame,SimKernel,2;constants=SimConstants,damping,variable_count=true,
                 floating_state=body,floating_markers=body === nothing ? Int[] : [config.follow])
             history = open(history_path,"w")
             println(history,join(vcat(["time","iteration"],["level$(i-1)_fluid" for i in 1:n],["represented_fluid_mass"],
                 ["level$(i-1)_$(event)" for event in ("created","retired","excluded","nonfinite") for i in 1:n]),','))
-            if last(domains).attachment !== nothing
+            if floating_dev !== nothing
                 floating_history = open(joinpath(meta.SaveLocation,meta.SimulationName*"_Floating.csv"),"w")
                 println(floating_history,"Time,Body,GroupMarker,Center:0,Center:1,Velocity:0,Velocity:1,Angle,Omega,Force:0,Force:1,Torque")
-                if !isempty(last(domains).attachment.floating.springs)
+                if !isempty(floating_dev.springs)
                     spring_history = open(joinpath(meta.SaveLocation,meta.SimulationName*"_Springs.csv"),"w")
                     println(spring_history,"Time,Body,Spring,Anchor:0,Anchor:1,Attachment:0,Attachment:1,Length,Extension,Force:0,Force:1,Torque")
+                    host_springs = Array(floating_dev.springs)
+                    host_spring_starts = Array(floating_dev.spring_starts)
+                    host_nbodies = Int(floating_dev.nbodies)
+                end
+            end
+            if async_output
+                nslots = SPHCellList.OUTPUT_STAGING_FRAMES
+                free_slots = Channel{ResolutionOutputSlot}(nslots)
+                jobs = Channel{Any}(max(nslots, 8))
+                for _ in 1:nslots
+                    slot = make_resolution_output_slot(domains,h,floating_dev,Val(2))
+                    push!(staging_slots,slot)
+                    put!(free_slots,slot)
                 end
             end
             if store_log
@@ -126,55 +160,122 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
             end
             CUDA.synchronize()
         end
-        function write_frame!(initial=false)
+        function write_hierarchy_frame_data!(counter, t, iter, events, cur_snapshots, body; replace_frame::Bool=true)
             started = time_ns()
-            if !initial
-                refresh_resolution_output!(domains,state,interaction;density_diffusion,viscosity,scheme)
-                snapshots = hierarchy_snapshots(domains,h,config,scheme)
-                replace_resolution_particles!(frame,vcat(snapshots...))
+            all(e -> e[4] == 0,events) || error("Non-finite nested-resolution state at t=$t")
+            if replace_frame
+                replace_resolution_particles!(frame,vcat(cur_snapshots...))
             end
-            events = map(d -> Array(d.events),domains)
-            all(e -> e[4] == 0,events) || error("Non-finite nested-resolution state at t=$(meta.TotalTime)")
-            meta.OutputIterationCounter = frames+1
-            body = last(domains).attachment === nothing ? nothing : floating_state(last(domains).attachment.floating)
-            output.save_particles(frames+1,meta.TotalTime;body_state=body)
+            latest_snapshots[] = cur_snapshots
+            output.save_particles(counter,t;body_state=body)
             if meta.ExportGridCells
                 cells = occupied_cells_host(frame.Position,SimKernel.H⁻¹)
-                output.save_grid(frames+1,cells,frame,meta.TotalTime)
+                output.save_grid(counter,cells,frame,t)
             end
-            counts = map(s -> count(==(Fluid),s.Type),snapshots)
+            counts = map(s -> count(==(Fluid),s.Type),cur_snapshots)
             mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1;init=0.0)
-            println(history,join((meta.TotalTime,meta.Iteration,counts...,mass,(events[i][event] for event in 1:4 for i in 1:n)...),','))
+            println(history,join((t,iter,counts...,mass,(events[i][event] for event in 1:4 for i in 1:n)...),','))
             flush(history)
             if floating_history !== nothing
-                println(floating_history,join((meta.TotalTime,1,config.follow,body.center[1]...,body.velocity[1]...,body.angle[1],body.omega[1],
+                println(floating_history,join((t,1,config.follow,body.center[1]...,body.velocity[1]...,body.angle[1],body.omega[1],
                     body.load_force[1]...,body.load_torque[1]),','))
                 flush(floating_history)
             end
             if spring_history !== nothing
-                for spring in floating_spring_state(last(domains).attachment.floating)
-                    println(spring_history,join((meta.TotalTime,spring.body,spring.spring,spring.anchor...,
+                for spring in _spring_records_from_state(body, host_springs, host_spring_starts, host_nbodies, Val(2))
+                    println(spring_history,join((t,spring.body,spring.spring,spring.anchor...,
                         spring.attachment...,spring.length,spring.extension,spring.force...,spring.torque),','))
                 end
                 flush(spring_history)
             end
+            write_seconds_ref[] += (time_ns()-started)/1e9
+            return nothing
+        end
+        function write_frame_sync!(initial=false)
+            if !initial
+                refresh_resolution_output!(domains,state,interaction;density_diffusion,viscosity,scheme)
+                snapshots = hierarchy_snapshots(domains,h,config,scheme)
+            end
+            events = map(d -> Array(d.events),domains)
+            meta.OutputIterationCounter = frames+1
+            floating_dev = last(domains).attachment === nothing ? nothing : last(domains).attachment.floating
+            body = floating_dev === nothing ? nothing : floating_state(floating_dev)
+            write_hierarchy_frame_data!(meta.OutputIterationCounter,meta.TotalTime,meta.Iteration,events,snapshots,body;replace_frame=!initial)
             store_log && LogStep(SimLogger,meta,timer)
             meta.StepsTakenForLastOutput = meta.Iteration
             frames += 1
-            write_seconds += (time_ns()-started)/1e9
             return nothing
         end
-        write_frame!(true)
+        write_frame_sync!(true)
+        if async_output
+            writer = SPHCellList.spawn_writer() do
+                try
+                    for job in jobs
+                        slot = job.slot
+                        try
+                            CUDA.synchronize(slot.event)
+                            events = map(ds -> copy(ds.events), slot.domains)
+                            h_levels = _staged_hierarchy_levels(h, slot.frames)
+                            cur_snaps = ntuple(n) do i
+                                snapshot_from_staging(slot.domains[i], domains[i], h_levels[i];
+                                    include_buffers=config.include_buffers, scheme, resolution_level=Int8(i-1))
+                            end
+                            body_snap = _staged_body_copy(slot.body)
+                            write_hierarchy_frame_data!(job.counter, job.time, job.iteration, events, cur_snaps, body_snap)
+                        finally
+                            isopen(free_slots) && put!(free_slots, slot)
+                        end
+                    end
+                catch err
+                    writer_error[] = err
+                    close(free_slots)
+                    rethrow()
+                end
+            end
+        end
         for deadline in deadlines
             advance_resolution!(domains,h,state,deadline;batch_steps,use_graphs,clip_timestep=meta.GPUClipTimeStepToOutput,
                 density_diffusion,viscosity,scheme,damping,interaction)
             meta.TotalTime,meta.Iteration,meta.CurrentTimeStep = state.fh[2],Int(state.ih[3]),typeof(SimConstants.dx)(state.fh[1])
-            write_frame!()
+            if async_output
+                writer_error[] === nothing || throw(writer_error[])
+                slot = try
+                    take!(free_slots)
+                catch
+                    writer_error[] !== nothing && throw(writer_error[])
+                    rethrow()
+                end
+                refresh_resolution_output!(domains,state,interaction;density_diffusion,viscosity,scheme)
+                floating_dev = last(domains).attachment === nothing ? nothing : last(domains).attachment.floating
+                enqueue_resolution_download!(slot,domains,h,floating_dev)
+                frames += 1
+                meta.OutputIterationCounter = frames
+                store_log && LogStep(SimLogger,meta,timer)
+                meta.StepsTakenForLastOutput = meta.Iteration
+                put!(jobs,(; slot, counter=frames, time=meta.TotalTime, iteration=meta.Iteration))
+            else
+                write_frame_sync!()
+            end
         end
+        if writer !== nothing
+            close(jobs)
+            wait(writer)
+            writer = nothing
+            snapshots = latest_snapshots[]
+        end
+        write_seconds = write_seconds_ref[]
         sync_resolution_counters!(domains)
         replace_resolution_particles!(SimParticles,frame)
         status = "finished"
     catch failure
+        if writer !== nothing
+            try
+                isopen(jobs) && close(jobs)
+                wait(writer)
+            catch
+            end
+            writer = nothing
+        end
         if failure isa InterruptException && snapshots !== nothing
             GPUStepState.readback!(state)
             meta.TotalTime,meta.Iteration = state.fh[2],Int(state.ih[3])
@@ -186,6 +287,15 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
             rethrow()
         end
     finally
+        if writer !== nothing
+            try
+                isopen(jobs) && close(jobs)
+                wait(writer)
+            catch
+            end
+        end
+        foreach(free_resolution_slot!, staging_slots)
+        empty!(staging_slots)
         try
             try
                 output === nothing || output.close_files()

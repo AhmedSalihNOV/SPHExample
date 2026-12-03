@@ -1,18 +1,30 @@
 # Included inside GPUKernels. The original path keeps its vector RHS and
-# arithmetic; the updated path also accumulates a Shepard velocity numerator.
+# arithmetic; the updated path accumulates a packed (density, velocity) pair
+# without a dead zero slot for `b[1, 2]`, saving a register and log2(K) warp shuffles.
+struct UpdatedMDBCRHS{D, N, T}
+    density::SVector{N, T}
+    velocity::SVector{D, T}
+end
+@inline Base.zero(::Type{UpdatedMDBCRHS{D, N, T}}) where {D, N, T} =
+    UpdatedMDBCRHS{D, N, T}(zero(SVector{N, T}), zero(SVector{D, T}))
+@inline lanes_sum(rhs::UpdatedMDBCRHS{D, N, T}, ::Val{K}) where {D, N, T, K} =
+    UpdatedMDBCRHS{D, N, T}(lanes_sum(rhs.density, Val(K)), lanes_sum(rhs.velocity, Val(K)))
+
 @inline function mdbc_accumulate(b::SVector{N, T}, mass, W, grad, VW, velocity, j) where {N, T}
     return b + SVector{N, T}(mass * W, (mass * grad)...)
 end
 
-@inline function mdbc_accumulate(b::SMatrix{N, 2, T}, mass, W, grad, VW, velocity, j) where {N, T}
-    density = SVector{N, T}(mass * W, (mass * grad)...)
-    @inbounds speed = SVector{N, T}(zero(T), (VW * velocity[j])...)
-    return b + hcat(density, speed)
+@inline function mdbc_accumulate(b::UpdatedMDBCRHS{D, N, T}, mass, W, grad, VW, velocity, j) where {D, N, T}
+    @inbounds return UpdatedMDBCRHS{D, N, T}(
+        b.density + SVector{N, T}(mass * W, (mass * grad)...),
+        b.velocity + VW * velocity[j],
+    )
 end
-@inline function mdbc_accumulate_vel(b::SMatrix{N, 2, T}, mass, W, grad, VW, vⱼ) where {N, T}
-    density = SVector{N, T}(mass * W, (mass * grad)...)
-    speed = SVector{N, T}(zero(T), (VW * vⱼ)...)
-    return b + hcat(density, speed)
+@inline function mdbc_accumulate_vel(b::UpdatedMDBCRHS{D, N, T}, mass, W, grad, VW, vⱼ) where {D, N, T}
+    return UpdatedMDBCRHS{D, N, T}(
+        b.density + SVector{N, T}(mass * W, (mass * grad)...),
+        b.velocity + VW * vⱼ,
+    )
 end
 @inline mdbc_accumulate_vel(b::SVector{N, T}, mass, W, grad, VW, vⱼ) where {N, T} =
     mdbc_accumulate(b, mass, W, grad, VW, nothing, Int32(0))
@@ -65,6 +77,155 @@ end
         result = max(result, row)
     end
     return result
+end
+
+# Single-pass 3x3 and 4x4 determinant + adjugate via 2x2 minors.
+# Avoids computing det(A) twice (once for the guard and again inside StaticArrays.inv)
+# and allows evaluating the infinity-norm condition estimate and first-row solution
+# directly from the adjugate without forming inv(A) as a second 16-register matrix.
+@inline function _mdbc_det_and_adjugate(A::SMatrix{3, 3, T}) where {T}
+    @inbounds begin
+        a11, a21, a31 = A[1, 1], A[2, 1], A[3, 1]
+        a12, a22, a32 = A[1, 2], A[2, 2], A[3, 2]
+        a13, a23, a33 = A[1, 3], A[2, 3], A[3, 3]
+    end
+    j11 = a22 * a33 - a23 * a32
+    j12 = a13 * a32 - a12 * a33
+    j13 = a12 * a23 - a13 * a22
+    d = muladd(a11, j11, muladd(a21, j12, a31 * j13))
+    j21 = a23 * a31 - a21 * a33
+    j22 = a11 * a33 - a13 * a31
+    j23 = a13 * a21 - a11 * a23
+    j31 = a21 * a32 - a22 * a31
+    j32 = a12 * a31 - a11 * a32
+    j33 = a11 * a22 - a12 * a21
+    adj = SMatrix{3, 3, T, 9}(j11, j21, j31, j12, j22, j32, j13, j23, j33)
+    return d, adj
+end
+
+@inline function _mdbc_det_and_minors(A::SMatrix{4, 4, T}) where {T}
+    @inbounds begin
+        a11, a21, a31, a41 = A[1, 1], A[2, 1], A[3, 1], A[4, 1]
+        a12, a22, a32, a42 = A[1, 2], A[2, 2], A[3, 2], A[4, 2]
+        a13, a23, a33, a43 = A[1, 3], A[2, 3], A[3, 3], A[4, 3]
+        a14, a24, a34, a44 = A[1, 4], A[2, 4], A[3, 4], A[4, 4]
+    end
+    s0 = a11 * a22 - a12 * a21
+    s1 = a11 * a23 - a13 * a21
+    s2 = a11 * a24 - a14 * a21
+    s3 = a12 * a23 - a13 * a22
+    s4 = a12 * a24 - a14 * a22
+    s5 = a13 * a24 - a14 * a23
+    c5 = a33 * a44 - a34 * a43
+    c4 = a32 * a44 - a34 * a42
+    c3 = a32 * a43 - a33 * a42
+    c2 = a31 * a44 - a34 * a41
+    c1 = a31 * a43 - a33 * a41
+    c0 = a31 * a42 - a32 * a41
+    d = s0 * c5 - s1 * c4 + s2 * c3 + s3 * c2 - s4 * c1 + s5 * c0
+    return d, (s0, s1, s2, s3, s4, s5, c0, c1, c2, c3, c4, c5)
+end
+
+@inline function _mdbc_adjugate_from_minors(A::SMatrix{4, 4, T}, m) where {T}
+    s0, s1, s2, s3, s4, s5, c0, c1, c2, c3, c4, c5 = m
+    @inbounds begin
+        a11, a21, a31, a41 = A[1, 1], A[2, 1], A[3, 1], A[4, 1]
+        a12, a22, a32, a42 = A[1, 2], A[2, 2], A[3, 2], A[4, 2]
+        a13, a23, a33, a43 = A[1, 3], A[2, 3], A[3, 3], A[4, 3]
+        a14, a24, a34, a44 = A[1, 4], A[2, 4], A[3, 4], A[4, 4]
+    end
+    j11 =  a22 * c5 - a23 * c4 + a24 * c3
+    j12 = -a12 * c5 + a13 * c4 - a14 * c3
+    j13 =  a42 * s5 - a43 * s4 + a44 * s3
+    j14 = -a32 * s5 + a33 * s4 - a34 * s3
+
+    j21 = -a21 * c5 + a23 * c2 - a24 * c1
+    j22 =  a11 * c5 - a13 * c2 + a14 * c1
+    j23 = -a41 * s5 + a43 * s2 - a44 * s1
+    j24 =  a31 * s5 - a33 * s2 + a34 * s1
+
+    j31 =  a21 * c4 - a22 * c2 + a24 * c0
+    j32 = -a11 * c4 + a12 * c2 - a14 * c0
+    j33 =  a41 * s4 - a42 * s2 + a44 * s0
+    j34 = -a31 * s4 + a32 * s2 - a34 * s0
+
+    j41 = -a21 * c3 + a22 * c1 - a23 * c0
+    j42 =  a11 * c3 - a12 * c1 + a13 * c0
+    j43 = -a41 * s3 + a42 * s1 - a43 * s0
+    j44 =  a31 * s3 - a32 * s1 + a33 * s0
+
+    return SMatrix{4, 4, T, 16}(
+        j11, j21, j31, j41,
+        j12, j22, j32, j42,
+        j13, j23, j33, j43,
+        j14, j24, j34, j44,
+    )
+end
+
+@inline function _mdbc_solve(A::SMatrix{3, 3, T}, b::SVector{3, T}) where {T}
+    d_det, adj = _mdbc_det_and_adjugate(A)
+    if abs(d_det) >= T(1e-3)
+        return true, (adj * b) * inv(d_det)
+    end
+    return false, zero(b)
+end
+
+@inline function _mdbc_solve(A::SMatrix{4, 4, T}, b::SVector{4, T}) where {T}
+    d_det, minors = _mdbc_det_and_minors(A)
+    if abs(d_det) >= T(1e-3)
+        return true, (_mdbc_adjugate_from_minors(A, minors) * b) * inv(d_det)
+    end
+    return false, zero(b)
+end
+
+@inline function _mdbc_solve(A::SMatrix{N, N, T}, b::SVector{N, T}) where {N, T}
+    if abs(det(A)) >= T(1e-3)
+        return true, A \ b
+    end
+    return false, zero(b)
+end
+
+@inline function updated_ghost_density(A::SMatrix{3, 3, T}, b, reference_density, dx = one(T)) where {T}
+    weight = A[1, 1]
+    if !(isfinite(weight) && weight > zero(T))
+        return reference_density
+    end
+    density = b[1] / weight
+    if weight < T(0.1)
+        density = max(reference_density, density)
+    else
+        d, adj = _mdbc_det_and_adjugate(A)
+        if abs(d) >= T(0.001)
+            inv_d = inv(d)
+            condition = (dx^2 * mdbc_matrix_norm(A) * mdbc_matrix_norm(adj)) * abs(inv_d)
+            if isfinite(condition) && condition <= T(50)
+                @inbounds density = muladd(adj[1, 1], b[1], muladd(adj[1, 2], b[2], adj[1, 3] * b[3])) * inv_d
+            end
+        end
+    end
+    return isfinite(density) && density > zero(T) ? density : reference_density
+end
+
+@inline function updated_ghost_density(A::SMatrix{4, 4, T}, b, reference_density, dx = one(T)) where {T}
+    weight = A[1, 1]
+    if !(isfinite(weight) && weight > zero(T))
+        return reference_density
+    end
+    density = b[1] / weight
+    if weight < T(0.1)
+        density = max(reference_density, density)
+    else
+        d, minors = _mdbc_det_and_minors(A)
+        if abs(d) >= T(0.001)
+            adj = _mdbc_adjugate_from_minors(A, minors)
+            inv_d = inv(d)
+            condition = (dx^2 * mdbc_matrix_norm(A) * mdbc_matrix_norm(adj)) * abs(inv_d)
+            if isfinite(condition) && condition <= T(50)
+                @inbounds density = muladd(adj[1, 1], b[1], muladd(adj[1, 2], b[2], muladd(adj[1, 3], b[3], adj[1, 4] * b[4]))) * inv_d
+            end
+        end
+    end
+    return isfinite(density) && density > zero(T) ? density : reference_density
 end
 
 @inline function updated_ghost_density(A::SMatrix{N, N, T}, b, reference_density, dx = one(T)) where {N, T}
@@ -153,20 +314,23 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
                               InvDensity, Pressure, ::Val{K}, ::Val{Compact}, nghost::Int32, periodicity, periodic_bounds,
                               ::Val{MirrorViscosity}, ::Val{NormalImpedance}, floating_state = nothing,
                               fluid_only::Val = Val(false), vel_rho = nothing,
-                              cell_overflow = nothing, sph_clip::Val = Val(false), ghost_cache = nothing) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
+                              cell_overflow = nothing, sph_clip::Val = Val(false), ghost_cache = nothing,
+                              owner_subset = nothing) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t = thread_index()
-    owner = (t - Int32(1)) ÷ Int32(K) + Int32(1)
+    idx = (t - Int32(1)) ÷ Int32(K) + Int32(1)
     lane = (t - Int32(1)) % Int32(K)
-    valid = owner <= nghost
+    valid = idx <= nghost
     N = D + 1
     A = zero(SMatrix{N, N, T, N * N})
-    b = zero(SMatrix{N, 2, T, N * 2})
+    b = zero(UpdatedMDBCRHS{D, N, T})
+    owner = Int32(1)
     i = Int32(1)
     slot = Int32(1)
     gp = zero(SVector{D, TP})
     @inbounds if valid
+        owner = _ghost_owner_index(owner_subset, idx)
         i = GhostIndex[owner]
         slot = Compact ? owner : i
         valid = ParticleType[i] != Frozen
@@ -174,10 +338,8 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
             s = cell_size(grid, SimKernel.H)
             if ghost_cache !== nothing
                 meta = ghost_cache.meta[owner]
-                if meta.row_mask != UInt32(0)
-                    ref = load_cached_ghost_ref(ghost_cache.ref, owner)
-                    b, A = mdbc_rows_cached(b, A, ref, meta.lg, meta.row_mask, grid, CellStart, Pairs, s,
-                        Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, fluid_only, vel_rho, cell_overflow, sph_clip)
+                if meta.row_mask == GHOST_CACHE_DYNAMIC_MASK
+                    valid = false
                 end
             else
                 gp = GhostPoints[slot]
@@ -194,6 +356,16 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
             end
         end
     end
+    if ghost_cache !== nothing
+        row_mask_i = valid ? (@inbounds ghost_cache.meta[owner].row_mask) : UInt32(0)
+        if _warp_or_u32(row_mask_i) != UInt32(0)
+            s = cell_size(grid, SimKernel.H)
+            ref = valid ? load_cached_ghost_ref(ghost_cache.ref, owner) : zero(eltype(ghost_cache.ref))
+            lg = valid ? (@inbounds ghost_cache.meta[owner].lg) : ntuple(_ -> Int32(0), Val(D))
+            b, A = mdbc_rows_cached(b, A, ref, lg, row_mask_i, grid, CellStart, Pairs, s,
+                Density, ParticleType, SimKernel, SimConstants.m₀, lane, Val(K), Velocity, InvDensity, fluid_only, vel_rho, cell_overflow, sph_clip)
+        end
+    end
     if K > 1
         b = lanes_sum(b, Val(K))
         A = lanes_sum(A, Val(K))
@@ -208,7 +380,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         active = isfinite(divergence) && divergence > zero(T) && A[1, 1] > zero(T)
         state_slot = data.slots === nothing ? i : owner
         data.active[state_slot] = active
-        density = updated_ghost_density(A, b[:, 1], ρ₀, SimConstants.dx)
+        density = updated_ghost_density(A, b.density, ρ₀, SimConstants.dx)
         normal = ghost_cache === nothing && ParticleType[i] == Floating ? SVector{D,T}(gp - Position[i]) : GhostNormals[slot]
         offsets = contact_offsets(data)
         offsets === nothing || (offsets[state_slot] = normal)
@@ -228,9 +400,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         diff = ghost_cache !== nothing ? ghost_cache.diff[owner] : SVector{D, T}(Position[i] - gp)
         ρ, pressure = cloned_boundary_state(density, normal, diff,
                                             gravity, acceleration, c₀, ρ₀)
-        ghost_velocity = let rhs = b, weight = A[1, 1]
-            active ? SVector{D, T}(ntuple(k -> rhs[k + 1, 2] / weight, Val(D))) : zero(normal)
-        end
+        ghost_velocity = active ? (b.velocity / A[1, 1]) : zero(normal)
         wall_velocity = Velocity[i]
         if NormalImpedance && active
             pressure += approaching_wall_pressure(wall_velocity, ghost_velocity, normal, c₀, ρ₀)
@@ -270,7 +440,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                periodicity = nothing, periodic_bounds = nothing, mirror_viscosity::Bool = true,
                                normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false),
                                vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false),
-                               ghost_cache = nothing, l2_policy = nothing)
+                               ghost_cache = nothing, hybrid_ghost_cache::Val = Val(false), l2_policy = nothing)
     n = length(GhostIndex)
     n == 0 && return nothing
     canonical_vr = vel_rho_pair(Velocity, Density)
@@ -291,7 +461,17 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
             Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
             CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
             inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
-            Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache)
+            Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
+            spherical_row_clip, ghost_cache, nothing)
+        if ghost_cache !== nothing && ghost_cache.dynamic_owners !== nothing && !isempty(ghost_cache.dynamic_owners)
+            ndyn = length(ghost_cache.dynamic_owners)
+            @cuda threads=threads blocks=cld(ndyn * K, threads) updated_mdbc_kernel!(
+                Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
+                CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
+                inverse_density, pressure, lanes, compact_ghosts, Int32(ndyn), periodicity, periodic_bounds,
+                Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
+                spherical_row_clip, nothing, ghost_cache.dynamic_owners)
+        end
     end
     return nothing
 end

@@ -4247,22 +4247,43 @@ Across 5-round paired warmed alternating A/B sweeps on an `NVIDIA RTX A1000 Lapt
   `αD_grad = αD * (5/8) * h⁻²` and `αD_grad_fused = αD * (-5) * h⁻²`, removing
   loop-invariant multiplications from `radial_gradient_factor` and
   `kernel_value_and_radial_factor` (especially under strict-math mDBC kernels).
-- **Stationary mDBC `GhostQueryCache`:** For stationary nonperiodic `SimpleMDBC`
-  and `UpdatedMDBC`/`DBCPlus` runs with `(2R + 1)^(D - 1) <= 32` (covering
-  `R = 1` and `R = 2` in 3D), `RunSimulation` caches each ghost's reference
-  point (`PosCell` or `SVector`), boundary-to-ghost offset `Position[i] - gp` in
-  working precision, local grid cell `lg`, and a 32-bit non-empty fluid row
-  bitmask (`row_mask`), refreshed on each cell-list rebuild (44 bytes/ghost in
-  3D `Float32`, 0 bytes for DBC, moving, floating, or periodic runs). Each mDBC
-  step skips `Float64` `Position`/`GhostPoints` loads, skips `map_floor` and
-  `cell_anchor` arithmetic, and iterates only fluid-occupied rows (`row_mask == 0`
-  exits immediately for dry walls). Results are bit-exact (`max |Δx| = 0`,
-  `max |Δρ| = 0`). On `NVIDIA RTX A1000 Laptop GPU` (`sm_86`, `Float32` physics /
-  `Float64` positions, `Rx = 4`, CUDA graphs): isolated mDBC replay improved by
-  **+7.2%** (`R=1`) / **+9.8%** (`R=2`) on `Duckling3D` `SimpleMDBC` and
-  **+5.7%** (`R=1`) / **+10.8%** (`R=2`) on `UpdatedMDBC`, yielding **+1.8%** to
-  **+6.2%** end-to-end solver speedups (`StillWedge2D` and `Duckling3D`, 314–320
-  steps, `GPUBoundaryForces = false`).
+- **Stationary and Split-Hybrid `GhostQueryCache` + mDBC/`UpdatedMDBC` Acceleration:**
+  For nonperiodic `SimpleMDBC` and `UpdatedMDBC`/`DBCPlus` runs with
+  `(2R + 1)^(D - 1) <= 31` (covering `R = 1` and `R = 2` in 3D), `RunSimulation`
+  caches each `Fixed` ghost's reference point (`PosCell` or `SVector`),
+  boundary-to-ghost offset `Position[i] - gp` in working precision, local grid
+  cell `lg`, and a 31-bit non-empty fluid row bitmask (`row_mask`), refreshed on
+  each cell-list rebuild (bit 31 `GHOST_CACHE_DYNAMIC_MASK` marks `Moving` and
+  `Floating` ghosts).
+  - **Split-kernel hybrid caching:** When `Moving` or `Floating` bodies coexist
+    with `Fixed` tank walls under compact boundary slots (`GPUCompactBuffers = true`),
+    `Fixed` ghosts run the lean cached kernel (`68` regs, warp-coherent
+    `_warp_or_u32` row mask traversal with unsigned `Base.udiv_int`, exiting
+    immediately on dry walls) while `Moving`/`Floating` ghosts run in a tiny
+    separate dynamic pass (`GhostQueryCache.dynamic_owners`), avoiding the
+    `79`-register Ampere occupancy cliff of a combined kernel. On SPHERIC Test 14
+    3D heave (`40,140` `Fixed` + `164` `Floating` ghosts, `GPUDoublePosition = true`,
+    `R = 1`, CUDA graphs, 9-round alternating A/B on RTX A1000), isolated
+    `UpdatedMDBC` replay improves by **+24.1% (`1.241×`, `2.032 → 1.663 ms/launch`)**
+    with bit-exact (`max |Δρ| = 0.0`, `max |Δv_t| = 0.0`) parity (`+6.7%` at
+    `dbl = false, R = 2`).
+  - **Single-pass 3×3 / 4×4 adjugate + determinant & packed `UpdatedMDBCRHS`:**
+    Both `mdbc_kernel!` and `updated_ghost_density` compute `det(A)` and the
+    adjugate matrix in one 2×2-minor pass (eliminating duplicate determinant
+    computation and forming the infinity-norm condition number and first-row
+    solution without a second `inv(A)` matrix), and `updated_mdbc_kernel!` packs
+    its RHS as `UpdatedMDBCRHS{D, D+1, T}` (`SVector{D+1}`, `SVector{D}`) to
+    drop the dead zero `b[1, 2]` register and `log2(K)` warp shuffles.
+  - **Stationary `ClonedPressureBoundary` (`UpdatedMDBC` / `DBCPlus`) `GPUFusePredictor`:**
+    Fuses half-step prediction directly into the first symplectic gather (keeping
+    `skip_wall_targets = true` with zero wall predictor launch when
+    `ReusePredictors = true`, `GPUDoublePosition = false`, and no frozen
+    particles, or a lightweight `copy_cloned_wall_predictor_kernel!` otherwise).
+    On RTX A1000 (5-round alternating A/B with `GPUFuseCorrector = true`,
+    `GPUBoundaryForces = false`), end-to-end solver time improves by **+12.2%
+    (`1.122×`)** on 2D `StillWedge` `UpdatedMDBC`, **+6.1% (`1.061×`, `R = 1`)**
+    and **+5.0% (`1.050×`, `R = 2`)** on a 3D `UpdatedMDBC` tank (`N = 17,748`,
+    `max |Δx| = 1.8e-7`).
 
 ### Reusing GPU workspaces for parameter sweeps
 

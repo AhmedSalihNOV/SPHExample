@@ -1195,8 +1195,8 @@ end
         throw(ArgumentError("Cached periodic queries require periodic DualSPHysicsSymplectic support"))
     !periodic_images || (periodic && !cache_periodic_queries && !updated_mdbc) ||
         throw(ArgumentError("Periodic images require periodic DBC support without query caching"))
-    !fuse_predictor || (!updated_mdbc && !periodic && !dual_time_stepping) ||
-        throw(ArgumentError("Fused predictors require nonperiodic ordinary NoMDBC/SimpleMDBC support"))
+    !fuse_predictor || (!periodic && !dual_time_stepping) ||
+        throw(ArgumentError("Fused predictors require nonperiodic ordinary stepping support"))
     !fuse_corrector || (!periodic && !dual_time_stepping && !symmetric_interactions) ||
         throw(ArgumentError("Fused correctors require nonperiodic ordinary gather support"))
     pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
@@ -1291,7 +1291,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
                               pack_position::Bool = has_canonical_pos4(gpu) && meta.GPUPackPosition,
                               partitioned_images::Bool = false) where {D, T}
     S, K, B = typeof(meta).parameters[3:5]
-    !fuse_predictor || (B === NoMDBC || B === SimpleMDBC) || throw(ArgumentError("Fused predictors require NoMDBC or SimpleMDBC support"))
+    !fuse_predictor || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused predictors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
     !fuse_corrector || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused correctors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
     (!pack_vel_rho && !pack_vel_rho_p) || has_canonical_vel_rho(gpu) ||
         throw(ArgumentError("Packed VelRho support arrays require GPUParticles uploaded with canonical VelRho storage"))
@@ -1821,6 +1821,7 @@ function predictor_outputs(@nospecialize(ctx))
         H = SimKernel.H, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
         vel_rho = use_vel_rho ? predictor_vel_rho(sup, gpu) : nothing,
         cell_overflow = get(ctx, :cell_overflow, nothing),
+        boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
         reuse_predictors = Val(sup.ReusePredictors))
 end
 
@@ -1877,7 +1878,8 @@ end
 function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, floating,
                                   external_forces, rotation, open_boundary,
                                   symmetric_interactions::Bool = false) where {D,T,S,K,B}
-    return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath && (B === NoMDBC || B === SimpleMDBC) &&
+    return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
+        (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
         meta.TimeSteppingMode isa SymplecticTimeStepping && meta.Periodicity === nothing &&
         meta.VariableResolution === nothing && !motion.active &&
         (floating === nothing || !floating.active) && isempty(external_forces) &&
@@ -2077,6 +2079,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
     cell_overflow = get(ctx, :cell_overflow, nothing)
     spherical_row_clip = get(ctx, :spherical_row_clip, Val(false))
     ghost_cache = get(ctx, :ghost_cache, nothing)
+    hybrid_ghost_cache = Val(ghost_cache !== nothing && !get(ctx, :stationary_walls, false))
     fluid_only = Val(cl.partitioned && get(ctx, :open_boundary, nothing) === nothing)
     l2_policy = get(ctx, :l2_policy, nothing)
     inv_density = half ? sup.InvDensityₙ⁺ : sup.InvDensity
@@ -2092,7 +2095,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
-            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, l2_policy)
+            fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy)
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
             cl.CellStart, kernel_grid(cl), step, SimKernel, SimConstants; threads, lanes, pos_cells = pairs,
@@ -2101,7 +2104,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = inv_density,
             pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             reset_dry = Val(get(ctx,:open_boundary,nothing) !== nothing && ctx.open_boundary.configuration isa ImpingingJet),
-            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache, l2_policy)
+            fluid_only, vel_rho, Velocity = velocity, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy)
     end
     return nothing
 end
@@ -3264,7 +3267,7 @@ end
     skip_wall_outputs = cl.partitioned && boundary_mode isa ClonedPressureBoundary &&
         stationary_walls && bforces isa Val{false} &&
         FlagKernel isa Val{false} && (FlagShift isa Val{false} || is_planar_shifting(FlagShift)) &&
-        (floating === nothing || !floating.active) && !fuse_predictor && divergence_cleaning === nothing
+        (floating === nothing || !floating.active) && divergence_cleaning === nothing
     if !state.primed
         # A caller may supply an already sorted cell list with fresh support arrays.
         if cl.partitioned && pair_signal isa PairSignalPartials
@@ -4147,11 +4150,33 @@ end
         stationary_walls = !motion.active && rotation === nothing && !has_floating &&
             all(i -> SimParticles.Type[i] == Fluid || (SimParticles.Type[i] == Fixed && iszero(SimParticles.Velocity[i])),
                 eachindex(SimParticles.Type))
-        ghost_cache = if BMode !== NoMDBC && stationary_walls && SimMetaData.Periodicity === nothing &&
+        # Split hybrid GhostQueryCache: compact boundary slots keep permanent
+        # slot numbers across rebuilds, so Fixed ghosts use the lean 68-reg cached
+        # kernel while Moving/Floating ghosts run in a tiny separate dynamic pass.
+        ghost_cache = if BMode !== NoMDBC &&
+                SimMetaData.Periodicity === nothing &&
                 open_boundary === nothing && !isempty(gpu.GhostIndex) &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) &&
-                (2 * SimMetaData.GPUCellSubdivision + 1)^(Dimensions - 1) <= 32
-            GPUKernels.GhostQueryCache{Dimensions, FloatType}(length(gpu.GhostIndex); pos_cells = uses_pos_cells(sup))
+                (2 * SimMetaData.GPUCellSubdivision + 1)^(Dimensions - 1) <= 31
+            if stationary_walls
+                GPUKernels.GhostQueryCache{Dimensions, FloatType}(length(gpu.GhostIndex); pos_cells = uses_pos_cells(sup))
+            elseif gpu.BoundarySlot !== nothing
+                ghost_owners_host = Int32.(Array(gpu.GhostIndex))
+                pt_host = SimParticles.Type
+                n_fixed_g = 0
+                dyn_owners = Int32[]
+                for (slot_g, pid) in enumerate(ghost_owners_host)
+                    if pt_host[pid] == Fixed
+                        n_fixed_g += 1
+                    else
+                        push!(dyn_owners, Int32(slot_g))
+                    end
+                end
+                n_fixed_g > 0 ? GPUKernels.GhostQueryCache{Dimensions, FloatType}(length(gpu.GhostIndex);
+                    pos_cells = uses_pos_cells(sup), dynamic_owners = isempty(dyn_owners) ? nothing : dyn_owners) : nothing
+            else
+                nothing
+            end
         else
             nothing
         end

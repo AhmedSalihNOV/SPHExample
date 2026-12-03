@@ -175,7 +175,8 @@ end
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)) ? meta.GPURebuildSkin : 0.0,
         periodicity = meta.Periodicity,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
-        fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath && (B === NoMDBC || B === SimpleMDBC) &&
+        fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
+            (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
             meta.TimeSteppingMode isa SymplecticTimeStepping && meta.Periodicity === nothing && meta.VariableResolution === nothing,
         fuse_corrector = !use_symmetric && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
             !meta.GPULegacyTimestep && S === NoShifting && (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&

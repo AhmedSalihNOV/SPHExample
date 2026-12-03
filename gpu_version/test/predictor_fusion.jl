@@ -160,7 +160,7 @@ end
         meta.TimeSteppingMode = SingleNeighborTimeStepping()
         @test !enabled()
 
-        # SimpleMDBC is eligible; UpdatedMDBC is not
+        # SimpleMDBC and ClonedPressureBoundary (UpdatedMDBC, DBCPlus, ...) are eligible when stationary
         meta_smdbc = SimulationMetaData{2,Float32,NoShifting,NoKernelOutput,SimpleMDBC,NoLog}(
             SimulationName = "FusionEligibilitySimpleMDBC", SaveLocation = tempdir(),
             TimeSteppingMode = SymplecticTimeStepping())
@@ -169,7 +169,93 @@ end
         meta_umdbc = SimulationMetaData{2,Float32,NoShifting,NoKernelOutput,UpdatedMDBC,NoLog}(
             SimulationName = "FusionEligibilityUpdatedMDBC", SaveLocation = tempdir(),
             TimeSteppingMode = SymplecticTimeStepping())
-        @test !DRIVER.predictor_fusion_enabled(meta_umdbc; stationary...)
+        @test DRIVER.predictor_fusion_enabled(meta_umdbc; stationary...)
+        @test !DRIVER.predictor_fusion_enabled(meta_umdbc; merge(stationary, (; floating = (; active = true)))...)
+    end
+
+    @testset "Single-pass mDBC 3x3 and 4x4 adjugate parity" begin
+        for T in (Float32, Float64)
+            A3 = SMatrix{3, 3, T}(4.2, -0.5, 0.3, -0.4, 2.7, 0.2, 0.6, -0.1, 3.1)
+            d3, adj3 = KERNELS._mdbc_det_and_adjugate(A3)
+            @test isapprox(d3, det(A3); rtol = T === Float32 ? 1f-5 : 1e-12)
+            @test isapprox(adj3 * inv(d3), inv(A3); rtol = T === Float32 ? 1f-5 : 1e-12)
+
+            A4 = SMatrix{4, 4, T}(
+                5.1, -0.3, 0.2, 0.4,
+                -0.2, 3.4, -0.5, 0.1,
+                0.3, 0.2, 2.9, -0.4,
+                -0.1, 0.4, 0.2, 4.3,
+            )
+            d4, m4 = KERNELS._mdbc_det_and_minors(A4)
+            adj4 = KERNELS._mdbc_adjugate_from_minors(A4, m4)
+            @test isapprox(d4, det(A4); rtol = T === Float32 ? 1f-5 : 1e-12)
+            @test isapprox(adj4 * inv(d4), inv(A4); rtol = T === Float32 ? 1f-5 : 1e-12)
+        end
+    end
+
+    @testset "UpdatedMDBC fused predictor end-to-end parity (2D and 3D)" begin
+        for D in (2, 3), bf in (false, true), dbl in (false, true)
+            T = Float32
+            dx = T(0.04)
+            V = SVector{D, T}
+            wall_pos = V[]
+            ghost_pts = V[]
+            ghost_nrm = V[]
+            fluid_pos = V[]
+            nrm = V(ntuple(d -> d == D ? T(2) * dx : zero(T), D))
+            for idx in CartesianIndices(ntuple(d -> d == D ? (-1:0) : (0:4), D))
+                p = V(ntuple(d -> T(idx[d]) * dx, D))
+                push!(wall_pos, p)
+                push!(ghost_nrm, nrm)
+                push!(ghost_pts, p + nrm)
+            end
+            for idx in CartesianIndices(ntuple(d -> d == D ? (1:3) : (1:3), D))
+                push!(fluid_pos, V(ntuple(d -> T(idx[d]) * dx, D)))
+            end
+            consts = SimulationConstants{T}(D; dx, c₀ = T(25), CFL = T(0.2))
+            kern = SPHKernelInstance{D, T}(WendlandC2(); dx)
+            geom = [
+                SPHGeometry{D, T}(; Particles = StructArray(;
+                    Position = wall_pos, Density = fill(consts.ρ₀, length(wall_pos)),
+                    GhostPoints = ghost_pts, GhostNormals = ghost_nrm),
+                    GroupMarker = 1, Type = Fixed),
+                SPHGeometry{D, T}(fluid_pos; Density = hydrostatic_density(fluid_pos, consts),
+                    GroupMarker = 2, Type = Fluid),
+            ]
+            function run_umdbc(fp::Bool)
+                dir = mktempdir()
+                logger = SimulationLogger(dir)
+                try
+                    meta = SimulationMetaData{D, T, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
+                        SimulationName = "PFUpdatedMDBC", SaveLocation = dir,
+                        SimulationTime = 0.008, OutputTimes = 1.0,
+                        VisualizeInParaview = false, OpenLogFile = false,
+                        GPUDoublePosition = dbl, GPUOriginShift = !dbl,
+                        GPUFusePredictor = fp, GPUBoundaryForces = bf,
+                    )
+                    parts = AllocateDataStructures(geom, meta)
+                    res = redirect_stdout(devnull) do
+                        RunSimulation(; SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
+                            SimKernel = kern, SimLogger = logger, SimParticles = parts,
+                            SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
+                            SimTimeStepping = SymplecticTimeStepping())
+                    end
+                    return parts, res
+                finally
+                    close(logger.LoggerIo)
+                    rm(dir; recursive = true, force = true)
+                end
+            end
+            pb, rb = run_umdbc(false)
+            pf, rf = run_umdbc(true)
+            @test !rb.configuration.effective.fuse_predictor
+            @test rf.configuration.effective.fuse_predictor
+            @test rf.performance.steps == rb.performance.steps
+            ib = sortperm(pb.ID); if_ = sortperm(pf.ID)
+            @test pb.ID[ib] == pf.ID[if_]
+            @test maximum(k -> norm(pb.Position[ib[k]] - pf.Position[if_[k]]), eachindex(ib)) < 5f-5
+            @test maximum(k -> abs(pb.Density[ib[k]] - pf.Density[if_[k]]), eachindex(ib)) < 2f-2
+        end
     end
 
     @testset "SimpleMDBC fused predictor end-to-end parity (2D and 3D)" begin

@@ -931,6 +931,9 @@ struct PosCell{D, T}
     cell::Int32
 end
 
+@inline Base.zero(::Type{PosCell{D, T}}) where {D, T} = PosCell{D, T}(zero(SVector{D, T}), Int32(0))
+@inline Base.zero(::PosCell{D, T}) where {D, T} = zero(PosCell{D, T})
+
 """
     cell_size(grid, H)
 

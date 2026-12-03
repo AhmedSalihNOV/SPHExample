@@ -2563,8 +2563,8 @@ end
     n == 0 && return nothing
     K = typeof(lanes).parameters[1]
     if predictor_output !== nothing
-        target_indices === nothing && periodicity === nothing && boundary_data === nothing &&
-            include_gravity isa Val{false} || throw(ArgumentError("Fused prediction requires unmapped nonperiodic NoMDBC/SimpleMDBC targets without included gravity"))
+        target_indices === nothing && periodicity === nothing &&
+            include_gravity isa Val{false} || throw(ArgumentError("Fused prediction requires unmapped nonperiodic targets without included gravity"))
         vr_out = get(predictor_output, :vel_rho, nothing)
         canonical_out = vel_rho_pair(predictor_output.velocity, predictor_output.density)
         if vr_out === nothing
@@ -2664,7 +2664,7 @@ end
             (FlagShift isa Val{false} || is_planar_shifting(FlagShift)) &&
             has_floating isa Val{false} &&
             stationary_walls isa Val{true} &&
-            predictor_output === nothing && cleaning === nothing
+            cleaning === nothing
         # When wall targets still need continuity (DBC / SimpleMDBC) with no wall
         # forces, floating bodies or wall-wall diffusion/signals, skip WallCellStart.
         skip_wall_wall = !skip_wall_targets && boundary_data === nothing &&
@@ -2800,6 +2800,12 @@ end
             @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_corrector_kernel!(
                 corrector_output, n_fluid_dev, step, SimConstants, boundary_mode,
                 Int32(n), Int32(fluid_blocks), frozen_particles)
+        elseif skip_wall_targets && predictor_output !== nothing &&
+                !(predictor_output.reuse_predictors isa Val{true} && predictor_output.pos_cells === nothing && frozen_particles isa Val{false})
+            wall_copy_blocks = max(1, cld(nw_launch, ELEMENTWISE_THREADS))
+            @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_predictor_kernel!(
+                predictor_output, n_fluid_dev, step, SimConstants, boundary_mode,
+                Int32(n), frozen_particles)
         elseif run_walls
             s1 = CUDA.stream()
             l2_win === nothing || set_stream_access_policy!(s1, l2_win)
@@ -3045,29 +3051,41 @@ end
 # Cached stationary mDBC ghost query geometry (refreshed on rebuild)
 #---------------------------------------------------------------
 
+# Sentinel bit (bit 31) marking Moving/Floating ghost entries in a hybrid
+# GhostQueryCache. Valid row masks occupy bits 0..30 (up to 31 rows, covering
+# 2D R <= 15 and 3D R <= 2 / 25 rows).
+const GHOST_CACHE_DYNAMIC_MASK = UInt32(0x80000000)
+
 struct GhostQueryMeta{D}
     lg::NTuple{D, Int32}
     row_mask::UInt32
 end
 
-struct GhostQueryCache{D, T, RefV, DiffV, MetaV}
+struct GhostQueryCache{D, T, RefV, DiffV, MetaV, DynV}
     ref::RefV
     diff::DiffV
     meta::MetaV
+    dynamic_owners::DynV
 end
-GhostQueryCache{D, T}(ref::RefV, diff::DiffV, meta::MetaV) where {D, T, RefV, DiffV, MetaV} =
-    GhostQueryCache{D, T, RefV, DiffV, MetaV}(ref, diff, meta)
+GhostQueryCache{D, T}(ref::RefV, diff::DiffV, meta::MetaV, dynamic_owners::DynV = nothing) where {D, T, RefV, DiffV, MetaV, DynV} =
+    GhostQueryCache{D, T, RefV, DiffV, MetaV, DynV}(ref, diff, meta, dynamic_owners)
 Adapt.adapt_structure(to, c::GhostQueryCache{D, T}) where {D, T} =
-    GhostQueryCache{D, T}(Adapt.adapt(to, c.ref), Adapt.adapt(to, c.diff), Adapt.adapt(to, c.meta))
+    GhostQueryCache{D, T}(Adapt.adapt(to, c.ref), Adapt.adapt(to, c.diff), Adapt.adapt(to, c.meta), Adapt.adapt(to, c.dynamic_owners))
 
-function GhostQueryCache{D, T}(nghost::Integer; pos_cells::Bool = false) where {D, T}
+function GhostQueryCache{D, T}(nghost::Integer; pos_cells::Bool = false,
+                               dynamic_owners::Union{Nothing, AbstractVector{Int32}} = nothing) where {D, T}
     RefT = pos_cells ? PosCell{D, T} : SVector{D, T}
-    return GhostQueryCache{D, T, CuVector{RefT}, CuVector{SVector{D, T}}, CuVector{GhostQueryMeta{D}}}(
+    dyn_dev = dynamic_owners === nothing ? nothing : CuVector{Int32}(dynamic_owners)
+    return GhostQueryCache{D, T}(
         CuVector{RefT}(undef, nghost),
         CuVector{SVector{D, T}}(undef, nghost),
         CuVector{GhostQueryMeta{D}}(undef, nghost),
+        dyn_dev,
     )
 end
+
+@inline _ghost_owner_index(::Nothing, idx::Int32) = idx
+@inline _ghost_owner_index(owners::AbstractVector{Int32}, idx::Int32) = @inbounds owners[idx]
 
 @inline load_cached_ghost_ref(refs::AbstractVector{<:PosCell}, g::Integer) = load_pos_cell(refs, g)
 @inline load_cached_ghost_ref(refs::AbstractVector, g::Integer) = @inbounds refs[g]
@@ -3104,8 +3122,15 @@ function refresh_ghost_query_cache_kernel!(cache::GhostQueryCache{D, T}, Positio
     grid = load_grid(gridarg)
     @inbounds begin
         i = GhostIndex[g]
-        if ParticleType[i] == Frozen
+        type_i = ParticleType[i]
+        if type_i == Frozen
             cache.meta[g] = GhostQueryMeta{D}(ntuple(_ -> Int32(0), Val(D)), UInt32(0))
+            cache.diff[g] = zero(SVector{D, T})
+            return nothing
+        elseif type_i != Fixed
+            # Moving and Floating ghosts update their position every stage and use
+            # the dynamic neighborhood path while Fixed tank walls stay cached.
+            cache.meta[g] = GhostQueryMeta{D}(ntuple(_ -> Int32(0), Val(D)), GHOST_CACHE_DYNAMIC_MASK)
             cache.diff[g] = zero(SVector{D, T})
             return nothing
         end
@@ -3236,6 +3261,15 @@ end
     return b, A
 end
 
+@inline function _warp_or_u32(m::UInt32)
+    m |= CUDA.shfl_xor_sync(FULL_MASK, m, Int32(16))
+    m |= CUDA.shfl_xor_sync(FULL_MASK, m, Int32(8))
+    m |= CUDA.shfl_xor_sync(FULL_MASK, m, Int32(4))
+    m |= CUDA.shfl_xor_sync(FULL_MASK, m, Int32(2))
+    m |= CUDA.shfl_xor_sync(FULL_MASK, m, Int32(1))
+    return m
+end
+
 @inline function mdbc_rows_cached(b, A, ref, lg::NTuple{3, Int32}, row_mask::UInt32,
                                   grid::CellGrid{3, R, Rx}, CellStart, Pairs, s,
                                   Density, ParticleType, SimKernel, m₀, lane, lanes::Val,
@@ -3244,36 +3278,43 @@ end
                                   cell_overflow = nothing, ::Val{SphClip} = Val(false)) where {R, Rx, SphClip}
     T = eltype(Density)
     n1, n2 = grid.dims[1], grid.dims[2]
-    W = Int32(2 * R + 1)
+    W_u = UInt32(2 * R + 1)
     use_clip = SphClip && cell_overflow !== nothing
     rel = use_clip ? cached_ghost_rel(ref, lg, grid, s, T) : zero(SVector{3, T})
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
     xlo_box = max(lg[1] - Int32(Rx), Int32(0))
     xhi_box = min(lg[1] + Int32(Rx), n1 - Int32(1))
-    mask = row_mask
-    @inbounds while mask != UInt32(0)
-        bit = Int32(trailing_zeros(mask))
-        mask &= mask - UInt32(1)
-        dz = bit ÷ W - Int32(R)
-        dy = bit % W - Int32(R)
-        ly = lg[2] + dy
-        lz = lg[3] + dz
-        xlo = xlo_box
-        xhi = xhi_box
-        if use_clip
-            dx_lo, dx_hi = spherical_row_xbounds(grid, CellRow(Int32(0), dy, dz), rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_ov)
-            dx_lo > dx_hi && continue
-            xlo = max(lg[1] + dx_lo, Int32(0))
-            xhi = min(lg[1] + dx_hi, n1 - Int32(1))
-            xlo <= xhi || continue
-        end
-        row0 = Int32(1) + xlo + n1 * (ly + n2 * lz)
-        jlo = CellStart[row0] + Int32(1)
-        jhi = CellStart[row0 + (xhi - xlo) + Int32(1)]
-        if jlo <= jhi
-            rowcell = row0 + (lg[1] - xlo)
-            b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, ref, Pairs, rowcell, CellRow(Int32(0), dy, dz),
-                              s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
+    # Walk the union mask across the warp so all 32 lanes evaluate the same
+    # (dy, dz) plane in lockstep (preserving L1/L2 spatial locality), while
+    # each lane still skips rows absent from its own `row_mask`.
+    wmask = _warp_or_u32(row_mask)
+    @inbounds while wmask != UInt32(0)
+        bit_u = UInt32(trailing_zeros(wmask))
+        wmask &= wmask - UInt32(1)
+        if (row_mask & (UInt32(1) << bit_u)) != UInt32(0)
+            dz_u = Base.udiv_int(bit_u, W_u)
+            dy_u = bit_u - dz_u * W_u
+            dz = reinterpret(Int32, dz_u) - Int32(R)
+            dy = reinterpret(Int32, dy_u) - Int32(R)
+            ly = lg[2] + dy
+            lz = lg[3] + dz
+            xlo = xlo_box
+            xhi = xhi_box
+            if use_clip
+                dx_lo, dx_hi = spherical_row_xbounds(grid, CellRow(Int32(0), dy, dz), rel, s, SimKernel.H, SimKernel.H², SimKernel.H⁻¹, δ_ov)
+                dx_lo > dx_hi && continue
+                xlo = max(lg[1] + dx_lo, Int32(0))
+                xhi = min(lg[1] + dx_hi, n1 - Int32(1))
+                xlo <= xhi || continue
+            end
+            row0 = Int32(1) + xlo + n1 * (ly + n2 * lz)
+            jlo = CellStart[row0] + Int32(1)
+            jhi = CellStart[row0 + (xhi - xlo) + Int32(1)]
+            if jlo <= jhi
+                rowcell = row0 + (lg[1] - xlo)
+                b, A = mdbc_range(b, A, jlo, jhi, lane, lanes, ref, Pairs, rowcell, CellRow(Int32(0), dy, dz),
+                                  s, Density, ParticleType, SimKernel, m₀, Velocity, InvDensity, fluid_only, vel_rho)
+            end
         end
     end
     return b, A
@@ -3286,7 +3327,7 @@ end
                                   fluid_only::Val = Val(false), vel_rho = nothing,
                                   cell_overflow = nothing, ::Val{SphClip} = Val(false)) where {R, Rx, SphClip}
     T = eltype(Density)
-    W = Int32(2 * R + 1)
+    W_u = UInt32(2 * R + 1)
     use_clip = SphClip && cell_overflow !== nothing
     rel = use_clip ? cached_ghost_rel(ref, lg, grid, s, T) : zero(SVector{3, T})
     δ_ov = use_clip ? load_cell_overflow(cell_overflow, T) : zero(T)
@@ -3295,10 +3336,12 @@ end
     nb = ghost_brick_neighborhood(grid, cg)
     mask = row_mask
     @inbounds while mask != UInt32(0)
-        bit = Int32(trailing_zeros(mask))
+        bit_u = UInt32(trailing_zeros(mask))
         mask &= mask - UInt32(1)
-        dz = bit ÷ W - Int32(R)
-        dy = bit % W - Int32(R)
+        dz_u = Base.udiv_int(bit_u, W_u)
+        dy_u = bit_u - dz_u * W_u
+        dz = reinterpret(Int32, dz_u) - Int32(R)
+        dy = reinterpret(Int32, dy_u) - Int32(R)
         b0, b1, row_local_off = brick_row_bricks(grid, nb, dy, dz)
         row_has_fluid_bricks(b0, b1) || continue
         dx_lo = -Int32(Rx)
@@ -3328,11 +3371,12 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
                       GhostPoints, GhostIndex, ParticleType, CellStart, gridarg, step,
                       SimKernel, SimConstants, InvDensity, Pressure, ::Val{K}, ::Val{Compact}, nghost::Int32, periodicity, GhostNormals, periodic_bounds, ::Val{ResetDry}, floating_pose = nothing,
                       fluid_only::Val = Val(false), vel_rho = nothing, Velocity = nothing,
-                      cell_overflow = nothing, sph_clip::Val = Val(false), ghost_cache = nothing) where {D, T, TP, K, Compact, ResetDry}
+                      cell_overflow = nothing, sph_clip::Val = Val(false), ghost_cache = nothing,
+                      owner_subset = nothing) where {D, T, TP, K, Compact, ResetDry}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
-    g    = (t - Int32(1)) ÷ Int32(K) + Int32(1)
+    idx  = (t - Int32(1)) ÷ Int32(K) + Int32(1)
     lane = (t - Int32(1)) % Int32(K)
 
     DP = D + 1
@@ -3342,34 +3386,42 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
     b = zero(SVector{DP, T})
     A = zero(SMatrix{DP, DP, T, DP * DP})
 
+    g     = Int32(1)
     i     = Int32(1)
     gp    = zero(SVector{D, TP})
-    valid = g <= nghost
+    valid = idx <= nghost
     @inbounds if valid
+        g = _ghost_owner_index(owner_subset, idx)
         i = GhostIndex[g]
-        if ghost_cache !== nothing
-            valid = ParticleType[i] != Frozen
-            if valid
+        valid = ParticleType[i] != Frozen
+        if valid
+            if ghost_cache !== nothing
                 meta = ghost_cache.meta[g]
-                if meta.row_mask != UInt32(0)
-                    ref = load_cached_ghost_ref(ghost_cache.ref, g)
-                    b, A = mdbc_rows_cached(b, A, ref, meta.lg, meta.row_mask, grid, CellStart, Pairs, s,
-                        Density, ParticleType, SimKernel, m₀, lane, Val(K), nothing, InvDensity, fluid_only, nothing, cell_overflow, sph_clip)
+                if meta.row_mask == GHOST_CACHE_DYNAMIC_MASK
+                    valid = false
                 end
-            end
-        else
-            gp = GhostPoints[Compact ? g : i]
-            # A translating mDBC wall keeps its ghost offset in the wall frame.
-            if GhostNormals !== nothing && ParticleType[i] == Moving
-                gp = Position[i] + SVector{D, TP}(GhostNormals[Compact ? g : i])
-            elseif GhostNormals !== nothing && ParticleType[i] == Floating
-                gp = Position[i] + SVector{D,TP}(floating_ghost_offset(floating_pose,GhostNormals[Compact ? g : i],i))
-            end
-            valid = ParticleType[i] != Frozen
-            if valid
+            else
+                gp = GhostPoints[Compact ? g : i]
+                # A translating mDBC wall keeps its ghost offset in the wall frame.
+                if GhostNormals !== nothing && ParticleType[i] == Moving
+                    gp = Position[i] + SVector{D, TP}(GhostNormals[Compact ? g : i])
+                elseif GhostNormals !== nothing && ParticleType[i] == Floating
+                    gp = Position[i] + SVector{D,TP}(floating_ghost_offset(floating_pose,GhostNormals[Compact ? g : i],i))
+                end
                 b, A = mdbc_neighborhood(b, A, gp, Pairs, Position, grid, CellStart, s,
                     Density, ParticleType, SimKernel, m₀, lane, Val(K), nothing, InvDensity, periodicity, periodic_bounds, fluid_only, nothing, cell_overflow, sph_clip)
             end
+        end
+    end
+    if ghost_cache !== nothing
+        # All 32 warp lanes enter `mdbc_rows_cached` uniformly so `_warp_or_u32`
+        # never executes on a divergent warp mask.
+        row_mask_i = valid ? (@inbounds ghost_cache.meta[g].row_mask) : UInt32(0)
+        if _warp_or_u32(row_mask_i) != UInt32(0)
+            ref = valid ? load_cached_ghost_ref(ghost_cache.ref, g) : zero(eltype(ghost_cache.ref))
+            lg = valid ? (@inbounds ghost_cache.meta[g].lg) : ntuple(_ -> Int32(0), Val(D))
+            b, A = mdbc_rows_cached(b, A, ref, lg, row_mask_i, grid, CellStart, Pairs, s,
+                Density, ParticleType, SimKernel, m₀, lane, Val(K), nothing, InvDensity, fluid_only, nothing, cell_overflow, sph_clip)
         end
     end
 
@@ -3382,12 +3434,8 @@ function mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{SVect
     # https://github.com/DualSPHysics/DualSPHysics/blob/f4fa76ad5083873fa1c6dd3b26cdce89c55a9aeb/src/source/JSphCpu_mdbc.cpp#L347
     @inbounds if valid & (lane == Int32(0))
         ρ = ResetDry ? ρ₀ : Density[i]
-        if abs(det(A)) >= T(1e-3)
-            # In 3D (4×4), `A \ b` dispatches to StaticArrays partial-pivoting LU,
-            # emitting non-inlined calls, traps, and ~528-928 B of local memory per
-            # thread. Closed-form cofactor `inv(A) * b` stays in registers with zero
-            # traps or spills and already guards on `abs(det(A)) >= 1e-3`.
-            sol  = D == 3 ? inv(A) * b : A \ b
+        solved, sol = _mdbc_solve(A, b)
+        if solved
             # in the position precision, then rounded: the two points are close
             diff = ghost_cache !== nothing ? ghost_cache.diff[g] : SVector{D, T}(Position[i] - gp)
             grad = SVector{D, T}(ntuple(k -> sol[k + 1], Val(D)))
@@ -3450,7 +3498,7 @@ This keeps translation and rotation on the GPU, including graph replay.
                       @nospecialize(ghost_normals = nothing), @nospecialize(periodic_bounds = nothing), @nospecialize(reset_dry::Val = Val(false)), @nospecialize(floating_pose = nothing),
                       @nospecialize(fluid_only::Val = Val(false)), @nospecialize(vel_rho = nothing), @nospecialize(Velocity = nothing),
                       @nospecialize(cell_overflow = nothing), @nospecialize(spherical_row_clip::Val = Val(false)), @nospecialize(ghost_cache = nothing),
-                      @nospecialize(l2_policy = nothing))
+                      @nospecialize(hybrid_ghost_cache::Val = Val(false)), @nospecialize(l2_policy = nothing))
     n = length(GhostIndex)
     n == 0 && return nothing
     vel_rho === nothing || Density isa VelRhoRhoView || Velocity !== nothing ||
@@ -3463,7 +3511,13 @@ This keeps translation and rotation on the GPU, including graph replay.
     try
         @cuda threads=threads blocks=cld(n * K, threads) mdbc_kernel!(
             Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
-            SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache)
+            SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, ghost_cache, nothing)
+        if ghost_cache !== nothing && ghost_cache.dynamic_owners !== nothing && !isempty(ghost_cache.dynamic_owners)
+            ndyn = length(ghost_cache.dynamic_owners)
+            @cuda threads=threads blocks=cld(ndyn * K, threads) mdbc_kernel!(
+                Density, Position, Pairs, GhostPoints, GhostIndex, ParticleType, CellStart, grid, step,
+                SimKernel, SimConstants, inverse_density, pressure, lanes, compact_ghosts, Int32(ndyn), periodicity, ghost_normals, periodic_bounds, reset_dry, floating_pose, fluid_only, vel_rho, Velocity, cell_overflow, spherical_row_clip, nothing, ghost_cache.dynamic_owners)
+        end
     finally
         l2_win === nothing || reset_stream_access_policy!(s1)
     end
@@ -3579,7 +3633,7 @@ end
             end
         end
         store_inverse_density!(InvDensity, i, ρ)
-        store_pressure!(Pressure, i, EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure))
+        store_pressure!(Pressure, i, particle_pressure(ρ, type, c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
 
         ov = store_pos_cell_overflow!(PosCellsₙ⁺, cell_overflow, i, xₙ⁺, CellID, gridarg, H)
     end
@@ -3597,9 +3651,67 @@ end
     cell_overflow = predictor_cell_overflow(out)
     return predict_particle!(i, out.position, out.velocity, out.density,
         out.source_position, out.source_velocity, out.source_density, out.types, acc, rate, step, constants,
-        out.pos_cells, out.cell_ids, out.grid, out.H, NoMDBC(), out.inverse_density, out.pressure,
+        out.pos_cells, out.cell_ids, out.grid, out.H, get(out, :boundary_mode, NoMDBC()), out.inverse_density, out.pressure,
         out.reuse_predictors, Val(false), get(out, :vel_rho, nothing), cell_overflow,
         get(out, :source_vel_rho, nothing), known_type)
+end
+
+# Lightweight wall predictor sync for stationary ClonedPressureBoundary when
+# `skip_wall_targets = true` and `ReusePredictors = false`, `GPUDoublePosition = true`,
+# or `FrozenParticles = true`. (With `ReusePredictors = true`, `pos_cells === nothing`,
+# and no Frozen particles, Fixed predictors are already initialized on rebuild and
+# `07 Updated mDBC corrector` overwrites every wall density before the corrector gather.)
+function copy_cloned_wall_predictor_kernel!(out, n_fluid_dev, step, SimConstants, boundary_mode,
+                                            n::Int32, ::Val{FrozenParticles}) where {FrozenParticles}
+    step_active(step) || return nothing
+    n_cur = step_particle_count(step, n)
+    nf = @inbounds n_fluid_dev[1]
+    i = nf + thread_index()
+    i > n_cur && return nothing
+    T = eltype(out.source_density)
+    (; ρ₀, c₀, BackgroundPressure) = SimConstants
+    ρ₀⁻¹ = inv(ρ₀)
+    canonical_dst = is_canonical_vel_rho(get(out, :vel_rho, nothing), out.velocity, out.density)
+    vr_src = get(out, :source_vel_rho, nothing)
+    vr_dst = get(out, :vel_rho, nothing)
+    @inbounds begin
+        type = out.types[i]
+        x = load_vec(out.source_position, i)
+        v, ρ = if vr_src !== nothing
+            vr = load_vel_rho(vr_src, i)
+            vr.vel, vr.rho
+        else
+            load_vec(out.source_velocity, i), out.source_density[i]
+        end
+        if FrozenParticles && type == Frozen
+            v = zero(v)
+        end
+        if !(out.reuse_predictors isa Val{true}) || type != Fixed
+            store_vec!(out.position, i, x)
+            if canonical_dst
+                store_vel_rho_state!(vr_dst, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
+            else
+                store_vec!(out.velocity, i, v)
+                out.density[i] = ρ
+                store_vel_rho_state!(vr_dst, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
+            end
+        elseif vr_dst isa AbstractVector{VelRhoP{2, Float32}}
+            store_vel_rho_state!(vr_dst, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
+        else
+            out.density[i] = ρ
+            if !canonical_dst
+                store_vel_rho!(vr_dst, i, v, ρ)
+            end
+        end
+        store_pos_cell!(out.pos_cells, i, x, out.cell_ids, out.grid, out.H)
+        if FrozenParticles && type == Frozen
+            store_inverse_density!(out.inverse_density, i, ρ)
+            if out.pressure !== nothing
+                store_pressure!(out.pressure, i, particle_pressure(ρ, type, c₀, ρ₀, boundary_mode, ρ₀⁻¹, BackgroundPressure))
+            end
+        end
+    end
+    return nothing
 end
 
 @inline predict_after_gather!(::Nothing, i, acc, rate, step, constants) = acc

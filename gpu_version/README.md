@@ -51,7 +51,7 @@ Set `GPULegacyTimestep = true` in `SimulationMetaData` to reproduce the previous
 ordinary criterion. Historical SPHERIC comparison scripts explicitly select it.
 The optional `GPUTimestepDiagnosticsEvery` provenance recorder currently requires
 this legacy setting; requesting it with the new criterion fails explicitly.
-See the [StillWedge timing comparison](validation%20cases/still_wedge_timestep/README.md)
+See the [StillWedge timing comparison](benchmark/still_wedge_timestep.md)
 for measurements from the original rollout.
 
 ## Reference timestep safeguard
@@ -67,8 +67,6 @@ direct steps, no interaction-field cache and no external forces/floating bodies.
 Strict variable-resolution stepping is rejected until retries are implemented.
 The default of this separate reference integrator retains reference behavior.
 Its retry safeguard is distinct from the ordinary solver's new default criterion.
-The [timestep audit](validation%20cases/spheric_test_06/TIMESTEP_AUDIT.md) records
-the previous origin-dependent estimate and the limits of those measurements.
 
 ## Experimental DBC+ pressure boundary
 
@@ -84,12 +82,9 @@ floating-body restrictions of the cloned-pressure path apply.
 DBC+ is opt-in and does not change `NoMDBC`, `SimpleMDBC` or `UpdatedMDBC`.
 It is **not a validated replacement**: the initial Re=100 n80 moving-square
 startup control worsens the force reversal and permits penetration despite
-passing isolated pressure-traction checks. See the
-[DBC+ experiment](validation%20cases/spheric_test_06/results/dbc_plus/README.md).
-Use its dedicated runner and boundary-aware force reconstruction, not the
-manual case's DBC-only force postprocessor.
+passing isolated pressure-traction checks.
 
-`DBCPlusImpedance` is a separate experimental mode for the same runner. It
+`DBCPlusImpedance` is a separate experimental mode. It
 adds pressure proportional to the ghost fluid's normal speed toward the
 wall relative to the wall's motion (`rho0 * c0 * approach_speed`), with no
 extra pressure during separation. It retains DBC+'s physical viscous wall
@@ -97,9 +92,7 @@ velocity and does not guarantee impermeability.
 
 `UpdatedMDBCWithImpedance` applies the same approach pressure to UpdatedMDBC
 and retains its mirrored tangential wall velocity for viscosity. Both
-impedance variants use ghost points and normals. The
-[moving-square penetration study](validation%20cases/spheric_test_06/results/wall_penetration_controls/README.md)
-compares saved clearance and reference drag.
+impedance variants use ghost points and normals.
 
 ## Optional experimental velocity-divergence cleaning
 
@@ -121,7 +114,7 @@ The default `SimDivergenceCleaning = nothing` retains the original solver.
 With a nonzero `SimConstants.BackgroundPressure`,
 cleaning uses the offset in both the local decay speed and device timestep
 bound, consistently with the momentum pressure; a large offset may therefore
-increase the step count. See the [moving-square pressure controls](validation%20cases/spheric_test_06/README.md#optional-acoustic-controls).
+increase the step count.
 Disabled cleaning allocates no cleaning buffers. The enabled mode evolves a scalar ψ, initially
 zero, and adds its negative gradient to fluid acceleration. It transports and
 damps velocity-divergence error throughout the fluid, with ψ = 0 on solid and
@@ -165,13 +158,9 @@ also needs the persistent ψ field; it must not silently reset it.
 `result.final_state.divergence_cleaning.psi` contains the final host scalar
 array in `result.final_state.particles` order. ψ is not added to VTKHDF output.
 
-The [moving-square cleaning study](validation%20cases/spheric_test_06/DIVERGENCE_CLEANING.md)
-compares matched-CFL runs at Re = 50, 100 and 150, raw drag and divergence,
-and warm paired timings. The method remains experimental: reduced ringing
+The method remains experimental: reduced ringing on the
+[SPHERIC Test 06 moving square](validation%20cases/spheric_test_06/README.md)
 does not establish accurate transient loads or a validated wall treatment.
-The [160 m/s follow-up](validation%20cases/spheric_test_06/SOUND_SPEED_160.md)
-compares both stock solvers, smaller-timestep controls in both, and optional
-Julia GPU cleaning with matched physical CFL.
 At 160 m/s, the nominal κ = 160 control also worsens startup and total force
 error despite reducing central-window noise; a larger κ is not automatically
 a better configuration. Re = 100 controls at κ = 10 and 40 also worsen the
@@ -281,7 +270,8 @@ Wendland C2, `UpdatedMDBC`, `NoShifting`, and `SymplecticTimeStepping()`.
 Supply the complete floating body in the fine geometry. Maintain a coarse
 kernel support radius of clearance between the hull and the coarse
 exclusion-box faces. Body forces can be sampled independently of the
-particle snapshots. See the [Test 14 Float 2 case](validation%20cases/spheric_test_14/README.md#float-2-with-fixed-3d-variable-resolution).
+particle snapshots. See [test/variable_resolution_floating.jl](test/variable_resolution_floating.jl)
+and [SPHERIC Test 14](validation%20cases/spheric_test_14/README.md).
 
 To attach the patch to a moving or floating body, set `follow` to its
 `GroupMarker`:
@@ -1290,18 +1280,13 @@ pressure encoding, rigid acceleration and mirrored surface velocity are applied
 consistently at the evaluated stages. The planar heave-only locks are also
 supported. Other constrained modes and native multibody dynamics remain
 unsupported. The rotating floating-ghost path also supports a single
-fine-domain body in fixed 3D refinement with `UpdatedMDBC`. See the
-[floating UpdatedMDBC investigation](validation%20cases/spheric_test_14/FLOATING_UPDATED_MDBC.md)
-for matched results and the distinction from geometric no-penetration.
+fine-domain body in fixed 3D refinement with `UpdatedMDBC`.
 `UpdatedMDBCNoPenetration` adds a one-sided near-surface normal contact force.
 It applies equal and opposite forces to fluid and floating neighbors and uses
-the same mirrored no-slip treatment as UpdatedMDBC. See the
-[Test 14 comparison](validation%20cases/spheric_test_14/NO_PENETRATION.md).
-See the [Test 14 heave investigation](validation%20cases/spheric_test_14/MDBC_HEAVE.md)
-for an optional original-mDBC case and matched DBC controls.
-The [full 3D Test 14 case](validation%20cases/spheric_test_14/FULL_3D_MDBC.md)
-uses the experimental masses and centers of gravity, free rigid motion,
-200 Hz histories, physical viscosity, and the synchronized fluid/heave view.
+the same mirrored no-slip treatment as UpdatedMDBC. See
+[SPHERIC Test 14](validation%20cases/spheric_test_14/README.md) for runnable
+3D ([FreeHeave3D.jl](validation%20cases/spheric_test_14/FreeHeave3D.jl)) and
+2D planar ([FreeHeave2D.jl](validation%20cases/spheric_test_14/FreeHeave2D.jl)) cases.
 
 `UpdatedMDBC` provides:
 
@@ -1323,8 +1308,7 @@ uses the experimental masses and centers of gravity, free rigid motion,
   Physical wall velocity remains separate, including in output.
   Viscosity uses the usual coefficient (boundary factor one).
   Earlier moving-square studies used mirrored velocity in continuity; that
-  implementation mismatch is corrected and documented in the
-  [paper audit and new runs](validation%20cases/spheric_test_06/results/updated_mdbc_paper_audit_c160/README.md).
+  implementation mismatch is corrected.
 * Corrections before both interaction stages, including with CUDA graphs, both
   time-stepping schemes, 2D/3D, either precision, and double-position storage.
   Cloned boundary density is not advanced through continuity or clamped by the
@@ -2089,19 +2073,10 @@ pass a simulation's `SimConstants` to
 
 ### Generating the 2D MovingSquare case
 
-The reproducible [SPHERIC Test 06 validation](validation%20cases/spheric_test_06/README.md)
-uses the official motion and separate pressure/viscous drag references at
-Re = 50, 100 and 150, with three particle spacings and full 8 s runs.
-Its [report](validation%20cases/spheric_test_06/REPORT.md) records a failed
-validation for the tested DBC setup, including measured errors, boundary
-penetration, resolution sensitivity and a sound-speed study.
-The follow-up [DualSPHysics comparison](validation%20cases/spheric_test_06/COMPARISON.md)
-includes current field images at all three Reynolds numbers, raw pressure-noise
-metrics, isolated motion/formulation controls, paired whole-solver timings,
-and an assessment of the pressure and wall-treatment changes still needed.
-The [four-edge damping experiment](validation%20cases/spheric_test_06/EDGE_DAMPING.md)
-tests matching box sponges in both solvers at Re = 50, 100 and 150, and measures
-noise reduction separately from changes in mean drag.
+The [SPHERIC Test 06 validation case](validation%20cases/spheric_test_06/README.md)
+([MovingSquare.jl](validation%20cases/spheric_test_06/MovingSquare.jl)) uses the
+official motion and separate pressure/viscous drag reference tables at
+Re = 50, 100 and 150.
 
 `example/MovingSquare2d.jl` generates the closed tank, fluid and moving square
 in memory and runs the GPU solver. Including the file does the same thing.
@@ -4397,7 +4372,7 @@ Measured on `NVIDIA RTX A1000 Laptop GPU` (`sm_86`, Julia 1.12.7, `-t 1,1`, pair
 - **Smoke (`dx = 0.05`, `h = 1.0 dx`, `N = 80,628`, 255 steps, 5 rounds):** `resident_force_stage!` drops `4.14 → 0.72 ms` (**5.7×** coarse) and `4.68 → 0.73 ms` (**6.4×** fine); `exchange fine ← coarse` drops `11.46 → 2.43 ms` (**4.7×**); simulation-thread output drops `0.26–0.31 s → 0.027 s` (**~10×**); whole-solver wall time drops `11.44 s` (pre-port baseline) → **`4.87 s`** (**2.35×**, `1.190×` vs toggles-off with MLS+GC enabled; `|Δz| ≤ 6.9e-9 m`, `rel ΔF ≤ 1.3e-5`).
 - **Denser 3D stencil (`dx = 0.04`, `h = 2.0 dx`, `N = 282,780`, 64 steps, 3 rounds):** `15.47 s` (toggles-off) → **`10.29 s`** (**1.504×** on top of MLS+GC, `step 1.473×`, simulation-thread output `1.72 s → 0.082 s` = **21×** less stall; `|Δz| ≤ 1.7e-9 m`, `rel ΔF ≤ 6.2e-6`).
 
-Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolution_solver.jl), [test/variable_resolution.jl](test/variable_resolution.jl), [test/resolution_attachment.jl](test/resolution_attachment.jl), [test/nested_resolution.jl](test/nested_resolution.jl), and [validation cases/spheric_test_14/test_variable_resolution.jl](validation%20cases/spheric_test_14/test_variable_resolution.jl).
+Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolution_solver.jl), [test/variable_resolution.jl](test/variable_resolution.jl), [test/variable_resolution_floating.jl](test/variable_resolution_floating.jl), [test/resolution_attachment.jl](test/resolution_attachment.jl), and [test/nested_resolution.jl](test/nested_resolution.jl).
   - **Single-pass 3×3 / 4×4 adjugate + determinant & packed `UpdatedMDBCRHS`:**
     Both `mdbc_kernel!` and `updated_ghost_density` compute `det(A)` and the
     adjugate matrix in one 2×2-minor pass (eliminating duplicate determinant

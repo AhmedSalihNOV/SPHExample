@@ -1,0 +1,136 @@
+# SPHERIC Test 04: 2D oscillatory flow over a rippled bed.
+# Requires an NVIDIA GPU with CUDA.
+#
+# Run from the repository root with:
+#     julia --project=gpu_version "gpu_version/validation cases/spheric_test_04/RippledBed.jl"
+using SPHExampleGPU
+using StaticArrays: SVector
+using LinearAlgebra: norm
+
+let
+    Dimensions = 2
+    FloatType = Float32
+
+    oscillation = 1           # Benchmark forcing preset: 1, 2, or 3
+    dx = 0.0025               # Particle spacing [m] (must divide 1.6 m and 0.5 m)
+    boundary_mode = SimpleMDBC # SimpleMDBC or NoMDBC
+
+    length_x = 1.6
+    height = 0.5
+    wavelength = 0.22
+    radius = 0.19
+    period = 8.46
+    amplitude = (0.131, 0.196, 0.294)[oscillation]
+
+    SimConstants = SimulationConstants{FloatType}(Dimensions;
+        dx = dx,
+        ρ₀ = 1000,
+        g = 0,
+        c₀ = 10.0,
+        ν₀ = 1e-6,
+        CFL = 0.2,
+    )
+
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        h = FloatType(2.0 * sqrt(2) * dx),
+    )
+
+    nx = round(Int, length_x / dx)
+    ny = round(Int, height / dx)
+    layers = ceil(Int, SimKernel.H / dx) + 1
+
+    # Build the three circular-arc ripples, top wall, and water column.
+    fluid = SVector{2, Float64}[]
+    walls = SVector{2, Float64}[]
+    offsets = SVector{2, Float64}[]
+    for i in 0:nx-1
+        x = (i + 0.5) * dx
+        from_center = x - length_x / 2
+        from_crest = mod(from_center + wavelength / 2, wavelength) - wavelength / 2
+        u = abs(from_center) < 1.5 * wavelength ? wavelength / 2 - abs(from_crest) : 0.0
+        arc = sqrt(radius^2 - u^2)
+        bed = radius - arc
+        slope = iszero(from_crest) ? 0.0 : -sign(from_crest) * u / arc
+        normal = SVector(-slope, 1.0)
+        normal /= norm(normal)
+        for j in 0:layers-1
+            distance = (j + 0.5) * dx
+            push!(walls, SVector(x, bed - distance), SVector(x, height + distance))
+            push!(offsets, 2 * distance * normal[2] * normal, SVector(0.0, -2 * distance))
+        end
+        for j in 0:ny-1
+            y = bed + (j + 0.5) * dx
+            y < height && push!(fluid, SVector(x, y))
+        end
+    end
+
+    FixedBoundary = if boundary_mode === SimpleMDBC
+        ghosts = [SVector(mod(p[1] + o[1], length_x), p[2] + o[2]) for (p, o) in zip(walls, offsets)]
+        wall_particles = particle_struct_array(walls, SimConstants.ρ₀;
+            GhostPoints = ghosts,
+            GhostNormals = SVector{Dimensions, FloatType}.(offsets),
+        )
+        SPHGeometry{Dimensions, FloatType}(Particles = wall_particles, GroupMarker = 1, Type = Fixed)
+    else
+        SPHGeometry{Dimensions, FloatType}(walls; Density = SimConstants.ρ₀, GroupMarker = 1, Type = Fixed)
+    end
+
+    Water = SPHGeometry{Dimensions, FloatType}(fluid; Density = SimConstants.ρ₀, GroupMarker = 2, Type = Fluid)
+    SimulationGeometry = [FixedBoundary, Water]
+
+    SimMetaData = SimulationMetaData{
+        Dimensions,
+        FloatType,
+        PlanarShifting,
+        NoKernelOutput,
+        boundary_mode,
+        StoreLog,
+    }(
+        SimulationName = "RippledBed",
+        SaveLocation = joinpath(@__DIR__, "runs", "osc$(oscillation)"),
+        SimulationTime = period,
+        OutputTimes = period / 850,
+        OutputVariables = ["Velocity", "Density", "Pressure", "Type"],
+        Periodicity = PeriodicBoundary{Dimensions}(1; min = 0, max = length_x),
+        GPUDoublePosition = true,
+        ExportSingleVTKHDF = true,
+        VisualizeInParaview = true,
+        OpenLogFile = true,
+    )
+
+    ω = 2π / period
+    force_times = collect(range(0.0, SimMetaData.SimulationTime; length = 401))
+    SimExternalForces = ExternalForce{Dimensions, FloatType}(Water.GroupMarker;
+        times = force_times,
+        linear_acceleration = [SVector(amplitude * ω * cos(ω * t), 0.0) for t in force_times],
+    )
+
+    SimViscosity = Laminar()
+    SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
+
+    mkpath(SimMetaData.SaveLocation)
+    CleanUpSimulationFolder(SimMetaData.SaveLocation)
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimKernel = SimKernel,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimExternalForces = SimExternalForces,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+    end
+
+    return SimParticles
+end

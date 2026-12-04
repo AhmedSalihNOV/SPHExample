@@ -258,9 +258,48 @@ if CUDA.functional()
         @test norm(Array(scalar.psi)-expected_psi)/norm(expected_psi) < 5e-4
     end
 
-    include(joinpath(@__DIR__,"..","validation cases","spheric_test_06","case.jl"))
+    function moving_square_smoke_case(; dx=0.1, duration=0.12, interval=0.04, save, graph=true, cfl=0.1)
+        constants = SimulationConstants{Float32}(2; dx, ρ₀=1000.0, g=0.0, c₀=40.0, ν₀=0.01, α=0.0, δᵩ=0.1, CFL=cfl)
+        kernel = SPHKernelInstance{2,Float32}(WendlandC2(); h=Float32(sqrt(2)*dx))
+        nx, ny = round(Int, 10.0 / dx), round(Int, 5.0 / dx)
+        bx0, by0, bn = round(Int, 1.0 / dx), round(Int, 2.0 / dx), round(Int, 1.0 / dx)
+        layers = ceil(Int, Float64(kernel.H) / dx) + 1
+        walls, fluid, body = SVector{2,Float64}[], SVector{2,Float64}[], SVector{2,Float64}[]
+        for j in -layers:ny+layers-1, i in -layers:nx+layers-1
+            p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+            if !(0 <= i < nx && 0 <= j < ny)
+                push!(walls, p)
+            elseif bx0 <= i < bx0 + bn && by0 <= j < by0 + bn
+                push!(body, p)
+            else
+                push!(fluid, p)
+            end
+        end
+        geometry = [
+            SPHGeometry{2,Float32}(walls; Density=constants.ρ₀, GroupMarker=1, Type=Fixed),
+            SPHGeometry{2,Float32}(fluid; Density=constants.ρ₀, GroupMarker=2, Type=Fluid),
+            SPHGeometry{2,Float32}(body; Density=constants.ρ₀, GroupMarker=3, Type=Moving),
+        ]
+        mtimes, mpos, mvel = Float64[], SVector{2,Float64}[], SVector{2,Float64}[]
+        for line in eachline(joinpath(@__DIR__, "..", "validation cases", "spheric_test_06", "reference", "Motion_Body.dat"))
+            s = strip(line)
+            (isempty(s) || !occursin(r"^[+-]?[0-9.]", s)) && continue
+            c = parse.(Float64, split(s))
+            push!(mtimes, c[1]); push!(mpos, SVector(c[4] - 1.5, 0.0)); push!(mvel, SVector(c[3], 0.0))
+        end
+        motion = PrescribedMotion(3; translation=SampledTrajectory(mtimes, mpos; velocities=mvel))
+        times = collect(interval:interval:duration); times[end] = duration
+        metadata = SimulationMetaData{2,Float32,NoShifting,NoKernelOutput,NoMDBC,StoreLog}(
+            SimulationName="MovingSquare", SaveLocation=abspath(save), SimulationTime=duration,
+            OutputTimes=times, VisualizeInParaview=false, OpenLogFile=false, ExportSingleVTKHDF=true,
+            OutputVariables=["Density", "Velocity", "Type", "GroupMarker"],
+            GPUUseGraph=graph, GPUClipTimeStepToOutput=true, GPUDoublePosition=true,
+            GPULegacyTimestep=true, GPUCellSubdivision=1, GPUXCellSubdivision=1,
+            GPURadialInteractions=false, GPUInteractionFastMath=false)
+        return (; geometry, metadata, constants, kernel, motion)
+    end
     function smoke_run(directory; graph=true,cleaning=DivergenceCleaning(),fuse=false)
-        case = SphericTest06.build_case(; dx=0.1,duration=0.12,interval=0.04,save=directory,graph,cfl=0.1)
+        case = moving_square_smoke_case(; dx=0.1,duration=0.12,interval=0.04,save=directory,graph,cfl=0.1)
         case.metadata.GPUInteractionFastMath = fuse
         case.metadata.GPUFusePredictor = fuse
         host = AllocateDataStructures(case.geometry,case.metadata)

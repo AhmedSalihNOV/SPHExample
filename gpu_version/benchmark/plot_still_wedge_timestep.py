@@ -6,7 +6,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-results = Path(__file__).resolve().parents[1] / "validation cases/still_wedge_timestep/results"
+results = Path(__file__).resolve().parent / "still_wedge_timestep_results"
 with (results / "timings.csv").open(newline="") as source:
     rows = list(csv.DictReader(source))
 pairs = {}

@@ -1,7 +1,7 @@
 using SPHExampleGPU, CUDA, CSV, TOML, Statistics, LinearAlgebra
 
-const WORK = mkpath(joinpath(@__DIR__,"..","validation cases","still_wedge_timestep","runs"))
-const RESULTS = mkpath(joinpath(@__DIR__,"..","validation cases","still_wedge_timestep","results"))
+const WORK = mkpath(joinpath(@__DIR__,"still_wedge_timestep_runs"))
+const RESULTS = mkpath(joinpath(@__DIR__,"still_wedge_timestep_results"))
 const EXAMPLE = abspath(joinpath(@__DIR__,"..","example","StillWedgeMDBC.jl"))
 source = read(EXAMPLE,String)
 safe_source = replace(source,r"\nrun_still_wedge\([^\r\n]*\)\s*\z"=>"\n")

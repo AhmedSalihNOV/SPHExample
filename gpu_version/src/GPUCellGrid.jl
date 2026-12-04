@@ -102,6 +102,25 @@ from zero.
     return ifelse(x < zero(T), -u, ifelse(x > zero(T), u, Int32(0)))
 end
 
+# Precomputed exact unsigned division `(magic, shift)` for 31-bit dividends
+# `0 <= n < 2^31` and positive divisors `1 <= d < 2^31`. Replaces software
+# 32-bit `div.u32` (~20 SASS instructions on sm_86) with `mul.wide.u32` + `shr`.
+struct FastU32Div
+    magic::UInt32
+    shift::UInt32
+end
+
+@inline function fast_u32_div(d::UInt32)
+    l = d <= UInt32(1) ? UInt32(0) : UInt32(32) - UInt32(leading_zeros(d - UInt32(1)))
+    shift = UInt32(31) + l
+    num = UInt64(1) << shift
+    m = Base.udiv_int(num + UInt64(d) - UInt64(1), UInt64(d)) % UInt32
+    return FastU32Div(m, shift)
+end
+
+@inline fast_udiv(n::UInt32, fd::FastU32Div) =
+    ((UInt64(n) * UInt64(fd.magic)) >>> fd.shift) % UInt32
+
 """
 Uniform grid description: `origin` is the global cell coordinate of the first
 grid cell (including the margin) and `dims` the number of cells per axis. The
@@ -114,6 +133,12 @@ struct CellGrid{D, R, Rx} <: AbstractCellGrid{D, R, Rx}
     origin::NTuple{D, Int32}
     dims::NTuple{D, Int32}
     ncells::Int32
+    inv_dims::NTuple{2, FastU32Div}
+    @inline function CellGrid{D, R, Rx}(origin::NTuple{D, Int32}, dims::NTuple{D, Int32}, ncells::Int32) where {D, R, Rx}
+        d1 = fast_u32_div(reinterpret(UInt32, max(dims[1], Int32(1))))
+        d2 = D >= 3 ? fast_u32_div(reinterpret(UInt32, max(dims[2], Int32(1)))) : FastU32Div(UInt32(0x80000000), UInt32(31))
+        return new{D, R, Rx}(origin, dims, ncells, (d1, d2))
+    end
 end
 
 # The grid is built on the device. Simulations return this header through the
@@ -590,7 +615,7 @@ Local (0-based) coordinates of linear cell index `c`.
 @inline function local_coords(grid::CellGrid{2}, c::Int32)
     c0 = reinterpret(UInt32, c - Int32(1))
     n1 = reinterpret(UInt32, grid.dims[1])
-    l2 = Base.udiv_int(c0, n1)
+    l2 = fast_udiv(c0, grid.inv_dims[1])
     l1 = c0 - l2 * n1
     return (reinterpret(Int32, l1), reinterpret(Int32, l2))
 end
@@ -599,9 +624,9 @@ end
     c0 = reinterpret(UInt32, c - Int32(1))
     n1 = reinterpret(UInt32, grid.dims[1])
     n2 = reinterpret(UInt32, grid.dims[2])
-    t  = Base.udiv_int(c0, n1)
+    t  = fast_udiv(c0, grid.inv_dims[1])
     l1 = c0 - t * n1
-    l3 = Base.udiv_int(t, n2)
+    l3 = fast_udiv(t, grid.inv_dims[2])
     l2 = t - l3 * n2
     return (reinterpret(Int32, l1), reinterpret(Int32, l2), reinterpret(Int32, l3))
 end
@@ -930,8 +955,9 @@ const CELL_OVERFLOW_SLAB_LEN = 2 + 2 * Int(CELL_OVERFLOW_SLABS)
 @inline cell_local_z(grid::CellGrid{2}, c::Int32) = Int32(0)
 @inline function cell_local_z(grid::CellGrid{3}, c::Int32)
     c <= Int32(1) && return Int32(0)
-    n12 = reinterpret(UInt32, grid.dims[1] * grid.dims[2])
-    return reinterpret(Int32, Base.udiv_int(reinterpret(UInt32, c - Int32(1)), n12))
+    c0 = reinterpret(UInt32, c - Int32(1))
+    t = fast_udiv(c0, grid.inv_dims[1])
+    return reinterpret(Int32, fast_udiv(t, grid.inv_dims[2]))
 end
 @inline function cell_local_z(grid::LoadedBrickGrid{3}, c::Int32)
     c <= Int32(1) && return Int32(0)

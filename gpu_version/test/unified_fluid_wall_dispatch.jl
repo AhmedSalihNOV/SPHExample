@@ -429,4 +429,27 @@ using LinearAlgebra
             @test d.dr_w < 5f-3
         end
     end
+
+    @testset "FastU32Div exact unsigned cell-coordinate division" begin
+        CG = SPHExampleGPU.GPUCellGrid
+        divisors = UInt32[1, 2, 3, 4, 5, 7, 13, 123, 255, 256, 257, 1024, 65535, 65536, 1_000_003, typemax(Int32) % UInt32]
+        dividends = UInt32[0, 1, 2, 3, 7, 122, 123, 124, 1598, 1599, 65535, 65536, 1_000_000, 50_000_000, (typemax(Int32) - 1) % UInt32, typemax(Int32) % UInt32]
+        for d in divisors
+            fd = CG.fast_u32_div(d)
+            for n in dividends
+                @test CG.fast_udiv(n, fd) == Base.udiv_int(n, d)
+            end
+        end
+        g2 = CG.CellGrid{2, 1, 4}((Int32(-5), Int32(-2)), (Int32(123), Int32(13)), Int32(123 * 13))
+        for c in Int32[1, 2, 123, 124, 700, 1599]
+            lx, ly = CG.local_coords(g2, c)
+            @test CG.linear_local(g2, (lx, ly)) == c
+        end
+        g3 = CG.CellGrid{3, 2, 4}((Int32(-3), Int32(-1), Int32(4)), (Int32(37), Int32(19), Int32(11)), Int32(37 * 19 * 11))
+        for c in Int32[1, 37, 38, 37 * 19, 37 * 19 + 1, 37 * 19 * 11]
+            lx, ly, lz = CG.local_coords(g3, c)
+            @test CG.linear_local(g3, (lx, ly, lz)) == c
+            @test CG.cell_local_z(g3, c) == lz
+        end
+    end
 end

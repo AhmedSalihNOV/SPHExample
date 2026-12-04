@@ -622,6 +622,8 @@ are separate page-locked allocations; release them with `free!`.
 mutable struct OutputDownload{D}
     fields::Vector{Symbol}          # `Position` and the downloaded fields, in the order of `buffers`
     buffers::Vector{AbstractVector} # pinned staging buffer (or component view) per field
+    buffer_ptrs::Vector{Ptr{UInt8}} # raw host pointers for type-stable async D2H copies
+    buffer_bytes::Vector{Int}       # byte sizes matching `buffer_ptrs`
     pos4::Any                       # single pinned `Vector{Pos4{3, Float32}}` for canonical Pos4, or `nothing`
     vel_rho::Any                    # single pinned `Vector{VelRho{3, Float32}}` for canonical VelRho, or `nothing`
     acc_rate::Any                   # single pinned `Vector{AccRate{3, Float32}}` for canonical AccRate, or `nothing`
@@ -642,10 +644,17 @@ mutable struct OutputDownload{D}
     grid_fallback::Vector{CartesianIndex{D}}
 end
 
+@inline _raw_buffer_ptr(v::Vector) = isempty(v) ? Ptr{UInt8}(C_NULL) : Ptr{UInt8}(pointer(v))
+@inline _raw_buffer_ptr(::AbstractVector) = Ptr{UInt8}(C_NULL)
+@inline _raw_buffer_bytes(v::Vector) = sizeof(v)
+@inline _raw_buffer_bytes(::AbstractVector) = 0
+
 function OutputDownload{D}(fields, buffers, cid, ghost_index, floating, memory, event,
                            changing_fields, rebuild_count) where {D}
     zero_t = ntuple(_ -> Int32(0), Val(D))
-    return OutputDownload{D}(fields, buffers, nothing, nothing, nothing, cid, ghost_index, floating, memory, event,
+    ptrs = Ptr{UInt8}[_raw_buffer_ptr(b) for b in buffers]
+    nbytes = Int[_raw_buffer_bytes(b) for b in buffers]
+    return OutputDownload{D}(fields, buffers, ptrs, nbytes, nothing, nothing, nothing, cid, ghost_index, floating, memory, event,
         changing_fields, rebuild_count, zero(SVector{D, Float64}),
         Int32[], Int32[], zero_t, zero_t, false, false, CartesianIndex{D}[])
 end
@@ -707,7 +716,9 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
             pinned(eltype(src), length(src))
         end)
     end
-    return OutputDownload{D}(names, buffers, pos4, vel_rho, acc_rate, cid, ghost_index, body_state, memory,
+    buffer_ptrs = Ptr{UInt8}[_raw_buffer_ptr(b) for b in buffers]
+    buffer_bytes = Int[_raw_buffer_bytes(b) for b in buffers]
+    return OutputDownload{D}(names, buffers, buffer_ptrs, buffer_bytes, pos4, vel_rho, acc_rate, cid, ghost_index, body_state, memory,
         CuEvent(CUDA.EVENT_DISABLE_TIMING), changing_fields, nothing, gpu.origin,
         grid_linear, grid_header, zero_t, zero_t, false, false, CartesianIndex{D}[])
 end
@@ -717,6 +728,36 @@ function copy_async!(dst::Vector{T}, src::CuVector{T}) where {T}
     length(dst) == length(src) || throw(DimensionMismatch("host buffer of length $(length(dst)) for $(length(src)) elements"))
     GC.@preserve dst src unsafe_copyto!(pointer(dst), pointer(src), length(src); async = true)
     return dst
+end
+
+@inline function _copy_async_raw!(dst::Ptr{UInt8}, src::CuVector{T}, nbytes::Int) where {T}
+    nbytes == length(src) * sizeof(T) || throw(DimensionMismatch("host buffer of $nbytes bytes for $(length(src) * sizeof(T)) bytes"))
+    nbytes == 0 && return nothing
+    GC.@preserve src unsafe_copyto!(Ptr{T}(dst), pointer(src), length(src); async = true)
+    return nothing
+end
+
+@inline function _copy_gpu_field_async!(dl::OutputDownload, i::Int, f::Symbol, gpu::GPUParticles)
+    ptr = @inbounds dl.buffer_ptrs[i]
+    nb  = @inbounds dl.buffer_bytes[i]
+    if f === :Position && gpu.Position isa CuVector
+        _copy_async_raw!(ptr, gpu.Position, nb)
+    elseif f === :Velocity && gpu.Velocity isa CuVector
+        _copy_async_raw!(ptr, gpu.Velocity, nb)
+    elseif f === :Density && gpu.Density isa CuVector
+        _copy_async_raw!(ptr, gpu.Density, nb)
+    elseif f === :Acceleration && gpu.Acceleration isa CuVector
+        _copy_async_raw!(ptr, gpu.Acceleration, nb)
+    elseif f === :ID
+        _copy_async_raw!(ptr, gpu.ID, nb)
+    elseif f === :Type
+        _copy_async_raw!(ptr, gpu.Type, nb)
+    elseif f === :GroupMarker
+        _copy_async_raw!(ptr, gpu.GroupMarker, nb)
+    else
+        copy_async!(dl.buffers[i], getproperty(gpu, f))
+    end
+    return nothing
 end
 
 """
@@ -749,7 +790,7 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
         if (dl.pos4 === nothing || f !== :Position) &&
                 (dl.vel_rho === nothing || !(f in (:Velocity, :Density))) &&
                 (dl.acc_rate === nothing || f !== :Acceleration)
-            copy_async!(dl.buffers[i], getproperty(gpu, f))
+            GC.@preserve dl _copy_gpu_field_async!(dl, i, f, gpu)
         end
         pending &= pending - UInt(1)
     end
@@ -814,7 +855,9 @@ function host_output_frame(prototype::OutputDownload{D}; fields = nothing) where
     need_ghosts = prototype.ghost_index !== nothing &&
         (selected === nothing || any(f -> f in (:GhostPoints, :GhostNormals), selected))
     zero_t = ntuple(_ -> Int32(0), Val(D))
-    return OutputDownload{D}(prototype.fields, buffers, pos4, vel_rho, acc_rate, similar(prototype.cid),
+    buffer_ptrs = Ptr{UInt8}[_raw_buffer_ptr(b) for b in buffers]
+    buffer_bytes = Int[_raw_buffer_bytes(b) for b in buffers]
+    return OutputDownload{D}(prototype.fields, buffers, buffer_ptrs, buffer_bytes, pos4, vel_rho, acc_rate, similar(prototype.cid),
         need_ghosts ? similar(prototype.ghost_index) : nothing,
         prototype.floating === nothing ? nothing : map(similar, prototype.floating),
         CUDA.HostMemory[], prototype.event, UInt(0), nothing, prototype.origin,
@@ -1826,7 +1869,7 @@ function predictor_outputs(@nospecialize(ctx))
         reuse_predictors = Val(sup.ReusePredictors))
 end
 
-function corrector_outputs(@nospecialize(ctx))
+function corrector_outputs(@nospecialize(ctx); zero_wall_partials::Bool = true)
     (; gpu, sup, cl, SingleNeighbor) = ctx
     position_half, velocity_half = predictor_arrays(sup, gpu)
     density_half = predictor_density(sup, gpu)
@@ -1847,7 +1890,8 @@ function corrector_outputs(@nospecialize(ctx))
         boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
         damping = get(ctx, :damping, ()),
         has_floating = Val(has_floating),
-        store_rate = Val(SingleNeighbor))
+        store_rate = Val(SingleNeighbor),
+        zero_wall_partials = Val(zero_wall_partials))
 end
 
 simulation_pair_signal(::Nothing, particle_count, configuration, integration_blocks; dynamic_partition::Bool = false) = nothing
@@ -2223,7 +2267,20 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     fuse_predictor = get(ctx, :fuse_predictor, false)
     fuse_corrector = get(ctx, :fuse_corrector, false) && sup.FusedStepPartials !== nothing
     squared_partials = fuse_corrector ? sup.FusedStepPartials : nothing
-    squared_nblocks = fuse_corrector ? length(sup.FusedStepPartials) : 0
+    use_unified_fluid_partials = fuse_corrector && cl.partitioned &&
+        get(ctx, :stationary_walls, false) && bforces isa Val{false} &&
+        !floats && FlagShift isa Val{false} && cl.periodicity === nothing &&
+        get(ctx, :open_boundary, nothing) === nothing &&
+        cl.n_fluid > 0 && cl.n_fluid < length(gpu) &&
+        SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion} &&
+        get(ctx, :divergence_cleaning, nothing) === nothing &&
+        get(ctx, :boundary_mode, NoMDBC()) isa Union{NoMDBC, SimpleMDBC}
+    fluid_blocks_u = use_unified_fluid_partials ? cld(cl.n_fluid * typeof(lanes).parameters[1], threads) : 0
+    use_unified_fluid_partials = use_unified_fluid_partials &&
+        fluid_blocks_u >= cld(length(gpu), GPUKernels.ELEMENTWISE_THREADS) &&
+        fluid_blocks_u <= length(sup.FusedStepPartials)
+    squared_nblocks = !fuse_corrector ? 0 :
+        (use_unified_fluid_partials ? fluid_blocks_u : length(sup.FusedStepPartials))
     pair_signal = get(ctx, :pair_signal, sup.PairSignal)
     use_vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu))
     vel_rho = use_vel_rho ? accepted_vel_rho(gpu) : nothing
@@ -2343,7 +2400,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     @phase HourGlass "08 Second NeighborLoop" timed launch_solver_interactions!(
         ctx,position_half,density_half,velocity_half,sup.PosCellsₙ⁺,state; cleaning_half=true,
         pair_signal_precleared=fuse_predictor || fuse_corrector,
-        corrector_output = fuse_corrector ? corrector_outputs(ctx) : nothing)
+        corrector_output = fuse_corrector ? corrector_outputs(ctx; zero_wall_partials = !use_unified_fluid_partials) : nothing)
 
     @phase HourGlass "09 External Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
         gpu.Acceleration, position_half, velocity_half, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
@@ -2677,7 +2734,7 @@ function _launch_step_batch_fast!(ctx::StepContext, state::StepState{T}, pos_ptr
         if use_graph
             remaining = K
             while remaining > 0
-                steps = prevpow(2, min(remaining, 32))
+                steps = prevpow(2, min(remaining, 64))
                 _launch_cached_graph!(state, pos_ptr, generation, steps) ||
                     _capture_step_graph!(ctx, steps, CUDA.capture)
                 remaining -= steps
@@ -2701,7 +2758,7 @@ function launch_step_batch!(@nospecialize(ctx), K::Int, use_graph::Bool, timed::
         if use_graph
             remaining = K
             while remaining > 0
-                steps = prevpow(2, min(remaining, 32))
+                steps = prevpow(2, min(remaining, 64))
                 _launch_cached_graph!(state, pos_ptr, generation, steps) ||
                     _capture_step_graph!(ctx, steps, CUDA.capture)
                 remaining -= steps

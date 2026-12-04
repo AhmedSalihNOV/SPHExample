@@ -58,6 +58,7 @@ using StaticArrays
 using LinearAlgebra
 
 using ..SPHKernels
+using ..AuxiliaryFunctions: llvm_assume
 using ..GPUL2Policy: resolve_l2_window, with_l2_window, set_stream_access_policy!, reset_stream_access_policy!
 using ..SPHViscosityModels
 using ..SPHDensityDiffusionModels
@@ -1051,7 +1052,8 @@ preserving reference pair orientation after sorting periodic sources.
         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
         ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{Radial}, ::Val{ScalarSPS},
         ::Val{FuseReferenceForces}, ::Val{FastMath}, InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal,
-        vel_rho = nothing, owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath}
+        vel_rho = nothing, owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
+        ::Val{UnitRadialScale} = Val(false)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1066,6 +1068,9 @@ preserving reference pair orientation after sorting periodic sources.
     if radial_grad
         if FlagKernel
             kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
+        elseif UnitRadialScale && SimKernel isa SPHKernelInstance{<:WendlandC2}
+            qₘ₂ = q - T(2)
+            radial_factor = qₘ₂ * qₘ₂ * qₘ₂
         else
             radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
         end
@@ -1210,7 +1215,8 @@ end
         interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho = nothing,
         owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
         boundary_visc_factor = SimViscosity isa ArtificialViscosity ? typeof(ρᵢ)(SimViscosity.boundary_factor) : one(typeof(ρᵢ)),
-        ::Val{StationaryFixedJ} = Val(false)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ}
+        ::Val{StationaryFixedJ} = Val(false),
+        ::Val{UnitRadialScale} = Val(false)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ, UnitRadialScale}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1225,6 +1231,9 @@ end
     if radial_grad
         if FlagKernel
             kernel_value, radial_factor = SPHKernels.kernel_value_and_radial_factor(SimKernel, q, dᵢⱼ)
+        elseif UnitRadialScale && SimKernel isa SPHKernelInstance{<:WendlandC2}
+            qₘ₂ = q - T(2)
+            radial_factor = qₘ₂ * qₘ₂ * qₘ₂
         else
             radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
         end
@@ -2329,7 +2338,15 @@ function unified_partitioned_interaction_kernel!(
         inner_diffusion = zero(T)
         diffusion_blocked = false
         pair_rate = zero(T)
+        # In 2D, carry `acc` as two scalar floats instead of an 8-byte `SVector{2, Float32}`
+        # PHI so LLVM keeps them in native f32 registers without i64 pack/unpack per pair.
+        acc_x = zero(T)
+        acc_y = zero(T)
         acc = zero(SVector{D, T})
+        hoist_alpha_grad = (SimKernel isa SPHKernelInstance{<:WendlandC2}) &&
+            (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
+            (SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar}) &&
+            (SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion})
         # In 2D, `unified_partitioned_interaction_kernel!` sits well below the
         # 48-register Ampere bucket, so keeping the already-loaded target state
         # alive across `lanes_sum` avoids reloading (Position, Velocity, Density,
@@ -2422,16 +2439,22 @@ function unified_partitioned_interaction_kernel!(
                                 xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
-                                    dρdt, acc, _, _, _, _, _, inner_diffusion, pair_rate =
+                                    dρdt, Δacc, _, _, _, _, _, inner_diffusion, pair_rate =
                                         partitioned_fluid_fluid_pair(
-                                            dρdt, acc, zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), inner_diffusion, pair_rate,
+                                            dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), inner_diffusion, pair_rate,
                                             i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, zero(T),
                                             Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
                                             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
                                             Val(false), Val(false), Val(Radial), Val(ScalarSPS),
                                             Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, nothing,
                                             pair_signal === nothing ? corrector_output : pair_signal,
-                                            vel_rho, i, c, nothing)
+                                            vel_rho, i, c, nothing, Val(hoist_alpha_grad))
+                                    if D == 2
+                                        acc_x += Δacc[1]
+                                        acc_y += Δacc[2]
+                                    else
+                                        acc += Δacc
+                                    end
                                 end
                             end
                             if walk_bits
@@ -2507,9 +2530,9 @@ function unified_partitioned_interaction_kernel!(
                                         if SimDensityDiffusion isa AbstractFourtakasDiffusion
                                             diffusion_blocked |= !SimDensityDiffusion.full
                                         end
-                                        dρdt, acc, _, _, _, _, _, diffusion_blocked, pair_rate =
+                                        dρdt, Δacc, _, _, _, _, _, diffusion_blocked, pair_rate =
                                             partitioned_general_pair(
-                                                dρdt, acc, zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), diffusion_blocked, pair_rate,
+                                                dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), diffusion_blocked, pair_rate,
                                                 i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, Int32(0), xᵢⱼ, xᵢⱼ²,
                                                 ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, vᵢ, zero(T), c, CellID, own_lo, own_hi, false,
                                                 Density, Velocity, ParticleType, SimParticles,
@@ -2518,7 +2541,13 @@ function unified_partitioned_interaction_kernel!(
                                                 Val(FuseReferenceForces), nothing, nothing, InvDensity, Pressure,
                                                 interaction_mass, ρ₀⁻¹, nothing,
                                                 pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                                i, c, nothing, boundary_visc_factor, Val(true))
+                                                i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad))
+                                        if D == 2
+                                            acc_x += Δacc[1]
+                                            acc_y += Δacc[2]
+                                        else
+                                            acc += Δacc
+                                        end
                                     end
                                 end
                                 j += Int32(K)
@@ -2582,9 +2611,9 @@ function unified_partitioned_interaction_kernel!(
                                     if SimDensityDiffusion isa AbstractFourtakasDiffusion
                                         diffusion_blocked |= !SimDensityDiffusion.full
                                     end
-                                    dρdt, acc, _, _, _, _, _, diffusion_blocked, pair_rate =
+                                    dρdt, Δacc, _, _, _, _, _, diffusion_blocked, pair_rate =
                                         partitioned_general_pair(
-                                            dρdt, acc, zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), diffusion_blocked, pair_rate,
+                                            dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), diffusion_blocked, pair_rate,
                                             i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, Int32(0), xᵢⱼ, xᵢⱼ²,
                                             ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, vᵢ, zero(T), c, CellID, own_lo, own_hi, false,
                                             Density, Velocity, ParticleType, SimParticles,
@@ -2593,7 +2622,13 @@ function unified_partitioned_interaction_kernel!(
                                             Val(FuseReferenceForces), nothing, nothing, InvDensity, Pressure,
                                             interaction_mass, ρ₀⁻¹, nothing,
                                             pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                            i, c, nothing, boundary_visc_factor, Val(true))
+                                            i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad))
+                                    if D == 2
+                                        acc_x += Δacc[1]
+                                        acc_y += Δacc[2]
+                                    else
+                                        acc += Δacc
+                                    end
                                 end
                             end
                             j += Int32(K)
@@ -2607,6 +2642,10 @@ function unified_partitioned_interaction_kernel!(
                     end
                 end
             end
+        end
+
+        if D == 2
+            acc = SVector{D, T}(acc_x, acc_y)
         end
 
         if K > 1
@@ -2630,6 +2669,10 @@ function unified_partitioned_interaction_kernel!(
             type_out = FrozenParticles ? ParticleType[i] : Fluid
             if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
                 dρdt += inner_diffusion
+            end
+            if hoist_alpha_grad
+                dρdt *= SimKernel.αD_grad
+                acc *= SimKernel.αD_grad
             end
             if IncludeGravity
                 acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
@@ -2777,7 +2820,7 @@ function unified_partitioned_interaction_kernel!(
             end
         end
         if tid == Int32(1)
-            if corrector_output !== nothing
+            if corrector_output !== nothing && !(get(corrector_output, :zero_wall_partials, Val(true)) isa Val{false})
                 @inbounds corrector_output.partials[bid] = zero(SVector{4, T})
                 if bid == gridDim().x
                     n_part = length(corrector_output.partials) % Int32
@@ -5009,6 +5052,27 @@ end
 # `dt = CFL * min(dt1, h / (c₀ + visc))`, `Δx += 4 * maxdisp`. Sets the stop
 # flag when the output time is reached (before computing anything) or when
 # the accumulated displacement bound requires a cell list rebuild.
+@inline function _nonneg_sqrt(x::T) where {T <: AbstractFloat}
+    llvm_assume(!(x < zero(T)))
+    return sqrt(x)
+end
+
+@inline function _commit_step!(step::DeviceStep)
+    f = step.f
+    s = step.i
+    @inbounds if s[I_STOP] == STOP_NONE
+        # Assign the deadline exactly on a clipped step, including when this
+        # commit is fused into the final particle kernel. Do not relabel an
+        # overshooting state: every integrator has already used the clipped dt.
+        time = f[F_TIME]
+        dt = f[F_DT]
+        f[F_TIME] = s[I_CLIP_OUTPUT] != 0 && dt >= f[F_TCLIP] - time ? f[F_TCLIP] : time + dt
+        s[I_ITER] += Int32(1)
+        s[I_PHASE] = PHASE_NEED_DT
+    end
+    return nothing
+end
+
 function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c₀::T, h::T,
                         diagnostic_partial, diagnostic_result, stage_sampler,dt_limit, timestep_controller = nothing,
                         ::Val{CommitPrevious} = Val(false), cleaning = nothing, pair_signal = nothing,
@@ -5016,7 +5080,7 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
                         ::Val{NetDispRebuild} = Val(false),
                         squared_partials = nothing) where {T, CommitPrevious, NetDispRebuild}
     if CommitPrevious
-        threadIdx().x == Int32(1) && commit_kernel!(step)
+        threadIdx().x == Int32(1) && _commit_step!(step)
         # The preceding step's particle writes completed in earlier kernels.
         # Publish its clock/phase update before any lane tests the next step.
         sync_threads()
@@ -5049,16 +5113,16 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
         r4 = block_reduce(acc4, step_reduce_max4)
         if threadIdx().x == Int32(1)
             @inbounds begin
-                visc = sqrt(r4[1])
-                dt1 = r4[2] > zero(T) ? sqrt(h / sqrt(r4[2])) : T(Inf)
-                maxdisp = sqrt(r4[3])
+                visc = _nonneg_sqrt(r4[1])
+                dt1 = r4[2] > zero(T) ? _nonneg_sqrt(h / _nonneg_sqrt(r4[2])) : T(Inf)
+                maxdisp = _nonneg_sqrt(r4[3])
                 acoustic = h / acoustic_denominator(r4[4], visc, c₀, h)
                 dt = min(Float64(GPUStepState.controlled_timestep(timestep_controller, CFL * min(dt1, acoustic))), dt_limit)
                 if s[I_CLIP_OUTPUT] != 0
                     dt = min(dt, f[F_TCLIP] - f[F_TIME])
                 end
                 d4 = 4 * maxdisp
-                ov = cell_overflow !== nothing ? load_cell_overflow_coherent(cell_overflow, T) : zero(T)
+                ov = cell_overflow !== nothing ? load_cell_overflow(cell_overflow, T) : zero(T)
                 prev_dx = T(f[F_DX])
                 if NetDispRebuild && cell_overflow !== nothing
                     dx = prev_dx >= rebuild_limit ? prev_dx : T(2) * ov
@@ -5102,7 +5166,7 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
                 dt = min(dt, f[F_TCLIP] - f[F_TIME])
             end
             d4   = 4 * r[3]
-            ov   = cell_overflow !== nothing ? load_cell_overflow_coherent(cell_overflow, T) : zero(T)
+            ov   = cell_overflow !== nothing ? load_cell_overflow(cell_overflow, T) : zero(T)
             prev_dx = T(f[F_DX])
             if NetDispRebuild && cell_overflow !== nothing
                 dx = prev_dx >= rebuild_limit ? prev_dx : T(2) * ov
@@ -5140,7 +5204,7 @@ function finish_squared_kernel!(step::DeviceStep{T}, squared_partials, nblocks::
                                 ::Val{NetDispRebuild}, ::Val{SingleWarp}) where {T, CommitPrevious, NetDispRebuild, SingleWarp}
     tid = threadIdx().x
     if CommitPrevious
-        tid == Int32(1) && commit_kernel!(step)
+        tid == Int32(1) && _commit_step!(step)
         SingleWarp ? CUDA.sync_warp() : sync_threads()
     end
     f = step.f
@@ -5169,16 +5233,16 @@ function finish_squared_kernel!(step::DeviceStep{T}, squared_partials, nblocks::
                       block_reduce_to_thread1(acc4, step_reduce_max4)
     if tid == Int32(1)
         @inbounds begin
-            visc = sqrt(r4[1])
-            dt1 = r4[2] > zero(T) ? sqrt(h / sqrt(r4[2])) : T(Inf)
-            maxdisp = sqrt(r4[3])
+            visc = _nonneg_sqrt(r4[1])
+            dt1 = r4[2] > zero(T) ? _nonneg_sqrt(h / _nonneg_sqrt(r4[2])) : T(Inf)
+            maxdisp = _nonneg_sqrt(r4[3])
             acoustic = h / acoustic_denominator(r4[4], visc, c₀, h)
             dt = min(Float64(GPUStepState.controlled_timestep(timestep_controller, CFL * min(dt1, acoustic))), dt_limit)
             if s[I_CLIP_OUTPUT] != 0
                 dt = min(dt, f[F_TCLIP] - f[F_TIME])
             end
             d4 = 4 * maxdisp
-            ov = cell_overflow !== nothing ? load_cell_overflow_coherent(cell_overflow, T) : zero(T)
+            ov = cell_overflow !== nothing ? load_cell_overflow(cell_overflow, T) : zero(T)
             prev_dx = T(f[F_DX])
             if NetDispRebuild && cell_overflow !== nothing
                 dx = prev_dx >= rebuild_limit ? prev_dx : T(2) * ov
@@ -5265,19 +5329,7 @@ end
 
 # Single thread. Advances the time and the iteration counter after a step ran.
 function commit_kernel!(step::DeviceStep)
-    f = step.f
-    s = step.i
-    @inbounds if s[I_STOP] == STOP_NONE
-        # Assign the deadline exactly on a clipped step, including when this
-        # commit is fused into the final particle kernel. Do not relabel an
-        # overshooting state: every integrator has already used the clipped dt.
-        time = f[F_TIME]
-        dt = f[F_DT]
-        f[F_TIME] = s[I_CLIP_OUTPUT] != 0 && dt >= f[F_TCLIP] - time ? f[F_TCLIP] : time + dt
-        s[I_ITER] += Int32(1)
-        s[I_PHASE] = PHASE_NEED_DT
-    end
-    return nothing
+    return _commit_step!(step)
 end
 
 """

@@ -1405,17 +1405,75 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     buffered frames once `capacity` frames are pending or their data reaches
     `budget_bytes`.
     """
+    function append_grid_geometry_direct!(pts::Vector{Float64}, conn::Vector{Int}, offs::Vector{Int},
+                                          typ::Vector{UInt8}, cdata::Vector{Int},
+                                          cell_edge::Real, UniqueCells::AbstractVector{CartesianIndex{D}}) where {D}
+        D == 2 || D == 3 || error("Dimensionality of UniqueCells must be 2 or 3, got $D")
+        ncells   = length(UniqueCells)
+        ncorners = 2^D
+        npts     = ncorners * ncells
+        p0 = length(pts)
+        c0 = length(conn)
+        o0 = length(offs)
+        t0 = length(typ)
+        d0 = length(cdata)
+        resize!(pts,   p0 + 3 * npts)
+        resize!(conn,  c0 + npts)
+        resize!(offs,  o0 + ncells + 1)
+        resize!(typ,   t0 + ncells)
+        resize!(cdata, d0 + ncells)
+        @inbounds offs[o0 + 1] = 0
+        ncells == 0 && return 0
+
+        mins_v = UniqueCells[1].I
+        maxs_v = mins_v
+        @inbounds for c in 2:ncells
+            ci = UniqueCells[c].I
+            mins_v = min.(mins_v, ci)
+            maxs_v = max.(maxs_v, ci)
+        end
+        mins = mins_v
+        maxs = maxs_v
+        nx   = maxs[1] - mins[1] + 1
+        ny   = D == 3 ? maxs[2] - mins[2] + 1 : 1
+        edge = Float64(cell_edge)
+        vtk_type = D == 2 ? UInt8(9) : UInt8(12)
+
+        @inbounds for c in 1:ncells
+            cell = UniqueCells[c]
+            base = (c - 1) * ncorners
+            id = if D == 2
+                (cell[2] - mins[2]) * nx + (cell[1] - mins[1]) + 1
+            else
+                (cell[3] - mins[3]) * (nx * ny) + (cell[2] - mins[2]) * nx + (cell[1] - mins[1]) + 1
+            end
+            xmin, xmax = (cell[1] - 0.5) * edge, (cell[1] + 0.5) * edge
+            ymin, ymax = (cell[2] - 0.5) * edge, (cell[2] + 0.5) * edge
+            zmin = D == 3 ? (cell[3] - 0.5) * edge : 0.0
+            zmax = D == 3 ? (cell[3] + 0.5) * edge : 0.0
+            pidx = p0 + 3 * base
+            for k in 0:ncorners - 1
+                kk = k & 3
+                pt = base + k + 1
+                pts[pidx + 1] = (kk == 1 || kk == 2) ? xmax : xmin
+                pts[pidx + 2] = kk >= 2 ? ymax : ymin
+                pts[pidx + 3] = k >= 4 ? zmax : zmin
+                pidx += 3
+                conn[c0 + pt] = pt - 1
+            end
+            offs[o0 + c + 1] = base + ncorners
+            typ[t0 + c]      = vtk_type
+            cdata[d0 + c]    = id
+        end
+        return npts
+    end
+
     function append_grid_frame!(w::GridFrameWriter, newStep, cell_edge::Real, UniqueCells::AbstractVector{CartesianIndex{D}}) where {D}
         frame_bytes = grid_frame_bytes(length(UniqueCells), D)
         if w.pending > 0 && frame_bytes > w.budget_bytes - w.pending_bytes
             flush_frames!(w)
         end
-        npts = fill_grid_geometry!(w.buf, cell_edge, UniqueCells)
-        append!(w.pts,   vec(w.buf.points))
-        append!(w.conn,  w.buf.connectivity)
-        append!(w.offs,  w.buf.offsets)
-        append!(w.typ,   w.buf.types)
-        append!(w.cdata, w.buf.cell_data)
+        npts = append_grid_geometry_direct!(w.pts, w.conn, w.offs, w.typ, w.cdata, cell_edge, UniqueCells)
         push!(w.times, Float64(newStep))
         push!(w.frame_npts, npts)
         push!(w.frame_ncells, length(UniqueCells))

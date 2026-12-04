@@ -108,12 +108,12 @@ end
 @inline radial_viscosity(::ZeroViscosity, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance) = zero(x)
 
 @inline function radial_viscosity(::ArtificialViscosity, kernel, constants, v_dot_x::Real, ρᵢ, ρⱼ, inverse_distance)
-    if v_dot_x < zero(v_dot_x)
-        mean_density = (ρᵢ + ρⱼ) / 2
-        μ = kernel.h * v_dot_x * inverse_distance
-        return -constants.m₀ * (-constants.α * constants.c₀ * μ) / mean_density
+    T = typeof(v_dot_x)
+    if v_dot_x < zero(T)
+        coeff = ((T(2) * constants.m₀) * (constants.α * constants.c₀)) * kernel.h
+        return (coeff * (v_dot_x * inverse_distance)) / (ρᵢ + ρⱼ)
     end
-    return zero(v_dot_x)
+    return zero(T)
 end
 
 @inline function radial_viscosity(model::ArtificialViscosity, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance)

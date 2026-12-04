@@ -4297,6 +4297,25 @@ Paired, warmed, alternating A/B solver timings on the RTX A1000 Laptop GPU (`sm_
 
 [example/StillWedgeMDBC.jl](example/StillWedgeMDBC.jl) defaults to `boundary_forces = false` (toggle via `run_still_wedge(boundary_forces = true)`). Focused tests live in [test/unified_fluid_wall_dispatch.jl](test/unified_fluid_wall_dispatch.jl).
 
+- **Radial SFU elimination, stationary-wall specialization, `K`-lane epilogue reductions, and direct-bitmask `ExportGridCells`:**
+  - `radial_density_diffusion` (`SPHDensityDiffusionModels.jl`) now uses precomputed `Cb⁻¹ * γ⁻¹` via `_reference_radial_linear_diff` and cancels the `2 × 1/2` factor, eliminating a per-neighbor SFU `div.approx.ftz.f32` in `GPURadialInteractions = true` runs, while `radial_viscosity(ArtificialViscosity(), ...)` (`SPHViscosityModels.jl`) folds `/ 2` into the loop-invariant coefficient and reuses `v_dot_x * inverse_distance` from `pair_rate`.
+  - `unified_partitioned_interaction_kernel!` (`GPUKernels.jl`, stationary `Fixed` walls) specializes Pass 2 (`StationaryFixedJ = Val(true)`, eliminating `ParticleType[j]` and `Velocity[j]` loads and `vᵢ - vⱼ`) and the Wall block (dropping `Velocity[i]` loads and hoisting `-(ρᵢ * m₀ * αD_grad)` after `lanes_sum`), eliminates the `Int32(length(...))` narrowing throw / `32 B` local-memory frame, stops `K`-lane warp reductions at `offset >= K` in `block_reduce_to_thread1` / `block_update_cell_overflow!`, and reuses already-loaded target state across `lanes_sum` in 2D (`D == 2`) while keeping 3D live ranges tight below the 64-register Ampere cliff.
+  - `enqueue_occupied_cells_gpu!` (`GPUCellGrid.jl`, `SPHCellList.jl`) adds a direct-bitmask D2H fast path for small/medium grids (`nwords <= 512`, up to `16,384` cells), packing the overflow word behind the bitmask, clearing both in one memset, launching only `mark_occupied_bitmask_kernel!` (skipping popcount, scan, and compaction), and decoding set bits via `trailing_zeros` on the writer thread (bit-exact with `occupied_cells_host`, cutting `400`-frame `StillWedgeMDBC` grid export by 1,200 kernel launches, 400 memsets, and 400 D2H copies).
+
+  Paired warmed alternating A/B timings vs `c50df981` (`NVIDIA RTX A1000 Laptop GPU`, `sm_86`, `Float32`, `GPUOriginShift = true`, `Rx = 4`, CUDA graphs, matching step/rebuild/readback counts):
+
+  | Case (`N`) | Mode / Grid | Baseline `c50df981` | Optimized | Speed-Up (`B/A` IQR, wins) |
+  | --- | --- | ---: | ---: | --- |
+  | `StillWedgeMDBC` `dx = 0.02` (`3,027`, 4.0 s solver-only) | `Symplectic`, `bf=false`, `fc=true` | `276.32 ms` | **`261.74 ms`** | **1.051× (+5.1%)**, `[0.8907, 0.9574]`, 7/7 |
+  | `StillWedgeMDBC` `dx = 0.02` (`3,027`, 4.0 s solver-only) | `SingleNeighbor`, `bf=false`, `fc=true` | `187.90 ms` | **`178.69 ms`** | **1.059× (+5.9%)**, `[0.9287, 0.9455]`, 7/7 |
+  | `StillWedgeMDBC` `dx = 0.02` (`3,027`, 4.0 s, 401 frames + grid) | `Symplectic`, full output `[loop / wall]` | `318.87 / 366.91 ms` | **`304.92 / 349.98 ms`** | **1.037× / 1.045×**, `[0.9360, 0.9723]` / `[0.9296, 0.9820]`, 6/7 |
+  | `StillWedgeMDBC` `dx = 0.02` (`3,027`, 4.0 s solver-only) | `Symplectic`, `bf=true`, `fc=true` | `285.04 ms` | **`280.55 ms`** | **1.016× (+1.6%)**, `[0.9734, 0.9902]`, 5/5 |
+  | `StillWedgeMDBC` `dx = 0.01` (`12,000`, 0.5 s solver-only) | `Symplectic`, `bf=false`, `fc=true` | `197.32 ms` | **`181.19 ms`** | **1.088× (+8.8%)**, `[0.9182, 0.9274]`, 5/5 |
+  | `DamBreak3D_dp0.02` (`17,446`, 0.15 s) | `R=1` / `R=2+SphClip`, radial, `bf=false` | `268.01 / 273.31 ms` | **`261.81 / 260.95 ms`** | **1.029× / 1.050×**, 4/5 & 5/5 |
+  | `DamBreak3D_dp0.0085` (`171,496`, 0.02 s) | `R=2+SphClip`, radial / ref, `bf=false` | `704.12 / 713.70 ms` | **`677.02 / 695.96 ms`** | **1.040× / 1.026×**, 5/5 & 5/5 |
+
+  *(For solver-only or coarse-output `StillWedgeMDBC` runs with long intervals between outputs, raising `GPUMaxStepsPerSync = 128` reduces host readbacks `267 → 68` and adds another **1.053× (+5.3%)**, `256.78 → 244.04 ms`, 7/7 wins.)*
+
 ### 2D 128-bit packed `(vx, vy, ρ, P)` (`GPUPackVelRhoP`, opt-in)
 
 `GPUPackVelRhoP = true` (default `false`) packs 2D `Float32` particle velocity, density, and pressure into a canonical 16-byte `VelRhoP{2, Float32}` struct (zero padding waste) for nonperiodic 2D `Float32` `NoMDBC` and `SimpleMDBC` simulations (`Velocity` and `Density` remain zero-allocation views over `gpu.VelRho`, adding 4 bytes/particle over unpacked 2D arrays). Neighbor gathers load `(vⱼ, ρⱼ, Pⱼ)` in a single 128-bit `LDG.E.128` transaction without recomputing `EquationOfStateGamma7` inside pair loops, while predictor, corrector, and mDBC updates keep the packed pressure slot synchronized via 128-bit `STG.E.128` writes. Works with `GPUBoundaryForces = true`, `GPUBoundaryForces = false` (unified Fluid/Wall dispatch), `GPUFuseCorrector`, `GPUFusePredictor`, and `GPUSymmetricInteractions`.

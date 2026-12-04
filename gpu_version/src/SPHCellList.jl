@@ -872,11 +872,12 @@ function collect_download!(frame::OutputDownload{D}, staging::OutputDownload{D};
     frame.grid_gpu_used = false
     empty!(frame.grid_fallback)
     if staging.grid_due
-        if staging.grid_gpu_used && !isempty(staging.grid_header) && staging.grid_header[2] == Int32(0)
-            m = Int(staging.grid_header[1])
-            frame.grid_header[1] = Int32(m)
+        if staging.grid_gpu_used && gpu_occupied_cells_valid(staging.grid_header, staging.grid_linear)
+            h1 = Int(staging.grid_header[1])
+            frame.grid_header[1] = Int32(h1)
             frame.grid_header[2] = Int32(0)
-            m > 0 && copyto!(frame.grid_linear, 1, staging.grid_linear, 1, m)
+            ncopy = h1 < 0 ? (-h1 + 1) : h1
+            ncopy > 0 && copyto!(frame.grid_linear, 1, staging.grid_linear, 1, ncopy)
             frame.grid_box_origin = staging.grid_box_origin
             frame.grid_box_dims = staging.grid_box_dims
             frame.grid_gpu_used = true
@@ -3584,7 +3585,7 @@ function _run_write_frame!(os::_RunOutputState, @nospecialize(job::OutputFrameJo
     SimMetaData.IndexCounter = length(UniqueCells)
     os.output.save_particles(job.counter, job.time; download = dl, staged_slot = os.direct_writer_slabs)
     if SimMetaData.ExportGridCells && dl.grid_due
-        grid_cells = if dl.grid_gpu_used && !isempty(dl.grid_header) && dl.grid_header[2] == Int32(0)
+        grid_cells = if dl.grid_gpu_used && gpu_occupied_cells_valid(dl.grid_header, dl.grid_linear)
             decode_occupied_cells!(os.grid_cells_scratch, dl.grid_linear, Int(dl.grid_header[1]),
                 dl.grid_box_origin, dl.grid_box_dims)
         elseif !isempty(dl.grid_fallback)

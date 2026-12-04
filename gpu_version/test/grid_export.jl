@@ -405,6 +405,32 @@ end
         @test occupied_cells_gpu!(ws3, pts3_dev, inv(0.08f0); grid = cl3.grid, H = 0.08f0) ==
               GRID.occupied_cells_host(pts3, inv(0.08f0))
 
+        # Direct-bitmask fast path (nwords <= DIRECT_BITMASK_MAX_WORDS) matches host
+        # exactly and flags out-of-box outliers via the trailing overflow word.
+        pts2 = [SVector{2, Float32}(0.02f0 * (i % 40), 0.02f0 * (i ÷ 40)) for i in 0:399]
+        pts2_dev = CuArray(pts2)
+        cl2 = CellListWorkspace{2, Float32}(length(pts2); reach = 1, x_reach = 4)
+        GRID.prepare_cell_grid!(cl2, pts2_dev, inv(0.08f0))
+        GRID.sync_cell_grid!(cl2)
+        ws2 = OccupiedCellsWorkspace(length(pts2))
+        b_orig, b_dims, b_ncells = GRID.export_grid_box(cl2.grid, 0.08f0, zero(SVector{2, Float64}), inv(0.08f0))
+        hdr2 = Vector{Int32}(undef, 2)
+        lin2 = Vector{Int32}(undef, length(pts2))
+        @test GRID.enqueue_occupied_cells_gpu!(ws2, lin2, hdr2, pts2_dev, zero(SVector{2, Float64}), inv(0.08f0), b_orig, b_dims, b_ncells)
+        CUDA.synchronize()
+        @test hdr2[1] < Int32(0)
+        @test GRID.gpu_occupied_cells_valid(hdr2, lin2)
+        @test GRID.decode_occupied_cells!(CartesianIndex{2}[], lin2, Int(hdr2[1]), b_orig, b_dims) ==
+              GRID.occupied_cells_host(pts2, inv(0.08f0))
+        pts2[1] = SVector{2, Float32}(50.0f0, 0f0)
+        copyto!(pts2_dev, pts2)
+        @test GRID.enqueue_occupied_cells_gpu!(ws2, lin2, hdr2, pts2_dev, zero(SVector{2, Float64}), inv(0.08f0), b_orig, b_dims, b_ncells)
+        CUDA.synchronize()
+        @test hdr2[1] < Int32(0)
+        @test !GRID.gpu_occupied_cells_valid(hdr2, lin2)
+        @test occupied_cells_gpu!(ws2, pts2_dev, inv(0.08f0); grid = cl2.grid, H = 0.08f0) ==
+              GRID.occupied_cells_host(pts2, inv(0.08f0))
+
         # 2. Independent GridOutputTimes cadence (scalar, vector, empty) + SLIM_OUTPUT_VARIABLES.
         function run_cadence(dir; grid_times, single_file, async, output_vars = copy(SLIM_OUTPUT_VARIABLES))
             D = 3; T = Float32; R = 2

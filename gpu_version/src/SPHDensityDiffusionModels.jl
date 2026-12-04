@@ -202,11 +202,11 @@ end
 Base.@propagate_inbounds function radial_density_diffusion(model::Union{LinearDensityDiffusion, ZeroGravityLinearDensityDiffusion},
                                          kernel, constants, x, d²::T, ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j,
                                          types, factor, inverse_distance) where {T}
-    difference = linear_density_difference(model, constants, x, ρᵢ, ρⱼ)
-    # Both vectors are multiples of x: psi dot grad(W) = -A * factor * |x|^2.
-    contraction = -(T(2) * difference * inverse_distance) * factor * d²
-    inverse_density = T(1//2) * (ρᵢ⁻¹ + ρⱼ⁻¹)
-    value = constants.δᵩ * kernel.h * constants.c₀ * (constants.m₀ * inverse_density) * contraction
+    difference = _reference_radial_linear_diff(model, constants, x, ρᵢ, ρⱼ)
+    # Both vectors are multiples of x: psi dot grad(W) = -2 * difference * inv_d2 * factor * |x|^2,
+    # and the symmetric 1/2 * (ρᵢ⁻¹ + ρⱼ⁻¹) factor cancels the factor of 2.
+    coeff = -((constants.δᵩ * (kernel.h * constants.c₀)) * constants.m₀)
+    value = coeff * ((difference * inverse_distance) * (factor * d²) * (ρᵢ⁻¹ + ρⱼ⁻¹))
     enabled = !(model isa LinearDensityDiffusion) || linear_diffusion_fluid_pair(types, i, j)
     Dᵢ = enabled ? value : zero(T)
     return Dᵢ, -Dᵢ

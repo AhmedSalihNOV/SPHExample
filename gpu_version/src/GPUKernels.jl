@@ -375,15 +375,16 @@ end
     return nothing
 end
 
-@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::Nothing, ov_slot::Int32 = Int32(1)) where {D, TP} = 0.0f0
-@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::T, ov_slot::Int32 = Int32(1)) where {D, TP, T <: Real} = zero(T)
+@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::Nothing, ov_slot::Int32 = Int32(1), known_cell = nothing, known_grid = nothing) where {D, TP} = 0.0f0
+@inline store_pos_cell_overflow!(::Nothing, ::Nothing, i, x::SVector{D, TP}, CellID, gridarg, H::T, ov_slot::Int32 = Int32(1), known_cell = nothing, known_grid = nothing) where {D, TP, T <: Real} = zero(T)
 @inline function store_pos_cell_overflow!(PosCells, cell_overflow, i, x::SVector{D, TP},
-                                          CellID, gridarg, H::T, ov_slot::Int32 = Int32(1)) where {D, TP, T <: Real}
+                                          CellID, gridarg, H::T, ov_slot::Int32 = Int32(1),
+                                          known_cell = nothing, known_grid = nothing) where {D, TP, T <: Real}
     if PosCells === nothing && cell_overflow === nothing
         return zero(T)
     end
-    grid = load_grid(gridarg)
-    @inbounds c = CellID[i]
+    grid = known_grid === nothing ? load_grid(gridarg) : known_grid
+    c = known_cell === nothing ? (@inbounds CellID[i]) : known_cell
     if c == Int32(1)
         PosCells === nothing || (@inbounds PosCells[i] = eltype(PosCells)(zero(x), c))
         return zero(T)
@@ -1208,7 +1209,8 @@ end
         ::Val{FuseReferenceForces}, boundary_data, offsets, InvDensity, Pressure,
         interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho = nothing,
         owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
-        boundary_visc_factor = SimViscosity isa ArtificialViscosity ? typeof(ρᵢ)(SimViscosity.boundary_factor) : one(typeof(ρᵢ))) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces}
+        boundary_visc_factor = SimViscosity isa ArtificialViscosity ? typeof(ρᵢ)(SimViscosity.boundary_factor) : one(typeof(ρᵢ)),
+        ::Val{StationaryFixedJ} = Val(false)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1235,7 +1237,15 @@ end
 
     Pⱼ_packed = zero(T)
     @inbounds begin
-        if vel_rho isa AbstractVector{VelRhoP{2, Float32}} && (boundary_data === nothing || typeⱼ == Fluid)
+        if StationaryFixedJ && boundary_data === nothing
+            if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
+                vrⱼ = load_vel_rho(vel_rho, j)
+                ρⱼ, Pⱼ_packed = vrⱼ.rho, vrⱼ.p
+            else
+                ρⱼ = Density[j]
+            end
+            vⱼ = zero(vᵢ)
+        elseif vel_rho isa AbstractVector{VelRhoP{2, Float32}} && (boundary_data === nothing || typeⱼ == Fluid)
             vrⱼ = load_vel_rho(vel_rho, j)
             vⱼ, ρⱼ, Pⱼ_packed = vrⱼ.vel, vrⱼ.rho, vrⱼ.p
         elseif vel_rho !== nothing && (boundary_data === nothing || typeⱼ == Fluid)
@@ -1248,7 +1258,7 @@ end
         ρⱼ⁻¹   = interaction_inverse_density(InvDensity, j, ρⱼ)
         volume_j = mass_j * ρⱼ⁻¹
     end
-    vᵢⱼ = vᵢ - vⱼ
+    vᵢⱼ = (StationaryFixedJ && boundary_data === nothing) ? vᵢ : (vᵢ - vⱼ)
     need_v_dot_x = (pair_signal !== nothing) || radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosity)
     v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
     need_inv_d2 = (pair_signal !== nothing) ||
@@ -2320,6 +2330,16 @@ function unified_partitioned_interaction_kernel!(
         diffusion_blocked = false
         pair_rate = zero(T)
         acc = zero(SVector{D, T})
+        # In 2D, `unified_partitioned_interaction_kernel!` sits well below the
+        # 48-register Ampere bucket, so keeping the already-loaded target state
+        # alive across `lanes_sum` avoids reloading (Position, Velocity, Density,
+        # CellID, grid) in the fused predictor/corrector epilogue. In 3D, keep
+        # live ranges tight so `R=2 + SphClip` stays below the 64-register cliff.
+        reuse_epilogue_state = (D == 2)
+        pᵢ_pos = zero(SVector{D, T})
+        vᵢ_saved = zero(SVector{D, T})
+        ρᵢ_saved = zero(T)
+        c_saved = Int32(1)
 
         @inbounds if valid && (!FrozenParticles || ParticleType[i] != Frozen)
             pᵢ = load_pair_point(Pairs, i)
@@ -2327,6 +2347,14 @@ function unified_partitioned_interaction_kernel!(
                 Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
             c = pair_cell(pᵢ, CellID, i)
+            if reuse_epilogue_state
+                if Pairs === Position
+                    pᵢ_pos = pᵢ
+                end
+                vᵢ_saved = vᵢ
+                ρᵢ_saved = ρᵢ
+                c_saved = c
+            end
             own_lo = FluidCellStart[c] + Int32(1)
             own_hi = FluidCellStart[c + Int32(1)]
             relᵢ, lzᵢ = use_clip ? pair_rel_and_lz(pᵢ, c, grid, s) : (zero(SVector{D, T}), Int32(0))
@@ -2470,14 +2498,14 @@ function unified_partitioned_interaction_kernel!(
                                 wrem_hi = Int32(0)
                             end
                             while j <= whi
-                                typeⱼ = ParticleType[j]
+                                typeⱼ = FrozenParticles ? ParticleType[j] : Fixed
                                 if !FrozenParticles || typeⱼ != Frozen
                                     xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                     xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                     if xᵢⱼ² <= H²
-                                        wallⱼ = is_wall(typeⱼ)
+                                        wallⱼ = true
                                         if SimDensityDiffusion isa AbstractFourtakasDiffusion
-                                            diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
+                                            diffusion_blocked |= !SimDensityDiffusion.full
                                         end
                                         dρdt, acc, _, _, _, _, _, diffusion_blocked, pair_rate =
                                             partitioned_general_pair(
@@ -2490,7 +2518,7 @@ function unified_partitioned_interaction_kernel!(
                                                 Val(FuseReferenceForces), nothing, nothing, InvDensity, Pressure,
                                                 interaction_mass, ρ₀⁻¹, nothing,
                                                 pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                                i, c, nothing, boundary_visc_factor)
+                                                i, c, nothing, boundary_visc_factor, Val(true))
                                     end
                                 end
                                 j += Int32(K)
@@ -2545,14 +2573,14 @@ function unified_partitioned_interaction_kernel!(
                             wrem_hi = Int32(0)
                         end
                         while j <= whi
-                            typeⱼ = ParticleType[j]
+                            typeⱼ = FrozenParticles ? ParticleType[j] : Fixed
                             if !FrozenParticles || typeⱼ != Frozen
                                 xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
-                                    wallⱼ = is_wall(typeⱼ)
+                                    wallⱼ = true
                                     if SimDensityDiffusion isa AbstractFourtakasDiffusion
-                                        diffusion_blocked |= !SimDensityDiffusion.full && wallⱼ
+                                        diffusion_blocked |= !SimDensityDiffusion.full
                                     end
                                     dρdt, acc, _, _, _, _, _, diffusion_blocked, pair_rate =
                                         partitioned_general_pair(
@@ -2565,7 +2593,7 @@ function unified_partitioned_interaction_kernel!(
                                             Val(FuseReferenceForces), nothing, nothing, InvDensity, Pressure,
                                             interaction_mass, ρ₀⁻¹, nothing,
                                             pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                            i, c, nothing, boundary_visc_factor)
+                                            i, c, nothing, boundary_visc_factor, Val(true))
                                 end
                             end
                             j += Int32(K)
@@ -2588,6 +2616,9 @@ function unified_partitioned_interaction_kernel!(
             end
             dρdt = lanes_sum(dρdt, Val(K))
             acc = lanes_sum(acc, Val(K))
+            if corrector_output !== nothing
+                pair_rate = lanes_max(pair_rate, Val(K))
+            end
         end
 
         pred_ov = zero(T)
@@ -2603,21 +2634,28 @@ function unified_partitioned_interaction_kernel!(
             if IncludeGravity
                 acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
             end
-            acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants, FrozenParticles ? nothing : Val(Fluid))
+            known_state = reuse_epilogue_state ? (Pairs === Position ? pᵢ_pos : nothing, vᵢ_saved, ρᵢ_saved) : nothing
+            known_cell = reuse_epilogue_state ? c_saved : nothing
+            known_grid = reuse_epilogue_state ? grid : nothing
+            acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants,
+                FrozenParticles ? nothing : Val(Fluid), known_state, known_cell, known_grid)
             if corrector_output !== nothing
                 acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
-                    corrector_output, i, acc, dρdt, step, SimKernel, SimConstants, FrozenParticles ? nothing : Val(Fluid))
+                    corrector_output, i, acc, dρdt, step, SimKernel, SimConstants,
+                    FrozenParticles ? nothing : Val(Fluid), known_state, known_cell, known_grid)
                 store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, corrector_output.store_rate)
             else
                 store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
             end
         end
-        block_update_cell_overflow!(predictor_cell_overflow(predictor_output), pred_ov, Int32(2))
-        store_corrector_block_stats!(corrector_output, corr_v2, corr_a2, corr_d2, pair_rate, corr_ov, nothing)
+        block_update_cell_overflow!(predictor_cell_overflow(predictor_output), pred_ov, Int32(2), Val(K))
+        store_corrector_block_stats!(corrector_output, corr_v2, corr_a2, corr_d2, pair_rate, corr_ov, nothing, Val(K))
         store_pair_signal!(pair_signal, pair_rate)
     else
         # Stationary wall block: scan ONLY FluidCellStart for continuity rate.
-        # Zero Wall–Wall pairs, zero momentum ALU, zero wall block reduction.
+        # Zero Wall–Wall pairs, zero momentum ALU, zero wall block reduction,
+        # and stationary wall velocity vᵢ = 0 (skipping Velocity[i] loads and
+        # hoisting `-(ρᵢ * m₀)` out of the inner neighbor loop).
         n_cur = step_particle_count(step, n)
         wbid = bid - fluid_blocks
         wt = (wbid - Int32(1)) * blockDim().x + tid
@@ -2625,11 +2663,13 @@ function unified_partitioned_interaction_kernel!(
         lane = (wt - Int32(1)) % Int32(K)
         i = nf + w
         valid = i <= n_cur
+        wall_radial_wendland = (Radial || FuseReferenceForces) && SimKernel isa SPHKernelInstance{<:WendlandC2}
+        wall_radial = (Radial || FuseReferenceForces) && SPHKernels.has_radial_gradient(SimKernel)
 
         dρdt = zero(T)
-        @inbounds if valid && (!FrozenParticles || ParticleType[i] != Frozen)
+        wall_active = valid && (!FrozenParticles || (@inbounds ParticleType[i] != Frozen))
+        @inbounds if wall_active
             pᵢ = load_pair_point(Pairs, i)
-            vᵢ, ρᵢ = load_neighbor_vel_rho(vel_rho, Velocity, Density, i)
             c = pair_cell(pᵢ, CellID, i)
             relᵢ, lzᵢ = use_clip ? pair_rel_and_lz(pᵢ, c, grid, s) : (zero(SVector{D, T}), Int32(0))
             rel_ok = use_clip ? GPUCellGrid._rel_finite(relᵢ) : false
@@ -2693,13 +2733,15 @@ function unified_partitioned_interaction_kernel!(
                                     q = dᵢⱼ * h⁻¹
                                     vⱼ, ρⱼ = load_neighbor_vel_rho(vel_rho, Velocity, Density, j)
                                     ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
-                                    vᵢⱼ = vᵢ - vⱼ
-                                    if (Radial || FuseReferenceForces) && SPHKernels.has_radial_gradient(SimKernel)
+                                    if wall_radial_wendland
+                                        qₘ₂ = q - T(2)
+                                        dρdt += ρⱼ⁻¹ * ((qₘ₂ * qₘ₂ * qₘ₂) * dot(vⱼ, xᵢⱼ))
+                                    elseif wall_radial
                                         radial_factor = SPHKernels.radial_gradient_factor(SimKernel, q, dᵢⱼ)
-                                        dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * (radial_factor * dot(vᵢⱼ, xᵢⱼ))
+                                        dρdt += ρⱼ⁻¹ * (radial_factor * dot(vⱼ, xᵢⱼ))
                                     else
                                         ∇ᵢWᵢⱼ = ∇Wᵢⱼ(SimKernel, q, xᵢⱼ, dᵢⱼ)
-                                        dρdt += ρᵢ * (m₀ * ρⱼ⁻¹) * dot(vᵢⱼ, ∇ᵢWᵢⱼ)
+                                        dρdt += ρⱼ⁻¹ * dot(vⱼ, ∇ᵢWᵢⱼ)
                                     end
                                 end
                             end
@@ -2721,6 +2763,11 @@ function unified_partitioned_interaction_kernel!(
         end
 
         @inbounds if valid & (lane == Int32(0))
+            if wall_active
+                ρᵢ = vel_rho !== nothing ? load_vel_rho(vel_rho, i).rho : Density[i]
+                scale = wall_radial_wendland ? -(ρᵢ * (m₀ * SimKernel.αD_grad)) : -(ρᵢ * m₀)
+                dρdt *= scale
+            end
             stationary_wall_predict!(predictor_output, i, dρdt, step, SimConstants, Val(FrozenParticles))
             if corrector_output !== nothing
                 stationary_wall_correct!(corrector_output, i, dρdt, step, SimConstants, Val(FrozenParticles))
@@ -2733,7 +2780,7 @@ function unified_partitioned_interaction_kernel!(
             if corrector_output !== nothing
                 @inbounds corrector_output.partials[bid] = zero(SVector{4, T})
                 if bid == gridDim().x
-                    n_part = Int32(length(corrector_output.partials))
+                    n_part = length(corrector_output.partials) % Int32
                     s_idx = bid + Int32(1)
                     while s_idx <= n_part
                         @inbounds corrector_output.partials[s_idx] = zero(SVector{4, T})
@@ -2742,7 +2789,7 @@ function unified_partitioned_interaction_kernel!(
                 end
             end
             if pair_signal isa PairSignalPartials
-                n_ps = Int32(length(pair_signal.values))
+                n_ps = length(pair_signal.values) % Int32
                 if bid <= n_ps
                     @inbounds pair_signal.values[bid] = zero(T)
                 end
@@ -4031,7 +4078,8 @@ end
                                    ::Val{ReusePredictors}, ::Val{Carried},
                                    vel_rho_half = nothing, cell_overflow = nothing,
                                    vel_rho_src = nothing, known_type = nothing,
-                                   ov_slot::Int32 = Int32(1)) where {ReusePredictors, Carried}
+                                   ov_slot::Int32 = Int32(1),
+                                   known_source = nothing, known_cell = nothing, known_grid = nothing) where {ReusePredictors, Carried}
     dt₂       = step_dt(step) / 2
     (; g, ρ₀, c₀) = SimConstants
     T = eltype(Density)
@@ -4060,8 +4108,10 @@ end
             acc += ConstructGravitySVector(acc, g * GravityFactorValue(T, type))
         end
         # the increment is promoted to the precision of the position
-        xₙ⁺ = load_vec(Position, i)
-        vₙ⁺, ρ_old = if vel_rho_src !== nothing
+        xₙ⁺ = (known_source !== nothing && known_source[1] !== nothing) ? known_source[1] : load_vec(Position, i)
+        vₙ⁺, ρ_old = if known_source !== nothing
+            known_source[2], known_source[3]
+        elseif vel_rho_src !== nothing
             vr = load_vel_rho(vel_rho_src, i)
             vr.vel, vr.rho
         else
@@ -4097,7 +4147,7 @@ end
         store_inverse_density!(InvDensity, i, ρ)
         store_pressure!(Pressure, i, particle_pressure(ρ, type, c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
 
-        ov = store_pos_cell_overflow!(PosCellsₙ⁺, cell_overflow, i, xₙ⁺, CellID, gridarg, H, ov_slot)
+        ov = store_pos_cell_overflow!(PosCellsₙ⁺, cell_overflow, i, xₙ⁺, CellID, gridarg, H, ov_slot, known_cell, known_grid)
     end
     return acc, ov
 end
@@ -4105,8 +4155,8 @@ end
 @inline predictor_cell_overflow(::Nothing) = nothing
 @inline predictor_cell_overflow(out) = get(out, :cell_overflow, nothing)
 
-@inline predict_after_gather_overflow!(::Nothing, i, acc, rate, step, constants, known_type = nothing) = (acc, zero(eltype(acc)))
-@inline function predict_after_gather_overflow!(out, i, acc, rate, step, constants, known_type = nothing)
+@inline predict_after_gather_overflow!(::Nothing, i, acc, rate, step, constants, known_type = nothing, known_source = nothing, known_cell = nothing, known_grid = nothing) = (acc, zero(eltype(acc)))
+@inline function predict_after_gather_overflow!(out, i, acc, rate, step, constants, known_type = nothing, known_source = nothing, known_cell = nothing, known_grid = nothing)
     # Preserve the derivative storage conversion for custom models returning wider types.
     acc = convert(eltype(out.source_velocity), acc)
     rate = convert(eltype(out.source_density), rate)
@@ -4115,7 +4165,7 @@ end
         out.source_position, out.source_velocity, out.source_density, out.types, acc, rate, step, constants,
         out.pos_cells, out.cell_ids, out.grid, out.H, get(out, :boundary_mode, NoMDBC()), out.inverse_density, out.pressure,
         out.reuse_predictors, Val(false), get(out, :vel_rho, nothing), cell_overflow,
-        get(out, :source_vel_rho, nothing), known_type, Int32(2))
+        get(out, :source_vel_rho, nothing), known_type, Int32(2), known_source, known_cell, known_grid)
 end
 
 # Lightweight wall predictor sync for stationary ClonedPressureBoundary when
@@ -4200,7 +4250,8 @@ end
     return nothing
 end
 
-@inline function correct_after_gather!(out, i, acc_in, rate_in, step, SimKernel, SimConstants, known_type = nothing)
+@inline function correct_after_gather!(out, i, acc_in, rate_in, step, SimKernel, SimConstants, known_type = nothing,
+                                       known_half = nothing, known_cell = nothing, known_grid = nothing)
     T = eltype(out.density)
     acc_in = convert(eltype(out.velocity), acc_in)
     rate_in = convert(T, rate_in)
@@ -4226,7 +4277,9 @@ end
         else
             load_vec(out.velocity, i), out.density[i]
         end
-        vₙ⁺, ρ_half = if out.vel_rho_half !== nothing
+        vₙ⁺, ρ_half = if known_half !== nothing
+            known_half[2], known_half[3]
+        elseif out.vel_rho_half !== nothing
             vr_h = load_vel_rho(out.vel_rho_half, i)
             vr_h.vel, vr_h.rho
         else
@@ -4259,9 +4312,10 @@ end
                 out.density[i] = ρ
             end
             v2 = dot(v, v)
-            diff_x = SVector{length(v), T}(load_vec(out.position_half, i) - x)
+            x_half = (known_half !== nothing && known_half[1] !== nothing) ? known_half[1] : load_vec(out.position_half, i)
+            diff_x = SVector{length(v), T}(x_half - x)
             d2 = dot(diff_x, diff_x)
-            ov = store_pos_cell_overflow!(out.pos_cells, out.cell_overflow, i, x, out.cell_ids, out.grid, SimKernel.H)
+            ov = store_pos_cell_overflow!(out.pos_cells, out.cell_overflow, i, x, out.cell_ids, out.grid, SimKernel.H, Int32(1), known_cell, known_grid)
             return acc, v2, a2, d2, ov
         else
             if canonical_dst
@@ -4323,7 +4377,6 @@ function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants
     return nothing
 end
 
-@inline store_corrector_block_stats!(::Nothing, v2, a2, d2, pair_rate, ov, block_offset) = nothing
 @inline function _write_corrector_partial!(partials, val::SVector{4, T}, ::Nothing) where {T}
     @inbounds partials[blockIdx().x] = val
     return nothing
@@ -4333,7 +4386,7 @@ end
     return nothing
 end
 @inline function _write_corrector_partial!(partials, val::SVector{4, T}, offset::Int32) where {T}
-    n = Int32(length(partials))
+    n = length(partials) % Int32
     slot = offset + blockIdx().x
     if slot <= n
         @inbounds partials[slot] = val
@@ -4344,17 +4397,30 @@ end
     return nothing
 end
 
+@inline _shfl_down_svec(v::SVector{N, T}, offset::Int32) where {N, T} =
+    SVector{N, T}(ntuple(j -> CUDA.shfl_down_sync(FULL_MASK, v[j], offset), Val(N)))
+
 # Whole-warp block reduction delivering the final reduced value to thread 1 in
 # registers with 1 barrier and 128-256 B of static shared memory (avoiding the
 # 4 KiB partial-warp fallback buffer in generic `block_reduce`).
-@inline function block_reduce_to_thread1(acc::SVector{N, T}, op::O) where {N, T <: Union{Float32, Float64}, O}
+# When `K > 1` divides 32 and only every `K`-th lane holds a nonzero value,
+# the first warp reduction stops at `offset >= K`.
+@inline function block_reduce_to_thread1(acc::SVector{N, T}, op::O, ::Val{K} = Val(1)) where {N, T <: Union{Float32, Float64}, O, K}
     tid = threadIdx().x
     lane = (tid - Int32(1)) & Int32(31)
     warp = (tid - Int32(1)) >>> Int32(5) + Int32(1)
     nwarps = blockDim().x >>> Int32(5)
     shmem = CuStaticSharedArray(SVector{N, T}, REDUCE_THREADS ÷ 32)
 
-    acc = GPUReductions.warp_reduce(acc, op, lane + Int32(1), Int32(32))
+    if K > 1 && K <= 32 && 32 % K == 0
+        offset = Int32(16)
+        while offset >= Int32(K)
+            acc = op(acc, _shfl_down_svec(acc, offset))
+            offset ÷= Int32(2)
+        end
+    else
+        acc = GPUReductions.warp_reduce(acc, op, lane + Int32(1), Int32(32))
+    end
     if lane == Int32(0)
         @inbounds shmem[warp] = acc
     end
@@ -4369,15 +4435,16 @@ end
     return acc
 end
 
-@inline function store_corrector_block_stats!(out::NamedTuple, v2::T, a2::T, d2::T, pair_rate::T, ov::T, block_offset) where {T}
+@inline store_corrector_block_stats!(::Nothing, v2, a2, d2, pair_rate, ov, block_offset, ::Val{K} = Val(1)) where {K} = nothing
+@inline function store_corrector_block_stats!(out::NamedTuple, v2::T, a2::T, d2::T, pair_rate::T, ov::T, block_offset, ::Val{K} = Val(1)) where {T, K}
     if out.cell_overflow !== nothing
-        r5 = block_reduce_to_thread1(SVector{5, T}(v2, a2, d2, pair_rate, ov), step_reduce_max5)
+        r5 = block_reduce_to_thread1(SVector{5, T}(v2, a2, d2, pair_rate, ov), step_reduce_max5, Val(K))
         if threadIdx().x == Int32(1)
             _write_corrector_partial!(out.partials, SVector{4, T}(r5[1], r5[2], r5[3], r5[4]), block_offset)
             update_cell_overflow!(out.cell_overflow, r5[5], Int32(1))
         end
     else
-        r4 = block_reduce_to_thread1(SVector{4, T}(v2, a2, d2, pair_rate), step_reduce_max4)
+        r4 = block_reduce_to_thread1(SVector{4, T}(v2, a2, d2, pair_rate), step_reduce_max4, Val(K))
         if threadIdx().x == Int32(1)
             _write_corrector_partial!(out.partials, r4, block_offset)
         end

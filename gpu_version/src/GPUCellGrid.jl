@@ -49,7 +49,7 @@ using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC
 
 export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGrid, SparseHostGrid, BrickNeighborhood,
        CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
-       OccupiedCellsWorkspace, export_grid_box, enqueue_occupied_cells_gpu!, decode_occupied_cells!, occupied_cells_gpu!,
+       OccupiedCellsWorkspace, export_grid_box, enqueue_occupied_cells_gpu!, decode_occupied_cells!, occupied_cells_gpu!, gpu_occupied_cells_valid,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
        kernel_grid, wall_cell_start, wall_row_mask, wall_mask_row, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
@@ -1017,8 +1017,10 @@ end
 
 # Block-reduce encoded `UInt32` overflow bits across arbitrary 1D block sizes up to 1024
 # (32 warps) before issuing at most one global `atomic_max!` per block.
-@inline block_update_cell_overflow!(::Nothing, ov, slot::Int32 = Int32(1)) = nothing
-@inline function block_update_cell_overflow!(ov_dev::AbstractVector{UInt32}, ov, slot::Int32 = Int32(1))
+# When `K > 1` divides 32 and only every `K`-th lane holds a nonzero value,
+# the first warp reduction stops at `offset >= K`.
+@inline block_update_cell_overflow!(::Nothing, ov, slot::Int32 = Int32(1), ::Val{K} = Val(1)) where {K} = nothing
+@inline function block_update_cell_overflow!(ov_dev::AbstractVector{UInt32}, ov, slot::Int32 = Int32(1), ::Val{K} = Val(1)) where {K}
     bits = overflow_bits(ov)
     if blockDim().x % Int32(32) != Int32(0)
         update_cell_overflow_bits!(ov_dev, bits, slot)
@@ -1029,8 +1031,9 @@ end
     warp = tid ÷ Int32(32) + Int32(1)
     nwarps = blockDim().x ÷ Int32(32)
     shared = CuStaticSharedArray(UInt32, 32)
+    min_off = (K > 1 && K <= 32 && 32 % K == 0) ? Int32(K) : Int32(1)
     offset = Int32(16)
-    while offset > Int32(0)
+    while offset >= min_off
         other = CUDA.shfl_down_sync(UInt32(0xffffffff), bits, offset)
         bits = max(bits, other)
         offset ÷= Int32(2)
@@ -1041,8 +1044,10 @@ end
         bits = lane <= nwarps ? (@inbounds shared[lane]) : UInt32(0)
         offset = Int32(16)
         while offset > Int32(0)
-            other = CUDA.shfl_down_sync(UInt32(0xffffffff), bits, offset)
-            bits = max(bits, other)
+            if offset < nwarps
+                other = CUDA.shfl_down_sync(UInt32(0xffffffff), bits, offset)
+                bits = max(bits, other)
+            end
             offset ÷= Int32(2)
         end
         lane == Int32(1) && update_cell_overflow_bits!(ov_dev, bits, slot)
@@ -4254,6 +4259,18 @@ function export_grid_box(grid::CellGrid{D, R, Rx}, H, origin::SVector{D, Float64
     return ntuple(d -> box_origin[d], Val(D)), ntuple(d -> box_dims[d], Val(D)), ncells
 end
 
+const DIRECT_BITMASK_MAX_WORDS = 512
+
+@inline function gpu_occupied_cells_valid(header::AbstractVector{Int32}, linear::AbstractVector{Int32})
+    isempty(header) && return false
+    h1 = @inbounds header[1]
+    if h1 < Int32(0)
+        nw = Int(-h1)
+        return nw + 1 <= length(linear) && (@inbounds linear[nw + 1]) == Int32(0)
+    end
+    return (@inbounds header[2]) == Int32(0)
+end
+
 function mark_occupied_bitmask_kernel!(bitmask, overflow_flag, Position::AbstractVector{SVector{D, TP}},
                                        origin::SVector{D, Float64}, export_scale,
                                        box_origin::NTuple{D, Int32}, box_dims::NTuple{D, Int32},
@@ -4264,7 +4281,7 @@ function mark_occupied_bitmask_kernel!(bitmask, overflow_flag, Position::Abstrac
         x = Position[i]
         pos = Shifted ? (SVector{D, Float64}(x) + origin) : x
         if !all(isfinite, pos)
-            overflow_flag[1] = Int32(1)
+            overflow_flag[1] = one(eltype(overflow_flag))
             return nothing
         end
         c = cell_coords(pos, export_scale)
@@ -4279,7 +4296,7 @@ function mark_occupied_bitmask_kernel!(bitmask, overflow_flag, Position::Abstrac
             l1 + box_dims[1] * (l2 + box_dims[2] * l3)
         end
         if !in_box
-            overflow_flag[1] = Int32(1)
+            overflow_flag[1] = one(eltype(overflow_flag))
             return nothing
         end
         w = (idx0 >> Int32(5)) + Int32(1)
@@ -4342,12 +4359,32 @@ function enqueue_occupied_cells_gpu!(ws::OccupiedCellsWorkspace,
     n = length(Position)
     (n > 0 && 1 <= box_ncells <= MAX_GPU_OCCUPIED_CELLS) || return false
     nwords = cld(Int(box_ncells), 32)
-    ensure_occupied_capacity!(ws, nwords, n)
     threads = SORT_THREADS
+    shifted = !iszero(origin)
 
+    # Small/medium grids (<= DIRECT_BITMASK_MAX_WORDS * 32 cells): pack the
+    # overflow word right behind the bitmask, clear both in one memset, launch
+    # only `mark_occupied_bitmask_kernel!`, and transfer the tiny raw bitmask
+    # directly into `linear_host` (skipping popcount, scan, compact, and the
+    # separate header D2H copy). `header_host[1] = -Int32(nwords)` signals
+    # direct-bitmask decoding on the writer thread.
+    if nwords <= DIRECT_BITMASK_MAX_WORDS && nwords + 1 <= length(linear_host)
+        ensure_occupied_capacity!(ws, nwords + 1, n)
+        fill!(view(ws.bitmask, 1:(nwords + 1)), UInt32(0))
+        @cuda threads=threads blocks=cld(n, threads) mark_occupied_bitmask_kernel!(
+            ws.bitmask, view(ws.bitmask, (nwords + 1):(nwords + 1)), Position, origin, export_scale,
+            box_origin, box_dims, Val(shifted), Int32(n))
+        @inbounds header_host[1] = -Int32(nwords)
+        @inbounds header_host[2] = Int32(0)
+        GC.@preserve linear_host ws begin
+            unsafe_copyto!(Ptr{UInt32}(pointer(linear_host)), pointer(ws.bitmask), nwords + 1; async = true)
+        end
+        return true
+    end
+
+    ensure_occupied_capacity!(ws, nwords, n)
     fill!(view(ws.bitmask, 1:nwords), UInt32(0))
     fill!(ws.overflow_flag, Int32(0))
-    shifted = !iszero(origin)
     @cuda threads=threads blocks=cld(n, threads) mark_occupied_bitmask_kernel!(
         ws.bitmask, ws.overflow_flag, Position, origin, export_scale,
         box_origin, box_dims, Val(shifted), Int32(n))
@@ -4371,19 +4408,40 @@ end
 """
     decode_occupied_cells!(scratch, linear_cells, count, box_origin, box_dims) -> scratch
 
-Decode `count` ascending 1-based linear cell indices produced by
-`enqueue_occupied_cells_gpu!` into ascending `CartesianIndex{D}` coordinates
-in `scratch` without hashing or sorting.
+Decode `count` ascending 1-based linear cell indices (or `-count` raw bitmask
+`UInt32` words when `count < 0`) produced by `enqueue_occupied_cells_gpu!` into
+ascending `CartesianIndex{D}` coordinates in `scratch` without hashing or sorting.
 """
 function decode_occupied_cells!(scratch::Vector{CartesianIndex{2}}, linear_cells::AbstractVector{Int32},
                                 count::Int, box_origin::NTuple{2, Int32}, box_dims::NTuple{2, Int32})
-    resize!(scratch, count)
     o1, o2 = Int(box_origin[1]), Int(box_origin[2])
     n1 = Int(box_dims[1])
+    if count < 0
+        nwords = -count
+        total = 0
+        @inbounds for w in 1:nwords
+            total += count_ones(reinterpret(UInt32, linear_cells[w]))
+        end
+        resize!(scratch, total)
+        k = 0
+        @inbounds for w in 1:nwords
+            bits = reinterpret(UInt32, linear_cells[w])
+            bits == UInt32(0) && continue
+            word_base = (w - 1) << 5
+            while bits != UInt32(0)
+                c0 = word_base + trailing_zeros(bits)
+                bits &= bits - UInt32(1)
+                k += 1
+                l2, l1 = divrem(c0, n1)
+                scratch[k] = CartesianIndex(o1 + l1, o2 + l2)
+            end
+        end
+        return scratch
+    end
+    resize!(scratch, count)
     @inbounds for k in 1:count
         c0 = Int(linear_cells[k]) - 1
-        l1 = c0 % n1
-        l2 = c0 ÷ n1
+        l2, l1 = divrem(c0, n1)
         scratch[k] = CartesianIndex(o1 + l1, o2 + l2)
     end
     return scratch
@@ -4391,15 +4449,36 @@ end
 
 function decode_occupied_cells!(scratch::Vector{CartesianIndex{3}}, linear_cells::AbstractVector{Int32},
                                 count::Int, box_origin::NTuple{3, Int32}, box_dims::NTuple{3, Int32})
-    resize!(scratch, count)
     o1, o2, o3 = Int(box_origin[1]), Int(box_origin[2]), Int(box_origin[3])
     n1, n2 = Int(box_dims[1]), Int(box_dims[2])
+    if count < 0
+        nwords = -count
+        total = 0
+        @inbounds for w in 1:nwords
+            total += count_ones(reinterpret(UInt32, linear_cells[w]))
+        end
+        resize!(scratch, total)
+        k = 0
+        @inbounds for w in 1:nwords
+            bits = reinterpret(UInt32, linear_cells[w])
+            bits == UInt32(0) && continue
+            word_base = (w - 1) << 5
+            while bits != UInt32(0)
+                c0 = word_base + trailing_zeros(bits)
+                bits &= bits - UInt32(1)
+                k += 1
+                t, l1 = divrem(c0, n1)
+                l3, l2 = divrem(t, n2)
+                scratch[k] = CartesianIndex(o1 + l1, o2 + l2, o3 + l3)
+            end
+        end
+        return scratch
+    end
+    resize!(scratch, count)
     @inbounds for k in 1:count
         c0 = Int(linear_cells[k]) - 1
-        l1 = c0 % n1
-        t  = c0 ÷ n1
-        l2 = t % n2
-        l3 = t ÷ n2
+        t, l1 = divrem(c0, n1)
+        l3, l2 = divrem(t, n2)
         scratch[k] = CartesianIndex(o1 + l1, o2 + l2, o3 + l3)
     end
     return scratch
@@ -4424,7 +4503,7 @@ function occupied_cells_gpu!(ws::OccupiedCellsWorkspace, Position::AbstractVecto
         linear = Vector{Int32}(undef, min(n, Int(box_ncells)))
         if enqueue_occupied_cells_gpu!(ws, linear, header, Position, origin, export_scale, box_origin, box_dims, box_ncells)
             CUDA.synchronize()
-            if header[2] == Int32(0)
+            if gpu_occupied_cells_valid(header, linear)
                 return decode_occupied_cells!(scratch, linear, Int(header[1]), box_origin, box_dims)
             end
         end

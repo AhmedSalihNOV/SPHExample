@@ -4,7 +4,10 @@
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/MovingSquare.jl"
 using SPHExampleGPU
+using SPHExampleGPU.OpenExternalPrograms: AutoOpenParaview
 using StaticArrays: SVector
+using LinearAlgebra: dot
+using HDF5, CSV
 
 let
     Dimensions = 2
@@ -13,6 +16,7 @@ let
     reynolds = 100            # Benchmark Reynolds number: 50, 100, or 150
     dx = 0.0125               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     boundary_mode = NoMDBC    # NoMDBC, SimpleMDBC, or UpdatedMDBC
+    open_paraview = true      # Open particles + drag comparison charts in ParaView
 
     tank_size = SVector(10.0, 5.0)
     body_center = SVector(1.5, 2.5)
@@ -116,7 +120,7 @@ let
         OutputVariables = ["Density", "Pressure", "Velocity", "Type", "GroupMarker"],
         GPUDoublePosition = true,
         ExportSingleVTKHDF = true,
-        VisualizeInParaview = true,
+        VisualizeInParaview = false,
         OpenLogFile = true,
     )
 
@@ -144,6 +148,87 @@ let
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+    end
+
+    # Compute pressure & viscous drag histories from MovingSquare.vtkhdf for ParaView comparison.
+    AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables)
+    c64 = SimulationConstants{Float64}(Dimensions; dx = dx, ρ₀ = Float64(SimConstants.ρ₀),
+        g = Float64(SimConstants.g), c₀ = Float64(SimConstants.c₀), ν₀ = Float64(SimConstants.ν₀),
+        α = Float64(SimConstants.α), δᵩ = Float64(SimConstants.δᵩ),
+        BackgroundPressure = Float64(SimConstants.BackgroundPressure))
+    k64 = SPHKernelInstance{Dimensions, Float64}(WendlandC2(); h = Float64(SimKernel.h))
+    drag_rows = NamedTuple[]
+    h5open(joinpath(SimMetaData.SaveLocation, "MovingSquare.vtkhdf"), "r") do file
+        root = haskey(file, "VTKHDF/Particles") ? file["VTKHDF/Particles"] : file["VTKHDF"]
+        times = read(root["Steps/Values"])
+        offsets = read(root["Steps/PointOffsets"])
+        counts = read(root["NumberOfPoints"])
+        for frame in eachindex(times)
+            cols = offsets[frame] + 1 : offsets[frame] + counts[frame]
+            pos = [SVector{2, Float64}(x[1], x[2]) for x in eachcol(root["Points"][:, cols])]
+            vel = [SVector{2, Float64}(v[1], v[2]) for v in eachcol(root["PointData/Velocity"][:, cols])]
+            rho = Float64.(root["PointData/Density"][cols])
+            types = root["PointData/Type"][cols]
+            markers = root["PointData/GroupMarker"][cols]
+            fluid_cells = Dict{Tuple{Int, Int}, Vector{Int}}()
+            cell(x) = (floor(Int, x[1] / k64.H), floor(Int, x[2] / k64.H))
+            for j in eachindex(types)
+                types[j] == Int(Fluid) && push!(get!(() -> Int[], fluid_cells, cell(pos[j])), j)
+            end
+            pf = zero(SVector{2, Float64})
+            vf = zero(pf)
+            for i in eachindex(types)
+                (markers[i] == Square.GroupMarker && types[i] == Int(Moving)) || continue
+                ix, iy = cell(pos[i])
+                pi = EquationOfStateGamma7(rho[i], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
+                for cy in iy-1:iy+1, cx in ix-1:ix+1
+                    neighbors = get(fluid_cells, (cx, cy), nothing)
+                    neighbors === nothing && continue
+                    for j in neighbors
+                        sep = pos[i] - pos[j]
+                        d2 = dot(sep, sep)
+                        0 < d2 < k64.H² || continue
+                        grad = ∇Wᵢⱼ(k64, sqrt(d2) * k64.h⁻¹, sep)
+                        pj = EquationOfStateGamma7(rho[j], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
+                        pf += -c64.m₀^2 * (pi + pj) / (rho[i] * rho[j]) * grad
+                        visc, _ = compute_viscosity(SimViscosity, k64, c64, nothing, sep,
+                            vel[i] - vel[j], grad, d2, rho[i], rho[j], inv(rho[i]), inv(rho[j]), 1, 2)
+                        vf += c64.m₀ * visc
+                    end
+                end
+            end
+            scale = -2.0 / (c64.ρ₀ * body_size[1])
+            push!(drag_rows, (; time = times[frame], cd_pressure = scale * pf[1], cd_viscous = scale * vf[1]))
+        end
+    end
+    n = round(Int, body_size[1] / dx)
+    re_tag = lpad(string(reynolds), 3, '0')
+    CSV.write(joinpath(SimMetaData.SaveLocation, "Re$(re_tag)_n$(lpad(string(n), 3, '0')).csv"), drag_rows)
+
+    py_path(p) = repr(replace(abspath(p), '\\' => '/'))
+    state_file = joinpath(SimMetaData.SaveLocation, "ForceComparison_Re$(re_tag).py")
+    write(state_file, """
+from pathlib import Path
+from types import SimpleNamespace
+import runpy
+
+args = SimpleNamespace(
+    results=Path($(py_path(SimMetaData.SaveLocation))),
+    output=Path($(py_path(SimMetaData.SaveLocation))),
+    n=$n,
+    component="both",
+    simulation_state=Path($(py_path(joinpath(SimMetaData.SaveLocation, "MovingSquare_SingleVTKHDFStateFile.py")))),
+)
+runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_force_plot.py"))))["make_force_plot"]($reynolds, args)
+""")
+
+    if open_paraview
+        paraview = Sys.which("paraview")
+        if paraview === nothing
+            @warn "paraview not found on PATH; load $state_file in ParaView."
+        else
+            run(`$paraview --state=$state_file`; wait = false)
+        end
     end
 
     return SimParticles

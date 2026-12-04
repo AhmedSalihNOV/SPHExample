@@ -18,4 +18,4 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_04/Ripple
 - `oscillation`: `1`, `2`, or `3` for inviscid velocity amplitudes `0.131`, `0.196`, or `0.294 m/s`.
 - `dx`: particle spacing in metres (default `0.0025`; must divide `1.6` and `0.5`).
 - `boundary_mode`: `SimpleMDBC` (default) or `NoMDBC`.
-- `VisualizeInParaview`: set to `false` for headless/unattended runs.
+- `open_paraview`: opens the combined particle + vortex circulation ParaView state (`circulation_paraview.pvsm` via `compare_circulation.py` and `paraview_circulation.py` when `python` and `pvpython` are on `PATH`, or `RippledBed_SingleVTKHDFStateFile.py` otherwise). Set to `false` for headless runs.

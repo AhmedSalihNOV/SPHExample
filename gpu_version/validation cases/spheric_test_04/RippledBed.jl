@@ -4,6 +4,7 @@
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/spheric_test_04/RippledBed.jl"
 using SPHExampleGPU
+using SPHExampleGPU.OpenExternalPrograms: AutoOpenParaview
 using StaticArrays: SVector
 using LinearAlgebra: norm
 
@@ -11,9 +12,10 @@ let
     Dimensions = 2
     FloatType = Float32
 
-    oscillation = 1           # Benchmark forcing preset: 1, 2, or 3
-    dx = 0.0025               # Particle spacing [m] (must divide 1.6 m and 0.5 m)
+    oscillation = 1            # Benchmark forcing preset: 1, 2, or 3
+    dx = 0.0025                # Particle spacing [m] (must divide 1.6 m and 0.5 m)
     boundary_mode = SimpleMDBC # SimpleMDBC or NoMDBC
+    open_paraview = true       # Open the combined particle + circulation comparison in ParaView
 
     length_x = 1.6
     height = 0.5
@@ -95,7 +97,7 @@ let
         Periodicity = PeriodicBoundary{Dimensions}(1; min = 0, max = length_x),
         GPUDoublePosition = true,
         ExportSingleVTKHDF = true,
-        VisualizeInParaview = true,
+        VisualizeInParaview = false,
         OpenLogFile = true,
     )
 
@@ -130,6 +132,45 @@ let
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+    end
+
+    # Build the ParaView particle + vortex circulation comparison state.
+    speed_max = ceil(1.25 * amplitude; digits = 2)
+    run_summary = join([
+        "RippledBed | SPHERIC Test 04 | osc$(oscillation)",
+        "dx = $(1000 * dx) mm | $(length(fluid)) fluid, $(length(walls)) wall | $(boundary_mode)",
+        "Forcing: U = $(amplitude) m/s, T = $(period) s, c0 = $(SimConstants.c₀) m/s",
+    ], "\n")
+    AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables;
+        color_variable = "Velocity", velocity_range = (0.0, speed_max), run_annotation = run_summary)
+    state_file = joinpath(SimMetaData.SaveLocation, "RippledBed_SingleVTKHDFStateFile.py")
+
+    python = Sys.which("python")
+    pvpython = Sys.which("pvpython")
+    has_python_deps = python !== nothing && success(pipeline(
+        `$python -c "import h5py, numpy, scipy.spatial, scipy.ndimage"`;
+        stdout = devnull, stderr = devnull,
+    ))
+    if has_python_deps && pvpython !== nothing
+        run(`$python $(joinpath(@__DIR__, "compare_circulation.py")) $(SimMetaData.SaveLocation) $oscillation $dx`)
+        open(state_file, "a") do io
+            println(io)
+            write(io, read(joinpath(@__DIR__, "paraview_circulation.py"), String))
+            println(io, "add_circulation_chart(directory, layout1, renderView1, $oscillation, ", repr(string(boundary_mode)), ")")
+        end
+        run(`$pvpython --force-offscreen-rendering $state_file`)
+        state_file = joinpath(SimMetaData.SaveLocation, "circulation_paraview.pvsm")
+    else
+        @info "Skipping circulation chart overlay (requires python with h5py, numpy, scipy and pvpython); using $state_file."
+    end
+
+    if open_paraview
+        paraview = Sys.which("paraview")
+        if paraview === nothing
+            @warn "paraview not found on PATH; load $state_file in ParaView."
+        else
+            run(`$paraview --state=$state_file`; wait = false)
+        end
     end
 
     return SimParticles

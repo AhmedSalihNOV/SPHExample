@@ -20,4 +20,4 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `reynolds`: `50`, `100` (default), or `150`.
 - `dx`: particle spacing in metres (default `0.0125`; must divide `10`, `5`, and `1`).
 - `boundary_mode`: `NoMDBC` (default), `SimpleMDBC`, or `UpdatedMDBC`.
-- `VisualizeInParaview`: set to `false` for headless/unattended runs.
+- `open_paraview`: opens the combined particle + pressure/viscous drag comparison state (`ForceComparison_ReXXX.py` via `paraview_force_plot.py`) against the official finite-difference reference curves. Set to `false` for headless runs.

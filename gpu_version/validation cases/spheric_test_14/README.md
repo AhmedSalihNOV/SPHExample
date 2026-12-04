@@ -26,4 +26,4 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_14/FreeHe
 - `release_name`: `"float1_down"` (default), `"float1_up"`, or `"float2_down"`.
 - `dx`: particle spacing in metres (`0.025` in 3D, `0.0125` in 2D).
 - `boundary_mode`: `UpdatedMDBC` (default), `NoMDBC`, `SimpleMDBC`, or `UpdatedMDBCNoPenetration`.
-- `VisualizeInParaview`: set to `false` for headless/unattended runs.
+- `open_paraview`: opens the combined cutaway particle + synchronized heave comparison state (`FreeHeave_Comparison.py` via `paraview_heave.py`) when the official SPHERIC Test 14 reference files (`Fl1-0p074.txt`, `Fl1+0p76.txt`, `Fl2-0p088.txt`) are present in `reference/`, or the particle state file otherwise. Set to `false` for headless runs.

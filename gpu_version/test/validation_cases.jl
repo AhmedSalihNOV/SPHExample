@@ -100,11 +100,11 @@ if CUDA.functional()
     end
 
     @testset "Validation scripts GPU smoke tests" begin
-        function run_patched_script(script_path, replacements...)
+        function run_patched_script(script_path, expected_state, replacements...)
             mktempdir() do tmpdir
                 src = read(script_path, String)
                 src = replace(src,
-                    "VisualizeInParaview = true" => "VisualizeInParaview = false",
+                    "open_paraview = true" => "open_paraview = false",
                     "OpenLogFile = true" => "OpenLogFile = false",
                     r"SaveLocation = joinpath\(@__DIR__,[^\n]+" => "SaveLocation = $(repr(tmpdir)),",
                     "@__DIR__" => repr(dirname(script_path)),
@@ -116,22 +116,26 @@ if CUDA.functional()
                 end
                 @test length(particles) > 0
                 @test all(isfinite, particles.Density)
+                @test any(name -> isfile(joinpath(tmpdir, name)), expected_state)
             end
         end
 
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_04", "RippledBed.jl"),
+            ("circulation_paraview.pvsm", "RippledBed_SingleVTKHDFStateFile.py"),
             "dx = 0.0025" => "dx = 0.05",
             "SimulationTime = period" => "SimulationTime = 0.02",
             "OutputTimes = period / 850" => "OutputTimes = 0.01",
         )
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_06", "MovingSquare.jl"),
+            ("ForceComparison_Re100.py",),
             "dx = 0.0125" => "dx = 0.1",
             "SimulationTime = 8.0" => "SimulationTime = 0.04",
         )
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave3D.jl"),
+            ("FreeHeave_Comparison.py", "FreeHeave3D_SingleVTKHDFStateFile.py"),
             "dx = 0.025" => "dx = 0.05",
             "half_width = 1.2" => "half_width = 0.8",
             "sponge_width = 0.5" => "sponge_width = 0.2",
@@ -139,6 +143,7 @@ if CUDA.functional()
         )
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave2D.jl"),
+            ("FreeHeave_Comparison.py", "FreeHeave2D_SingleVTKHDFStateFile.py"),
             "dx = 0.0125" => "dx = 0.05",
             "half_width = 8.0" => "half_width = 1.0",
             "sponge_width = 1.0" => "sponge_width = 0.2",

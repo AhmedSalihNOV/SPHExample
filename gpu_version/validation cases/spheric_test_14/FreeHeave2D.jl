@@ -4,9 +4,11 @@
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/spheric_test_14/FreeHeave2D.jl"
 using SPHExampleGPU
+using SPHExampleGPU.OpenExternalPrograms: AutoOpenParaview
 using StaticArrays: SVector
 using StructArrays: StructArray
 using LinearAlgebra: norm
+using CSV
 
 let
     Dimensions = 2
@@ -16,11 +18,12 @@ let
     release_name = "float1_down"
     dx = 0.0125
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, UpdatedMDBC, or UpdatedMDBCNoPenetration
+    open_paraview = true        # Open 2D section + synchronized heave chart in ParaView
 
     releases = Dict(
-        "float1_down" => (radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, cog = 0.090, offset = -0.074),
-        "float1_up"   => (radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, cog = 0.090, offset =  0.076),
-        "float2_down" => (radius = 0.20, corner = 0.15, height = 0.33, draft = 0.230, cog = 0.100, offset = -0.088),
+        "float1_down" => (title = "Float 1, -74 mm release", file = "Fl1-0p074.txt", radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, cog = 0.090, offset = -0.074),
+        "float1_up"   => (title = "Float 1, +76 mm release", file = "Fl1+0p76.txt",  radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, cog = 0.090, offset =  0.076),
+        "float2_down" => (title = "Float 2, -88 mm release", file = "Fl2-0p088.txt", radius = 0.20, corner = 0.15, height = 0.33, draft = 0.230, cog = 0.100, offset = -0.088),
     )
     release = releases[release_name]
 
@@ -141,7 +144,7 @@ let
         OutputVariables = ["Type", "Velocity", "Pressure"],
         GPUDoublePosition = true,
         ExportSingleVTKHDF = true,
-        VisualizeInParaview = true,
+        VisualizeInParaview = false,
         OpenLogFile = true,
     )
 
@@ -169,6 +172,51 @@ let
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+    end
+
+    # Write the synchronized ParaView heave comparison state (or particle-only state if reference data is absent).
+    AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables)
+    state_file = joinpath(SimMetaData.SaveLocation, "FreeHeave2D_SingleVTKHDFStateFile.py")
+    reference_path = joinpath(@__DIR__, "reference", release.file)
+    if isfile(reference_path)
+        records = CSV.File(joinpath(SimMetaData.SaveLocation, "FreeHeave2D_Floating.csv"))
+        history_csv = joinpath(SimMetaData.SaveLocation, "$(release_name).csv")
+        CSV.write(history_csv, (;
+            time = records.Time,
+            heave_mm = 1000 .* (getproperty(records, Symbol("Center:1")) .- equilibrium_center_z),
+            surge_mm = 1000 .* getproperty(records, Symbol("Center:0")),
+            sway_mm = zeros(length(records.Time)),
+        ))
+        write(joinpath(SimMetaData.SaveLocation, "$(release_name).toml"), "dx = $dx\nrelease_time = $pause_time\n")
+
+        py_path(p) = repr(replace(abspath(p), '\\' => '/'))
+        state_file = joinpath(SimMetaData.SaveLocation, "FreeHeave_Comparison.py")
+        write(state_file, """
+from pathlib import Path
+from types import SimpleNamespace
+import runpy
+
+args = SimpleNamespace(
+    particles=Path($(py_path(joinpath(SimMetaData.SaveLocation, "FreeHeave2D.vtkhdf")))),
+    history=Path($(py_path(history_csv))),
+    reference=Path($(py_path(reference_path))),
+    state=Path($(py_path(joinpath(SimMetaData.SaveLocation, "FreeHeave_Comparison.pvsm")))),
+    screenshot=Path($(py_path(joinpath(SimMetaData.SaveLocation, "FreeHeave_Comparison.png")))),
+    title=$(repr("$(release.title) | Cartesian 2D | $(nameof(boundary_mode))")),
+    layout="stacked",
+    planar=True,
+)
+runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_heave.py"))))["build_view"](args)
+""")
+    end
+
+    if open_paraview
+        paraview = Sys.which("paraview")
+        if paraview === nothing
+            @warn "paraview not found on PATH; load $state_file in ParaView."
+        else
+            run(`$paraview --state=$state_file`; wait = false)
+        end
     end
 
     return SimParticles

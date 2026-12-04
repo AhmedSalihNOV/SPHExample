@@ -107,10 +107,11 @@ end
 
 @inline radial_viscosity(::ZeroViscosity, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance) = zero(x)
 
-@inline function radial_viscosity(::ArtificialViscosity, kernel, constants, v_dot_x::Real, ρᵢ, ρⱼ, inverse_distance)
+@inline function radial_viscosity(::ArtificialViscosity, kernel, constants, v_dot_x::Real, ρᵢ, ρⱼ, inverse_distance, ::Val{UnitMass} = Val(false)) where {UnitMass}
     T = typeof(v_dot_x)
     if v_dot_x < zero(T)
-        coeff = ((T(2) * constants.m₀) * (constants.α * constants.c₀)) * kernel.h
+        coeff = UnitMass ? ((T(2) * (constants.α * constants.c₀)) * kernel.h) :
+                           (((T(2) * constants.m₀) * (constants.α * constants.c₀)) * kernel.h)
         return (coeff * (v_dot_x * inverse_distance)) / (ρᵢ + ρⱼ)
     end
     return zero(T)
@@ -125,8 +126,9 @@ end
     return term * v
 end
 
-@inline function radial_viscosity(::Laminar, kernel, constants, d²::Real, v, radial_factor::Real, ρᵢ, ρⱼ, inverse_distance)
-    term = (4 * constants.m₀ * constants.ν₀ * (radial_factor * d²)) * inverse_distance / (ρᵢ + ρⱼ)
+@inline function radial_viscosity(::Laminar, kernel, constants, d²::Real, v, radial_factor::Real, ρᵢ, ρⱼ, inverse_distance, ::Val{UnitMass} = Val(false)) where {UnitMass}
+    coeff = UnitMass ? (4 * constants.ν₀) : (4 * constants.m₀ * constants.ν₀)
+    term = (coeff * (radial_factor * d²)) * inverse_distance / (ρᵢ + ρⱼ)
     return term * v
 end
 

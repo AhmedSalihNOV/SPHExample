@@ -208,17 +208,23 @@ end
 # Standalone calls retain their normal bounds checks.
 Base.@propagate_inbounds function radial_density_diffusion(model::Union{LinearDensityDiffusion, ZeroGravityLinearDensityDiffusion},
                                          kernel, constants, x, d²::T, ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j,
-                                         types, factor, inverse_distance) where {T}
+                                         types, factor, inverse_distance, ::Val{UnitMass} = Val(false)) where {T, UnitMass}
     neg_diff = _neg_radial_linear_diff(model, constants, x, ρᵢ, ρⱼ)
     # Both vectors are multiples of x: psi dot grad(W) = -2 * difference * inv_d2 * factor * |x|^2,
     # and the symmetric 1/2 * (ρᵢ⁻¹ + ρⱼ⁻¹) factor cancels the factor of 2. Using
     # `-difference = (ρᵢ + hydro_coeff * x[end]) - ρⱼ` with positive `coeff` eliminates
     # inner-loop `neg.ftz.f32` instructions.
-    coeff = (constants.δᵩ * (kernel.h * constants.c₀)) * constants.m₀
+    coeff = UnitMass ? (constants.δᵩ * (kernel.h * constants.c₀)) :
+                       ((constants.δᵩ * (kernel.h * constants.c₀)) * constants.m₀)
     value = coeff * ((neg_diff * inverse_distance) * (factor * d²) * (ρᵢ⁻¹ + ρⱼ⁻¹))
     enabled = !(model isa LinearDensityDiffusion) || linear_diffusion_fluid_pair(types, i, j)
     Dᵢ = enabled ? value : zero(T)
     return Dᵢ, -Dᵢ
+end
+
+@inline function radial_density_diffusion(::ZeroDensityDiffusion, kernel, constants,
+                                         x, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j, types, factor, inverse_distance, ::Val{UnitMass}) where {UnitMass}
+    return zero(d²), zero(d²)
 end
 
 @inline function _reference_radial_linear_diff(::ZeroGravityLinearDensityDiffusion, constants, x, ρᵢ, ρⱼ)
@@ -233,11 +239,12 @@ end
 @inline function reference_radial_density_diffusion(
         model::Union{LinearDensityDiffusion, ZeroGravityLinearDensityDiffusion},
         kernel, constants, x, d²::T, ρᵢ, ρⱼ, ρb⁻¹, radial_factor, inverse_distance,
-        both_fluid::Bool) where {T}
+        both_fluid::Bool, ::Val{UnitMass} = Val(false)) where {T, UnitMass}
     neg_diff = _neg_radial_linear_diff(model, constants, x, ρᵢ, ρⱼ)
     # Keep `T(2) * δᵩ` grouped so LLVM does not rewrite `2 * (a * b)` into
     # `fma(a, b, a * b)` inconsistently across `SphClip` specializations.
-    coeff = ((T(2) * constants.δᵩ) * (kernel.h * constants.c₀)) * constants.m₀
+    coeff = UnitMass ? ((T(2) * constants.δᵩ) * (kernel.h * constants.c₀)) :
+                       (((T(2) * constants.δᵩ) * (kernel.h * constants.c₀)) * constants.m₀)
     value = coeff * ((neg_diff * inverse_distance) * (radial_factor * d²) * ρb⁻¹)
     enabled = !(model isa LinearDensityDiffusion) || both_fluid
     return enabled ? value : zero(T)

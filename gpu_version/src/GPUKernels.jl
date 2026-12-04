@@ -1053,7 +1053,7 @@ preserving reference pair orientation after sorting periodic sources.
         ::Val{FlagKernel}, ::Val{FlagShift}, ::Val{Radial}, ::Val{ScalarSPS},
         ::Val{FuseReferenceForces}, ::Val{FastMath}, InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal,
         vel_rho = nothing, owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
-        ::Val{UnitRadialScale} = Val(false)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale}
+        ::Val{UnitRadialScale} = Val(false), ::Val{UnitMass} = Val(false)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1085,7 +1085,8 @@ preserving reference pair orientation after sorting periodic sources.
         vⱼ, ρⱼ, Pⱼ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, j,
             Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
         ρⱼ⁻¹ = interaction_inverse_density(InvDensity, j, ρⱼ)
-        volume_j = m₀ * ρⱼ⁻¹
+        mass_eff = UnitMass ? one(T) : m₀
+        volume_j = mass_eff * ρⱼ⁻¹
     end
     vᵢⱼ = vᵢ - vⱼ
     need_v_dot_x = (pair_signal !== nothing) || radial_grad || (SimViscosity isa ArtificialViscosity)
@@ -1125,13 +1126,13 @@ preserving reference pair orientation after sorting periodic sources.
         # Both endpoints are statically Fluid; bypass ParticleType reads.
         D1, _ = SPHDensityDiffusionModels.radial_density_diffusion(SimDensityDiffusion,
             SimKernel, SimConstants, xᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹,
-            i, j, true, radial_factor, inverse_distance)
+            i, j, true, radial_factor, inverse_distance, Val(UnitMass))
         dρdt += D1
     elseif SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion}
         if radial_grad && !(SimDensityDiffusion isa ZeroDensityDiffusion)
             dρdt += SPHDensityDiffusionModels.reference_radial_density_diffusion(
                 SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρb⁻¹,
-                radial_factor, inverse_distance, true)
+                radial_factor, inverse_distance, true, Val(UnitMass))
         elseif !(SimDensityDiffusion isa ZeroDensityDiffusion)
             D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
                 SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, true, inverse_distance)
@@ -1156,10 +1157,10 @@ preserving reference pair orientation after sorting periodic sources.
 
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
         visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
-            v_dot_x, ρᵢ, ρⱼ, inverse_distance)
+            v_dot_x, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
     elseif laminar_radial
         visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
-            xᵢⱼ², vᵢⱼ, radial_factor, ρᵢ, ρⱼ, inverse_distance)
+            xᵢⱼ², vᵢⱼ, radial_factor, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
     elseif ScalarSPS
         v1 = SPHViscosityModels.scalar_sps_viscosity(SimKernel, SimConstants,
             sgn * xᵢⱼ, sgn * vᵢⱼ, sgn * ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, inverse_distance)
@@ -1176,19 +1177,20 @@ preserving reference pair orientation after sorting periodic sources.
         visc = sgn * v1
     end
 
-    Pfac = (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹)
+    neg_p_scale = -(mass_eff * ρᵢ⁻¹)
     f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
         tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
+    neg_p_term = (Pᵢ + Pⱼ) * (neg_p_scale * ρⱼ⁻¹) - mass_eff * f_ab
     if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
         if defer_grad
-            acc += ((-m₀ * (Pfac + f_ab) + visc) * radial_factor) * xᵢⱼ
+            acc += ((neg_p_term + visc) * radial_factor) * xᵢⱼ
         else
-            acc += (-m₀ * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
+            acc += (neg_p_term + visc) * ∇ᵢWᵢⱼ
         end
     elseif defer_grad
-        acc += ((-m₀ * (Pfac + f_ab)) * radial_factor) * xᵢⱼ + visc
+        acc += (neg_p_term * radial_factor) * xᵢⱼ + visc
     else
-        acc += -m₀ * (Pfac + f_ab) * ∇ᵢWᵢⱼ + visc
+        acc += neg_p_term * ∇ᵢWᵢⱼ + visc
     end
 
     if FlagKernel
@@ -1216,7 +1218,8 @@ end
         owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
         boundary_visc_factor = SimViscosity isa ArtificialViscosity ? typeof(ρᵢ)(SimViscosity.boundary_factor) : one(typeof(ρᵢ)),
         ::Val{StationaryFixedJ} = Val(false),
-        ::Val{UnitRadialScale} = Val(false)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ, UnitRadialScale}
+        ::Val{UnitRadialScale} = Val(false),
+        ::Val{UnitMass} = Val(false)) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1263,7 +1266,7 @@ end
             ρⱼ = Density[j]
             vⱼ = boundary_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
         end
-        mass_j = interaction_particle_mass(interaction_mass, j, m₀)
+        mass_j = UnitMass ? one(T) : interaction_particle_mass(interaction_mass, j, m₀)
         ρⱼ⁻¹   = interaction_inverse_density(InvDensity, j, ρⱼ)
         volume_j = mass_j * ρⱼ⁻¹
     end
@@ -1321,13 +1324,13 @@ end
     elseif Radial
         D1, _ = SPHDensityDiffusionModels.radial_density_diffusion(SimDensityDiffusion,
             SimKernel, SimConstants, xᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹,
-            i, j, ParticleType, radial_factor, inverse_distance)
+            i, j, ParticleType, radial_factor, inverse_distance, Val(UnitMass))
         dρdt += D1
     elseif SimDensityDiffusion isa ZeroGravityLinearDensityDiffusion
         if radial_grad
             dρdt += SPHDensityDiffusionModels.reference_radial_density_diffusion(
                 SimDensityDiffusion, SimKernel, SimConstants, xᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρb⁻¹,
-                radial_factor, inverse_distance, true)
+                radial_factor, inverse_distance, true, Val(UnitMass))
         else
             D1, _ = compute_density_diffusion(SimDensityDiffusion, SimKernel, SimConstants,
                 SimParticles, xᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρᵢ, ρⱼ, ρᵢ⁻¹, ρb⁻¹, ia, ja, ParticleType, inverse_distance)
@@ -1356,10 +1359,10 @@ end
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
             visc_v_dot_x = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
-                visc_v_dot_x, ρᵢ, ρⱼ, inverse_distance)
+                visc_v_dot_x, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
         elseif laminar_radial
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
-                xᵢⱼ², viscous_velocity, radial_factor, ρᵢ, ρⱼ, inverse_distance)
+                xᵢⱼ², viscous_velocity, radial_factor, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
         elseif ScalarSPS
             v1 = SPHViscosityModels.scalar_sps_viscosity(SimKernel, SimConstants,
                 sgn * xᵢⱼ, sgn * viscous_velocity, sgn * ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, inverse_distance)
@@ -1379,22 +1382,23 @@ end
         if SimViscosity isa ArtificialViscosity && (wallᵢ || wallⱼ)
             visc *= boundary_visc_factor
         end
-        interaction_mass === nothing || (visc *= mass_j / m₀)
+        (UnitMass || interaction_mass === nothing) || (visc *= mass_j / m₀)
         Pⱼ = (vel_rho isa AbstractVector{VelRhoP{2, Float32}} && (boundary_data === nothing || typeⱼ == Fluid)) ?
             Pⱼ_packed : interaction_pressure(Pressure, j, ρⱼ, typeⱼ, c₀, ρ₀, boundary_data, ρ₀⁻¹, BackgroundPressure)
-        Pfac = (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹)
+        neg_p_scale = -(mass_j * ρᵢ⁻¹)
         f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
             tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
+        neg_p_term = (Pᵢ + Pⱼ) * (neg_p_scale * ρⱼ⁻¹) - mass_j * f_ab
         if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
             if defer_grad
-                acc += ((-mass_j * (Pfac + f_ab) + visc) * radial_factor) * xᵢⱼ
+                acc += ((neg_p_term + visc) * radial_factor) * xᵢⱼ
             else
-                acc += (-mass_j * (Pfac + f_ab) + visc) * ∇ᵢWᵢⱼ
+                acc += (neg_p_term + visc) * ∇ᵢWᵢⱼ
             end
         elseif defer_grad
-            acc += ((-mass_j * (Pfac + f_ab)) * radial_factor) * xᵢⱼ + visc
+            acc += (neg_p_term * radial_factor) * xᵢⱼ + visc
         else
-            acc += -mass_j * (Pfac + f_ab) * ∇ᵢWᵢⱼ + visc
+            acc += neg_p_term * ∇ᵢWᵢⱼ + visc
         end
     end
 
@@ -2347,6 +2351,8 @@ function unified_partitioned_interaction_kernel!(
             (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
             (SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar}) &&
             (SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion})
+        hoist_m0 = (D == 2) && hoist_alpha_grad && interaction_mass === nothing &&
+            (SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion})
         # In 2D, `unified_partitioned_interaction_kernel!` sits well below the
         # 48-register Ampere bucket, so keeping the already-loaded target state
         # alive across `lanes_sum` avoids reloading (Position, Velocity, Density,
@@ -2448,7 +2454,7 @@ function unified_partitioned_interaction_kernel!(
                                             Val(false), Val(false), Val(Radial), Val(ScalarSPS),
                                             Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, nothing,
                                             pair_signal === nothing ? corrector_output : pair_signal,
-                                            vel_rho, i, c, nothing, Val(hoist_alpha_grad))
+                                            vel_rho, i, c, nothing, Val(hoist_alpha_grad), Val(hoist_m0))
                                     if D == 2
                                         acc_x += Δacc[1]
                                         acc_y += Δacc[2]
@@ -2541,7 +2547,7 @@ function unified_partitioned_interaction_kernel!(
                                                 Val(FuseReferenceForces), nothing, nothing, InvDensity, Pressure,
                                                 interaction_mass, ρ₀⁻¹, nothing,
                                                 pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                                i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad))
+                                                i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad), Val(hoist_m0))
                                         if D == 2
                                             acc_x += Δacc[1]
                                             acc_y += Δacc[2]
@@ -2622,7 +2628,7 @@ function unified_partitioned_interaction_kernel!(
                                             Val(FuseReferenceForces), nothing, nothing, InvDensity, Pressure,
                                             interaction_mass, ρ₀⁻¹, nothing,
                                             pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                            i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad))
+                                            i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad), Val(hoist_m0))
                                     if D == 2
                                         acc_x += Δacc[1]
                                         acc_y += Δacc[2]
@@ -2671,8 +2677,9 @@ function unified_partitioned_interaction_kernel!(
                 dρdt += inner_diffusion
             end
             if hoist_alpha_grad
-                dρdt *= SimKernel.αD_grad
-                acc *= SimKernel.αD_grad
+                scale = hoist_m0 ? (m₀ * SimKernel.αD_grad) : SimKernel.αD_grad
+                dρdt *= scale
+                acc *= scale
             end
             if IncludeGravity
                 acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
@@ -4420,22 +4427,40 @@ function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants
     return nothing
 end
 
+# 16-byte aligned vector load/store for `CuDeviceVector{SVector{4, Float32}}`
+# block partials, turning 4 scalar `LDG.E.32`/`STG.E.32` ops into 1 `LDG.E.128`/`STG.E.128`.
+@inline function _load_partial4(partials::CuDeviceVector{SVector{4, Float32}, AS}, idx::Integer) where {AS}
+    V = NTuple{4, VecElement{Float32}}
+    ptr = reinterpret(Core.LLVMPtr{V, AS}, pointer(partials))
+    v = unsafe_load(ptr, idx, Val(16))
+    return SVector{4, Float32}(v[1].value, v[2].value, v[3].value, v[4].value)
+end
+@inline _load_partial4(partials, idx::Integer) = @inbounds partials[idx]
+
+@inline function _store_partial4!(partials::CuDeviceVector{SVector{4, Float32}, AS}, idx::Integer, val::SVector{4, Float32}) where {AS}
+    V = NTuple{4, VecElement{Float32}}
+    ptr = reinterpret(Core.LLVMPtr{V, AS}, pointer(partials))
+    unsafe_store!(ptr, (VecElement(val[1]), VecElement(val[2]), VecElement(val[3]), VecElement(val[4])), idx, Val(16))
+    return nothing
+end
+@inline _store_partial4!(partials, idx::Integer, val) = (@inbounds partials[idx] = val; nothing)
+
 @inline function _write_corrector_partial!(partials, val::SVector{4, T}, ::Nothing) where {T}
-    @inbounds partials[blockIdx().x] = val
+    _store_partial4!(partials, blockIdx().x, val)
     return nothing
 end
 @inline function _write_corrector_partial!(partials, val::SVector{4, T}, off::DisjointPairOffset) where {T}
-    @inbounds partials[off.offset + blockIdx().x] = val
+    _store_partial4!(partials, off.offset + blockIdx().x, val)
     return nothing
 end
 @inline function _write_corrector_partial!(partials, val::SVector{4, T}, offset::Int32) where {T}
     n = length(partials) % Int32
     slot = offset + blockIdx().x
     if slot <= n
-        @inbounds partials[slot] = val
+        _store_partial4!(partials, slot, val)
     else
         wrap = slot - n
-        @inbounds partials[wrap] = step_reduce_max4(partials[wrap], val)
+        _store_partial4!(partials, wrap, step_reduce_max4(_load_partial4(partials, wrap), val))
     end
     return nothing
 end
@@ -5014,7 +5039,7 @@ function squared_step_reduction_kernel!(partials::CuDeviceVector{SVector{4, T}, 
          (blockIdx().x == Int32(1) && threadIdx().x == Int32(1) ? (@inbounds pair_signal[1]) : zero(T)))
     r = block_reduce_to_thread1(SVector{4, T}(acc[1], acc[2], acc[3], max(acc[4], ps)), step_reduce_max4)
     if threadIdx().x == Int32(1)
-        @inbounds partials[blockIdx().x] = r
+        _store_partial4!(partials, blockIdx().x, r)
     end
     return nothing
 end
@@ -5107,7 +5132,7 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
         acc4 = SVector{4, T}(zero(T), zero(T), zero(T), zero(T))
         b = threadIdx().x
         @inbounds while b <= nblocks
-            acc4 = step_reduce_max4(acc4, squared_partials[b])
+            acc4 = step_reduce_max4(acc4, _load_partial4(squared_partials, b))
             b += blockDim().x
         end
         r4 = block_reduce(acc4, step_reduce_max4)
@@ -5226,7 +5251,7 @@ function finish_squared_kernel!(step::DeviceStep{T}, squared_partials, nblocks::
     b = tid
     stride = SingleWarp ? Int32(32) : blockDim().x
     @inbounds while b <= nblocks
-        acc4 = step_reduce_max4(acc4, squared_partials[b])
+        acc4 = step_reduce_max4(acc4, _load_partial4(squared_partials, b))
         b += stride
     end
     r4 = SingleWarp ? GPUReductions.warp_reduce(acc4, step_reduce_max4, tid, Int32(32)) :

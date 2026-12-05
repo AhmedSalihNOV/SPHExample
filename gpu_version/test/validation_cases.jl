@@ -158,6 +158,13 @@ if CUDA.functional()
             "sim_time = 7.5" => "sim_time = 0.06",
         )
         run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_13", "PerforatedBreakwater.jl"),
+            ("BreakwaterComparison_n1.py",),
+            "boundary_mode = UpdatedMDBC" => "boundary_mode = SimpleMDBC",
+            "dx = 0.005" => "dx = 0.01",
+            "sim_time = 7.5" => "sim_time = 0.06",
+        )
+        run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave3D.jl"),
             ("FreeHeave_Comparison.py", "FreeHeave3D_SingleVTKHDFStateFile.py"),
             "dx = 0.025" => "dx = 0.05",

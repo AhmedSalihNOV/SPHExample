@@ -26,4 +26,5 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_13/Perfor
 
 - `breakwater`: `1` (2-hole breakwater, default) or `2` (3-hole breakwater).
 - `dx`: particle spacing in metres (`0.005` default; `0.0035` matches the official benchmark discretization).
+- `boundary_mode`: `UpdatedMDBC` (default), `SimpleMDBC`, or `NoMDBC`. `UpdatedMDBC` projects every wall particle onto its nearest physical fluid surface (clamping slot-adjacent ghosts inside the slot interior while preserving exact `GhostNormals = xg - xb`) and noticeably improves front-face dynamic pressure accuracy relative to `NoMDBC`.
 - `open_paraview`: opens the combined animated breakwater view + three side-by-side wall dynamic pressure charts (`BreakwaterComparison_nX.py` via [paraview_pressure_plot.py](paraview_pressure_plot.py)). Set to `false` for headless runs.

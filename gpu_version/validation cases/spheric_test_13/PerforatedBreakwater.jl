@@ -8,6 +8,7 @@ using SPHExampleGPU
 
 let
     SVector = SPHExampleGPU.SVector
+    StructArray = SPHExampleGPU.StructArray
     AutoOpenParaview = SPHExampleGPU.AutoOpenParaview
     h5open = SPHExampleGPU.ProduceHDFVTK.HDF5.h5open
     CSV = SPHExampleGPU.SimulationGeometry.CSV
@@ -15,9 +16,10 @@ let
     Dimensions = 2
     FloatType = Float32
 
-    breakwater = 1            # 1 (2 holes, B=0.20 m, H=0.08 m, T=1.2 s) or 2 (3 holes, B=0.15 m, H=0.10 m, T=1.0 s)
-    dx = 0.005                # Particle spacing [m] (official paper uses 0.0035; 0.005 is faster and resolves all slots)
-    open_paraview = true      # Open animated breakwater + 3-wall pressure comparison in ParaView
+    breakwater = 1              # 1 (2 holes, B=0.20 m, H=0.08 m, T=1.2 s) or 2 (3 holes, B=0.15 m, H=0.10 m, T=1.0 s)
+    dx = 0.005                  # Particle spacing [m] (official paper uses 0.0035; 0.005 is faster and resolves all slots)
+    boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC
+    open_paraview = true        # Open animated breakwater + 3-wall pressure comparison in ParaView
 
     cases = Dict(
         1 => (tag = "n1", holes = 2, B = 0.20, b_prime = 0.08, H_wave = 0.08, T_wave = 1.2, sim_time = 7.5),
@@ -73,7 +75,7 @@ let
         z = (iz + 0.5) * dx
         if z < 0.0
             push!(fixed_pts, SVector(x, z))
-        elseif -wall_thick <= x <= 0.0 && z >= dx && z <= z_wall_top
+        elseif -wall_thick <= x <= 0.0 && z >= 0.0 && z <= z_wall_top
             push!(piston_pts, SVector(x, z))
         elseif 0.0 < x < L && z <= d
             push!(fluid_pts, SVector(x, z))
@@ -95,8 +97,77 @@ let
     end
 
     hydro(pts) = hydrostatic_density(pts, SimConstants; water_level = d)
-    FixedWalls = SPHGeometry{Dimensions, FloatType}(fixed_pts; Density = hydro(fixed_pts), GroupMarker = 1, Type = Fixed)
-    Piston = SPHGeometry{Dimensions, FloatType}(piston_pts; Density = hydro(piston_pts), GroupMarker = 2, Type = Moving)
+
+    if boundary_mode !== NoMDBC
+        # Fluid domain boxes used to project solid particles onto their nearest physical fluid surface.
+        fluid_boxes = Tuple{SVector{2, Float64}, SVector{2, Float64}}[
+            (SVector(0.0, 0.0), SVector(L, z_wall_top)),                # Flume channel
+            (SVector(x_front_inner, d_prime), SVector(x_rear_inner, z_cover)), # Internal chamber
+        ]
+        for (lo, hi) in slots
+            push!(fluid_boxes, (SVector(L, lo), SVector(x_front_inner, hi)))
+        end
+
+        function fixed_ghost(p)
+            best_q = SVector(0.0, 0.0)
+            best_d2 = Inf
+            best_box = 1
+            for (bi, (bmin, bmax)) in enumerate(fluid_boxes)
+                q = SVector(clamp(p[1], bmin[1], bmax[1]), clamp(p[2], bmin[2], bmax[2]))
+                d2 = sum(abs2, p - q)
+                if d2 < best_d2
+                    best_d2 = d2
+                    best_q = q
+                    best_box = bi
+                end
+            end
+            g = 2 * best_q - p
+            # Guard against a lattice site landing exactly on a box face at arbitrary dx.
+            if sum(abs2, g - p) < 1e-12
+                center = 0.5 * (fluid_boxes[best_box][1] + fluid_boxes[best_box][2])
+                dir = center - p
+                g = p + (0.5 * dx / sqrt(sum(abs2, dir))) * dir
+            end
+            # Keep ghost points reflected across a narrow slot inside the slot fluid rather than overshooting.
+            if best_box >= 3
+                lo, hi = fluid_boxes[best_box][1][2], fluid_boxes[best_box][2][2]
+                g = SVector(g[1], clamp(g[2], lo + 0.25 * h_slot, hi - 0.25 * h_slot))
+            end
+            return g
+        end
+
+        # Keep only fixed particles within wall_thick of the fluid domain so every ghost is well-supported.
+        near_fluid(p) = any(begin
+            q = SVector(clamp(p[1], bmin[1], bmax[1]), clamp(p[2], bmin[2], bmax[2]))
+            sum(abs2, p - q) <= (wall_thick + 0.5 * dx)^2
+        end for (bmin, bmax) in fluid_boxes)
+        filter!(p -> p[1] <= 0.0 ? abs(p[2]) <= wall_thick + 0.5 * dx : near_fluid(p), fixed_pts)
+
+        fixed_ghosts = [p[1] <= 0.0 ? SVector(p[1], -p[2]) : fixed_ghost(p) for p in fixed_pts]
+        piston_ghosts = [SVector(-p[1], p[2]) for p in piston_pts]
+
+        FixedWalls = SPHGeometry{Dimensions, FloatType}(
+            Particles = StructArray((;
+                Position = fixed_pts,
+                Density = FloatType.(hydro(fixed_pts)),
+                GhostPoints = fixed_ghosts,
+                GhostNormals = SVector{Dimensions, FloatType}.(fixed_ghosts .- fixed_pts),
+            )),
+            GroupMarker = 1, Type = Fixed,
+        )
+        Piston = SPHGeometry{Dimensions, FloatType}(
+            Particles = StructArray((;
+                Position = piston_pts,
+                Density = FloatType.(hydro(piston_pts)),
+                GhostPoints = piston_ghosts,
+                GhostNormals = SVector{Dimensions, FloatType}.(piston_ghosts .- piston_pts),
+            )),
+            GroupMarker = 2, Type = Moving,
+        )
+    else
+        FixedWalls = SPHGeometry{Dimensions, FloatType}(fixed_pts; Density = hydro(fixed_pts), GroupMarker = 1, Type = Fixed)
+        Piston = SPHGeometry{Dimensions, FloatType}(piston_pts; Density = hydro(piston_pts), GroupMarker = 2, Type = Moving)
+    end
     Water = SPHGeometry{Dimensions, FloatType}(fluid_pts; Density = hydro(fluid_pts), GroupMarker = 3, Type = Fluid)
     SimulationGeometry = [FixedWalls, Piston, Water]
 
@@ -168,11 +239,11 @@ let
         FloatType,
         NoShifting,
         NoKernelOutput,
-        NoMDBC,
+        boundary_mode,
         StoreLog,
     }(
         SimulationName = "PerforatedBreakwater",
-        SaveLocation = joinpath(@__DIR__, "runs", "breakwater_$(cfg.tag)_dx$(dx)"),
+        SaveLocation = joinpath(@__DIR__, "runs", "breakwater_$(cfg.tag)_$(nameof(boundary_mode))_dx$(dx)"),
         SimulationTime = cfg.sim_time,
         OutputTimes = 0.02,
         OutputVariables = ["Pressure", "Velocity", "Density", "Type"],
@@ -212,7 +283,7 @@ let
 
     # Extract spatial dynamic pressure profiles at each wall's SWL wave-crest peak (after initial transient).
     AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables;
-        color_variable = "Pressure", run_annotation = "SPHERIC Test 13 | Breakwater $(cfg.tag) | dx = $(1000 * dx) mm")
+        color_variable = "Pressure", run_annotation = "SPHERIC Test 13 | Breakwater $(cfg.tag) | $(nameof(boundary_mode)) | dx = $(1000 * dx) mm")
 
     n_probes = length(probes)
     probe_times, probe_pressures = h5open(joinpath(SimMetaData.SaveLocation, "PerforatedBreakwater.vtkhdf"), "r") do file

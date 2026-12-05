@@ -12,13 +12,28 @@ using Statistics
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_fraction(ConsistentShifting) == 0.5
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_strength(ConsistentShifting) == 2.0
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_repulsion(ConsistentShifting) == 0.2
-    cs_custom = ConsistentShifting(0.25; strength = 1.5, repulsion = 0.0)
+    @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_free_surface(ConsistentShifting) == true
+    cs_custom = ConsistentShifting(0.25; strength = 1.5, repulsion = 0.0, free_surface = false)
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_fraction(typeof(cs_custom)) == 0.25
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_strength(typeof(cs_custom)) == 1.5
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_repulsion(typeof(cs_custom)) == 0.0
+    @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_free_surface(typeof(cs_custom)) == false
     @test_throws ArgumentError ConsistentShifting(-0.1)
     @test_throws ArgumentError ConsistentShifting(0.5; strength = -1.0)
     @test_throws ArgumentError ConsistentShifting(0.5; repulsion = -0.1)
+
+    # Closed-form symmetric 2x2 and 3x3 minimum eigenvalue parity against LinearAlgebra.eigmin.
+    for (a11, a12, a22) in ((1.0, 0.0, 0.5), (0.8, 0.25, 0.6), (0.95, -0.1, 0.92))
+        M = Symmetric([a11 a12; a12 a22])
+        @test SPHExampleGPU.GPUKernels._sym_min_eigenvalue(SVector{3, Float64}(a11, a12, a22)) ≈ eigmin(M) atol = 1e-12
+    end
+    for (b11, b12, b13, b22, b23, b33) in (
+            (1.0, 0.0, 0.0, 0.8, 0.0, 0.4),
+            (0.9, 0.15, -0.08, 0.75, 0.12, 0.55),
+            (1.02, -0.05, 0.03, 0.99, -0.04, 0.97))
+        M = Symmetric([b11 b12 b13; b12 b22 b23; b13 b23 b33])
+        @test SPHExampleGPU.GPUKernels._sym_min_eigenvalue(SVector{6, Float64}(b11, b12, b13, b22, b23, b33)) ≈ eigmin(M) atol = 1e-12
+    end
 
     meta = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
         SimulationName = "ConsistentMeta",
@@ -53,7 +68,8 @@ if CUDA.functional()
                 SPHGeometry{D, T}(Particles = particle_struct_array([p1, p2], c.ρ₀; Velocity = [v1, v2], Density = T[992, 1009]), GroupMarker = 1, Type = Fluid),
                 SPHGeometry{D, T}(Particles = particle_struct_array([p3], c.ρ₀; Velocity = [v3], Density = T[1004]), GroupMarker = 2, Type = Fixed),
             ]
-            meta = SimulationMetaData{D, T, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+            CSNoFS = typeof(ConsistentShifting(0.5; strength = 2.0, repulsion = 0.2, free_surface = false))
+            meta = SimulationMetaData{D, T, CSNoFS, NoKernelOutput, NoMDBC, NoLog}(
                 SimulationName = "ALEPair",
                 SaveLocation = tempdir(),
                 GPUPartitionedCellList = partitioned,
@@ -80,7 +96,7 @@ if CUDA.functional()
                     sup.∇Cᵢ, sup.∇◌rᵢ, gpu.Position, gpu.Density, gpu.Velocity, gpu.Type,
                     cl.CellStart, gpu.CellID, SPHExampleGPU.GPUCellGrid.kernel_grid(cl),
                     HostStep(T(0.001), zero(T)),
-                    ZeroDensityDiffusion(), ZeroViscosity(), k, c, Val(false), Val(ConsistentShifting);
+                    ZeroDensityDiffusion(), ZeroViscosity(), k, c, Val(false), Val(CSNoFS);
                     lanes = Val(1), boundary_forces = Val(false), fastmath = false,
                     pos_cells = sup.PosCells,
                     wall_cell_start = partitioned ? SPHExampleGPU.GPUCellGrid.wall_cell_start(cl) : nothing,
@@ -202,6 +218,175 @@ if CUDA.functional()
                 isopen(logger_dual.LoggerIo) && close(logger_dual.LoggerIo)
             end
         end
+    end
+
+    @testset "ConsistentShifting free-surface normal projection (Sun et al. 2019 Eq. 20–21)" begin
+        # 2D slab of fluid above a 4-layer solid floor plus one isolated splash particle in air.
+        dx = 0.02
+        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, α = 0.02, δᵩ = 0.1)
+        k = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx))
+        wall_pos = SVector{2, Float64}[]
+        fluid_pos = SVector{2, Float64}[]
+        for j in -4:-1, i in 0:24
+            push!(wall_pos, SVector(i * dx, j * dx))
+        end
+        for j in 0:12, i in 0:24
+            # Slight horizontal perturbation at the top free surface to produce non-zero tangential ∇C.
+            xoff = (j == 12 && i == 12) ? 0.25 * dx : 0.0
+            push!(fluid_pos, SVector(i * dx + xoff, j * dx))
+        end
+        # Isolated splash particle high above the free surface (no neighbors within H).
+        splash_pos = SVector(12 * dx, 25 * dx)
+        push!(fluid_pos, splash_pos)
+
+        geom = [
+            SPHGeometry{2, Float32}(Particles = particle_struct_array(fluid_pos, c.ρ₀), GroupMarker = 1, Type = Fluid),
+            SPHGeometry{2, Float32}(Particles = particle_struct_array(wall_pos, c.ρ₀), GroupMarker = 2, Type = Fixed),
+        ]
+        CSNoFS = typeof(ConsistentShifting(0.5; strength = 2.0, repulsion = 0.2, free_surface = false))
+        for partitioned in (false, true)
+            meta = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CSFreeSurface", SaveLocation = tempdir(),
+                GPUPartitionedCellList = partitioned, GPUBoundaryForces = false, GPUDoublePosition = true,
+            )
+            host = AllocateDataStructures(geom, meta)
+            gpu = upload_particles(host, meta)
+            cl = CellListWorkspace{2, Float64}(length(gpu); reach = 1, x_reach = 1, partitioned = partitioned)
+            sup = GPUSupportArrays{2, Float32}(gpu, meta; kernel = k, partitioned_images = false)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, k.H⁻¹; support = sup, constants = c, kernel = k)
+
+            function eval_gc(::Type{S}) where {S}
+                fill!(sup.∇Cᵢ, zero(SVector{2, Float32}))
+                launch_interactions!(
+                    sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient,
+                    sup.∇Cᵢ, sup.∇◌rᵢ, gpu.Position, gpu.Density, gpu.Velocity, gpu.Type,
+                    cl.CellStart, gpu.CellID, SPHExampleGPU.GPUCellGrid.kernel_grid(cl),
+                    HostStep(Float32(0.0005), 0.0),
+                    ZeroDensityDiffusion(), ZeroViscosity(), k, c, Val(false), Val(S);
+                    lanes = Val(1), boundary_forces = Val(false), pos_cells = sup.PosCells,
+                    wall_cell_start = partitioned ? SPHExampleGPU.GPUCellGrid.wall_cell_start(cl) : nothing,
+                    wall_row_mask = partitioned ? SPHExampleGPU.GPUCellGrid.wall_row_mask(cl) : nothing,
+                    n_fluid_dev = partitioned ? cl.n_fluid_dev : nothing,
+                    n_fluid = partitioned ? cl.n_fluid : nothing,
+                    shift_velocity = sup.ShiftVelocity,
+                )
+                return Array(sup.∇Cᵢ)
+            end
+
+            gc_fs = eval_gc(ConsistentShifting)
+            gc_raw = eval_gc(CSNoFS)
+            pos = Array(gpu.Position)
+            typ = Array(gpu.Type)
+
+            # Find representative particles: interior near floor, flat top free-surface, perturbed free-surface, splash.
+            idx_int = findfirst(i -> typ[i] == Fluid && abs(pos[i][1] - 12 * dx) < 1e-6 && abs(pos[i][2] - 2 * dx) < 1e-6, eachindex(pos))
+            idx_top = findfirst(i -> typ[i] == Fluid && abs(pos[i][1] - 10 * dx) < 1e-6 && abs(pos[i][2] - 12 * dx) < 1e-6, eachindex(pos))
+            idx_pert = findfirst(i -> typ[i] == Fluid && abs(pos[i][1] - 12.25 * dx) < 1e-6 && abs(pos[i][2] - 12 * dx) < 1e-6, eachindex(pos))
+            idx_splash = findfirst(i -> typ[i] == Fluid && abs(pos[i][2] - 25 * dx) < 1e-6, eachindex(pos))
+
+            # Interior particle (even close to the bottom wall) is bit-exact unmodified.
+            @test gc_fs[idx_int] == gc_raw[idx_int]
+            # Raw ∇C on top free surface has a large spurious normal component (y < 0); projection eliminates it.
+            @test abs(gc_raw[idx_top][2]) > 5.0
+            @test abs(gc_fs[idx_top][2]) < 1e-3 * abs(gc_raw[idx_top][2])
+            # Perturbed free-surface particle retains tangential shifting along x while killing spurious normal y.
+            @test abs(gc_fs[idx_pert][1]) > 0.5 * abs(gc_raw[idx_pert][1])
+            @test abs(gc_fs[idx_pert][2]) < 0.05 * abs(gc_raw[idx_pert][2])
+            # Isolated splash particle has zero shifting.
+            @test gc_fs[idx_splash] == zero(SVector{2, Float32})
+        end
+
+        # End-to-end 2D free-surface dam-break smoke run with ConsistentShifting (default free_surface=true) + TIC.
+        mktempdir() do save
+            dx_db = 0.02
+            c_db = SimulationConstants{Float32}(2; dx = dx_db, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, α = 0.02, δᵩ = 0.1, CFL = 0.2)
+            k_db = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx_db))
+            w_pts = SVector{2, Float64}[]
+            f_pts = SVector{2, Float64}[]
+            for j in -3:-1, i in -3:33; push!(w_pts, SVector(i * dx_db, j * dx_db)); end
+            for j in 0:20, i in -3:-1; push!(w_pts, SVector(i * dx_db, j * dx_db)); end
+            for j in 0:20, i in 31:33; push!(w_pts, SVector(i * dx_db, j * dx_db)); end
+            for j in 0:14, i in 0:14; push!(f_pts, SVector(i * dx_db, j * dx_db)); end
+            geom_db = [
+                SPHGeometry{2, Float32}(Particles = particle_struct_array(f_pts, c_db.ρ₀), GroupMarker = 1, Type = Fluid),
+                SPHGeometry{2, Float32}(Particles = particle_struct_array(w_pts, c_db.ρ₀), GroupMarker = 2, Type = Fixed),
+            ]
+            meta_db = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "CSDamBreak", SaveLocation = save, SimulationTime = 0.15, OutputTimes = 0.15,
+                GPUTensileInstabilityControl = true, GPUDoublePosition = true, GPUUseGraph = true,
+                VisualizeInParaview = false, OpenLogFile = false, ExportSingleVTKHDF = false,
+            )
+            host_db = AllocateDataStructures(geom_db, meta_db)
+            logger_db = SimulationLogger(save)
+            res_db = try
+                redirect_stdout(devnull) do
+                    RunSimulation(SimGeometry = geom_db, SimMetaData = meta_db, SimConstants = c_db, SimKernel = k_db,
+                        SimLogger = logger_db, SimParticles = host_db, SimViscosity = ArtificialViscosity(),
+                        SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
+                end
+            finally
+                isopen(logger_db.LoggerIo) && close(logger_db.LoggerIo)
+            end
+            pts = res_db.final_state.particles
+            fluid_mask = pts.Type .== Fluid
+            @test res_db.final_state.complete
+            @test res_db.diagnostics.frozen_particles == 0
+            @test all(isfinite, pts.Density)
+            @test 950.0 < mean(Float64, pts.Density[fluid_mask]) < 1050.0
+        end
+
+        # 3D free-surface normal projection check (interior exact, free-surface normal eliminated, splash zeroed).
+        dx3 = 0.04
+        c3 = SimulationConstants{Float32}(3; dx = dx3, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, α = 0.02, δᵩ = 0.1)
+        k3 = SPHKernelInstance{3, Float32}(WendlandC2(); h = Float32(1.5 * dx3))
+        w3 = SVector{3, Float64}[]; f3 = SVector{3, Float64}[]
+        for kz in -3:-1, j in 0:10, i in 0:10; push!(w3, SVector(i * dx3, j * dx3, kz * dx3)); end
+        for kz in 0:8, j in 0:10, i in 0:10
+            xoff = (kz == 8 && i == 5 && j == 5) ? 0.25 * dx3 : 0.0
+            push!(f3, SVector(i * dx3 + xoff, j * dx3, kz * dx3))
+        end
+        push!(f3, SVector(5 * dx3, 5 * dx3, 20 * dx3))
+        geom3 = [
+            SPHGeometry{3, Float32}(Particles = particle_struct_array(f3, c3.ρ₀), GroupMarker = 1, Type = Fluid),
+            SPHGeometry{3, Float32}(Particles = particle_struct_array(w3, c3.ρ₀), GroupMarker = 2, Type = Fixed),
+        ]
+        meta3 = SimulationMetaData{3, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+            SimulationName = "CS3DFS", SaveLocation = tempdir(),
+            GPUPartitionedCellList = true, GPUBoundaryForces = false, GPUDoublePosition = true,
+        )
+        host3 = AllocateDataStructures(geom3, meta3)
+        gpu3 = upload_particles(host3, meta3)
+        cl3 = CellListWorkspace{3, Float64}(length(gpu3); reach = 1, x_reach = 1, partitioned = true)
+        sup3 = GPUSupportArrays{3, Float32}(gpu3, meta3; kernel = k3, partitioned_images = false)
+        SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu3, cl3, k3.H⁻¹; support = sup3, constants = c3, kernel = k3)
+        function eval3d(::Type{S}) where {S}
+            fill!(sup3.∇Cᵢ, zero(SVector{3, Float32}))
+            launch_interactions!(
+                sup3.dρdtI, gpu3.Acceleration, gpu3.Kernel, gpu3.KernelGradient,
+                sup3.∇Cᵢ, sup3.∇◌rᵢ, gpu3.Position, gpu3.Density, gpu3.Velocity, gpu3.Type,
+                cl3.CellStart, gpu3.CellID, SPHExampleGPU.GPUCellGrid.kernel_grid(cl3),
+                HostStep(Float32(0.0005), 0.0),
+                ZeroDensityDiffusion(), ZeroViscosity(), k3, c3, Val(false), Val(S);
+                lanes = Val(1), boundary_forces = Val(false), pos_cells = sup3.PosCells,
+                wall_cell_start = SPHExampleGPU.GPUCellGrid.wall_cell_start(cl3),
+                wall_row_mask = SPHExampleGPU.GPUCellGrid.wall_row_mask(cl3),
+                n_fluid_dev = cl3.n_fluid_dev, n_fluid = cl3.n_fluid,
+                shift_velocity = sup3.ShiftVelocity,
+            )
+            return Array(sup3.∇Cᵢ)
+        end
+        gc3_fs = eval3d(ConsistentShifting); gc3_raw = eval3d(CSNoFS)
+        pos3 = Array(gpu3.Position); typ3 = Array(gpu3.Type)
+        i3_int = findfirst(i -> typ3[i] == Fluid && norm(pos3[i] - SVector(5 * dx3, 5 * dx3, 2 * dx3)) < 1e-6, eachindex(pos3))
+        i3_top = findfirst(i -> typ3[i] == Fluid && norm(pos3[i] - SVector(4 * dx3, 5 * dx3, 8 * dx3)) < 1e-6, eachindex(pos3))
+        i3_prt = findfirst(i -> typ3[i] == Fluid && norm(pos3[i] - SVector(5.25 * dx3, 5 * dx3, 8 * dx3)) < 1e-6, eachindex(pos3))
+        i3_spl = findfirst(i -> typ3[i] == Fluid && pos3[i][3] > 15 * dx3, eachindex(pos3))
+        @test gc3_fs[i3_int] == gc3_raw[i3_int]
+        @test abs(gc3_raw[i3_top][3]) > 3.0
+        @test abs(gc3_fs[i3_top][3]) < 1e-3 * abs(gc3_raw[i3_top][3])
+        @test abs(gc3_fs[i3_prt][1]) > 0.5 * abs(gc3_raw[i3_prt][1])
+        @test abs(gc3_fs[i3_prt][3]) < 0.05 * abs(gc3_raw[i3_prt][3])
+        @test gc3_fs[i3_spl] == zero(SVector{3, Float32})
     end
 end
 

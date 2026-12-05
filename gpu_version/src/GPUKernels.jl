@@ -75,7 +75,7 @@ using ..GPUPairwiseTimesteps: integration_pair_maximum, compact_pair_signal!
 using ..GPUDivergenceCleaning: cleaning_psi, cleaning_derivative!, cleaning_predict!, cleaning_commit!,
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic,
-    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion
+    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion, shifting_free_surface
 
 export launch_interactions!, launch_symmetric_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
        launch_prepare_interactions!, launch_refresh_vel_rho_p!, launch_finish!, launch_commit!, launch_step_reduction!, launch_squared_step_reduction!, launch_pos_cells!,
@@ -191,6 +191,147 @@ end
 end
 
 @inline lanes_sum(x, ::Val{1}) = x
+
+#---------------------------------------------------------------
+# Free-surface detection and normal projection for ConsistentShifting
+# (Marrone et al. 2010; Sun et al. 2019, Eq. 20–21).
+#---------------------------------------------------------------
+
+struct _FreeSurfaceShiftAcc{D, T, M}
+    grad::SVector{D, T}
+    grad_plain::SVector{D, T}
+    B::SVector{M, T}
+end
+
+@inline _zero_sym_tensor(::Val{2}, ::Type{T}) where {T} = SVector{3, T}(zero(T), zero(T), zero(T))
+@inline _zero_sym_tensor(::Val{3}, ::Type{T}) where {T} = SVector{6, T}(zero(T), zero(T), zero(T), zero(T), zero(T), zero(T))
+
+@inline function _init_shift_acc(::Val{D}, ::Type{T}, ::Val{FlagShift}, ::Val{TIC} = Val(false)) where {D, T, FlagShift, TIC}
+    if (is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)) || TIC
+        return _FreeSurfaceShiftAcc(zero(SVector{D, T}), zero(SVector{D, T}), _zero_sym_tensor(Val(D), T))
+    end
+    return zero(SVector{D, T})
+end
+
+@inline function _accum_sym_tensor(B::SVector{3, T}, x::SVector{2, T}, g::SVector{2, T}, vol::T) where {T}
+    return SVector{3, T}(
+        B[1] - x[1] * g[1] * vol,
+        B[2] - T(0.5) * (x[1] * g[2] + x[2] * g[1]) * vol,
+        B[3] - x[2] * g[2] * vol,
+    )
+end
+
+@inline function _accum_sym_tensor(B::SVector{6, T}, x::SVector{3, T}, g::SVector{3, T}, vol::T) where {T}
+    return SVector{6, T}(
+        B[1] - x[1] * g[1] * vol,
+        B[2] - T(0.5) * (x[1] * g[2] + x[2] * g[1]) * vol,
+        B[3] - T(0.5) * (x[1] * g[3] + x[3] * g[1]) * vol,
+        B[4] - x[2] * g[2] * vol,
+        B[5] - T(0.5) * (x[2] * g[3] + x[3] * g[2]) * vol,
+        B[6] - x[3] * g[3] * vol,
+    )
+end
+
+@inline _accum_shift_grad(acc::SVector{D, T}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T) where {D, T} =
+    acc + (weight * vol) * g
+
+@inline function _accum_shift_grad(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T) where {D, T, M}
+    return _FreeSurfaceShiftAcc{D, T, M}(
+        acc.grad + (weight * vol) * g,
+        acc.grad_plain + vol * g,
+        _accum_sym_tensor(acc.B, x, g, vol),
+    )
+end
+
+@inline function lanes_sum(acc::_FreeSurfaceShiftAcc{D, T, M}, ::Val{K}) where {D, T, M, K}
+    return _FreeSurfaceShiftAcc{D, T, M}(
+        lanes_sum(acc.grad, Val(K)),
+        lanes_sum(acc.grad_plain, Val(K)),
+        lanes_sum(acc.B, Val(K)),
+    )
+end
+
+@inline function _sym_min_eigenvalue(B::SVector{3, T}) where {T}
+    m = T(0.5) * (B[1] + B[3])
+    d = T(0.5) * (B[1] - B[3])
+    return m - sqrt(d * d + B[2] * B[2])
+end
+
+@inline function _sym_min_eigenvalue(B::SVector{6, T}) where {T}
+    b11, b12, b13, b22, b23, b33 = B[1], B[2], B[3], B[4], B[5], B[6]
+    p1 = b12 * b12 + b13 * b13 + b23 * b23
+    if p1 <= T(1e-12)
+        return min(b11, min(b22, b33))
+    end
+    q = (b11 + b22 + b33) / T(3)
+    d11 = b11 - q; d22 = b22 - q; d33 = b33 - q
+    p2 = d11 * d11 + d22 * d22 + d33 * d33 + T(2) * p1
+    p = sqrt(p2 / T(6))
+    inv_p = inv(p)
+    k11 = d11 * inv_p; k12 = b12 * inv_p; k13 = b13 * inv_p
+    k22 = d22 * inv_p; k23 = b23 * inv_p; k33 = d33 * inv_p
+    detK = k11 * (k22 * k33 - k23 * k23) -
+           k12 * (k12 * k33 - k23 * k13) +
+           k13 * (k12 * k23 - k22 * k13)
+    r = clamp(T(0.5) * detK, -one(T), one(T))
+    phi = acos(r) / T(3)
+    return q + T(2) * p * cos(phi + T(2 * pi / 3))
+end
+
+@inline function _sym_solve_normal(B::SVector{3, T}, rhs::SVector{2, T}) where {T}
+    detB = B[1] * B[3] - B[2] * B[2]
+    if abs(detB) > T(1e-6)
+        inv_det = inv(detB)
+        return SVector{2, T}(
+            (B[3] * rhs[1] - B[2] * rhs[2]) * inv_det,
+            (-B[2] * rhs[1] + B[1] * rhs[2]) * inv_det,
+        )
+    end
+    return rhs
+end
+
+@inline function _sym_solve_normal(B::SVector{6, T}, rhs::SVector{3, T}) where {T}
+    b11, b12, b13, b22, b23, b33 = B[1], B[2], B[3], B[4], B[5], B[6]
+    c11 = b22 * b33 - b23 * b23
+    c12 = b13 * b23 - b12 * b33
+    c13 = b12 * b23 - b13 * b22
+    c22 = b11 * b33 - b13 * b13
+    c23 = b12 * b13 - b11 * b23
+    c33 = b11 * b22 - b12 * b12
+    detB = b11 * c11 + b12 * c12 + b13 * c13
+    if abs(detB) > T(1e-6)
+        inv_det = inv(detB)
+        return SVector{3, T}(
+            (c11 * rhs[1] + c12 * rhs[2] + c13 * rhs[3]) * inv_det,
+            (c12 * rhs[1] + c22 * rhs[2] + c23 * rhs[3]) * inv_det,
+            (c13 * rhs[1] + c23 * rhs[2] + c33 * rhs[3]) * inv_det,
+        )
+    end
+    return rhs
+end
+
+@inline function project_free_surface_gradient(∇C::SVector{D, T}, ∇C_plain::SVector{D, T}, B) where {D, T}
+    λmin = _sym_min_eigenvalue(B)
+    λmin >= T(0.90) && return ∇C
+    λmin <= T(0.20) && return zero(SVector{D, T})
+    n_raw = _sym_solve_normal(B, -∇C_plain)
+    n2 = dot(n_raw, n_raw)
+    wt = clamp((λmin - T(0.20)) / T(0.15), zero(T), one(T))
+    wn = clamp((λmin - T(0.75)) / T(0.15), zero(T), one(T))
+    if n2 > T(1e-20)
+        n_hat = n_raw * (one(T) / sqrt(n2))
+        return wt * (∇C - (one(T) - wn) * dot(∇C, n_hat) * n_hat)
+    end
+    return wt * wn * ∇C
+end
+
+@inline _finalize_shift_grad(∇C::SVector, ::Val) = ∇C
+@inline function _finalize_shift_grad(acc::_FreeSurfaceShiftAcc, ::Val{FlagShift}) where {FlagShift}
+    if is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)
+        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.B)
+    end
+    return acc.grad
+end
 
 @inline function lanes_max(x, ::Val{K}) where {K}
     offset = K ÷ 2
@@ -566,8 +707,11 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     acc   = zero(SVector{D, T})
     Wsum  = zero(T)
     ∇Wsum = zero(SVector{D, T})
-    ∇C    = zero(SVector{D, T})
+    ∇C    = _init_shift_acc(Val(D), T, Val(FlagShift), Val(TIC))
     ∇r    = zero(T)
+    tic_type = Frozen
+    tic_P = zero(T)
+    tic_inv_rho = zero(T)
 
     slotᵢ = valid ? boundary_slot(boundary_data, ParticleType, source_i) : Int32(0)
     @inbounds if valid && (!FrozenParticles || ParticleType[source_i] != Frozen) && boundary_enabled(boundary_data, slotᵢ)
@@ -594,12 +738,17 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             Pᵢ = forces ? (viscous_dt === nothing ? interaction_pressure(Pressure,source_i,ρᵢ,typeᵢ,c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
                 dual_pressure(ρᵢ,SimConstants,Val(FastMath),ρ₀⁻¹)) : zero(T)
         end
-        # Sun et al. (2018) TIC: for fluid targets with Pᵢ < 0, abs(Pᵢ) + Pⱼ = Pⱼ - Pᵢ.
-        Pᵢ = (TIC && typeᵢ == Fluid) ? abs(Pᵢ) : Pᵢ
+        # Sun et al. (2018) Eq. 14 TIC is applied after the neighbor loop only on
+        # interior fluid targets (λ_min(Bᵢ) >= 0.75) so free surfaces never blow apart.
         δvᵢ = (ShiftVelocity !== nothing && typeᵢ == Fluid) ? ShiftVelocity[source_i] : zero(SVector{D, T})
         inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0 && typeᵢ == Fluid) ?
             inv(Wᵢⱼ(SimKernel, dx * h⁻¹)) : zero(T)
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
+        if TIC
+            tic_type = typeᵢ
+            tic_P = Pᵢ
+            tic_inv_rho = ρᵢ⁻¹
+        end
         wallᵢ = is_wall(typeᵢ)
         offsets = contact_offsets(boundary_data)
 
@@ -680,7 +829,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
                             SPHKernels.has_radial_gradient(SimKernel)
                         laminar_radial = radial_grad && SimViscosity isa Laminar
-                        defer_grad = radial_grad && !FlagKernel && FlagShift === false && cleaning === nothing &&
+                        defer_grad = radial_grad && !FlagKernel && FlagShift === false && !TIC && cleaning === nothing &&
                             SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
                             SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
                         if radial_grad || viscous_dt !== nothing
@@ -891,16 +1040,16 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             ∇Wsum += ∇ᵢWᵢⱼ
                         end
 
-                        if is_concentration_shifting(Val(FlagShift))
+                        if is_concentration_shifting(Val(FlagShift)) || TIC
                             if typeᵢ == Fluid
+                                w_rep = one(T)
                                 if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
                                     w_shift = FlagKernel ? kernel_value : Wᵢⱼ(SimKernel, q)
                                     wr = w_shift * inv_W_dx
                                     wr2 = wr * wr
-                                    ∇C += ((one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)) * volume_j) * ∇ᵢWᵢⱼ
-                                else
-                                    ∇C += volume_j * ∇ᵢWᵢⱼ
+                                    w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
                                 end
+                                ∇C = _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep)
                             end
                         elseif FlagShift === true
                             MLcond = MLᵢ * MotionLimiterValue(T, ParticleType[j])
@@ -946,7 +1095,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             Wsum  = lanes_sum(Wsum, Val(K))
             ∇Wsum = lanes_sum(∇Wsum, Val(K))
         end
-        if FlagShift !== false
+        if FlagShift !== false || TIC
             ∇C = lanes_sum(∇C, Val(K))
         end
         if FlagShift === true
@@ -960,6 +1109,10 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
     corr_d2 = zero(T)
     corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
+        if TIC && tic_type == Fluid && tic_P < zero(T) && _sym_min_eigenvalue(∇C.B) >= T(0.75)
+            # Exact Sun et al. (2018) Eq. 14 correction: -∑ mⱼ(Pⱼ-Pᵢ)/(ρᵢρⱼ)∇W = -∑ mⱼ(Pᵢ+Pⱼ)/(ρᵢρⱼ)∇W + (2Pᵢ/ρᵢ)∑ Vⱼ∇W.
+            acc += (T(2) * tic_P * tic_inv_rho) * ∇C.grad_plain
+        end
         if density_budget !== nothing
             density_budget.continuity[i] = continuity_budget
             density_budget.diffusion[i] = diffusion_budget
@@ -992,7 +1145,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             KernelGradient[i] = ∇Wsum
         end
         if FlagShift !== false
-            ∇Cᵢ[i]  = ∇C
+            ∇Cᵢ[i]  = _finalize_shift_grad(∇C, Val(FlagShift))
         end
         if FlagShift === true
             ∇◌rᵢ[i] = ∇r
@@ -1086,7 +1239,7 @@ preserving reference pair orientation after sorting periodic sources.
     radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
     laminar_radial = radial_grad && SimViscosity isa Laminar
-    defer_grad = radial_grad && !FlagKernel && FlagShift === false && cleaning === nothing &&
+    defer_grad = radial_grad && !FlagKernel && FlagShift === false && !(∇C isa _FreeSurfaceShiftAcc) && cleaning === nothing &&
         SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
     if radial_grad
@@ -1227,15 +1380,15 @@ preserving reference pair orientation after sorting periodic sources.
         Wsum  += kernel_value
         ∇Wsum += ∇ᵢWᵢⱼ
     end
-    if is_concentration_shifting(Val(FlagShift))
+    if is_concentration_shifting(Val(FlagShift)) || (∇C isa _FreeSurfaceShiftAcc)
+        w_rep = one(T)
         if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
             w_shift = FlagKernel ? kernel_value : Wᵢⱼ(SimKernel, q)
             wr = w_shift * inv_W_dx
             wr2 = wr * wr
-            ∇C += ((one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)) * volume_j) * ∇ᵢWᵢⱼ
-        else
-            ∇C += volume_j * ∇ᵢWᵢⱼ
+            w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
         end
+        ∇C = _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep)
     elseif FlagShift === true
         ∇C += (m₀ * ρᵢ⁻¹) * ∇ᵢWᵢⱼ
         ∇r += volume_j * dot(-xᵢⱼ, ∇ᵢWᵢⱼ)
@@ -1267,7 +1420,7 @@ end
     radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
     laminar_radial = radial_grad && SimViscosity isa Laminar
-    defer_grad = radial_grad && !FlagKernel && FlagShift === false && cleaning === nothing &&
+    defer_grad = radial_grad && !FlagKernel && FlagShift === false && !(∇C isa _FreeSurfaceShiftAcc) && cleaning === nothing &&
         SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
     if radial_grad
@@ -1449,16 +1602,16 @@ end
         Wsum  += kernel_value
         ∇Wsum += ∇ᵢWᵢⱼ
     end
-    if is_concentration_shifting(Val(FlagShift))
+    if is_concentration_shifting(Val(FlagShift)) || (∇C isa _FreeSurfaceShiftAcc)
         if typeᵢ == Fluid
+            w_rep = one(T)
             if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
                 w_shift = FlagKernel ? kernel_value : Wᵢⱼ(SimKernel, q)
                 wr = w_shift * inv_W_dx
                 wr2 = wr * wr
-                ∇C += ((one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)) * volume_j) * ∇ᵢWᵢⱼ
-            else
-                ∇C += volume_j * ∇ᵢWᵢⱼ
+                w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
             end
+            ∇C = _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep)
         end
     elseif FlagShift === true
         MLcond = MLᵢ * MotionLimiterValue(T, typeⱼ)
@@ -1516,8 +1669,11 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     acc   = zero(SVector{D, T})
     Wsum  = zero(T)
     ∇Wsum = zero(SVector{D, T})
-    ∇C    = zero(SVector{D, T})
+    ∇C    = _init_shift_acc(Val(D), T, Val(FlagShift), Val(TIC))
     ∇r    = zero(T)
+    tic_active = false
+    tic_P = zero(T)
+    tic_inv_rho = zero(T)
 
     source_i = i
 
@@ -1528,11 +1684,15 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             pᵢ   = load_pair_point(Pairs, source_i)
             vᵢ, ρᵢ, Pᵢ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, source_i,
                 Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
-            Pᵢ = TIC ? abs(Pᵢ) : Pᵢ
             δvᵢ = ShiftVelocity !== nothing ? ShiftVelocity[source_i] : nothing
             inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
                 inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
+            if TIC
+                tic_active = true
+                tic_P = Pᵢ
+                tic_inv_rho = ρᵢ⁻¹
+            end
             psi_i = cleaning_psi(cleaning, source_i, Fluid, T)
             c      = pair_cell(pᵢ, CellID, source_i)
             own_lo = FluidCellStart[c] + Int32(1)
@@ -1910,7 +2070,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             Wsum  = lanes_sum(Wsum, Val(K))
             ∇Wsum = lanes_sum(∇Wsum, Val(K))
         end
-        if FlagShift !== false
+        if FlagShift !== false || TIC
             ∇C = lanes_sum(∇C, Val(K))
         end
         if FlagShift === true
@@ -1924,6 +2084,9 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
     corr_d2 = zero(T)
     corr_ov = zero(T)
     @inbounds if valid & (lane == Int32(0))
+        if TIC && tic_active && tic_P < zero(T) && _sym_min_eigenvalue(∇C.B) >= T(0.75)
+            acc += (T(2) * tic_P * tic_inv_rho) * ∇C.grad_plain
+        end
         type_out = FrozenParticles ? ParticleType[source_i] : Fluid
         if cleaning !== nothing
             density_i = Density[source_i]
@@ -1950,7 +2113,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             KernelGradient[i] = ∇Wsum
         end
         if FlagShift !== false
-            ∇Cᵢ[i] = ∇C
+            ∇Cᵢ[i] = _finalize_shift_grad(∇C, Val(FlagShift))
         end
         if FlagShift === true
             ∇◌rᵢ[i] = ∇r
@@ -3175,7 +3338,8 @@ end
             (corrector_output === nothing || fluid_blocks + wall_blocks <= length(corrector_output.partials))
         wall_pair_offset = disjoint_pair_signal ? DisjointPairOffset(Int32(fluid_blocks)) : Int32(fluid_blocks)
         use_unified_dispatch = skip_wall_wall && stationary_walls isa Val{true} &&
-            FlagShift isa Val{false} && periodicity === nothing && target_indices === nothing &&
+            FlagShift isa Val{false} && tensile_instability_control isa Val{false} &&
+            periodicity === nothing && target_indices === nothing &&
             pair_order === nothing && n_fluid !== nothing && fluid_blocks > 0 && run_walls &&
             disjoint_pair_signal
         if use_unified_dispatch

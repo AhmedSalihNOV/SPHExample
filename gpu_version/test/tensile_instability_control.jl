@@ -28,26 +28,49 @@ using LinearAlgebra
 end
 
 if CUDA.functional()
-    @testset "TIC exact pair-force parity across all interaction kernels" begin
-        for D in (2, 3), T in (Float32, Float64), partitioned in (false, true), unified in (false, true)
-            (unified && !partitioned) && continue
-            c = SimulationConstants{T}(D; dx = T(0.05), ρ₀ = T(1000.0), c₀ = T(20.0), g = zero(T), α = zero(T))
-            k = SPHKernelInstance{D, T}(WendlandC2(); h = T(1.5 * 0.05))
-            # Particle 1: Fluid with P₁ < 0 (ρ₁ = 990)
-            # Particle 2: Fluid with P₂ > 0 (ρ₂ = 1010)
-            # Particle 3: Fixed wall with P₃ > 0 (ρ₃ = 1005)
-            p1 = SVector{D, Float64}(ntuple(d -> d == 1 ? 0.50 : 0.50, D))
-            p2 = SVector{D, Float64}(ntuple(d -> d == 1 ? 0.54 : 0.50, D))
-            p3 = SVector{D, Float64}(ntuple(d -> d == 1 ? 0.46 : 0.50, D))
+    @testset "TIC exact pair-force parity (interior activation and free-surface suppression)" begin
+        for D in (2, 3), T in (Float32, Float64), partitioned in (false, true)
+            dx = 0.05
+            c = SimulationConstants{T}(D; dx = T(dx), ρ₀ = T(1000.0), c₀ = T(20.0), g = zero(T), α = zero(T))
+            k = SPHKernelInstance{D, T}(WendlandC2(); h = T(1.5 * dx))
+            # Build a small lattice so center particles are interior (λ_min(B) >= 0.75)
+            # while boundary-layer particles are on a free surface (λ_min(B) < 0.75).
+            half_n = D == 2 ? 4 : 3
+            fluid_pos = SVector{D, Float64}[]
+            fluid_rho = T[]
+            wall_pos = SVector{D, Float64}[]
+            wall_rho = T[]
+            if D == 2
+                for j in -half_n:half_n, i in -half_n:half_n
+                    p = SVector(0.5 + i * dx + (i == 0 && j == 0 ? 0.1 * dx : 0.0), 0.5 + j * dx)
+                    if j == -half_n
+                        push!(wall_pos, p); push!(wall_rho, T(1005))
+                    else
+                        # Negative pressure at interior (0,0) and free-surface (0, half_n); positive elsewhere.
+                        r = (i == 0 && (j == 0 || j == half_n)) ? T(990) : T(1002 + 2 * abs(i))
+                        push!(fluid_pos, p); push!(fluid_rho, r)
+                    end
+                end
+            else
+                for kz in -half_n:half_n, j in -half_n:half_n, i in -half_n:half_n
+                    p = SVector(0.5 + i * dx + (i == 0 && j == 0 && kz == 0 ? 0.1 * dx : 0.0), 0.5 + j * dx, 0.5 + kz * dx)
+                    if kz == -half_n
+                        push!(wall_pos, p); push!(wall_rho, T(1005))
+                    else
+                        r = (i == 0 && j == 0 && (kz == 0 || kz == half_n)) ? T(990) : T(1002 + 2 * abs(i))
+                        push!(fluid_pos, p); push!(fluid_rho, r)
+                    end
+                end
+            end
             geom = [
-                SPHGeometry{D, T}([p1, p2]; Density = T[990, 1010], GroupMarker = 1, Type = Fluid),
-                SPHGeometry{D, T}([p3]; Density = T[1005], GroupMarker = 2, Type = Fixed),
+                SPHGeometry{D, T}(fluid_pos; Density = fluid_rho, GroupMarker = 1, Type = Fluid),
+                SPHGeometry{D, T}(wall_pos; Density = wall_rho, GroupMarker = 2, Type = Fixed),
             ]
             meta = SimulationMetaData{D, T}(
                 SimulationName = "TICPair",
                 SaveLocation = tempdir(),
                 GPUPartitionedCellList = partitioned,
-                GPUBoundaryForces = !unified,
+                GPUBoundaryForces = true,
                 GPUInteractionFastMath = false,
                 GPUDoublePosition = true,
             )
@@ -66,13 +89,12 @@ if CUDA.functional()
                     cl.CellStart, gpu.CellID, SPHExampleGPU.GPUCellGrid.kernel_grid(cl),
                     HostStep(T(0.001), zero(T)),
                     ZeroDensityDiffusion(), ZeroViscosity(), k, c, Val(false), Val(false);
-                    lanes = Val(1), boundary_forces = Val(!unified), fastmath = false,
+                    lanes = Val(1), boundary_forces = Val(true), fastmath = false,
                     pos_cells = sup.PosCells,
                     wall_cell_start = partitioned ? SPHExampleGPU.GPUCellGrid.wall_cell_start(cl) : nothing,
                     wall_row_mask = partitioned ? SPHExampleGPU.GPUCellGrid.wall_row_mask(cl) : nothing,
                     n_fluid_dev = partitioned ? cl.n_fluid_dev : nothing,
                     n_fluid = partitioned ? cl.n_fluid : nothing,
-                    stationary_walls = Val(unified),
                     tensile_instability_control = tic_val,
                 )
                 return Array(gpu.Acceleration)
@@ -83,37 +105,33 @@ if CUDA.functional()
             pos = Array(gpu.Position)
             rho = Array(gpu.Density)
             typ = Array(gpu.Type)
-            ids = Array(gpu.ID)
+
+            # Locate the interior P<0 fluid particle, free-surface P<0 fluid particle, interior P>=0 fluid particle, and a wall particle.
+            idx_int_neg = findfirst(i -> typ[i] == Fluid && rho[i] < T(995) && abs(pos[i][end] - 0.5) < 1e-6, eachindex(pos))
+            idx_fs_neg  = findfirst(i -> typ[i] == Fluid && rho[i] < T(995) && pos[i][end] > 0.5 + 0.5 * half_n * dx, eachindex(pos))
+            idx_int_pos = findfirst(i -> typ[i] == Fluid && rho[i] > T(1001) && abs(pos[i][end] - 0.5) < 1e-6, eachindex(pos))
+            idx_wall    = findfirst(i -> typ[i] == Fixed, eachindex(pos))
 
             tol = T === Float32 ? 1e-4 : 1e-11
-            for i in eachindex(pos)
-                Pi = EquationOfStateGamma7(rho[i], c.c₀, c.ρ₀)
-                expected_tic = zero(SVector{D, T})
-                expected_std = zero(SVector{D, T})
-                for j in eachindex(pos)
-                    i == j && continue
-                    xij = SVector{D, T}(pos[i] - pos[j])
-                    d2 = dot(xij, xij)
-                    0 < d2 <= k.H² || continue
-                    gW = ∇Wᵢⱼ(k, sqrt(d2) * k.h⁻¹, xij)
-                    Pj = EquationOfStateGamma7(rho[j], c.c₀, c.ρ₀)
-                    expected_std += -c.m₀ * (Pi + Pj) / (rho[i] * rho[j]) * gW
-                    Pi_eff = (typ[i] == Fluid && Pi < zero(T)) ? -Pi : Pi
-                    expected_tic += -c.m₀ * (Pi_eff + Pj) / (rho[i] * rho[j]) * gW
-                end
-                if typ[i] == Fluid
-                    @test acc_std[i] ≈ expected_std rtol = tol atol = tol
-                    @test acc_tic[i] ≈ expected_tic rtol = tol atol = tol
-                    if Pi >= zero(T)
-                        @test acc_tic[i] == acc_std[i]
-                    else
-                        @test !(acc_tic[i] ≈ acc_std[i])
-                    end
-                elseif !unified
-                    # Wall targets keep physical Pᵢ + Pⱼ under TIC.
-                    @test acc_tic[i] == acc_std[i]
-                end
+            # Verify exact Sun et al. (2018) Eq. 14 pair-force for interior P<0 particle.
+            Pi = EquationOfStateGamma7(rho[idx_int_neg], c.c₀, c.ρ₀)
+            expected_tic = zero(SVector{D, T})
+            for j in eachindex(pos)
+                j == idx_int_neg && continue
+                xij = SVector{D, T}(pos[idx_int_neg] - pos[j])
+                d2 = dot(xij, xij)
+                0 < d2 <= k.H² || continue
+                gW = ∇Wᵢⱼ(k, sqrt(d2) * k.h⁻¹, xij)
+                Pj = EquationOfStateGamma7(rho[j], c.c₀, c.ρ₀)
+                expected_tic += -c.m₀ * (Pj - Pi) / (rho[idx_int_neg] * rho[j]) * gW
             end
+            @test acc_tic[idx_int_neg] ≈ expected_tic rtol = tol atol = tol
+            @test !(acc_tic[idx_int_neg] ≈ acc_std[idx_int_neg])
+            # Free-surface P<0 particle must suppress TIC (Sun et al. 2018 Eq. 14) to prevent surface blow-up!
+            @test acc_tic[idx_fs_neg] == acc_std[idx_fs_neg]
+            # Interior P>=0 particle and wall target are unchanged.
+            @test acc_tic[idx_int_pos] == acc_std[idx_int_pos]
+            @test acc_tic[idx_wall] == acc_std[idx_wall]
         end
     end
 

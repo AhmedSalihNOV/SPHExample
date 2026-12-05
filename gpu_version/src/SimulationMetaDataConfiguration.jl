@@ -37,43 +37,51 @@ end
 @inline is_planar_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: PlanarShifting
 
 """
-    ConsistentShifting([max_velocity_fraction=0.5]; strength=2.0, repulsion=0.2)
+    ConsistentShifting([max_velocity_fraction=0.5]; strength=2.0, repulsion=0.2, free_surface=true)
 
 Consistent Arbitrary Lagrangian-Eulerian (ALE) particle shifting following
-Sun et al. (2019, δ⁺-SPH Eq. 14–19). Fluid particles move with `u + δu` in both
+Sun et al. (2019, δ⁺-SPH Eq. 14–21). Fluid particles move with `u + δu` in both
 predictor and corrector stages, where
 `δuᵢ = -strength * h * u_scale * ∑ⱼ [1 + repulsion * (Wᵢⱼ / W(Δx))⁴] Vⱼ ∇ᵢWᵢⱼ`
 with global flow speed `u_scale = max(‖uᵢ‖, U_max)` (staying active even at
 hyperbolic stagnation points where `uᵢ = 0`, capped at
-`max_velocity_fraction * u_scale` and displacement `0.2 * dx`). Fluid
+`max_velocity_fraction * u_scale` and displacement `0.2 * dx`). When
+`free_surface = true` (default), computes the Marrone et al. (2010) / Sun et al.
+(2019, Eq. 20–21) renormalization tensor `Bᵢ = ∑ⱼ (-xᵢⱼ) ⊗ ∇ᵢWᵢⱼ Vⱼ` in the same
+neighbor pass, projects out the normal component `(I - nᵢ ⊗ nᵢ) δuᵢ` on
+free-surface particles (`λ_min(Bᵢ) <= 0.75`, smoothly blended over
+`[0.75, 0.90]`), and zeroes shifting on isolated splashes (`λ_min(Bᵢ) <= 0.20`),
+while leaving interior fluid particles (`λ_min >= 0.90`) unchanged. Fluid
 continuity and momentum include the matching ALE transport fluxes:
 `+ρᵢ ∑ (δuᵢ - δuⱼ)·∇Wᵢⱼ Vⱼ + ∑ (ρⱼ δuⱼ + ρᵢ δuᵢ)·∇Wᵢⱼ Vⱼ` and
 `+ρᵢ⁻¹ ∑ mⱼ (uⱼ - uᵢ) (δuⱼ·∇Wᵢⱼ)`.
 Pair with `GPUTensileInstabilityControl = true` and `BackgroundPressure = 0`
-in enclosed or low-pressure flows to eliminate shifting-induced density drift
-without tensile clumping.
+in enclosed or low-pressure flows, or with free-surface flows such as dam breaks
+and waves.
 Use bare `ConsistentShifting` for defaults (`0.5`, `strength = 2.0`,
-`repulsion = 0.2`), or
-`typeof(ConsistentShifting(fraction; strength, repulsion))` to customize.
+`repulsion = 0.2`, `free_surface = true`), or
+`typeof(ConsistentShifting(fraction; strength, repulsion, free_surface))` to customize.
 """
-struct ConsistentShifting{Fraction, Strength, Repulsion} <: ShiftingMode end
+struct ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface} <: ShiftingMode end
 
-function ConsistentShifting(fraction::Real = 0.5; strength::Real = 2.0, repulsion::Real = 0.2)
+function ConsistentShifting(fraction::Real = 0.5; strength::Real = 2.0, repulsion::Real = 0.2, free_surface::Bool = true)
     limit = Float64(fraction)
     coeff = Float64(strength)
     rep   = Float64(repulsion)
     limit >= 0 || throw(ArgumentError("ConsistentShifting velocity fraction must be nonnegative"))
     coeff >= 0 || throw(ArgumentError("ConsistentShifting strength must be nonnegative"))
     rep   >= 0 || throw(ArgumentError("ConsistentShifting repulsion must be nonnegative"))
-    return ConsistentShifting{limit, coeff, rep}()
+    return ConsistentShifting{limit, coeff, rep, free_surface}()
 end
 
 @inline shifting_fraction(::Type{ConsistentShifting}) = 0.5
-@inline shifting_fraction(::Type{ConsistentShifting{Fraction, Strength, Repulsion}}) where {Fraction, Strength, Repulsion} = Fraction
+@inline shifting_fraction(::Type{ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface}}) where {Fraction, Strength, Repulsion, FreeSurface} = Fraction
 @inline shifting_strength(::Type{ConsistentShifting}) = 2.0
-@inline shifting_strength(::Type{ConsistentShifting{Fraction, Strength, Repulsion}}) where {Fraction, Strength, Repulsion} = Strength
+@inline shifting_strength(::Type{ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface}}) where {Fraction, Strength, Repulsion, FreeSurface} = Strength
 @inline shifting_repulsion(::Type{ConsistentShifting}) = 0.2
-@inline shifting_repulsion(::Type{ConsistentShifting{Fraction, Strength, Repulsion}}) where {Fraction, Strength, Repulsion} = Repulsion
+@inline shifting_repulsion(::Type{ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface}}) where {Fraction, Strength, Repulsion, FreeSurface} = Repulsion
+@inline shifting_free_surface(::Type{ConsistentShifting}) = true
+@inline shifting_free_surface(::Type{ConsistentShifting{Fraction, Strength, Repulsion, FreeSurface}}) where {Fraction, Strength, Repulsion, FreeSurface} = FreeSurface
 @inline is_consistent_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: ConsistentShifting
 @inline is_concentration_shifting(::Val{Mode}) where {Mode} = is_planar_shifting(Val(Mode)) || is_consistent_shifting(Val(Mode))
 
@@ -310,14 +318,16 @@ Because atomic scatter order varies, `Float32` rounding is non-deterministic at
 machine epsilon. Defaults to `false`; unsupported configurations fall back
 automatically to the standard gather kernel.
 
-`GPUTensileInstabilityControl = true` opts into Sun et al. (2018) Tensile
-Instability Control (TIC) for fluid target particles in uniform-grid
-`SymplecticTimeStepping` and `SingleNeighborTimeStepping` runs. When a fluid
-target particle has negative pressure (`Pᵢ < 0`), the pressure-gradient term
-switches from `(Pᵢ + Pⱼ)` to `(Pⱼ - Pᵢ)` via a hoisted `abs(Pᵢ)` before the
-neighbor loop, preventing tensile particle clumping in low-pressure vortex
-cores and wakes without requiring a global `BackgroundPressure`. Wall target
-particles keep `(Pᵢ + Pⱼ)`. Defaults to `false`; automatically disables
+`GPUTensileInstabilityControl = true` opts into Sun et al. (2018, Eq. 14) Tensile
+Instability Control (TIC) for interior fluid target particles in uniform-grid
+`SymplecticTimeStepping` and `SingleNeighborTimeStepping` runs. When an interior
+fluid target particle (`λ_min(Bᵢ) >= 0.75`) has negative pressure (`Pᵢ < 0`),
+the pressure-gradient term switches from `(Pᵢ + Pⱼ)` to `(Pⱼ - Pᵢ)` via the
+exact post-loop identity `+(2 Pᵢ / ρᵢ) ∑ Vⱼ ∇ᵢWᵢⱼ`, preventing tensile particle
+clumping in low-pressure vortex cores and wakes without requiring a global
+`BackgroundPressure`, while automatically suppressing TIC on free-surface
+particles (`λ_min(Bᵢ) < 0.75`) and wall targets so free surfaces keep physical
+`(Pᵢ + Pⱼ)`. Defaults to `false`; automatically disables
 `GPUSymmetricInteractions` (since TIC is not pair-antisymmetric when `Pᵢ` and
 `Pⱼ` differ in sign) and rejects `DualSPHysicsSymplectic` and
 `VariableResolution`.

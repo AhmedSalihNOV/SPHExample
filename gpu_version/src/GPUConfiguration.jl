@@ -68,6 +68,7 @@ end
     symmetric_supported = symmetric_interactions_supported(kernel, diffusion, viscosity)
     requested = (; radial_interactions = meta.GPURadialInteractions,
         symmetric_interactions = meta.GPUSymmetricInteractions,
+        tensile_instability_control = meta.GPUTensileInstabilityControl,
         fuse_predictor = meta.GPUFusePredictor,
         fuse_corrector = meta.GPUFuseCorrector,
         variable_resolution = meta.VariableResolution !== nothing,
@@ -98,7 +99,7 @@ end
     position_type = position_float_type(meta)
     origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
         meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
-    use_symmetric = meta.GPUSymmetricInteractions && options.radial && symmetric_supported &&
+    use_symmetric = meta.GPUSymmetricInteractions && !meta.GPUTensileInstabilityControl && options.radial && symmetric_supported &&
         T === Float32 && position_type === Float32 && D in (2, 3) &&
         S === NoShifting && K === NoKernelOutput && (B === NoMDBC || B === SimpleMDBC) &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
@@ -115,6 +116,8 @@ end
         interaction_path = options.radial ? :radial : :reference,
         radial_interactions = options.radial,
         symmetric_interactions = use_symmetric,
+        tensile_instability_control = meta.GPUTensileInstabilityControl &&
+            meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         scalar_sps_viscosity = options.scalar_sps,
         preload_interaction_types = options.preload_types,
         interaction_always_inline = meta.GPUInteractionAlwaysInline,
@@ -255,7 +258,8 @@ end
             reason = :unsupported_kernel_or_models))
     end
     if meta.VariableResolution === nothing && requested.symmetric_interactions && !effective.symmetric_interactions
-        sym_reason = !options.radial ? :requires_radial_interactions :
+        sym_reason = meta.GPUTensileInstabilityControl ? :unsupported_tic :
+            !options.radial ? :requires_radial_interactions :
             !symmetric_supported ? :unsupported_kernel_or_models :
             T !== Float32 || position_type !== Float32 ? :requires_float32_positions :
             !(B === NoMDBC || B === SimpleMDBC) ? :unsupported_boundary_mode :

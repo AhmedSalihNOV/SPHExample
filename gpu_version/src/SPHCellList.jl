@@ -1820,6 +1820,7 @@ mutable struct StepContext
     rebuild_limit::Any
     net_disp_rebuild::Bool
     l2_policy::Any
+    tensile_instability_control::Any
     StepContext() = new()
 end
 
@@ -1914,7 +1915,7 @@ end
 function symmetric_interactions_enabled(meta::SimulationMetaData{D,T,S,K,B}, kernel, diffusion, viscosity;
                                         floating, external_forces, rotation, open_boundary,
                                         divergence_cleaning = nothing, density_observer = nothing) where {D,T,S,K,B}
-    return meta.GPUSymmetricInteractions && meta.GPURadialInteractions &&
+    return meta.GPUSymmetricInteractions && !meta.GPUTensileInstabilityControl && meta.GPURadialInteractions &&
         radial_interactions_supported(kernel, diffusion, viscosity) &&
         symmetric_interactions_supported(kernel, diffusion, viscosity) &&
         T === Float32 && position_float_type(meta) === Float32 && D in (2, 3) &&
@@ -2075,6 +2076,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     icfg.stationary_walls = stationary_walls; icfg.has_floating = has_floating
     icfg.vel_rho = vel_rho; icfg.cell_overflow = cell_overflow; icfg.spherical_row_clip = spherical_row_clip
     icfg.l2_policy = get(ctx, :l2_policy, nothing)
+    icfg.tensile_instability_control = get(ctx, :tensile_instability_control, Val(false))
     GPUKernels._launch_interactions_impl!(icfg)
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
@@ -3346,6 +3348,7 @@ end
     ctx.rebuild_limit = rebuild_limit
     ctx.net_disp_rebuild = use_net_disp_rebuild
     ctx.l2_policy = l2_policy
+    ctx.tensile_instability_control = Val(effective.tensile_instability_control)
 
     frame_time = next_output_time(SimMetaData)
     t_out = min(frame_time, sample_deadline)
@@ -3941,6 +3944,9 @@ end
         SimRigidBodyDynamics.max_timestep === nothing || SimMetaData.GPUTimestepDiagnosticsEvery == 0 ||
             throw(ArgumentError("SPH acoustic/force timestep diagnostics do not support the native rigid timestep controller"))
     end
+    if SimMetaData.GPUTensileInstabilityControl && (SimTimeStepping isa DualSPHysicsSymplectic || SimMetaData.VariableResolution !== nothing)
+        throw(ArgumentError("GPUTensileInstabilityControl requires uniform-resolution SymplecticTimeStepping or SingleNeighborTimeStepping"))
+    end
     if SimMetaData.VariableResolution !== nothing
         return run_variable_resolution(; SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
             SimViscosity,SimDensityDiffusion,SimTimeStepping,ParticleNormalsPath,SimMeasurements,SimExternalForces,
@@ -4133,7 +4139,7 @@ end
             divergence_cleaning = CleaningWorkspace(SimDivergenceCleaning,NumberOfPoints,FloatType)
             diagnostics = SimMetaData.GPUTimestepDiagnosticsEvery == 0 ? nothing :
                 GPUKernels.TimestepDiagnostics{FloatType, eltype(gpu.ID)}(NumberOfPoints)
-            symmetric_pre = SimMetaData.GPUSymmetricInteractions && SimMetaData.GPURadialInteractions &&
+            symmetric_pre = SimMetaData.GPUSymmetricInteractions && !SimMetaData.GPUTensileInstabilityControl && SimMetaData.GPURadialInteractions &&
                 radial_interactions_supported(SimKernel, SimDensityDiffusion, SimViscosity) &&
                 symmetric_interactions_supported(SimKernel, SimDensityDiffusion, SimViscosity) &&
                 FloatType === Float32 && PositionType === Float32 && Dimensions in (2, 3) &&

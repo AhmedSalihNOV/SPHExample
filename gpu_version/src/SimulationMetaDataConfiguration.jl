@@ -268,6 +268,18 @@ consume, preserving exact `Acceleration` output without extra zeroing launches.
 Because atomic scatter order varies, `Float32` rounding is non-deterministic at
 machine epsilon. Defaults to `false`; unsupported configurations fall back
 automatically to the standard gather kernel.
+
+`GPUTensileInstabilityControl = true` opts into Sun et al. (2018) Tensile
+Instability Control (TIC) for fluid target particles in uniform-grid
+`SymplecticTimeStepping` and `SingleNeighborTimeStepping` runs. When a fluid
+target particle has negative pressure (`Pᵢ < 0`), the pressure-gradient term
+switches from `(Pᵢ + Pⱼ)` to `(Pⱼ - Pᵢ)` via a hoisted `abs(Pᵢ)` before the
+neighbor loop, preventing tensile particle clumping in low-pressure vortex
+cores and wakes without requiring a global `BackgroundPressure`. Wall target
+particles keep `(Pᵢ + Pⱼ)`. Defaults to `false`; automatically disables
+`GPUSymmetricInteractions` (since TIC is not pair-antisymmetric when `Pᵢ` and
+`Pⱼ` differ in sign) and rejects `DualSPHysicsSymplectic` and
+`VariableResolution`.
 With periodic copies, the dense source capacity also holds its own two cache
 fields. Capacity is twice the original count, adding another
 `4 * sizeof(FloatType)` bytes per original beyond the original-state cache.
@@ -477,6 +489,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUInteractionFastMath::Bool # relaxed arithmetic only in the interaction kernel
     GPURadialInteractions::Bool  # opt-in scalar Wendland arithmetic and symmetric linear diffusion
     GPUSymmetricInteractions::Bool # opt-in Newton's 3rd law half-stencil warp-subgroup interactions
+    GPUTensileInstabilityControl::Bool # opt-in Sun et al. (2018) TIC: use (Pⱼ - Pᵢ) when Pᵢ < 0 on fluid targets
     GPUScalarSPSViscosity::Bool   # separate opt-in rank-one SPS stress arithmetic (changes rounding)
     GPUPreloadInteractionTypes::Bool # reuse reference linear-diffusion type predicates (changes rounding)
     GPUBoundaryForces::Bool      # also evaluate the momentum equation for boundary particles (CPU parity)
@@ -653,6 +666,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUInteractionFastMath::Bool            = true,
         GPURadialInteractions::Bool             = false,
         GPUSymmetricInteractions::Bool          = false,
+        GPUTensileInstabilityControl::Bool      = false,
         GPUScalarSPSViscosity::Bool              = false,
         GPUPreloadInteractionTypes::Bool        = true,
         GPUBoundaryForces::Bool                 = true,
@@ -708,7 +722,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         OutputVariables, OpenLogFile, TimeSteppingMode, VariableResolution,
         GPUSyncTimers, GPUDeterministicSort, GPUMaxCells, GPUInteractionThreads, GPULanesPerParticle,
         GPUMDBCThreads, GPUMDBCLanesPerGhost, GPUShortRowBitWalk,
-        GPUInteractionAlwaysInline, GPUInteractionFastMath, GPURadialInteractions, GPUSymmetricInteractions, GPUScalarSPSViscosity,
+        GPUInteractionAlwaysInline, GPUInteractionFastMath, GPURadialInteractions, GPUSymmetricInteractions, GPUTensileInstabilityControl, GPUScalarSPSViscosity,
         GPUPreloadInteractionTypes,
         GPUBoundaryForces, GPUAsyncOutput, GPUMaxStepsPerSync, GPUUseGraph, GPUClipTimeStepToOutput,
         GPULegacyTimestep,

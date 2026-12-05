@@ -533,7 +533,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                              ::Val{ShortRowBitWalk} = Val(false), ::Val{SkipDBCWallPairs} = Val(false),
                              vel_rho = nothing, cell_overflow = nothing, ::Val{SphClip} = Val(false),
                              boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
-                             corrector_output = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip}
+                             corrector_output = nothing,
+                             ::Val{TIC} = Val(false)) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip, TIC}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -591,6 +592,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             Pᵢ = forces ? (viscous_dt === nothing ? interaction_pressure(Pressure,source_i,ρᵢ,typeᵢ,c₀,ρ₀,boundary_data,ρ₀⁻¹,BackgroundPressure) :
                 dual_pressure(ρᵢ,SimConstants,Val(FastMath),ρ₀⁻¹)) : zero(T)
         end
+        # Sun et al. (2018) TIC: for fluid targets with Pᵢ < 0, abs(Pᵢ) + Pⱼ = Pⱼ - Pᵢ.
+        Pᵢ = (TIC && typeᵢ == Fluid) ? abs(Pᵢ) : Pᵢ
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
         wallᵢ = is_wall(typeᵢ)
         offsets = contact_offsets(boundary_data)
@@ -1435,7 +1438,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                target_indices = nothing, pair_order = nothing,
                                                boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
                                                corrector_output = nothing,
-                                               WallRowMask = nothing) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath}
+                                               WallRowMask = nothing,
+                                               ::Val{TIC} = Val(false)) where {D, T, FlagKernel, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t    = thread_index()
@@ -1476,6 +1480,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             pᵢ   = load_pair_point(Pairs, source_i)
             vᵢ, ρᵢ, Pᵢ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, source_i,
                 Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
+            Pᵢ = TIC ? abs(Pᵢ) : Pᵢ
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
             psi_i = cleaning_psi(cleaning, source_i, Fluid, T)
             c      = pair_cell(pᵢ, CellID, source_i)
@@ -2313,7 +2318,8 @@ function unified_partitioned_interaction_kernel!(
         vel_rho = nothing, cell_overflow = nothing,
         ::Val{SphClip} = Val(false), ::Val{FastMath} = Val(false),
         boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
-        corrector_output = nothing) where {D, T, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath}
+        corrector_output = nothing,
+        ::Val{TIC} = Val(false)) where {D, T, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     bid = blockIdx().x
@@ -2368,6 +2374,7 @@ function unified_partitioned_interaction_kernel!(
             pᵢ = load_pair_point(Pairs, i)
             vᵢ, ρᵢ, Pᵢ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, i,
                 Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
+            Pᵢ = TIC ? abs(Pᵢ) : Pᵢ
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
             c = pair_cell(pᵢ, CellID, i)
             if reuse_epilogue_state
@@ -2875,6 +2882,7 @@ mutable struct _InteractionLaunchCfg
     wall_cell_start::Any; wall_row_mask::Any; n_fluid_dev::Any; n_fluid::Any
     wall_dispatch::Any; stationary_walls::Any; has_floating::Any
     vel_rho::Any; cell_overflow::Any; spherical_row_clip::Any; l2_policy::Any
+    tensile_instability_control::Any
     _InteractionLaunchCfg() = new()
 end
 
@@ -2902,7 +2910,8 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
                               stationary_walls::Val = Val(false), has_floating::Val = Val(false),
                               vel_rho = nothing, cell_overflow = nothing,
                               spherical_row_clip::Val = Val(false),
-                              l2_policy = nothing)
+                              l2_policy = nothing,
+                              tensile_instability_control::Val = Val(false))
     cfg = _InteractionLaunchCfg()
     cfg.dρdtI = dρdtI; cfg.Acceleration = Acceleration; cfg.Kernel = Kernel; cfg.KernelGradient = KernelGradient
     cfg.∇Cᵢ = ∇Cᵢ; cfg.∇◌rᵢ = ∇◌rᵢ; cfg.Position = Position; cfg.Density = Density
@@ -2925,6 +2934,7 @@ function launch_interactions!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C
     cfg.n_fluid_dev = n_fluid_dev; cfg.n_fluid = n_fluid; cfg.wall_dispatch = wall_dispatch
     cfg.stationary_walls = stationary_walls; cfg.has_floating = has_floating; cfg.vel_rho = vel_rho
     cfg.cell_overflow = cell_overflow; cfg.spherical_row_clip = spherical_row_clip; cfg.l2_policy = l2_policy
+    cfg.tensile_instability_control = tensile_instability_control
     return _launch_interactions_impl!(cfg)
 end
 
@@ -2938,7 +2948,7 @@ end
        interaction_mass, predictor_output, corrector_output, cleaning, pair_signal, density_budget,
        pair_signal_precleared, pair_signal_trailing_zeroed, short_row_bit_walk, boundary_mode,
        wall_cell_start, wall_row_mask, n_fluid_dev, n_fluid, wall_dispatch, stationary_walls,
-       has_floating, vel_rho, cell_overflow, spherical_row_clip, l2_policy) = cfg
+       has_floating, vel_rho, cell_overflow, spherical_row_clip, l2_policy, tensile_instability_control) = cfg
     density_budget === nothing || (
         lanes isa Val{1} && radial isa Val{false} && viscous_dt === nothing &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion} &&
@@ -3124,7 +3134,7 @@ end
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    boundary_visc_factor, corrector_output)
+                    boundary_visc_factor, corrector_output, tensile_instability_control)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end
@@ -3151,7 +3161,7 @@ end
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end
@@ -3194,7 +3204,7 @@ end
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     cleaning, pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask)
+                    periodicity, periodic_bounds, target_indices, pair_order, boundary_visc_factor, corrector_output, wall_row_mask, tensile_instability_control)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end
@@ -3249,7 +3259,7 @@ end
             CellStart, CellID, grid, step,
             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
             FlagKernel, FlagShift, boundary_forces, lanes, boundary_data, inverse_density, pressure, Int32(n), use_radial, use_scalar_sps, frozen_particles, include_gravity, periodicity, periodic_bounds, viscous_dt, Val(fast_math), target_indices, pair_order, native_rigid, interaction_mass, Val(options.preload_types), inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces), cleaning, pair_signal, density_budget, short_row_bit_walk, Val(skip_dbc_wall_pairs),
-            vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor, corrector_output)
+            vel_rho, cell_overflow, spherical_row_clip, boundary_visc_factor, corrector_output, tensile_instability_control)
     finally
         l2_win === nothing || reset_stream_access_policy!(s1)
     end

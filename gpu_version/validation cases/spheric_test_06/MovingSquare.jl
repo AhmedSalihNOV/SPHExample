@@ -4,12 +4,13 @@
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/MovingSquare.jl"
 using SPHExampleGPU
-using SPHExampleGPU.OpenExternalPrograms: AutoOpenParaview
-using StaticArrays: SVector
-using LinearAlgebra: dot
-using HDF5, CSV
 
 let
+    SVector = SPHExampleGPU.SVector
+    AutoOpenParaview = SPHExampleGPU.AutoOpenParaview
+    h5open = SPHExampleGPU.ProduceHDFVTK.HDF5.h5open
+    CSV = SPHExampleGPU.SimulationGeometry.CSV
+
     Dimensions = 2
     FloatType = Float32
 
@@ -186,7 +187,7 @@ let
                     neighbors === nothing && continue
                     for j in neighbors
                         sep = pos[i] - pos[j]
-                        d2 = dot(sep, sep)
+                        d2 = sum(abs2, sep)
                         0 < d2 < k64.H² || continue
                         grad = ∇Wᵢⱼ(k64, sqrt(d2) * k64.h⁻¹, sep)
                         pj = EquationOfStateGamma7(rho[j], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)

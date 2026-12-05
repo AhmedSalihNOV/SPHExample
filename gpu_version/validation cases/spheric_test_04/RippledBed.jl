@@ -4,11 +4,12 @@
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/spheric_test_04/RippledBed.jl"
 using SPHExampleGPU
-using SPHExampleGPU.OpenExternalPrograms: AutoOpenParaview
-using StaticArrays: SVector
-using LinearAlgebra: norm
 
 let
+    SVector = SPHExampleGPU.SVector
+    AutoOpenParaview = SPHExampleGPU.AutoOpenParaview
+    norm(v) = sqrt(sum(abs2, v))
+
     Dimensions = 2
     FloatType = Float32
 

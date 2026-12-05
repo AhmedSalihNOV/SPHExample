@@ -4,13 +4,14 @@
 # Run from the repository root with:
 #     julia --project=gpu_version "gpu_version/validation cases/spheric_test_14/FreeHeave3D.jl"
 using SPHExampleGPU
-using SPHExampleGPU.OpenExternalPrograms: AutoOpenParaview
-using StaticArrays: SVector
-using StructArrays: StructArray
-using LinearAlgebra: norm
-using CSV
 
 let
+    SVector = SPHExampleGPU.SVector
+    StructArray = SPHExampleGPU.StructArray
+    AutoOpenParaview = SPHExampleGPU.AutoOpenParaview
+    CSV = SPHExampleGPU.SimulationGeometry.CSV
+    norm(v) = sqrt(sum(abs2, v))
+
     Dimensions = 3
     FloatType = Float32
 

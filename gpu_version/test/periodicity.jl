@@ -431,6 +431,39 @@ if CUDA.functional()
         @test !occursin("trap;", ptxq)
         @test !occursin(r"\bcall\b", ptxq)
     end
+
+    @testset "PeriodicBox 2D torus diagonal advection and wrapping" begin
+        N = 24; dx = 1.0 / N
+        pos = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for j in 0:N-1 for i in 0:N-1]
+        v0 = SVector{2, Float32}(1.0f0, 0.7f0)
+        vel = fill(v0, length(pos))
+        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0, ν₀ = 0.01, α = 0.0, δᵩ = 0.1, CFL = 0.2)
+        k = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * sqrt(2) * dx))
+        geom = [SPHGeometry{2, Float32}(Particles = particle_struct_array(pos, c.ρ₀; Velocity = vel), GroupMarker = 1, Type = Fluid)]
+        pbox = PeriodicBox{2}((0.0, 0.0), (1.0, 1.0))
+        mktempdir() do save
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "PeriodicBoxFlow", SaveLocation = save, SimulationTime = 0.4, OutputTimes = 0.2,
+                Periodicity = pbox, GPUDoublePosition = true, VisualizeInParaview = false, OpenLogFile = false,
+                ExportSingleVTKHDF = false)
+            host = AllocateDataStructures(geom, meta)
+            logger = SimulationLogger(save)
+            res = try
+                redirect_stdout(devnull) do
+                    RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                        SimLogger = logger, SimParticles = host, SimViscosity = Laminar(),
+                        SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
+                end
+            finally
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            end
+            @test res.final_state.complete
+            @test res.diagnostics.frozen_particles == 0
+            @test all(==(1000.0f0), res.final_state.particles.Density)
+            @test all(v -> v == v0, res.final_state.particles.Velocity)
+            @test all(x -> 0.0 <= x[1] < 1.0 && 0.0 <= x[2] < 1.0, res.final_state.particles.Position)
+        end
+    end
 end
 
 end

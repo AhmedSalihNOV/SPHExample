@@ -1,5 +1,5 @@
 module SimulationMetaDataConfiguration
-using ..PeriodicBoundaries: PeriodicBoundary
+using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, PeriodicBox, periodic_min_span
 using ..VariableResolutionConfiguration: VariableResolutionConfig
 
 using TimerOutputs
@@ -497,7 +497,7 @@ mutable struct SimulationMetaData{Dimensions,
     GPUSparseGrid::Bool          # sparse 2-level Morton-ordered brick grid for 3D uniform-grid nonperiodic runs
     GPUFixedGrid::Bool           # retain initial grid bounds, growing only on explicitly allowed sides
     GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} # (negative, positive) growth per axis
-    Periodicity::Union{Nothing, PeriodicBoundary{Dimensions, Float64}}
+    Periodicity::Union{Nothing, AbstractPeriodicBoundary{Dimensions, Float64}}
     GPUDoublePosition::Bool      # integrate positions in Float64 (pair loops use cell relative positions in FloatType)
     GPUOriginShift::Bool         # subtract Float64 domain center on upload and add back on output so device positions stay Float32
     GPUPeriodicCellCoordinates::Bool # opt-in cell-relative arithmetic for periodic force pairs
@@ -673,7 +673,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUSparseGrid::Bool                     = false,
         GPUFixedGrid::Bool                      = false,
         GPUGridExpansion::NTuple{Dimensions, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), Dimensions),
-        Periodicity::Union{Nothing, PeriodicBoundary{Dimensions}} = nothing,
+        Periodicity::Union{Nothing, AbstractPeriodicBoundary{Dimensions}} = nothing,
         GPUDoublePosition::Bool                 = false,
         GPUOriginShift::Bool                    = true,
         GPUPeriodicCellCoordinates::Bool        = false,
@@ -726,7 +726,7 @@ function periodic_images_enabled(meta::SimulationMetaData{D,T,S,K,B}, kernel=not
     mode = meta.TimeSteppingMode
     return meta.GPUPeriodicImages && meta.Periodicity !== nothing && B === NoMDBC &&
         (!(mode isa DualSPHysicsSymplectic) || (mode.periodic_images && !mode.cache_periodic_queries)) &&
-        (kernel === nothing || meta.Periodicity.upper-meta.Periodicity.lower > 2kernel.H)
+        (kernel === nothing || periodic_min_span(meta.Periodicity) > 2kernel.H)
 end
 
 # Trailing mode parameters default like in the CPU package.

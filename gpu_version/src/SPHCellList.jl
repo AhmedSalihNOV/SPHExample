@@ -20,7 +20,8 @@ using Logging, LoggingExtras
 
 using ..SimulationEquations
 using ..SimulationGeometry
-using ..PeriodicBoundaries: PeriodicBoundary, wrap_periodic_position
+using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, PeriodicBox, wrap_periodic_position,
+    periodic_min_span, periodic_inside, shift_periodic_origin, periodic_image_factor
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
 using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, normal_wall_impedance, is_planar_shifting, shifting_fraction, host_position_float_type
@@ -1183,7 +1184,7 @@ mutable struct _SupportArraysCfg
     symmetric_interactions::Bool; pairwise_timestep::Bool; periodic::Bool
     dual_time_stepping::Bool; cache_periodic_queries::Bool
     periodic_images::Bool; image_reach::Int; image_x_reach::Int
-    image_max_cells::Int; image_deterministic::Bool; partitioned_images::Bool
+    image_max_cells::Int; image_deterministic::Bool; partitioned_images::Bool; image_factor::Int
     boundary_slots::Any; boundary_count::Int
     _SupportArraysCfg() = new()
 end
@@ -1207,7 +1208,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               periodic_images::Bool = false, image_reach::Integer = 1,
                               image_x_reach::Integer = image_reach,
                               image_max_cells::Integer = 50_000_000, image_deterministic::Bool = true,
-                              partitioned_images::Bool = false,
+                              partitioned_images::Bool = false, image_factor::Integer = 2,
                               boundary_slots = nothing, boundary_count::Integer = n) where {D, T, TP}
     cfg = _SupportArraysCfg()
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
@@ -1223,7 +1224,8 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     cfg.cache_periodic_queries = cache_periodic_queries; cfg.periodic_images = periodic_images
     cfg.image_reach = Int(image_reach); cfg.image_x_reach = Int(image_x_reach)
     cfg.image_max_cells = Int(image_max_cells); cfg.image_deterministic = image_deterministic
-    cfg.partitioned_images = partitioned_images; cfg.boundary_slots = boundary_slots
+    cfg.partitioned_images = partitioned_images; cfg.image_factor = Int(image_factor)
+    cfg.boundary_slots = boundary_slots
     cfg.boundary_count = Int(boundary_count)
     return _build_gpu_support_arrays(cfg)
 end
@@ -1234,7 +1236,7 @@ end
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
        cache_periodic_queries, periodic_images, image_reach, image_x_reach,
-       image_max_cells, image_deterministic, partitioned_images, boundary_slots, boundary_count) = cfg
+       image_max_cells, image_deterministic, partitioned_images, image_factor, boundary_slots, boundary_count) = cfg
     !cache_periodic_queries || (periodic && dual_time_stepping) ||
         throw(ArgumentError("Cached periodic queries require periodic DualSPHysicsSymplectic support"))
     !periodic_images || (periodic && !cache_periodic_queries && !updated_mdbc) ||
@@ -1290,7 +1292,7 @@ end
     images = periodic_images ? PeriodicImageWorkspace{D,T,TP}(n; reach=image_reach, x_reach=image_x_reach,
         max_cells=image_max_cells, deterministic=image_deterministic, cache_fields=cache_interaction_fields,
         preserve_pair_order=!dual_time_stepping, partitioned=partitioned_images && !dual_time_stepping,
-        pack_vel_rho=use_vr, pack_position=use_p4) : nothing
+        pack_vel_rho=use_vr, pack_position=use_p4, image_factor=image_factor) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
     n3l_acc = symmetric_interactions ? (D == 3 && T === Float32 ? CUDA.zeros(AccRate{3, Float32}, n) : CUDA.zeros(SVector{D, T}, n)) : nothing
@@ -1369,7 +1371,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         periodic_images = periodic_images_enabled(meta,kernel),
         image_reach = meta.GPUCellSubdivision, image_x_reach = meta.GPUXCellSubdivision,
         image_max_cells = meta.GPUMaxCells, image_deterministic = meta.GPUDeterministicSort,
-        partitioned_images,
+        partitioned_images, image_factor = periodic_image_factor(meta.Periodicity),
         reuse_predictors = meta.GPUCompactBuffers, share_pos_cells = meta.GPUCompactBuffers,
         boundary_slots = gpu.BoundarySlot,
         boundary_count = gpu.BoundarySlot === nothing ? length(gpu) : length(gpu.GhostIndex))
@@ -1437,7 +1439,8 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
         cache_periodic_queries = meta.TimeSteppingMode isa DualSPHysicsSymplectic && meta.TimeSteppingMode.cache_periodic_queries,
         periodic_images = periodic_images_enabled(meta,kernel),
         image_reach = meta.GPUCellSubdivision, image_x_reach = meta.GPUXCellSubdivision,
-        image_max_cells = meta.GPUMaxCells, image_deterministic = meta.GPUDeterministicSort)
+        image_max_cells = meta.GPUMaxCells, image_deterministic = meta.GPUDeterministicSort,
+        image_factor = periodic_image_factor(meta.Periodicity))
 end
 
 """
@@ -4084,11 +4087,14 @@ end
 
     if SimMetaData.Periodicity !== nothing
         p = SimMetaData.Periodicity
-        p.upper - p.lower > 2SimKernel.H || throw(ArgumentError("Periodic interval must exceed twice the kernel support radius"))
+        periodic_min_span(p) > 2SimKernel.H || throw(ArgumentError("Periodic interval must exceed twice the kernel support radius"))
+        if p isa PeriodicBox && !periodic_images_enabled(SimMetaData, SimKernel)
+            throw(ArgumentError("PeriodicBox requires GPUPeriodicImages = true and NoMDBC"))
+        end
         for i in eachindex(SimParticles.Position)
             x = SimParticles.Position[i]
             if SimParticles.Type[i] == Fixed
-                p.lower <= x[p.axis] < p.upper || throw(ArgumentError("Fixed boundary particles must lie inside the periodic interval"))
+                periodic_inside(x, p) || throw(ArgumentError("Fixed boundary particles must lie inside the periodic interval"))
                 continue
             end
             SimParticles.Type[i] in (Floating, Frozen) && continue
@@ -4102,9 +4108,9 @@ end
             geom.Type == Floating || continue
             positions = SimParticles.Position[(SimParticles.Type .== Floating) .& (SimParticles.GroupMarker .== geom.GroupMarker)]
             center = sum(positions) / length(positions)
-            p.lower <= center[p.axis] < p.upper || throw(ArgumentError("Initial floating body centers must lie inside the periodic interval"))
+            periodic_inside(center, p) || throw(ArgumentError("Initial floating body centers must lie inside the periodic interval"))
             radius = maximum(x -> norm(x - center), positions)
-            2(radius + SimKernel.H) < p.upper - p.lower ||
+            2(radius + SimKernel.H) < periodic_min_span(p) ||
                 throw(ArgumentError("Floating body diameter plus twice the support radius must be smaller than the periodic interval"))
         end
     end
@@ -4148,10 +4154,7 @@ end
             device_periodicity = if SimMetaData.Periodicity === nothing || iszero(gpu.origin)
                 SimMetaData.Periodicity
             else
-                p = SimMetaData.Periodicity
-                PeriodicBoundary{Dimensions}(p.axis; min = p.lower - gpu.origin[p.axis],
-                    max = p.upper - gpu.origin[p.axis],
-                    shift = setindex(SVector{Dimensions, Float64}(p.translation), 0.0, p.axis))
+                shift_periodic_origin(SimMetaData.Periodicity, gpu.origin)
             end
             sparse = SimMetaData.GPUSparseGrid && Dimensions == 3 && SimMetaData.VariableResolution === nothing &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.Periodicity === nothing &&

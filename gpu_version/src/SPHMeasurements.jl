@@ -5,7 +5,7 @@ using ..HDF5Append: extend! as _extend!, extend_columns! as _extend_columns!,
     append_slice! as _append!, append_columns! as _append_columns!
 using ..SimulationEquations: EquationOfStateGamma7
 using ..SPHKernels: SPHKernelInstance, Wᵢⱼ
-using ..PeriodicBoundaries: wrap_periodic_position
+using ..PeriodicBoundaries: PeriodicBox, wrap_periodic_position
 using StaticArrays: SVector
 
 export MeasurementProbe, WaterColumnProbe, FreeSurfaceDomain, MeasurementConfig
@@ -878,6 +878,13 @@ end
     point = SVector{D,Float64}(ntuple(axis -> locations[axis, probe], Val(D)))
     delta = wrap_periodic_position(SVector{D,Float64}(position), periodicity) -
             wrap_periodic_position(point, periodicity)
+    if periodicity isa PeriodicBox
+        delta = SVector{D,Float64}(ntuple(Val(D)) do d
+            L = Float64(periodicity.lengths[d])
+            delta[d] - round(delta[d] / L) * L
+        end)
+        return _kernel_weight(kernel, delta)
+    end
     weight = _kernel_weight(kernel, delta)
     if periodicity !== nothing
         weight += _kernel_weight(kernel, delta + periodicity.translation)

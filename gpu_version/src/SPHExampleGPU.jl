@@ -84,7 +84,7 @@ module SPHExampleGPU
            GravityFactorValue, MotionLimiterValue, particle_struct_array
 
     using .PeriodicBoundaries
-    export PeriodicBoundary
+    export PeriodicBoundary, PeriodicBox
 
     using .ExternalForces
     export ExternalForce, external_acceleration

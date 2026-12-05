@@ -18,32 +18,34 @@ mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV}
 end
 
 function PeriodicImageWorkspace{D,T,TP}(n; reach=1, x_reach=reach, max_cells=50_000_000, deterministic=true,
-        preserve_pair_order=false, cache_fields=false, partitioned=false, pack_vel_rho=false, pack_position=false) where {D,T,TP}
-    0 < n <= GPUCellGrid.CELL_INDEX_LIMIT ÷ 2 || throw(ArgumentError("Periodic source capacity exceeds Int32 indexing"))
+        preserve_pair_order=false, cache_fields=false, partitioned=false, pack_vel_rho=false, pack_position=false,
+        image_factor=2) where {D,T,TP}
+    cap = image_factor * n
+    0 < cap <= GPUCellGrid.CELL_INDEX_LIMIT || throw(ArgumentError("Periodic source capacity exceeds Int32 indexing"))
     use_vr = pack_vel_rho && D == 3 && T === Float32
     use_p4 = pack_position && D == 3 && TP === Float32
     function arrays()
-        pos4 = use_p4 ? CuVector{Pos4{D,TP}}(undef, 2n) : nothing
-        pos  = use_p4 ? Pos4PosView(pos4) : CuVector{SVector{D,TP}}(undef, 2n)
+        pos4 = use_p4 ? CuVector{Pos4{D,TP}}(undef, cap) : nothing
+        pos  = use_p4 ? Pos4PosView(pos4) : CuVector{SVector{D,TP}}(undef, cap)
         if use_vr
-            vr = CuVector{VelRho{D,T}}(undef, 2n)
+            vr = CuVector{VelRho{D,T}}(undef, cap)
             return (; Position=pos, Pos4=pos4,
                 Velocity=VelRhoVelView(vr), Density=VelRhoRhoView(vr),
-                VelRho=vr, Type=CuVector{ParticleType}(undef, 2n))
+                VelRho=vr, Type=CuVector{ParticleType}(undef, cap))
         end
         return (; Position=pos, Pos4=pos4,
-            Velocity=CuVector{SVector{D,T}}(undef, 2n), Density=CuVector{T}(undef, 2n),
-            VelRho=nothing, Type=CuVector{ParticleType}(undef, 2n))
+            Velocity=CuVector{SVector{D,T}}(undef, cap), Density=CuVector{T}(undef, cap),
+            VelRho=nothing, Type=CuVector{ParticleType}(undef, cap))
     end
     raw, sorted = arrays(), arrays()
-    cl = CellListWorkspace{D,TP}(2n; reach, x_reach, max_cells, deterministic, partitioned)
-    pairs = TP === T ? nothing : CuVector{PosCell{D,T}}(undef, 2n)
-    return PeriodicImageWorkspace(raw,sorted,CuVector{Int32}(undef,2n),CuVector{Int32}(undef,n),
-        CuVector{Int32}(undef,2n),pairs,
+    cl = CellListWorkspace{D,TP}(cap; reach, x_reach, max_cells, deterministic, partitioned)
+    pairs = TP === T ? nothing : CuVector{PosCell{D,T}}(undef, cap)
+    return PeriodicImageWorkspace(raw,sorted,CuVector{Int32}(undef,cap),CuVector{Int32}(undef,n),
+        CuVector{Int32}(undef,cap),pairs,
         CuArray(Int32[n]),CUDA.zeros(Int32,1),CUDA.zeros(Int32,1),
-        preserve_pair_order ? (; owners=CuVector{Int32}(undef,2n), cells=CuVector{Int32}(undef,2n)) : nothing,
-        cache_fields ? CuVector{T}(undef,2n) : nothing,
-        cache_fields ? CuVector{T}(undef,2n) : nothing,
+        preserve_pair_order ? (; owners=CuVector{Int32}(undef,cap), cells=CuVector{Int32}(undef,cap)) : nothing,
+        cache_fields ? CuVector{T}(undef,cap) : nothing,
+        cache_fields ? CuVector{T}(undef,cap) : nothing,
         CUDA.zeros(UInt32,2),cl,false)
 end
 
@@ -59,6 +61,7 @@ function configure_periodic_images!(images,periodicity,original_grid,kernel)
     if !images.initialized
         return initialize_periodic_images!(images,periodicity,bounds,kernel)
     end
+    periodicity isa PeriodicBox && return nothing
     grid = images.cl.grid
     scale = GPUCellGrid.bin_scale(grid, kernel.H⁻¹)
     all(d -> begin
@@ -92,21 +95,29 @@ function initialize_periodic_images!(images, periodicity, scheme, kernel)
     images.initialized && return nothing
     periodicity === nothing && throw(ArgumentError("Periodic images require a periodic boundary"))
     D = length(images.cl.grid.dims)
-    # A particle can own at most one image when the two face strips do not overlap.
-    periodicity.upper - periodicity.lower > 2kernel.H ||
+    # A particle can own at most one image per axis when face strips do not overlap.
+    periodic_min_span(periodicity) > 2kernel.H ||
         throw(ArgumentError("Periodic images require a period greater than twice the support radius"))
     all(d -> isfinite(scheme.domain_min[d]) && isfinite(scheme.domain_max[d]) &&
         scheme.domain_min[d] < scheme.domain_max[d],1:D) ||
         throw(ArgumentError("Periodic images require finite, ordered domain bounds"))
     grid0 = images.cl.grid
     scale = GPUCellGrid.bin_scale(grid0, kernel.H⁻¹)
-    lower = ntuple(D) do d
-        d == periodicity.axis ? Float64(periodicity.lower) - kernel.H :
-            scheme.domain_min[d] - abs(periodicity.translation[d])
+    lower = if periodicity isa PeriodicBox
+        ntuple(d -> Float64(periodicity.lower[d]) - kernel.H, D)
+    else
+        ntuple(D) do d
+            d == periodicity.axis ? Float64(periodicity.lower) - kernel.H :
+                scheme.domain_min[d] - abs(periodicity.translation[d])
+        end
     end
-    upper = ntuple(D) do d
-        d == periodicity.axis ? Float64(periodicity.upper) + kernel.H :
-            scheme.domain_max[d] + abs(periodicity.translation[d])
+    upper = if periodicity isa PeriodicBox
+        ntuple(d -> Float64(periodicity.upper[d]) + kernel.H, D)
+    else
+        ntuple(D) do d
+            d == periodicity.axis ? Float64(periodicity.upper) + kernel.H :
+                scheme.domain_max[d] + abs(periodicity.translation[d])
+        end
     end
     all(d -> begin
         r_d = Int(GPUCellGrid.axis_reach(grid0, d))
@@ -163,6 +174,27 @@ function publish_periodic_status!(invalid,step::StepState)
     return nothing
 end
 
+@inline function _emit_periodic_copy!(raw, tags, count, invalid, copy_point, vi, ri, kind, grid, scale, tag_val)
+    slot = CUDA.atomic_add!(pointer(count), Int32(1)) + Int32(1)
+    copy_kind = kind
+    if !periodic_source_inside(copy_point, grid, scale)
+        CUDA.atomic_xchg!(pointer(invalid), Int32(1))
+        copy_kind = Frozen
+    end
+    @inbounds begin
+        raw.Position[slot] = copy_point
+        raw.Type[slot] = copy_kind
+        if raw.VelRho !== nothing
+            GPUCellGrid.store_vel_rho!(raw.VelRho, slot, vi, ri)
+        else
+            raw.Velocity[slot] = vi
+            raw.Density[slot] = ri
+        end
+        tags[slot] = tag_val
+    end
+    return nothing
+end
+
 function periodic_sources_kernel!(raw,tags,count,invalid,x,v,rho,src_vr,types,periodicity,H,grid,scale,n,step)
     step_active(step) || return nothing
     i = thread_index()
@@ -188,23 +220,32 @@ function periodic_sources_kernel!(raw,tags,count,invalid,x,v,rho,src_vr,types,pe
         end
         tags[i] = i
         if kind != Frozen
-            axial = point[periodicity.axis]
-            direction = axial < periodicity.lower + H ? -1 : axial > periodicity.upper - H ? 1 : 0
-            if direction != 0
-                copy_point = point + direction * periodicity.translation
-                slot = CUDA.atomic_add!(pointer(count),Int32(1)) + Int32(1)
-                copy_kind = kind
-                if !periodic_source_inside(copy_point,grid,scale)
-                    CUDA.atomic_xchg!(pointer(invalid),Int32(1))
-                    copy_kind = Frozen
+            if periodicity isa PeriodicBox{2}
+                sx = point[1] < periodicity.lower[1] + H ? 1 : point[1] > periodicity.upper[1] - H ? -1 : 0
+                sy = point[2] < periodicity.lower[2] + H ? 1 : point[2] > periodicity.upper[2] - H ? -1 : 0
+                Lx, Ly = periodicity.lengths[1], periodicity.lengths[2]
+                sx != 0 && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1] + sx * Lx, point[2]), vi, ri, kind, grid, scale, Int32(1) * n + i)
+                sy != 0 && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1], point[2] + sy * Ly), vi, ri, kind, grid, scale, Int32(2) * n + i)
+                (sx != 0 && sy != 0) && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1] + sx * Lx, point[2] + sy * Ly), vi, ri, kind, grid, scale, Int32(3) * n + i)
+            elseif periodicity isa PeriodicBox{3}
+                sx = point[1] < periodicity.lower[1] + H ? 1 : point[1] > periodicity.upper[1] - H ? -1 : 0
+                sy = point[2] < periodicity.lower[2] + H ? 1 : point[2] > periodicity.upper[2] - H ? -1 : 0
+                sz = point[3] < periodicity.lower[3] + H ? 1 : point[3] > periodicity.upper[3] - H ? -1 : 0
+                Lx, Ly, Lz = periodicity.lengths[1], periodicity.lengths[2], periodicity.lengths[3]
+                sx != 0 && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1] + sx * Lx, point[2], point[3]), vi, ri, kind, grid, scale, Int32(1) * n + i)
+                sy != 0 && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1], point[2] + sy * Ly, point[3]), vi, ri, kind, grid, scale, Int32(2) * n + i)
+                sz != 0 && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1], point[2], point[3] + sz * Lz), vi, ri, kind, grid, scale, Int32(3) * n + i)
+                (sx != 0 && sy != 0) && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1] + sx * Lx, point[2] + sy * Ly, point[3]), vi, ri, kind, grid, scale, Int32(4) * n + i)
+                (sx != 0 && sz != 0) && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1] + sx * Lx, point[2], point[3] + sz * Lz), vi, ri, kind, grid, scale, Int32(5) * n + i)
+                (sy != 0 && sz != 0) && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1], point[2] + sy * Ly, point[3] + sz * Lz), vi, ri, kind, grid, scale, Int32(6) * n + i)
+                (sx != 0 && sy != 0 && sz != 0) && _emit_periodic_copy!(raw, tags, count, invalid, SVector(point[1] + sx * Lx, point[2] + sy * Ly, point[3] + sz * Lz), vi, ri, kind, grid, scale, Int32(7) * n + i)
+            else
+                axial = point[periodicity.axis]
+                direction = axial < periodicity.lower + H ? -1 : axial > periodicity.upper - H ? 1 : 0
+                if direction != 0
+                    copy_point = point + direction * periodicity.translation
+                    _emit_periodic_copy!(raw, tags, count, invalid, copy_point, vi, ri, kind, grid, scale, n + i)
                 end
-                raw.Position[slot], raw.Type[slot] = copy_point, copy_kind
-                if raw.VelRho !== nothing
-                    GPUCellGrid.store_vel_rho!(raw.VelRho, slot, vi, ri)
-                else
-                    raw.Velocity[slot], raw.Density[slot] = vi, ri
-                end
-                tags[slot] = n+i
             end
         end
     end
@@ -390,7 +431,7 @@ function periodic_gather_kernel!(sorted,pairs,cells,targets,raw,tags,perm,ids,co
         tag = tags[old]
         tag <= n && (targets[tag] = i)
         if order !== nothing
-            owner = tag > n ? tag-n : tag
+            owner = tag > n ? mod1(tag, n) : tag
             order.owners[i] = owner
             order.cells[i] = original_cells[owner]
         end

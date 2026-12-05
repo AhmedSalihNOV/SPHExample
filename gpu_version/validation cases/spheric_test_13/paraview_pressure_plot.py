@@ -17,6 +17,7 @@ from paraview.simple import (
     GetAnimationScene,
     GetLayout,
     GetViews,
+    Render,
     RenderAllViews,
     SaveScreenshot,
     SaveState,
@@ -83,8 +84,10 @@ def make_pressure_plot(args):
             reader = CSVReader(registrationName=f"{slug}_{label}", FileName=[str(csv_path.resolve())])
             reader.UpdatePipeline()
             disp = Show(reader, chart, "XYChartRepresentation")
+            # Render once so ParaView initializes the table column domain before locking series properties.
             disp.UseIndexForXAxis = 0
             disp.XArrayName = "delta_p_kpa"
+            Render(chart)
             disp.SeriesVisibility = ["z_m"]
             disp.SeriesLabel = ["z_m", label]
             disp.SeriesColor = ["z_m", *(str(c) for c in color)]
@@ -92,7 +95,10 @@ def make_pressure_plot(args):
             disp.SeriesLineThickness = ["z_m", str(thickness)]
             if marker_style:
                 disp.SeriesMarkerStyle = ["z_m", str(marker_style)]
-                disp.SeriesMarkerSize = ["z_m", "7"]
+                disp.SeriesMarkerSize = ["z_m", "9"]
+            else:
+                disp.SeriesMarkerStyle = ["z_m", "0"]
+            Render(chart)
 
         add_curve(f"{slug}_sim.csv", "SPHExampleGPU", (0.12, 0.47, 0.71), 1, thickness=2)
         add_curve(f"{slug}_sph_ref.csv", "SPHERIC SPH ref", (0.17, 0.63, 0.17), 2, thickness=2)

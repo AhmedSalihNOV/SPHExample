@@ -17,7 +17,7 @@ let
     FloatType = Float32
 
     breakwater = 1              # 1 (2 holes, B=0.20 m, H=0.08 m, T=1.2 s) or 2 (3 holes, B=0.15 m, H=0.10 m, T=1.0 s)
-    dx = 0.005                  # Particle spacing [m] (official paper uses 0.0035; 0.005 is faster and resolves all slots)
+    dx = 0.005         * 0.5         # Particle spacing [m] (official paper uses 0.0035; 0.005 is faster and resolves all slots)
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC
     open_paraview = true        # Open animated breakwater + 3-wall pressure comparison in ParaView
 
@@ -52,9 +52,10 @@ let
         CFL = 0.2,
     )
 
+    coefh = FloatType(1.3)
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
         WendlandC2();
-        h = FloatType(1.3 * sqrt(2) * dx),
+        h = FloatType(coefh * sqrt(2) * dx),
     )
 
     wall_layers = ceil(Int, Float64(SimKernel.H) / dx) + 1

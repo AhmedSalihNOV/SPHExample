@@ -37,30 +37,31 @@ const VALIDATION_DIR = joinpath(@__DIR__, "..", "validation cases")
     end
 end
 
-@testset "SPHERIC Test 13 official reference fixtures" begin
-    ref_dir = joinpath(VALIDATION_DIR, "spheric_test_13", "reference")
-    hashes = TOML.parsefile(joinpath(ref_dir, "sha256.toml"))
-    for name in (
-        "Delta_P_EXPERIMENTAL_breakwater_n1.dat",
-        "Delta_P_EXPERIMENTAL_breakwater_n2.dat",
-        "Delta_P_SPH_breakwater_n1.txt",
-        "Delta_P_SPH_breakwater_n2.txt",
-    )
-        path = joinpath(ref_dir, name)
-        @test isfile(path)
-        @test bytes2hex(sha256(read(path))) == hashes[name]
-        text = read(path, String)
-        @test occursin("FRONT FACE", text) && occursin("FRONT INNER WALL", text) && occursin("REAR INNER WALL", text)
+@testset "SPHERIC Tests 03, 05, 10, 12, 13 official reference fixtures" begin
+    for folder in ("spheric_test_03", "spheric_test_05", "spheric_test_10", "spheric_test_12", "spheric_test_13")
+        ref_dir = joinpath(VALIDATION_DIR, folder, "reference")
+        hashes = TOML.parsefile(joinpath(ref_dir, "sha256.toml"))
+        @test !isempty(hashes)
+        for (name, expected_hash) in hashes
+            path = joinpath(ref_dir, name)
+            @test isfile(path)
+            @test bytes2hex(sha256(read(path))) == expected_hash
+        end
     end
 end
 
 @testset "Validation scripts parse cleanly" begin
     scripts = (
+        joinpath(VALIDATION_DIR, "spheric_test_03", "LidDrivenCavity.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_04", "RippledBed.jl"),
+        joinpath(VALIDATION_DIR, "spheric_test_05", "WetBedDamBreak.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_06", "MovingSquare.jl"),
+        joinpath(VALIDATION_DIR, "spheric_test_10", "SloshingImpact.jl"),
+        joinpath(VALIDATION_DIR, "spheric_test_12", "FloatingBodyWaves.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_13", "PerforatedBreakwater.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave3D.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave2D.jl"),
+        joinpath(VALIDATION_DIR, "spheric_test_22", "TaylorGreenVortex.jl"),
     )
     for script in scripts
         @test isfile(script)
@@ -139,6 +140,14 @@ if CUDA.functional()
         end
 
         run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_03", "LidDrivenCavity.jl"),
+            ("CavityComparison_Re100.py",),
+            "Re = 1000" => "Re = 100",
+            "N = 100" => "N = 20",
+            "duration = Re <= 100 ? 15.0 : Re <= 400 ? 25.0 : 35.0" => "duration = 0.05",
+            "OutputTimes = 0.5" => "OutputTimes = 0.025",
+        )
+        run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_04", "RippledBed.jl"),
             ("circulation_paraview.pvsm", "RippledBed_SingleVTKHDFStateFile.py"),
             "dx = 0.0025" => "dx = 0.05",
@@ -146,10 +155,28 @@ if CUDA.functional()
             "OutputTimes = period / 850" => "OutputTimes = 0.01",
         )
         run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_05", "WetBedDamBreak.jl"),
+            ("WetBedComparison_d18.py",),
+            "dx = 0.002" => "dx = 0.01",
+            "duration = wet_depth_mm == 38 ? 0.62 : 0.56" => "duration = 0.04",
+        )
+        run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_06", "MovingSquare.jl"),
             ("ForceComparison_Re100.py",),
             "dx = 0.0125" => "dx = 0.1",
             "SimulationTime = 8.0" => "SimulationTime = 0.04",
+        )
+        run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_10", "SloshingImpact.jl"),
+            ("SloshingComparison_lateral_water.py",),
+            "dx = 0.002" => "dx = 0.01",
+            "sim_duration = min(cfg.duration, last(ref_times))" => "sim_duration = 0.02",
+        )
+        run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_12", "FloatingBodyWaves.jl"),
+            ("FloatingWavesComparison.py",),
+            "dx = 0.004" => "dx = 0.02",
+            "duration = 10.0" => "duration = 0.04",
         )
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_13", "PerforatedBreakwater.jl"),
@@ -180,6 +207,12 @@ if CUDA.functional()
             "sponge_width = 1.0" => "sponge_width = 0.2",
             "pause_time = 0.5" => "pause_time = 0.0",
             "SimulationTime = pause_time + 4.5" => "SimulationTime = 0.01",
+        )
+        run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_22", "TaylorGreenVortex.jl"),
+            ("TaylorGreenComparison.py",),
+            "N = 100" => "N = 24",
+            "duration = 1.5" => "duration = 0.04",
         )
     end
 end

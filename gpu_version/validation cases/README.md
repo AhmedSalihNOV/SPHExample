@@ -6,7 +6,12 @@ following the same flat layout as [example/DucklingMDBC.jl](../example/DucklingM
 
 | Benchmark | Script(s) | Description |
 | --- | --- | --- |
+| [SPHERIC Test 03](spheric_test_03/README.md) | [LidDrivenCavity.jl](spheric_test_03/LidDrivenCavity.jl) | 2D lid-driven square cavity without gravity vs Ghia et al. (1982) |
 | [SPHERIC Test 04](spheric_test_04/README.md) | [RippledBed.jl](spheric_test_04/RippledBed.jl) | 2D oscillatory flow over a rippled bed (periodic channel, sinusoidal body force) |
+| [SPHERIC Test 05](spheric_test_05/README.md) | [WetBedDamBreak.jl](spheric_test_05/WetBedDamBreak.jl) | 2D dam break over a wet bed with rising gate vs Janosi et al. (2004) |
 | [SPHERIC Test 06](spheric_test_06/README.md) | [MovingSquare.jl](spheric_test_06/MovingSquare.jl) | 2D moving square in a closed tank at Re = 50, 100, or 150 |
+| [SPHERIC Test 10](spheric_test_10/README.md) | [SloshingImpact.jl](spheric_test_10/SloshingImpact.jl) | 2D rolling sloshing tank wave impact vs CEHINAV-UPM pressure sensors |
+| [SPHERIC Test 12](spheric_test_12/README.md) | [FloatingBodyWaves.jl](spheric_test_12/FloatingBodyWaves.jl) | 2D wave packet interaction with a floating box vs Hadžić et al. (2005) |
 | [SPHERIC Test 13](spheric_test_13/README.md) | [PerforatedBreakwater.jl](spheric_test_13/PerforatedBreakwater.jl) | 2D regular wave interaction with perforated wall-caisson breakwaters |
 | [SPHERIC Test 14](spheric_test_14/README.md) | [FreeHeave3D.jl](spheric_test_14/FreeHeave3D.jl), [FreeHeave2D.jl](spheric_test_14/FreeHeave2D.jl) | 3D and 2D planar free heave of rounded floats |
+| [SPHERIC Test 22](spheric_test_22/README.md) | [TaylorGreenVortex.jl](spheric_test_22/TaylorGreenVortex.jl) | 2D weakly-compressible Taylor-Green vortex on a bi-periodic torus vs Antuono & Marrone (2024) |

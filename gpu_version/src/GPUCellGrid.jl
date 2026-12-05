@@ -42,7 +42,7 @@ using Adapt
 using CUDA
 using StaticArrays
 using ..AuxiliaryFunctions: llvm_assume
-using ..PeriodicBoundaries: PeriodicBoundary, wrap_periodic_position
+using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, PeriodicBox, wrap_periodic_position, periodic_expansion_flags, periodic_min_span
 using ..SimulationGeometry: Fluid, Fixed, Moving, Frozen, Floating
 using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC_IMAGES,
                       I_GRID_STATUS, I_GRID_ORIGIN, I_GRID_DIMS, I_GRID_NCELLS, I_GRID_FROZEN
@@ -2094,7 +2094,7 @@ mutable struct CellListWorkspace{D, T, R, Rx, M <: Unsigned}
     grid_initialized::Bool
     fixed_grid::Bool
     expansion::NTuple{D, Tuple{Bool, Bool}}
-    periodicity::Union{Nothing, PeriodicBoundary{D, T}}
+    periodicity::Union{Nothing, PeriodicBoundary{D, T}, PeriodicBox{D, T}}
     freeze_count::Union{Nothing, CuVector{Int32}}
     newly_frozen::Int
     frozen_total::Int
@@ -2163,7 +2163,7 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
                                  max_cells::Integer = 50_000_000,
                                  deterministic::Bool = true, fixed_grid::Bool = false,
                                  expansion::NTuple{D, Tuple{Bool, Bool}} = ntuple(_ -> (false, false), D),
-                                 periodicity::Union{Nothing, PeriodicBoundary{D}} = nothing,
+                                 periodicity::Union{Nothing, AbstractPeriodicBoundary{D}} = nothing,
                                  partitioned::Bool = false,
                                  sparse::Bool = false) where {D, T}
     reach >= 1 || throw(ArgumentError("the cell list reach must be at least 1, got $reach"))
@@ -2197,8 +2197,8 @@ function CellListWorkspace{D, T}(n::Integer; reach::Integer = 1, x_reach::Intege
         false,
         false,
         fixed_grid,
-        periodicity === nothing ? expansion : ntuple(d -> d == periodicity.axis ? (true, true) : expansion[d], D),
-        periodicity === nothing ? nothing : convert(PeriodicBoundary{D, T}, periodicity),
+        periodic_expansion_flags(periodicity, expansion),
+        periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, T}, periodicity),
         fixed_grid ? CUDA.zeros(Int32, 1) : nothing,
         0,
         0,
@@ -3570,7 +3570,7 @@ function prepare_cell_grid!(ws::CellListWorkspace{D, T, R, Rx},
     ws.grid_prepared = false
     inv_cell = bin_scale(CellGrid{D, R, Rx}(), InverseCutOff)
     if ws.periodicity !== nothing
-        ws.periodicity.upper - ws.periodicity.lower > 2 / InverseCutOff ||
+        periodic_min_span(ws.periodicity) > 2 / InverseCutOff ||
             throw(ArgumentError("Periodic interval must exceed twice the kernel support radius"))
         @cuda threads=256 blocks=cld(n, 256) periodic_wrap_kernel!(Position, ws.periodicity, step, periodic_state, Int32(n))
         if periodic_state !== nothing && periodic_state.floating !== nothing

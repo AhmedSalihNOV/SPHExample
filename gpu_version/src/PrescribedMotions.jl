@@ -109,6 +109,8 @@ end
 # that reference. Reject other periodic motions until they have that support.
 function validate_periodic_motion(system, periodicity)
     (system === nothing || periodicity === nothing) && return nothing
+    hasproperty(periodicity, :axis) ||
+        throw(ArgumentError("PeriodicBox does not support prescribed SimMotion"))
     nodes = system isa PrescribedMotion ? (system,) : system.motions
     for node in nodes
         node.parent === nothing && node.rotation isa ConstantTrajectory && iszero(node.rotation.value) &&

@@ -4,7 +4,7 @@ using ..VariableResolutionConfiguration: VariableResolutionConfig
 
 using TimerOutputs
 
-export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShifting,
+export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShifting, ConsistentShifting,
        KernelOutputMode, NoKernelOutput, StoreKernelOutput,
        MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, ClonedPressureBoundary,
        LogMode, NoLog, StoreLog,
@@ -35,6 +35,39 @@ end
 @inline shifting_fraction(::Type{PlanarShifting}) = Inf
 @inline shifting_fraction(::Type{PlanarShifting{Fraction}}) where {Fraction} = Fraction
 @inline is_planar_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: PlanarShifting
+
+"""
+    ConsistentShifting([max_velocity_fraction=0.5]; strength=2.0)
+
+Consistent Arbitrary Lagrangian-Eulerian (ALE) particle shifting following
+Sun et al. (2019, δ⁺-SPH). Fluid particles move with `u + δu` in both predictor
+and corrector stages, where `δuᵢ = -strength * h * ‖uᵢ‖ * ∇Cᵢ` (capped at
+`max_velocity_fraction * ‖uᵢ‖` and displacement `0.2 * dx`), while fluid
+continuity and momentum include the matching ALE transport fluxes:
+`+ρᵢ ∑ (δuᵢ - δuⱼ)·∇Wᵢⱼ Vⱼ + ∑ (ρⱼ δuⱼ + ρᵢ δuᵢ)·∇Wᵢⱼ Vⱼ` and
+`+ρᵢ⁻¹ ∑ mⱼ (uⱼ - uᵢ) (δuⱼ·∇Wᵢⱼ)`.
+Pair with `GPUTensileInstabilityControl = true` and `BackgroundPressure = 0`
+in enclosed or low-pressure flows to eliminate shifting-induced density drift
+without tensile clumping.
+Use bare `ConsistentShifting` for defaults (`0.5`, `strength = 2.0`), or
+`typeof(ConsistentShifting(fraction; strength))` to customize.
+"""
+struct ConsistentShifting{Fraction, Strength} <: ShiftingMode end
+
+function ConsistentShifting(fraction::Real = 0.5; strength::Real = 2.0)
+    limit = Float64(fraction)
+    coeff = Float64(strength)
+    limit >= 0 || throw(ArgumentError("ConsistentShifting velocity fraction must be nonnegative"))
+    coeff >= 0 || throw(ArgumentError("ConsistentShifting strength must be nonnegative"))
+    return ConsistentShifting{limit, coeff}()
+end
+
+@inline shifting_fraction(::Type{ConsistentShifting}) = 0.5
+@inline shifting_fraction(::Type{ConsistentShifting{Fraction, Strength}}) where {Fraction, Strength} = Fraction
+@inline shifting_strength(::Type{ConsistentShifting}) = 2.0
+@inline shifting_strength(::Type{ConsistentShifting{Fraction, Strength}}) where {Fraction, Strength} = Strength
+@inline is_consistent_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: ConsistentShifting
+@inline is_concentration_shifting(::Val{Mode}) where {Mode} = is_planar_shifting(Val(Mode)) || is_consistent_shifting(Val(Mode))
 
 abstract type KernelOutputMode end
 struct NoKernelOutput    <: KernelOutputMode end

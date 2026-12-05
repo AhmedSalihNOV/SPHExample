@@ -24,7 +24,8 @@ using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, Periodic
     periodic_min_span, periodic_inside, shift_periodic_origin, periodic_image_factor
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
-using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, normal_wall_impedance, is_planar_shifting, shifting_fraction, host_position_float_type
+using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, normal_wall_impedance,
+    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, host_position_float_type
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
 using ..PreProcess
@@ -1109,7 +1110,7 @@ The driver instead uses the existing reorder scratch, which is idle between
 rebuilds. Fixed entries are initialized after sorting and left untouched during
 steps. Neighbor reads remain dense, without an index map or extra allocation.
 """
-struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS, NA, FSP}
+struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS, NA, FSP, SV}
     dρdtI::DR
     Velocityₙ⁺::VV
     Positionₙ⁺::PV
@@ -1121,6 +1122,7 @@ struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{
     Pressureₙ⁺::IC
     ∇Cᵢ::CuVector{SVector{D, T}}
     ∇◌rᵢ::CuVector{T}
+    ShiftVelocity::SV
     PosCells::PC
     PosCellsₙ⁺::PC
     VelRho::Nothing
@@ -1176,7 +1178,7 @@ metadata constructor to resolve the short-period query fallback before allocatio
 """
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
-    updated_mdbc::Bool; no_penetration::Bool; shifting::Bool; shifting_metric::Bool
+    updated_mdbc::Bool; no_penetration::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool
     reuse_predictors::Bool; share_pos_cells::Bool
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
     acc_rate::Any; cache_interaction_fields::Bool
@@ -1191,7 +1193,8 @@ end
 
 function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated_mdbc::Bool = false,
                               no_penetration::Bool = false,
-                              shifting::Bool = true, shifting_metric::Bool = shifting, reuse_predictors::Bool = false,
+                              shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
+                              reuse_predictors::Bool = false,
                               share_pos_cells::Bool = reuse_predictors,
                               pack_vel_rho::Bool = false,
                               pack_vel_rho_p::Bool = false,
@@ -1213,7 +1216,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     cfg = _SupportArraysCfg()
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
     cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration
-    cfg.shifting = shifting; cfg.shifting_metric = shifting_metric
+    cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting
     cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells
     cfg.pack_vel_rho = pack_vel_rho; cfg.pack_vel_rho_p = pack_vel_rho_p; cfg.pack_position = pack_position
     cfg.acc_rate = acc_rate; cfg.cache_interaction_fields = cache_interaction_fields
@@ -1231,7 +1234,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric,
+    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric, consistent_shifting,
        reuse_predictors, share_pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
@@ -1292,13 +1295,15 @@ end
     images = periodic_images ? PeriodicImageWorkspace{D,T,TP}(n; reach=image_reach, x_reach=image_x_reach,
         max_cells=image_max_cells, deterministic=image_deterministic, cache_fields=cache_interaction_fields,
         preserve_pair_order=!dual_time_stepping, partitioned=partitioned_images && !dual_time_stepping,
-        pack_vel_rho=use_vr, pack_position=use_p4, image_factor=image_factor) : nothing
+        pack_vel_rho=use_vr, pack_position=use_p4, image_factor=image_factor,
+        shift_velocity=consistent_shifting) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
     n3l_acc = symmetric_interactions ? (D == 3 && T === Float32 ? CUDA.zeros(AccRate{3, Float32}, n) : CUDA.zeros(SVector{D, T}, n)) : nothing
     fused_partials = fuse_corrector ? CUDA.zeros(SVector{4, T}, max(1, Int(fused_corrector_blocks))) : nothing
     rate_buf = acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate)
-    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials)}(
+    shift_vel = consistent_shifting ? CUDA.zeros(SVector{D, T}, n) : nothing
+    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials), typeof(shift_vel)}(
         rate_buf,
         velₙ⁺,
         posₙ⁺,
@@ -1308,8 +1313,9 @@ end
         pressure,
         inverse_half,
         pressure_half,
-        CUDA.zeros(SVector{D, T}, shifting ? n : 0),
+        CUDA.zeros(SVector{D, T}, (shifting || consistent_shifting) ? n : 0),
         CUDA.zeros(T, shifting_metric ? n : 0),
+        shift_vel,
         pc,
         pcₙ⁺,
         vr,
@@ -1353,8 +1359,9 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
     end
     return GPUSupportArrays{D, T}(length(gpu); position_type = position_type(gpu),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
-        shifting = !meta.GPUCompactBuffers || S <: PlanarShifting,
+        shifting = !meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting,
         shifting_metric = !meta.GPUCompactBuffers,
+        consistent_shifting = S <: ConsistentShifting,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor,
         fuse_corrector,
@@ -1426,8 +1433,9 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
     S, K, B = typeof(meta).parameters[3:5]
     return GPUSupportArrays{D, T}(n; position_type = position_float_type(meta),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
-        shifting = !meta.GPUCompactBuffers || S <: PlanarShifting,
+        shifting = !meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting,
         shifting_metric = !meta.GPUCompactBuffers,
+        consistent_shifting = S <: ConsistentShifting,
         share_pos_cells = meta.GPUCompactBuffers,
         pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
         pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing && meta.VariableResolution === nothing,
@@ -1699,6 +1707,14 @@ function rebuild_cell_list!(@nospecialize(gpu::GPUParticles), @nospecialize(cl::
     end
 
     reorder_cleaning!(divergence_cleaning,cl.Perm,gpu.Type)
+    if support !== nothing && support.ShiftVelocity !== nothing
+        n_sv = Int32(length(support.ShiftVelocity))
+        if n_sv > Int32(0)
+            @cuda threads=ELEMENTWISE_THREADS blocks=cld(n_sv, ELEMENTWISE_THREADS) gather_kernel!(
+                cl.Perm, (support.ShiftVelocity,), (support.∇Cᵢ,), n_sv)
+            copyto!(support.ShiftVelocity, support.∇Cᵢ)
+        end
+    end
     update_rotation_indices!(rotation, cl)
     # Floating membership needs the reorder permutation before ghost compaction
     # reuses it. Retain frozen body members and the existing index-buffer size.
@@ -1979,7 +1995,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     else
         step isa HostStep && !images.initialized && throw(ArgumentError("Configure the periodic source grid before a standalone force evaluation"))
         build_periodic_images!(images,position,velocity,density,gpu.Type,cl.periodicity,nothing,SimKernel;
-            original_cells=gpu.CellID,constants=SimConstants,step)
+            original_cells=gpu.CellID,constants=SimConstants,step,shift_velocity=sup.ShiftVelocity)
         if step isa HostStep
             only(Array(images.invalid)) == 0 || throw(ArgumentError("Invalid periodic force source; rebuild the source grid before evaluating this state"))
         end
@@ -2077,6 +2093,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     icfg.vel_rho = vel_rho; icfg.cell_overflow = cell_overflow; icfg.spherical_row_clip = spherical_row_clip
     icfg.l2_policy = get(ctx, :l2_policy, nothing)
     icfg.tensile_instability_control = get(ctx, :tensile_instability_control, Val(false))
+    icfg.shift_velocity = images === nothing ? sup.ShiftVelocity : images.sorted.ShiftVelocity
     GPUKernels._launch_interactions_impl!(icfg)
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
@@ -2368,7 +2385,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)),
             vel_rho_half, cell_overflow,
             acc_source = use_symmetric ? sup.N3LAcc : nothing,
-            clear_rate = use_symmetric)
+            clear_rate = use_symmetric,
+            shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), :predictor_stored, ctx, state)
 
@@ -2456,7 +2474,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             damping = get(ctx, :damping, ()),cleaning = cleaning_fields(get(ctx,:divergence_cleaning,nothing)),pair_signal,
             batch_end, vel_rho, cell_overflow, vel_rho_half,
             acc_source = use_symmetric_final ? sup.N3LAcc : nothing,
-            clear_rate = use_symmetric_final && !SingleNeighbor)
+            clear_rate = use_symmetric_final && !SingleNeighbor,
+            shift_velocity = sup.ShiftVelocity)
     end
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
 
@@ -2802,6 +2821,13 @@ end
 #---------------------------------------------------------------
 
 function validate_shifting(::Type{S}, scheme, variable_resolution) where {S <: ShiftingMode}
+    if S <: ConsistentShifting
+        scheme isa DualSPHysicsSymplectic &&
+            throw(ArgumentError("ConsistentShifting requires SymplecticTimeStepping or SingleNeighborTimeStepping"))
+        variable_resolution !== nothing &&
+            throw(ArgumentError("ConsistentShifting requires uniform resolution"))
+        return nothing
+    end
     S <: PlanarShifting || return nothing
     if variable_resolution !== nothing
         isinf(shifting_fraction(S)) || throw(ArgumentError("A PlanarShifting cap requires fixed resolution"))
@@ -3184,7 +3210,7 @@ end
     # compile time; the time stepping scheme is a run time field set by
     # `RunSimulation`.
     FlagKernel     = Val(KMode === StoreKernelOutput)
-    FlagShift      = Val(SMode <: PlanarShifting ? SMode : false)
+    FlagShift      = Val((SMode <: PlanarShifting || SMode <: ConsistentShifting) ? SMode : false)
     UseMDBC        = BMode !== NoMDBC
     periodic_images_enabled(SimMetaData,SimKernel) == (sup.PeriodicImages !== nothing) ||
         throw(ArgumentError("GPUPeriodicImages must match the allocated support arrays; reallocate after changing this option"))
@@ -3207,6 +3233,10 @@ end
     if FlagShift !== Val(false)
         length(sup.∇Cᵢ) == length(gpu) ||
             throw(ArgumentError("GPU shifting buffers were not allocated; enable shifting when allocating support arrays."))
+        if SMode <: ConsistentShifting
+            (sup.ShiftVelocity !== nothing && length(sup.ShiftVelocity) == length(gpu)) ||
+                throw(ArgumentError("ConsistentShifting requires ShiftVelocity support arrays; allocate support with consistent_shifting = true."))
+        end
     end
     boundary_mode = BMode()
     SingleNeighbor = SimMetaData.TimeSteppingMode isa SingleNeighborTimeStepping
@@ -3371,7 +3401,7 @@ end
     initialize_external_forces = !state.primed && (!isempty(external_forces) || sup.PairSignal !== nothing)
     skip_wall_outputs = cl.partitioned && boundary_mode isa ClonedPressureBoundary &&
         stationary_walls && bforces isa Val{false} &&
-        FlagKernel isa Val{false} && (FlagShift isa Val{false} || is_planar_shifting(FlagShift)) &&
+        FlagKernel isa Val{false} && (FlagShift isa Val{false} || is_concentration_shifting(FlagShift)) &&
         (floating === nothing || !floating.active) && divergence_cleaning === nothing
     if !state.primed
         # A caller may supply an already sorted cell list with fresh support arrays.

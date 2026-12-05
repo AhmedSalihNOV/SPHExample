@@ -75,7 +75,7 @@ let
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
         WendlandC2();
-        h = FloatType(3.0 * dx),
+        h = FloatType(4.0 * dx),
     )
 
     # Uniform Cartesian lattice on the bi-periodic torus [0, L)².
@@ -195,6 +195,10 @@ let
         p_center_exact = p_center_exact,
         p_error = p_rel_err,
     ))
+    CSV.write(joinpath(SimMetaData.SaveLocation, "ke_sim.csv"), (; time_s = times, ke_sim = ke_sim))
+    CSV.write(joinpath(SimMetaData.SaveLocation, "ke_exact.csv"), (; time_s = times, ke_exact = ke_exact))
+    CSV.write(joinpath(SimMetaData.SaveLocation, "p_center_sim.csv"), (; acoustic_time = times .* (c0 / L), p_center_sim = p_center_sim ./ (ρ0 * U0^2)))
+    CSV.write(joinpath(SimMetaData.SaveLocation, "p_center_exact.csv"), (; acoustic_time = times .* (c0 / L), p_center_exact = p_center_exact))
 
     ke_rmse = sqrt(sum(abs2, ke_sim .- ke_exact) / length(times))
     p_rmse = sqrt(sum(abs2, p_rel_err) / length(times))
@@ -214,9 +218,17 @@ args = SimpleNamespace(
     output=Path($(py_path(SimMetaData.SaveLocation))),
     simulation_state=Path($(py_path(joinpath(SimMetaData.SaveLocation, "TaylorGreenVortex_SingleVTKHDFStateFile.py")))),
     title=$(repr("SPHERIC Test 22 ($(re_tag), Ma=$(Ma), N=$(N), $(ic_tag) IC)")),
+    dx=$dx,
 )
 runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_taylor_green.py"))))["make_tg_plot"](args)
 """)
+
+    pvpython = Sys.which("pvpython")
+    if pvpython !== nothing
+        run(`$pvpython --force-offscreen-rendering $state_file`)
+        pvsm_file = joinpath(SimMetaData.SaveLocation, "TaylorGreenComparison.pvsm")
+        isfile(pvsm_file) && (state_file = pvsm_file)
+    end
 
     if open_paraview
         paraview = Sys.which("paraview")

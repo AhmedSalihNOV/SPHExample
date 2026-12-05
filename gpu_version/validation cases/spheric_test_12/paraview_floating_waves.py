@@ -8,6 +8,7 @@ Bottom panels: four side-by-side experimental comparisons against Hadzic et al. 
   4. Box Roll (deg)
 """
 import runpy
+import sys
 from pathlib import Path
 
 from paraview.simple import (
@@ -22,6 +23,7 @@ from paraview.simple import (
     RenderAllViews,
     SaveScreenshot,
     SaveState,
+    SetActiveView,
     Show,
 )
 
@@ -57,8 +59,9 @@ def make_floating_waves_plot(args):
         layout = CreateLayout(name="SPHERIC Test 12")
         chart_root = 0
 
+    charts = []
     prev_chart = None
-    for idx, (slug, title, ylabel, xrng) in enumerate(CHARTS):
+    for idx in range(len(CHARTS)):
         chart = CreateView("XYChartView")
         if idx == 0:
             AssignViewToLayout(view=chart, layout=layout, hint=chart_root)
@@ -67,6 +70,9 @@ def make_floating_waves_plot(args):
             hint = layout.SplitViewHorizontal(prev_chart, frac)
             AssignViewToLayout(view=chart, layout=layout, hint=hint)
         prev_chart = chart
+        charts.append(chart)
+
+    for (slug, title, ylabel, xrng), chart in zip(CHARTS, charts):
 
         chart.ChartTitle = title
         chart.BottomAxisTitle = "Time (s)"
@@ -99,15 +105,22 @@ def make_floating_waves_plot(args):
             disp.SeriesMarkerStyle = ["value", mstyle]
             Render(chart)
 
-    layout.SetSize(1920, 1100)
+    is_headless = "pvpython" in Path(sys.executable).name.lower()
+    if is_headless:
+        layout.SetSize(1920, 1100)
     scene = GetAnimationScene()
     scene.UpdateAnimationUsingDataTimeSteps()
     scene.AnimationTime = float(args.t_snap)
+    if sim_state.is_file():
+        SetActiveView(particle_view)
     RenderAllViews()
 
     state_path = output / "FloatingWavesComparison.pvsm"
     png_path = output / "FloatingWavesComparison.png"
     SaveState(str(state_path.resolve()))
-    SaveScreenshot(str(png_path.resolve()), layout, ImageResolution=[1920, 1100])
+    if is_headless:
+        SaveScreenshot(str(png_path.resolve()), layout, ImageResolution=[1920, 1100])
+    else:
+        SaveScreenshot(str(png_path.resolve()), layout)
     print(f"Saved ParaView state: {state_path}")
     print(f"Saved ParaView screenshot: {png_path}")

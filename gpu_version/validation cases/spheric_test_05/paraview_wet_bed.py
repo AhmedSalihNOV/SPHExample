@@ -8,6 +8,7 @@ SPHExampleGPU against the digitized experimental snapshots.
 """
 import csv
 import runpy
+import sys
 from pathlib import Path
 from textwrap import dedent
 
@@ -24,6 +25,7 @@ from paraview.simple import (
     RenderAllViews,
     SaveScreenshot,
     SaveState,
+    SetActiveView,
     Show,
 )
 
@@ -108,19 +110,22 @@ def make_wet_bed_plot(args):
         layout = CreateLayout(name=f"SPHERIC Test 05 (d={args.wet_depth_mm} mm)")
         chart_root = 0
 
-    chosen = [2, 4, 6]
+    chosen = [s for s in (2, 4, 6) if s <= len(snap_times)]
+    charts = []
     prev_chart = None
-    for idx_i, snap_id in enumerate(chosen):
-        if snap_id > len(snap_times):
-            continue
-        t_label = snap_times[snap_id - 1]
+    for idx_i in range(len(chosen)):
         chart = CreateView("XYChartView")
         if idx_i == 0:
             AssignViewToLayout(view=chart, layout=layout, hint=chart_root)
         else:
-            hint = layout.SplitViewHorizontal(prev_chart, 0.3333 if idx_i == 1 else 0.5)
+            frac = 1.0 / (len(chosen) - idx_i + 1)
+            hint = layout.SplitViewHorizontal(prev_chart, frac)
             AssignViewToLayout(view=chart, layout=layout, hint=hint)
         prev_chart = chart
+        charts.append(chart)
+
+    for snap_id, chart in zip(chosen, charts):
+        t_label = snap_times[snap_id - 1]
 
         chart.ChartTitle = f"d = {args.wet_depth_mm} mm | t = {t_label:.3f} s"
         chart.BottomAxisTitle = "x (m)"
@@ -158,15 +163,22 @@ def make_wet_bed_plot(args):
                 disp.SeriesMarkerSize = ["y_m", "7"]
             Render(chart)
 
-    layout.SetSize(1800, 1100)
+    is_headless = "pvpython" in Path(sys.executable).name.lower()
+    if is_headless:
+        layout.SetSize(1800, 1100)
     scene = GetAnimationScene()
     scene.UpdateAnimationUsingDataTimeSteps()
     scene.AnimationTime = snap_times[min(3, len(snap_times) - 1)]
+    if sim_state.is_file():
+        SetActiveView(particle_view)
     RenderAllViews()
 
     state_path = output / f"WetBedComparison_d{args.wet_depth_mm}.pvsm"
     png_path = output / f"WetBedComparison_d{args.wet_depth_mm}.png"
     SaveState(str(state_path.resolve()))
-    SaveScreenshot(str(png_path.resolve()), layout, ImageResolution=[1800, 1100])
+    if is_headless:
+        SaveScreenshot(str(png_path.resolve()), layout, ImageResolution=[1800, 1100])
+    else:
+        SaveScreenshot(str(png_path.resolve()), layout)
     print(f"Saved ParaView state: {state_path}")
     print(f"Saved ParaView screenshot: {png_path}")

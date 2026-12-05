@@ -7,6 +7,7 @@ SPHExampleGPU, Experimental (Chen et al., 2007), and SPHERIC SPH reference
 (Aristodemo et al., 2015).
 """
 import runpy
+import sys
 from pathlib import Path
 
 from paraview.simple import (
@@ -21,6 +22,7 @@ from paraview.simple import (
     RenderAllViews,
     SaveScreenshot,
     SaveState,
+    SetActiveView,
     Show,
 )
 
@@ -56,8 +58,9 @@ def make_pressure_plot(args):
         layout = CreateLayout(name=f"SPHERIC Test 13 ({args.tag})")
         chart_root = 0
 
+    charts = []
     previous_chart = None
-    for idx, (slug, title) in enumerate(WALLS):
+    for idx in range(len(WALLS)):
         chart = CreateView("XYChartView")
         if idx == 0:
             AssignViewToLayout(view=chart, layout=layout, hint=chart_root)
@@ -66,6 +69,9 @@ def make_pressure_plot(args):
             hint = layout.SplitViewHorizontal(previous_chart, frac)
             AssignViewToLayout(view=chart, layout=layout, hint=hint)
         previous_chart = chart
+        charts.append(chart)
+
+    for (slug, title), chart in zip(WALLS, charts):
 
         chart.ChartTitle = f"{title} ({args.tag})"
         chart.BottomAxisTitle = "Dynamic pressure ΔP (kPa)"
@@ -104,17 +110,24 @@ def make_pressure_plot(args):
         add_curve(f"{slug}_sph_ref.csv", "SPHERIC SPH ref", (0.17, 0.63, 0.17), 2, thickness=2)
         add_curve(f"{slug}_exp.csv", "Exp. (Chen et al., 2007)", (0.10, 0.10, 0.10), 0, marker_style=4, thickness=2)
 
-    layout.SetSize(1800, 1150)
+    is_headless = "pvpython" in Path(sys.executable).name.lower()
+    if is_headless:
+        layout.SetSize(1800, 1150)
     scene = GetAnimationScene()
     scene.UpdateAnimationUsingDataTimeSteps()
     t_peak = getattr(args, "t_peak", None)
     if t_peak is not None:
         scene.AnimationTime = float(t_peak)
+    if sim_state.is_file():
+        SetActiveView(particle_view)
     RenderAllViews()
 
     state_path = output / f"BreakwaterComparison_{args.tag}.pvsm"
     png_path = output / f"BreakwaterComparison_{args.tag}.png"
     SaveState(str(state_path.resolve()))
-    SaveScreenshot(str(png_path.resolve()), layout, ImageResolution=[1800, 1150])
+    if is_headless:
+        SaveScreenshot(str(png_path.resolve()), layout, ImageResolution=[1800, 1150])
+    else:
+        SaveScreenshot(str(png_path.resolve()), layout)
     print(f"Saved ParaView state: {state_path}")
     print(f"Saved ParaView screenshot: {png_path}")

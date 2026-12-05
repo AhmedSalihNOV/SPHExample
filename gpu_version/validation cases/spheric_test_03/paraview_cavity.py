@@ -6,6 +6,7 @@ Bottom center: steady-state horizontal centerline v(x, 0.5) vs Ghia et al. (1982
 Bottom right: kinetic energy history KE(t) showing convergence to steady state.
 """
 import runpy
+import sys
 from pathlib import Path
 
 from paraview.simple import (
@@ -20,6 +21,7 @@ from paraview.simple import (
     RenderAllViews,
     SaveScreenshot,
     SaveState,
+    SetActiveView,
     Show,
 )
 
@@ -67,9 +69,17 @@ def make_cavity_plot(args):
             disp.SeriesMarkerSize = [y_col, "8"]
         Render(chart)
 
-    # 1. Vertical centerline u(0.5, y) vs y
+    # Finalize ALL layout splits before adding any curves so Qt never resets SeriesVisibility.
     u_chart = CreateView("XYChartView")
     AssignViewToLayout(view=u_chart, layout=layout, hint=chart_root)
+    v_hint = layout.SplitViewHorizontal(u_chart, 0.3333)
+    v_chart = CreateView("XYChartView")
+    AssignViewToLayout(view=v_chart, layout=layout, hint=v_hint)
+    ke_hint = layout.SplitViewHorizontal(v_chart, 0.5)
+    ke_chart = CreateView("XYChartView")
+    AssignViewToLayout(view=ke_chart, layout=layout, hint=ke_hint)
+
+    # 1. Vertical centerline u(0.5, y) vs y
     u_chart.ChartTitle = f"Re = {args.reynolds}: u(0.5, y) centerline"
     u_chart.BottomAxisTitle = "u / U_lid"
     u_chart.LeftAxisTitle = "y / L"
@@ -80,9 +90,6 @@ def make_cavity_plot(args):
     add_csv_series(u_chart, "centerline_u_ghia.csv", "u_ghia", "u", "y", "Ghia et al. (1982)", (0.10, 0.10, 0.10), "0", "4")
 
     # 2. Horizontal centerline v(x, 0.5) vs x
-    v_hint = layout.SplitViewHorizontal(u_chart, 0.3333)
-    v_chart = CreateView("XYChartView")
-    AssignViewToLayout(view=v_chart, layout=layout, hint=v_hint)
     v_chart.ChartTitle = f"Re = {args.reynolds}: v(x, 0.5) centerline"
     v_chart.BottomAxisTitle = "x / L"
     v_chart.LeftAxisTitle = "v / U_lid"
@@ -93,9 +100,6 @@ def make_cavity_plot(args):
     add_csv_series(v_chart, "centerline_v_ghia.csv", "v_ghia", "x", "v", "Ghia et al. (1982)", (0.10, 0.10, 0.10), "0", "4")
 
     # 3. Kinetic energy vs time
-    ke_hint = layout.SplitViewHorizontal(v_chart, 0.5)
-    ke_chart = CreateView("XYChartView")
-    AssignViewToLayout(view=ke_chart, layout=layout, hint=ke_hint)
     ke_chart.ChartTitle = f"Re = {args.reynolds}: Mean kinetic energy"
     ke_chart.BottomAxisTitle = "Time (s)"
     ke_chart.LeftAxisTitle = "Mean KE (m²/s²)"
@@ -104,15 +108,22 @@ def make_cavity_plot(args):
     ke_chart.ShowLegend = 1
     add_csv_series(ke_chart, "kinetic_energy.csv", "ke_hist", "time", "ke", "SPHExampleGPU", (0.83, 0.36, 0.16), "1")
 
-    layout.SetSize(1800, 1100)
+    is_headless = "pvpython" in Path(sys.executable).name.lower()
+    if is_headless:
+        layout.SetSize(1800, 1100)
     scene = GetAnimationScene()
     scene.UpdateAnimationUsingDataTimeSteps()
     scene.AnimationTime = float(args.t_end)
+    if sim_state.is_file():
+        SetActiveView(particle_view)
     RenderAllViews()
 
     state_path = output / f"CavityComparison_Re{args.reynolds}.pvsm"
     png_path = output / f"CavityComparison_Re{args.reynolds}.png"
     SaveState(str(state_path.resolve()))
-    SaveScreenshot(str(png_path.resolve()), layout, ImageResolution=[1800, 1100])
+    if is_headless:
+        SaveScreenshot(str(png_path.resolve()), layout, ImageResolution=[1800, 1100])
+    else:
+        SaveScreenshot(str(png_path.resolve()), layout)
     print(f"Saved ParaView state: {state_path}")
     print(f"Saved ParaView screenshot: {png_path}")

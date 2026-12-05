@@ -11,11 +11,14 @@ using Statistics
     @test ConsistentShifting <: ShiftingMode
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_fraction(ConsistentShifting) == 0.5
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_strength(ConsistentShifting) == 2.0
-    cs_custom = ConsistentShifting(0.25; strength = 1.5)
+    @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_repulsion(ConsistentShifting) == 0.2
+    cs_custom = ConsistentShifting(0.25; strength = 1.5, repulsion = 0.0)
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_fraction(typeof(cs_custom)) == 0.25
     @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_strength(typeof(cs_custom)) == 1.5
+    @test SPHExampleGPU.SimulationMetaDataConfiguration.shifting_repulsion(typeof(cs_custom)) == 0.0
     @test_throws ArgumentError ConsistentShifting(-0.1)
     @test_throws ArgumentError ConsistentShifting(0.5; strength = -1.0)
+    @test_throws ArgumentError ConsistentShifting(0.5; repulsion = -0.1)
 
     meta = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
         SimulationName = "ConsistentMeta",
@@ -96,6 +99,7 @@ if CUDA.functional()
             pos = Array(gpu.Position)
             vel = Array(gpu.Velocity)
             rho = Array(gpu.Density)
+            inv_W_dx = inv(Wᵢⱼ(k, c.dx * k.h⁻¹))
             tol = T === Float32 ? 1e-4 : 1e-11
             for i in eachindex(pos)
                 @test gc_ale[i] ≈ gc_base[i] rtol = tol atol = tol
@@ -108,9 +112,11 @@ if CUDA.functional()
                         xij = SVector{D, T}(pos[i] - pos[j])
                         d2 = dot(xij, xij)
                         0 < d2 <= k.H² || continue
-                        gW = ∇Wᵢⱼ(k, sqrt(d2) * k.h⁻¹, xij)
+                        q = sqrt(d2) * k.h⁻¹
+                        gW = ∇Wᵢⱼ(k, q, xij)
                         Vj = c.m₀ / rho[j]
-                        gc_ref += Vj * gW
+                        wr = Wᵢⱼ(k, q) * inv_W_dx
+                        gc_ref += ((one(T) + T(0.2) * wr^4) * Vj) * gW
                         d_dr += (rho[i] * dot(sv_host[i] - sv_host[j], gW) + dot(rho[j] * sv_host[j] + rho[i] * sv_host[i], gW)) * Vj
                         d_acc += (c.m₀ / rho[i]) * (vel[j] - vel[i]) * dot(sv_host[j], gW)
                     end

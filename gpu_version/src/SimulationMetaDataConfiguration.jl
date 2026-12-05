@@ -37,35 +37,43 @@ end
 @inline is_planar_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: PlanarShifting
 
 """
-    ConsistentShifting([max_velocity_fraction=0.5]; strength=2.0)
+    ConsistentShifting([max_velocity_fraction=0.5]; strength=2.0, repulsion=0.2)
 
 Consistent Arbitrary Lagrangian-Eulerian (ALE) particle shifting following
-Sun et al. (2019, δ⁺-SPH). Fluid particles move with `u + δu` in both predictor
-and corrector stages, where `δuᵢ = -strength * h * ‖uᵢ‖ * ∇Cᵢ` (capped at
-`max_velocity_fraction * ‖uᵢ‖` and displacement `0.2 * dx`), while fluid
+Sun et al. (2019, δ⁺-SPH Eq. 14–19). Fluid particles move with `u + δu` in both
+predictor and corrector stages, where
+`δuᵢ = -strength * h * u_scale * ∑ⱼ [1 + repulsion * (Wᵢⱼ / W(Δx))⁴] Vⱼ ∇ᵢWᵢⱼ`
+with global flow speed `u_scale = max(‖uᵢ‖, U_max)` (staying active even at
+hyperbolic stagnation points where `uᵢ = 0`, capped at
+`max_velocity_fraction * u_scale` and displacement `0.2 * dx`). Fluid
 continuity and momentum include the matching ALE transport fluxes:
 `+ρᵢ ∑ (δuᵢ - δuⱼ)·∇Wᵢⱼ Vⱼ + ∑ (ρⱼ δuⱼ + ρᵢ δuᵢ)·∇Wᵢⱼ Vⱼ` and
 `+ρᵢ⁻¹ ∑ mⱼ (uⱼ - uᵢ) (δuⱼ·∇Wᵢⱼ)`.
 Pair with `GPUTensileInstabilityControl = true` and `BackgroundPressure = 0`
 in enclosed or low-pressure flows to eliminate shifting-induced density drift
 without tensile clumping.
-Use bare `ConsistentShifting` for defaults (`0.5`, `strength = 2.0`), or
-`typeof(ConsistentShifting(fraction; strength))` to customize.
+Use bare `ConsistentShifting` for defaults (`0.5`, `strength = 2.0`,
+`repulsion = 0.2`), or
+`typeof(ConsistentShifting(fraction; strength, repulsion))` to customize.
 """
-struct ConsistentShifting{Fraction, Strength} <: ShiftingMode end
+struct ConsistentShifting{Fraction, Strength, Repulsion} <: ShiftingMode end
 
-function ConsistentShifting(fraction::Real = 0.5; strength::Real = 2.0)
+function ConsistentShifting(fraction::Real = 0.5; strength::Real = 2.0, repulsion::Real = 0.2)
     limit = Float64(fraction)
     coeff = Float64(strength)
+    rep   = Float64(repulsion)
     limit >= 0 || throw(ArgumentError("ConsistentShifting velocity fraction must be nonnegative"))
     coeff >= 0 || throw(ArgumentError("ConsistentShifting strength must be nonnegative"))
-    return ConsistentShifting{limit, coeff}()
+    rep   >= 0 || throw(ArgumentError("ConsistentShifting repulsion must be nonnegative"))
+    return ConsistentShifting{limit, coeff, rep}()
 end
 
 @inline shifting_fraction(::Type{ConsistentShifting}) = 0.5
-@inline shifting_fraction(::Type{ConsistentShifting{Fraction, Strength}}) where {Fraction, Strength} = Fraction
+@inline shifting_fraction(::Type{ConsistentShifting{Fraction, Strength, Repulsion}}) where {Fraction, Strength, Repulsion} = Fraction
 @inline shifting_strength(::Type{ConsistentShifting}) = 2.0
-@inline shifting_strength(::Type{ConsistentShifting{Fraction, Strength}}) where {Fraction, Strength} = Strength
+@inline shifting_strength(::Type{ConsistentShifting{Fraction, Strength, Repulsion}}) where {Fraction, Strength, Repulsion} = Strength
+@inline shifting_repulsion(::Type{ConsistentShifting}) = 0.2
+@inline shifting_repulsion(::Type{ConsistentShifting{Fraction, Strength, Repulsion}}) where {Fraction, Strength, Repulsion} = Repulsion
 @inline is_consistent_shifting(::Val{Mode}) where {Mode} = Mode isa Type && Mode <: ConsistentShifting
 @inline is_concentration_shifting(::Val{Mode}) where {Mode} = is_planar_shifting(Val(Mode)) || is_consistent_shifting(Val(Mode))
 

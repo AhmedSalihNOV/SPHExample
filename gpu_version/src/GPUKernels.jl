@@ -75,7 +75,7 @@ using ..GPUPairwiseTimesteps: integration_pair_maximum, compact_pair_signal!
 using ..GPUDivergenceCleaning: cleaning_psi, cleaning_derivative!, cleaning_predict!, cleaning_commit!,
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic,
-    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength
+    is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion
 
 export launch_interactions!, launch_symmetric_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
        launch_prepare_interactions!, launch_refresh_vel_rho_p!, launch_finish!, launch_commit!, launch_step_reduction!, launch_squared_step_reduction!, launch_pos_cells!,
@@ -597,6 +597,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
         # Sun et al. (2018) TIC: for fluid targets with Pᵢ < 0, abs(Pᵢ) + Pⱼ = Pⱼ - Pᵢ.
         Pᵢ = (TIC && typeᵢ == Fluid) ? abs(Pᵢ) : Pᵢ
         δvᵢ = (ShiftVelocity !== nothing && typeᵢ == Fluid) ? ShiftVelocity[source_i] : zero(SVector{D, T})
+        inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0 && typeᵢ == Fluid) ?
+            inv(Wᵢⱼ(SimKernel, dx * h⁻¹)) : zero(T)
         ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
         wallᵢ = is_wall(typeᵢ)
         offsets = contact_offsets(boundary_data)
@@ -891,7 +893,14 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
 
                         if is_concentration_shifting(Val(FlagShift))
                             if typeᵢ == Fluid
-                                ∇C += volume_j * ∇ᵢWᵢⱼ
+                                if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
+                                    w_shift = FlagKernel ? kernel_value : Wᵢⱼ(SimKernel, q)
+                                    wr = w_shift * inv_W_dx
+                                    wr2 = wr * wr
+                                    ∇C += ((one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)) * volume_j) * ∇ᵢWᵢⱼ
+                                else
+                                    ∇C += volume_j * ∇ᵢWᵢⱼ
+                                end
                             end
                         elseif FlagShift === true
                             MLcond = MLᵢ * MotionLimiterValue(T, ParticleType[j])
@@ -1068,7 +1077,7 @@ preserving reference pair orientation after sorting periodic sources.
         ::Val{FuseReferenceForces}, ::Val{FastMath}, InvDensity, Pressure, ρ₀⁻¹, cleaning, pair_signal,
         vel_rho = nothing, owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
         ::Val{UnitRadialScale} = Val(false), ::Val{UnitMass} = Val(false),
-        δvᵢ = nothing, ShiftVelocity = nothing) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
+        δvᵢ = nothing, ShiftVelocity = nothing, inv_W_dx = zero(typeof(ρᵢ))) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, FastMath, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1219,7 +1228,14 @@ preserving reference pair orientation after sorting periodic sources.
         ∇Wsum += ∇ᵢWᵢⱼ
     end
     if is_concentration_shifting(Val(FlagShift))
-        ∇C += volume_j * ∇ᵢWᵢⱼ
+        if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
+            w_shift = FlagKernel ? kernel_value : Wᵢⱼ(SimKernel, q)
+            wr = w_shift * inv_W_dx
+            wr2 = wr * wr
+            ∇C += ((one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)) * volume_j) * ∇ᵢWᵢⱼ
+        else
+            ∇C += volume_j * ∇ᵢWᵢⱼ
+        end
     elseif FlagShift === true
         ∇C += (m₀ * ρᵢ⁻¹) * ∇ᵢWᵢⱼ
         ∇r += volume_j * dot(-xᵢⱼ, ∇ᵢWᵢⱼ)
@@ -1241,7 +1257,8 @@ end
         ::Val{StationaryFixedJ} = Val(false),
         ::Val{UnitRadialScale} = Val(false),
         ::Val{UnitMass} = Val(false),
-        δvᵢ = nothing) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ, UnitRadialScale, UnitMass}
+        δvᵢ = nothing,
+        inv_W_dx = zero(typeof(ρᵢ))) where {FlagKernel, FlagShift, Radial, ScalarSPS, FuseReferenceForces, StationaryFixedJ, UnitRadialScale, UnitMass}
     T = typeof(ρᵢ)
     (; m₀, dx, c₀, ρ₀, BackgroundPressure) = SimConstants
     (; h⁻¹) = SimKernel
@@ -1434,7 +1451,14 @@ end
     end
     if is_concentration_shifting(Val(FlagShift))
         if typeᵢ == Fluid
-            ∇C += volume_j * ∇ᵢWᵢⱼ
+            if is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0
+                w_shift = FlagKernel ? kernel_value : Wᵢⱼ(SimKernel, q)
+                wr = w_shift * inv_W_dx
+                wr2 = wr * wr
+                ∇C += ((one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)) * volume_j) * ∇ᵢWᵢⱼ
+            else
+                ∇C += volume_j * ∇ᵢWᵢⱼ
+            end
         end
     elseif FlagShift === true
         MLcond = MLᵢ * MotionLimiterValue(T, typeⱼ)
@@ -1506,6 +1530,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                 Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
             Pᵢ = TIC ? abs(Pᵢ) : Pᵢ
             δvᵢ = ShiftVelocity !== nothing ? ShiftVelocity[source_i] : nothing
+            inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
+                inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
             psi_i = cleaning_psi(cleaning, source_i, Fluid, T)
             c      = pair_cell(pᵢ, CellID, source_i)
@@ -1589,7 +1615,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
                                                 pair_signal === nothing ? corrector_output : pair_signal,
                                                 vel_rho, owner_i, anchor_i, pair_order,
-                                                Val(false), Val(false), δvᵢ, ShiftVelocity)
+                                                Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx)
                                     end
                                 end
                                 if walk_bits
@@ -1661,7 +1687,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                             Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, cleaning,
                                             pair_signal === nothing ? corrector_output : pair_signal,
                                             vel_rho, owner_i, anchor_i, pair_order,
-                                            Val(false), Val(false), δvᵢ, ShiftVelocity)
+                                            Val(false), Val(false), δvᵢ, ShiftVelocity, inv_W_dx)
                                 end
                             end
                             if walk_bits
@@ -1757,7 +1783,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                     interaction_mass, ρ₀⁻¹, cleaning,
                                                     pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
                                                     owner_i, anchor_i, pair_order, boundary_visc_factor,
-                                                    Val(false), Val(false), Val(false), δvᵢ)
+                                                    Val(false), Val(false), Val(false), δvᵢ, inv_W_dx)
                                         end
                                     end
                                 end
@@ -1847,7 +1873,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                 interaction_mass, ρ₀⁻¹, cleaning,
                                                 pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
                                                 owner_i, anchor_i, pair_order, boundary_visc_factor,
-                                                Val(false), Val(false), Val(false), δvᵢ)
+                                                Val(false), Val(false), Val(false), δvᵢ, inv_W_dx)
                                     end
                                 end
                             end
@@ -4161,14 +4187,16 @@ include("UpdatedMDBC.jl")
     return clamp.(displacement, -limit, limit)
 end
 
-@inline function consistent_shifting_velocity(gradient::SVector{D, T}, velocity, dt, h, dx,
+@inline function consistent_shifting_velocity(gradient::SVector{D, T}, velocity, u_global, dt, h, dx,
                                               fraction::Float64, strength::Float64) where {D, T}
-    vnorm = norm(SVector{D, Float64}(velocity))
-    vnorm == 0.0 && return zero(SVector{D, T})
-    du = (-strength * Float64(h) * vnorm) * SVector{D, Float64}(gradient)
+    # Sun et al. (2019) Eq. 19 uses the global flow speed scale U_max so shifting
+    # stays active at hyperbolic stagnation points where local velocity vanishes.
+    u_scale = max(norm(SVector{D, Float64}(velocity)), Float64(u_global))
+    u_scale == 0.0 && return zero(SVector{D, T})
+    du = (-strength * Float64(h) * u_scale) * SVector{D, Float64}(gradient)
     dunorm = norm(du)
     dunorm == 0.0 && return zero(SVector{D, T})
-    cap_v = isinf(fraction) ? Inf : fraction * vnorm
+    cap_v = isinf(fraction) ? Inf : fraction * u_scale
     cap_x = Float64(dt) > 0.0 ? (0.2 * Float64(dx) / Float64(dt)) : Inf
     cap = min(cap_v, cap_x)
     if dunorm > cap
@@ -4240,7 +4268,7 @@ end
             vₙ⁺ = vₙ⁺ + acc * dt₂ * ML
             if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && !Carried && type == Fluid && ∇Cᵢ !== nothing
                 shift_velocity[i] = consistent_shifting_velocity(
-                    ∇Cᵢ[i], vₙ⁺, step_dt(step), h, SimConstants.dx,
+                    ∇Cᵢ[i], vₙ⁺, step_umax(step), step_dt(step), h, SimConstants.dx,
                     shifting_fraction(FlagShift), shifting_strength(FlagShift))
             end
             store_vec!(Positionₙ⁺, i, xₙ⁺)
@@ -4897,7 +4925,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         v = damped_velocity(damping, x, v, type, dt, step_time(step) + dt)
         if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
             shift_velocity[i] = consistent_shifting_velocity(
-                ∇Cᵢ[i], v, dt, SimKernel.h, SimConstants.dx,
+                ∇Cᵢ[i], v, step_umax(step), dt, SimKernel.h, SimConstants.dx,
                 shifting_fraction(FlagShift), shifting_strength(FlagShift))
         end
         if canonical_dst
@@ -5245,6 +5273,7 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
                 f[F_DT] = dt
                 f[F_DISP] = step_disp
                 f[F_DX] = dx
+                f[F_UMAX] = Float64(visc)
                 s[I_PHASE] = PHASE_DT_READY
                 skin_exceeded = cell_overflow !== nothing && rebuild_skin > zero(T) && ov >= rebuild_skin
                 if dx >= rebuild_limit || skin_exceeded
@@ -5290,6 +5319,7 @@ function finish_kernel!(step::DeviceStep{T}, partial, nblocks::Int32, CFL::T, c�
             record_diagnostic!(diagnostic_result, limit, step, dt, CFL * dt1, CFL * acoustic, dt1 <= acoustic)
             f[F_DISP] = step_disp
             f[F_DX]   = dx
+            f[F_UMAX] = pair_signal !== nothing ? Float64(visc) : 0.0
             s[I_PHASE] = PHASE_DT_READY
             skin_exceeded = cell_overflow !== nothing && rebuild_skin > zero(T) && ov >= rebuild_skin
             if dx >= rebuild_limit || skin_exceeded
@@ -5365,6 +5395,7 @@ function finish_squared_kernel!(step::DeviceStep{T}, squared_partials, nblocks::
             f[F_DT] = dt
             f[F_DISP] = step_disp
             f[F_DX] = dx
+            f[F_UMAX] = Float64(visc)
             s[I_PHASE] = PHASE_DT_READY
             skin_exceeded = cell_overflow !== nothing && rebuild_skin > zero(T) && ov >= rebuild_skin
             if dx >= rebuild_limit || skin_exceeded

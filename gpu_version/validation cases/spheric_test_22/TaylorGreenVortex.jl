@@ -20,6 +20,7 @@ let
     N = 100                        # Particles per side on [0, 1]² (dx = 1 / N)
     duration = 1.5                 # Physical simulation time [s] (t* = t U₀ / L)
     weakly_compressible_ic = true  # true: Antuono & Marrone O(ε) WC IC; false: classic incompressible TG IC
+    lattice_jitter = 0.05          # Deterministic O(0.05 dx) perturbation breaks Cartesian stagnation-line symmetry lock-in
     open_paraview = true           # Open animated vortex + analytical KE & center-pressure charts in ParaView
 
     L = 1.0
@@ -29,7 +30,7 @@ let
     ε = Ma^2
     ν = isfinite(Re) ? U0 * L / Re : 0.0
     dx = L / N
-    p_bg = 1.0 * ρ0 * U0^2 # Constant background pressure keeps total pressure positive in vortex cores
+    p_bg = 0.0 # Zero background pressure; TIC + ConsistentShifting (Sun et al. 2019 δ⁺-SPH) handles negative vortex cores cleanly
 
     # SPHERIC Test 22 weakly-compressible analytical solution on D = [0, 1]².
     function tg_state(x, y, t)
@@ -75,16 +76,24 @@ let
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
         WendlandC2();
-        h = FloatType(4.0 * dx),
+        h = FloatType(2.0 * sqrt(2.0) * dx),
     )
 
-    # Uniform Cartesian lattice on the bi-periodic torus [0, L)².
+    # Slightly perturbed Cartesian lattice on the bi-periodic torus [0, L)².
+    # A small deterministic jitter breaks exact hyperbolic stagnation-line
+    # symmetry so rows rearrange smoothly from t = 0 instead of buckling abruptly.
+    @inline function jitter_unit(i::Int, j::Int, salt::UInt64)
+        z = hash((UInt64(i), UInt64(j), salt))
+        return 2.0 * (Float64(z & 0x001f_ffff_ffff_ffff) / Float64(0x0020_0000_0000_0000)) - 1.0
+    end
     positions = SVector{2, Float64}[]
     velocities = SVector{2, FloatType}[]
     densities = FloatType[]
     for j in 0:N-1, i in 0:N-1
-        x = (i + 0.5) * dx
-        y = (j + 0.5) * dx
+        jx = lattice_jitter > 0.0 ? lattice_jitter * dx * jitter_unit(i, j, 0x1a2b3c4d5e6f7081) : 0.0
+        jy = lattice_jitter > 0.0 ? lattice_jitter * dx * jitter_unit(i, j, 0x9182736455463728) : 0.0
+        x = mod((i + 0.5) * dx + jx, L)
+        y = mod((j + 0.5) * dx + jy, L)
         vel, p_init = tg_state(x / L, y / L, 0.0)
         # Invert gamma-7 Tait EOS so initial GPU pressure matches p_init exactly.
         rho_init = ρ0 * (1.0 + 7.0 * p_init / (ρ0 * c0^2))^(1.0 / 7.0)
@@ -105,7 +114,7 @@ let
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        PlanarShifting,
+        ConsistentShifting,
         NoKernelOutput,
         NoMDBC,
         StoreLog,
@@ -117,6 +126,7 @@ let
         OutputVariables = ["Velocity", "Pressure", "Density"],
         Periodicity = PeriodicBox{Dimensions}((0.0, 0.0), (L, L)),
         GPUDoublePosition = true,
+        GPUTensileInstabilityControl = true,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,

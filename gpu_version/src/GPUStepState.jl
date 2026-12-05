@@ -22,8 +22,8 @@ module GPUStepState
 using CUDA
 using Adapt
 
-export StepState, DeviceStep, HostStep, step_active, step_dt, step_time, step_particle_count,
-       F_DT, F_TIME, F_DX, F_TOUT, F_DISP, F_TCLIP, I_STOP, I_PHASE, I_ITER, I_CLIP_OUTPUT,
+export StepState, DeviceStep, HostStep, step_active, step_dt, step_time, step_umax, step_particle_count,
+       F_DT, F_TIME, F_DX, F_TOUT, F_DISP, F_TCLIP, F_UMAX, I_STOP, I_PHASE, I_ITER, I_CLIP_OUTPUT,
        I_GRID_STATUS, I_GRID_ORIGIN, I_GRID_DIMS, I_GRID_NCELLS, I_GRID_FROZEN,
        STOP_NONE, STOP_REBUILD, STOP_OUTPUT, STOP_PERIODIC_IMAGES, PHASE_NEED_DT, PHASE_DT_READY,
        readback!, set_output_time!, resume_after_rebuild!, invalidate_graphs!,
@@ -36,7 +36,8 @@ const F_DX   = 3   # displacement bound accumulated since the last cell list reb
 const F_TOUT = 4   # end of the current output interval
 const F_DISP = 5   # 4 * maximum displacement of the last step (host side batch size estimate)
 const F_TCLIP = 6 # timestep clipping deadline, which can follow a diagnostic output
-const NUM_F  = 6
+const F_UMAX = 7  # global max particle speed from the last step reduction (0 when legacy timestep)
+const NUM_F  = 7
 
 # Slots of the integer state vector
 const I_STOP  = 1
@@ -154,10 +155,12 @@ HostStep(s::StepState{T}) where {T} = HostStep(T(s.fh[F_DT]), s.fh[F_TIME])
 @inline step_active(s::DeviceStep) = @inbounds s.i[I_STOP] == STOP_NONE
 @inline step_dt(s::DeviceStep{T}) where {T} = @inbounds T(s.f[F_DT])
 @inline step_time(s::DeviceStep)   = @inbounds s.f[F_TIME]
+@inline step_umax(s::DeviceStep{T}) where {T} = @inbounds T(s.f[F_UMAX])
 
 @inline step_active(::HostStep)  = true
 @inline step_dt(s::HostStep)     = s.dt
 @inline step_time(s::HostStep)   = s.time
+@inline step_umax(::HostStep{T}) where {T} = zero(T)
 
 # Private particle pools can keep their live prefix length on the device.
 @inline step_particle_count(step, n) = n

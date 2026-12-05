@@ -37,10 +37,28 @@ const VALIDATION_DIR = joinpath(@__DIR__, "..", "validation cases")
     end
 end
 
+@testset "SPHERIC Test 13 official reference fixtures" begin
+    ref_dir = joinpath(VALIDATION_DIR, "spheric_test_13", "reference")
+    hashes = TOML.parsefile(joinpath(ref_dir, "sha256.toml"))
+    for name in (
+        "Delta_P_EXPERIMENTAL_breakwater_n1.dat",
+        "Delta_P_EXPERIMENTAL_breakwater_n2.dat",
+        "Delta_P_SPH_breakwater_n1.txt",
+        "Delta_P_SPH_breakwater_n2.txt",
+    )
+        path = joinpath(ref_dir, name)
+        @test isfile(path)
+        @test bytes2hex(sha256(read(path))) == hashes[name]
+        text = read(path, String)
+        @test occursin("FRONT FACE", text) && occursin("FRONT INNER WALL", text) && occursin("REAR INNER WALL", text)
+    end
+end
+
 @testset "Validation scripts parse cleanly" begin
     scripts = (
         joinpath(VALIDATION_DIR, "spheric_test_04", "RippledBed.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_06", "MovingSquare.jl"),
+        joinpath(VALIDATION_DIR, "spheric_test_13", "PerforatedBreakwater.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave3D.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave2D.jl"),
     )
@@ -132,6 +150,12 @@ if CUDA.functional()
             ("ForceComparison_Re100.py",),
             "dx = 0.0125" => "dx = 0.1",
             "SimulationTime = 8.0" => "SimulationTime = 0.04",
+        )
+        run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_13", "PerforatedBreakwater.jl"),
+            ("BreakwaterComparison_n1.py",),
+            "dx = 0.005" => "dx = 0.01",
+            "sim_time = 7.5" => "sim_time = 0.06",
         )
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave3D.jl"),

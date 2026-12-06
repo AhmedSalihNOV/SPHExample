@@ -272,7 +272,9 @@ end
     end
 end
 
-@inline prescribed_wall_acceleration(motion, group, coefficient_slot, zero_acc) = zero_acc
+@inline prescribed_wall_acceleration(motion, group, coefficient_slot, position, zero_acc) = zero_acc
+@inline prescribed_ghost_offset(motion, group, coefficient_slot, normal0) = normal0
+@inline prescribed_surface_velocity(motion, group, coefficient_slot, normal0, velocity) = velocity
 @inline prepare_prescribed_mdbc!(motion, step, fraction) = nothing
 
 @inline floating_wall_acceleration(::Nothing, position, i, step) = zero(position)
@@ -347,7 +349,8 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
                 # Normals in this package store the boundary-to-ghost displacement.
                 # Reconstruct translating ghosts from the evaluated particle position.
                 if ParticleType[i] == Moving
-                    gp = Position[i] + SVector{D, TP}(GhostNormals[slot])
+                    group_i = groups === nothing ? Int32(0) : Int32(groups[i])
+                    gp = Position[i] + SVector{D, TP}(prescribed_ghost_offset(prescribed_motion, group_i, coefficient_slot, GhostNormals[slot]))
                 elseif ParticleType[i] == Floating
                     pose = floating_state === nothing ? nothing : floating_state.pose
                     gp = Position[i] + SVector{D,TP}(floating_ghost_offset(pose, GhostNormals[slot], i))
@@ -387,7 +390,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         state_slot = data.slots === nothing ? i : owner
         data.active[state_slot] = active
         density = updated_ghost_density(A_mat, b.density, ρ₀, SimConstants.dx)
-        normal = ghost_cache === nothing && ParticleType[i] == Floating ? SVector{D,T}(gp - Position[i]) : GhostNormals[slot]
+        normal = ghost_cache === nothing && (ParticleType[i] == Floating || ParticleType[i] == Moving) ? SVector{D,T}(gp - Position[i]) : GhostNormals[slot]
         offsets = contact_offsets(data)
         offsets === nothing || (offsets[state_slot] = normal)
         normal /= norm(normal)
@@ -397,7 +400,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
             zero(normal)
         elseif ParticleType[i] == Moving
             wall_acceleration(motion, groups, i, step, Velocity[i]) +
-                prescribed_wall_acceleration(prescribed_motion, groups === nothing ? Int32(0) : Int32(groups[i]), coefficient_slot, zero(normal))
+                prescribed_wall_acceleration(prescribed_motion, groups === nothing ? Int32(0) : Int32(groups[i]), coefficient_slot, Position[i], zero(normal))
         elseif ParticleType[i] == Floating
             floating_wall_acceleration(floating_state, Position[i], i, step)
         else
@@ -422,8 +425,13 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         store_pressure!(Pressure, i, iszero(SimConstants.BackgroundPressure) ? p_wall : p_wall + SimConstants.BackgroundPressure)
         # With rotation, the physical surface is halfway from boundary to ghost.
         # Mirror about its velocity so a co-rotating affine fluid has no false shear.
-        surface_velocity = ghost_cache === nothing && ParticleType[i] == Floating ?
-            floating_surface_velocity(floating_state, SVector{D,T}(gp - Position[i]), wall_velocity, i) : wall_velocity
+        surface_velocity = if ghost_cache === nothing && ParticleType[i] == Floating
+            floating_surface_velocity(floating_state, SVector{D,T}(gp - Position[i]), wall_velocity, i)
+        elseif ghost_cache === nothing && ParticleType[i] == Moving
+            prescribed_surface_velocity(prescribed_motion, groups === nothing ? Int32(0) : Int32(groups[i]), coefficient_slot, GhostNormals[slot], wall_velocity)
+        else
+            wall_velocity
+        end
         mirrored = active ? 2 * surface_velocity - ghost_velocity : wall_velocity
         # Continuity uses the physical wall velocity. Mirroring is the no-slip
         # viscous construction, not a second normal wall velocity for density.

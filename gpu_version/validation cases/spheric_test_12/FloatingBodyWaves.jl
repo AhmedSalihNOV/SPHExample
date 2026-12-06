@@ -7,6 +7,8 @@
 using SPHExampleGPU
 
 let
+    SVector = SPHExampleGPU.SVector
+    StructArray = SPHExampleGPU.StructArray
     AutoOpenParaview = SPHExampleGPU.AutoOpenParaview
     h5open = SPHExampleGPU.ProduceHDFVTK.HDF5.h5open
     CSV = SPHExampleGPU.SimulationGeometry.CSV
@@ -15,56 +17,131 @@ let
     FloatType = Float32
 
     dx = 0.004                 # Particle spacing [m] (4 mm default; 2 mm for fine resolution)
+    boundary_mode = NoMDBC     # NoMDBC (fast DBC default) or UpdatedMDBC (rotating flap + rotating floating box)
     duration = 10.0            # Simulation duration [s] (covers Elevation, Motions, and Rotation data)
     open_paraview = true       # Open animated floating box + Hadzic (2005) comparison charts in ParaView
 
     # Flume & floating box geometry (Hadzic et al., 2005; SPHERIC Test 12).
+    # Official 3D aluminum box: 0.10 m long x 0.05 m high x 0.29 m wide,
+    # mass = 0.986 kg, moment of inertia = 14 kg*cm^2 (0.0014 kg*m^2).
     water_depth = 0.40
     flap_height = 0.60
     bed_start = -0.50
     beach_toe = (4.0, 0.0)
     beach_end = (10.0, 0.60)
-    box_corner = (2.06, 0.37)  # Box center at x = 2.11 m, width 0.10 m, height 0.05 m
     box_width = 0.10
     box_height = 0.05
+    box_span = 0.29
     box_relative_density = 0.68
+    exact_line_mass = 0.986 / box_span          # 3.400 kg/m
+    exact_line_inertia = 0.0014 / box_span      # 0.0048276 kg*m^2/m (+36% over a homogeneous solid block)
+    # Exact hydrostatic equilibrium draft d_eq = 0.68 * 0.05 = 0.034 m -> y_bottom = 0.366 m.
+    box_y0 = water_depth - box_relative_density * box_height
+    box_corner = (2.06, box_y0)                 # Box center at x = 2.11 m
+    box_center = SVector(box_corner[1] + 0.5 * box_width, box_corner[2] + 0.5 * box_height)
 
     shoreline = beach_toe[1] + water_depth * (beach_end[1] - beach_toe[1]) / beach_end[2]
 
-    tank = polyline([(bed_start, 0.0), beach_toe, beach_end]; thickness = 3 * dx, side = :right)
-    flap = rectangle((-3 * dx, dx), 3 * dx, flap_height - dx)
-    box = rectangle(box_corner, box_width, box_height)
-    water = polygon([(0.0, 0.0), beach_toe, (shoreline, water_depth), (0.0, water_depth)])
+    if boundary_mode === NoMDBC
+        tank = polyline([(bed_start, 0.0), beach_toe, beach_end]; thickness = 3 * dx, side = :right)
+        flap = rectangle((-3 * dx, dx), 3 * dx, flap_height - dx)
+        box = rectangle(box_corner, box_width, box_height)
+        water = polygon([(0.0, 0.0), beach_toe, (shoreline, water_depth), (0.0, water_depth)])
 
-    regions = [
-        ParticleRegion("Tank", tank, Fixed; sampling = :conforming),
-        ParticleRegion("Flap", flap, Moving),
-        ParticleRegion("Box", box, Floating),
-        ParticleRegion("Water", water, Fluid),
-    ]
-    TankPts, FlapPts, BoxPts, WaterPts = sample_particles(regions, dx)
+        regions = [
+            ParticleRegion("Tank", tank, Fixed; sampling = :conforming),
+            ParticleRegion("Flap", flap, Moving),
+            ParticleRegion("Box", box, Floating),
+            ParticleRegion("Water", water, Fluid),
+        ]
+        TankPts, FlapPts, BoxPts, WaterPts = sample_particles(regions, dx)
+        tank_pts, flap_pts, box_pts, water_pts = TankPts.positions, FlapPts.positions, BoxPts.positions, WaterPts.positions
+        water_bottom, water_level = extrema(last, water_pts)
+    else
+        layers = 4
+        tank_pts = SVector{2, Float64}[]; tank_ghosts = SVector{2, Float64}[]
+        for j in -layers:-1, i in floor(Int, bed_start / dx):floor(Int, beach_toe[1] / dx)-1
+            x = (i + 0.5) * dx; y = (j + 0.5) * dx
+            push!(tank_pts, SVector(x, y)); push!(tank_ghosts, SVector(x, -y))
+        end
+        slope = beach_end[2] / (beach_end[1] - beach_toe[1])
+        n_b = SVector(-slope, 1.0) / hypot(slope, 1.0)
+        t_b = SVector(1.0, slope) / hypot(slope, 1.0)
+        beach_len = hypot(beach_end[1] - beach_toe[1], beach_end[2])
+        for j in 0:layers-1, i in 0:ceil(Int, beach_len / dx)
+            s_along = (i + 0.5) * dx; d_in = (j + 0.5) * dx
+            p = SVector(beach_toe[1], beach_toe[2]) + s_along * t_b - d_in * n_b
+            push!(tank_pts, p); push!(tank_ghosts, p + 2 * d_in * n_b)
+        end
+        # Extend flap one layer below y = 0 so the rotating hinge arc stays sealed under UpdatedMDBC.
+        flap_pts = SVector{2, Float64}[]; flap_ghosts = SVector{2, Float64}[]
+        for j in -1:round(Int, flap_height / dx)-1, i in -layers:-1
+            x = (i + 0.5) * dx; y = (j + 0.5) * dx
+            push!(flap_pts, SVector(x, y)); push!(flap_ghosts, SVector(-x, y))
+        end
+        nx_b = round(Int, box_width / dx); ny_b = round(Int, box_height / dx)
+        box_pts = SVector{2, Float64}[]; box_ghosts = SVector{2, Float64}[]
+        for j in 0:ny_b-1, i in 0:nx_b-1
+            x = box_corner[1] + (i + 0.5) * (box_width / nx_b)
+            y = box_corner[2] + (j + 0.5) * (box_height / ny_b)
+            p = SVector(x, y)
+            rel = p - box_center
+            gap = SVector(0.5 * box_width, 0.5 * box_height) - abs.(rel)
+            off = SVector(ntuple(d -> isapprox(gap[d], minimum(gap); atol = 1e-12) ?
+                2 * (rel[d] >= 0 ? 1 : -1) * gap[d] : 0.0, 2))
+            push!(box_pts, p); push!(box_ghosts, p + off)
+        end
+        water_pts = SVector{2, Float64}[]
+        for j in 0:round(Int, water_depth / dx)-1, i in 0:ceil(Int, shoreline / dx)
+            x = (i + 0.5) * dx; y = (j + 0.5) * dx
+            y_bed = x <= beach_toe[1] ? 0.0 : slope * (x - beach_toe[1])
+            y > y_bed || continue
+            (box_corner[1] - 0.1 * dx <= x <= box_corner[1] + box_width + 0.1 * dx &&
+             box_corner[2] - 0.1 * dx <= y <= box_corner[2] + box_height + 0.1 * dx) && continue
+            push!(water_pts, SVector(x, y))
+        end
+        water_bottom, water_level = 0.0, water_depth
+    end
 
-    water_bottom, water_level = extrema(last, WaterPts.positions)
     SimConstants = SimulationConstants{FloatType}(Dimensions;
         dx = dx,
         ρ₀ = 1000.0,
         g = 9.81,
         c₀ = 15.0 * sqrt(9.81 * (water_level - water_bottom)),
-        α = 0.02,
+        α = 0.01,
         δᵩ = 0.1,
         CFL = 0.2,
     )
-    hydro(pts) = hydrostatic_density(pts.positions, SimConstants; water_level = water_level)
+    hydro(pts) = hydrostatic_density(pts, SimConstants; water_level = water_level)
 
-    Tank = SPHGeometry{Dimensions, FloatType}(TankPts.positions; Density = hydro(TankPts), GroupMarker = 1, Type = Fixed)
-    Flap = SPHGeometry{Dimensions, FloatType}(FlapPts.positions; Density = hydro(FlapPts), GroupMarker = 2, Type = Moving)
-    Box = SPHGeometry{Dimensions, FloatType}(BoxPts.positions;
-        Density = hydro(BoxPts),
-        GroupMarker = 3,
-        Type = Floating,
-        Floating = FloatingDetails{FloatType}(RelativeWeight = box_relative_density),
+    box_floating = FloatingDetails{FloatType}(
+        RelativeWeight = exact_line_mass / (Float64(SimConstants.m₀) * length(box_pts)),
+        Center = (box_center[1], box_center[2]),
+        Inertia = exact_line_inertia,
     )
-    Water = SPHGeometry{Dimensions, FloatType}(WaterPts.positions; Density = hydro(WaterPts), GroupMarker = 4, Type = Fluid)
+
+    if boundary_mode !== NoMDBC
+        Tank = SPHGeometry{Dimensions, FloatType}(
+            Particles = StructArray((; Position = tank_pts, Density = FloatType.(hydro(tank_pts)),
+                GhostPoints = tank_ghosts, GhostNormals = SVector{2, FloatType}.(tank_ghosts .- tank_pts))),
+            GroupMarker = 1, Type = Fixed,
+        )
+        Flap = SPHGeometry{Dimensions, FloatType}(
+            Particles = StructArray((; Position = flap_pts, Density = FloatType.(hydro(flap_pts)),
+                GhostPoints = flap_ghosts, GhostNormals = SVector{2, FloatType}.(flap_ghosts .- flap_pts))),
+            GroupMarker = 2, Type = Moving,
+        )
+        Box = SPHGeometry{Dimensions, FloatType}(
+            Particles = StructArray((; Position = box_pts, Density = FloatType.(hydro(box_pts)),
+                GhostPoints = box_ghosts, GhostNormals = SVector{2, FloatType}.(box_ghosts .- box_pts))),
+            GroupMarker = 3, Type = Floating, Floating = box_floating,
+        )
+    else
+        Tank = SPHGeometry{Dimensions, FloatType}(tank_pts; Density = hydro(tank_pts), GroupMarker = 1, Type = Fixed)
+        Flap = SPHGeometry{Dimensions, FloatType}(flap_pts; Density = hydro(flap_pts), GroupMarker = 2, Type = Moving)
+        Box = SPHGeometry{Dimensions, FloatType}(box_pts; Density = hydro(box_pts), GroupMarker = 3, Type = Floating, Floating = box_floating)
+    end
+    Water = SPHGeometry{Dimensions, FloatType}(water_pts; Density = hydro(water_pts), GroupMarker = 4, Type = Fluid)
     SimulationGeometry = [Tank, Flap, Box, Water]
 
     # Load measured flap wavemaker rotation history (Flap.dat) relative to initial angle.
@@ -95,11 +172,11 @@ let
         FloatType,
         NoShifting,
         NoKernelOutput,
-        NoMDBC,
+        boundary_mode,
         StoreLog,
     }(
         SimulationName = "FloatingBodyWaves",
-        SaveLocation = joinpath(@__DIR__, "runs", "hadzic2005_dx$(dx)"),
+        SaveLocation = joinpath(@__DIR__, "runs", "hadzic2005_$(nameof(boundary_mode))_dx$(dx)"),
         SimulationTime = duration,
         OutputTimes = 0.02,
         OutputVariables = ["Velocity", "Pressure", "Density", "Type"],
@@ -223,6 +300,13 @@ args = SimpleNamespace(
 )
 runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_floating_waves.py"))))["make_floating_waves_plot"](args)
 """)
+
+    pvpython = Sys.which("pvpython")
+    if pvpython !== nothing
+        run(`$pvpython --force-offscreen-rendering $state_file`)
+        pvsm_file = joinpath(SimMetaData.SaveLocation, "FloatingWavesComparison.pvsm")
+        isfile(pvsm_file) && (state_file = pvsm_file)
+    end
 
     if open_paraview
         paraview = Sys.which("paraview")

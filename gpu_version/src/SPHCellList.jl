@@ -3987,7 +3987,7 @@ end
     SimMotion === nothing || (Dimensions in (2,3) &&
         (BMode === NoMDBC || BMode === SimpleMDBC || BMode <: ClonedPressureBoundary)) ||
         throw(ArgumentError("SimMotion requires 2D/3D DBC, SimpleMDBC or a cloned-pressure boundary"))
-    SimMotion === nothing || !(BMode === SimpleMDBC || BMode <: ClonedPressureBoundary) ||
+    SimMotion === nothing || !(BMode === SimpleMDBC) ||
         validate_simple_mdbc_motion(SimMotion, BMode)
     validate_periodic_motion(SimMotion, SimMetaData.Periodicity)
     use_origin_shift = origin_shift_enabled(SimMetaData) &&

@@ -10,7 +10,7 @@ using ..SimulationGeometry: Moving
 using ..GPUStepState: step_active, step_time, step_dt
 using ..GPUCellGrid: store_vel_rho!, update_cell_overflow!, VelRhoVelView
 using ..GPUKernels: store_pos_cell!, store_pos_cell_overflow!
-import ..GPUKernels: prescribed_wall_acceleration, prepare_prescribed_mdbc!
+import ..GPUKernels: prescribed_wall_acceleration, prescribed_ghost_offset, prescribed_surface_velocity, prepare_prescribed_mdbc!
 import ..PrescribedRotation: sample_rotation!, launch_rotation!, update_rotation_indices!
 using ..PrescribedRotation: prepare_rotation, inverse_permutation_kernel!, rotation_indices_kernel!
 

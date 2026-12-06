@@ -145,23 +145,65 @@ function update_rotation_indices!(motions::Tuple, workspace)
     return nothing
 end
 
-@inline group_node_acceleration(::Tuple{}, poses, offset, idx, group, zero_acc) = zero_acc
-@inline function group_node_acceleration(nodes::Tuple, poses, offset, idx, group, zero_acc)
+@inline group_node_acceleration(::Tuple{}, poses, offset, idx, group, position, zero_acc) = zero_acc
+@inline function group_node_acceleration(nodes::Tuple, poses, offset, idx, group, position, zero_acc)
     node = first(nodes)
     if node.marker == group
-        @inbounds return typeof(zero_acc)(poses[offset + idx].offset_acceleration)
+        @inbounds begin
+            pose = poses[offset + idx]
+            x0 = transpose(pose.rotation) * (SVector{length(zero_acc), Float64}(position) - pose.offset)
+            return typeof(zero_acc)(pose.rotation_acceleration * x0 + pose.offset_acceleration)
+        end
     end
-    return group_node_acceleration(Base.tail(nodes), poses, offset, idx + Int32(1), group, zero_acc)
+    return group_node_acceleration(Base.tail(nodes), poses, offset, idx + Int32(1), group, position, zero_acc)
 end
 
-@inline function prescribed_wall_acceleration(motion::PreparedMotionSystem, group::Integer, coefficient_slot::Integer, zero_acc)
+@inline function prescribed_wall_acceleration(motion::PreparedMotionSystem, group::Integer, coefficient_slot::Integer, position, zero_acc)
     offset = (Int32(coefficient_slot) - Int32(1)) * Int32(length(motion.nodes))
-    return group_node_acceleration(motion.nodes, motion.poses, offset, Int32(1), Int32(group), zero_acc)
+    return group_node_acceleration(motion.nodes, motion.poses, offset, Int32(1), Int32(group), position, zero_acc)
 end
-@inline prescribed_wall_acceleration(::Tuple{}, group, coefficient_slot, zero_acc) = zero_acc
-@inline prescribed_wall_acceleration(motions::Tuple, group, coefficient_slot, zero_acc) =
-    prescribed_wall_acceleration(first(motions), group, coefficient_slot, zero_acc) +
-    prescribed_wall_acceleration(Base.tail(motions), group, coefficient_slot, zero_acc)
+@inline prescribed_wall_acceleration(::Tuple{}, group, coefficient_slot, position, zero_acc) = zero_acc
+@inline prescribed_wall_acceleration(motions::Tuple, group, coefficient_slot, position, zero_acc) =
+    prescribed_wall_acceleration(first(motions), group, coefficient_slot, position, zero_acc) +
+    prescribed_wall_acceleration(Base.tail(motions), group, coefficient_slot, position, zero_acc)
+
+@inline group_node_ghost_offset(::Tuple{}, poses, offset, idx, group, normal0) = normal0
+@inline function group_node_ghost_offset(nodes::Tuple, poses, offset, idx, group, normal0)
+    node = first(nodes)
+    if node.marker == group
+        @inbounds return typeof(normal0)(poses[offset + idx].rotation * SVector{length(normal0), Float64}(normal0))
+    end
+    return group_node_ghost_offset(Base.tail(nodes), poses, offset, idx + Int32(1), group, normal0)
+end
+
+@inline function prescribed_ghost_offset(motion::PreparedMotionSystem, group::Integer, coefficient_slot::Integer, normal0)
+    offset = (Int32(coefficient_slot) - Int32(1)) * Int32(length(motion.nodes))
+    return group_node_ghost_offset(motion.nodes, motion.poses, offset, Int32(1), Int32(group), normal0)
+end
+@inline prescribed_ghost_offset(::Tuple{}, group, coefficient_slot, normal0) = normal0
+@inline function prescribed_ghost_offset(motions::Tuple, group, coefficient_slot, normal0)
+    out = prescribed_ghost_offset(first(motions), group, coefficient_slot, normal0)
+    return out === normal0 ? prescribed_ghost_offset(Base.tail(motions), group, coefficient_slot, normal0) : out
+end
+
+@inline group_node_surface_velocity(::Tuple{}, poses, offset, idx, group, normal0, velocity) = velocity
+@inline function group_node_surface_velocity(nodes::Tuple, poses, offset, idx, group, normal0, velocity)
+    node = first(nodes)
+    if node.marker == group
+        @inbounds return velocity + typeof(velocity)(0.5 * (poses[offset + idx].rotation_rate * SVector{length(normal0), Float64}(normal0)))
+    end
+    return group_node_surface_velocity(Base.tail(nodes), poses, offset, idx + Int32(1), group, normal0, velocity)
+end
+
+@inline function prescribed_surface_velocity(motion::PreparedMotionSystem, group::Integer, coefficient_slot::Integer, normal0, velocity)
+    offset = (Int32(coefficient_slot) - Int32(1)) * Int32(length(motion.nodes))
+    return group_node_surface_velocity(motion.nodes, motion.poses, offset, Int32(1), Int32(group), normal0, velocity)
+end
+@inline prescribed_surface_velocity(::Tuple{}, group, coefficient_slot, normal0, velocity) = velocity
+@inline function prescribed_surface_velocity(motions::Tuple, group, coefficient_slot, normal0, velocity)
+    out = prescribed_surface_velocity(first(motions), group, coefficient_slot, normal0, velocity)
+    return out === velocity ? prescribed_surface_velocity(Base.tail(motions), group, coefficient_slot, normal0, velocity) : out
+end
 
 function prepare_prescribed_mdbc!(motion::PreparedMotionSystem, step, fraction::Float64)
     @cuda threads=1 blocks=1 motion_coefficients_kernel!(motion, step, fraction)

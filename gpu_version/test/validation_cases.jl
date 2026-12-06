@@ -179,6 +179,13 @@ if CUDA.functional()
             "duration = 10.0" => "duration = 0.04",
         )
         run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_12", "FloatingBodyWaves.jl"),
+            ("FloatingWavesComparison.py",),
+            "boundary_mode = NoMDBC" => "boundary_mode = UpdatedMDBC",
+            "dx = 0.004" => "dx = 0.02",
+            "duration = 10.0" => "duration = 0.04",
+        )
+        run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_13", "PerforatedBreakwater.jl"),
             ("BreakwaterComparison_n1.py",),
             "dx = 0.005" => "dx = 0.01",

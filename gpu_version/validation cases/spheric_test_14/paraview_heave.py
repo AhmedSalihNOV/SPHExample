@@ -3,9 +3,11 @@ import argparse
 import csv
 import math
 import re
+import sys
 from pathlib import Path
 from textwrap import dedent
 
+import paraview.simple as pvs
 from paraview.simple import (
     Clip,
     ConvertToPointCloud,
@@ -469,13 +471,24 @@ def build_view(args):
         source.UpdatePipeline(scene.AnimationTime)
         if source.GetDataInformation().GetNumberOfPoints() == 0:
             raise ValueError(f"No {source.GetXMLLabel()} points are visible in {args.particles}")
+    if not planar:
+        hide_widgets = getattr(pvs, "HideInteractiveWidgets", getattr(pvs, "Hide3DWidgets", None))
+        if hide_widgets is not None:
+            hide_widgets(proxy=visible_water.ClipType)
+            hide_widgets(proxy=visible_float.ClipType)
+    is_headless = "pvpython" in Path(sys.executable).name.lower()
+    if is_headless:
+        layout.SetSize(1600, 1000)
     SetActiveView(view)
-    SetActiveSource(visible_water)
+    SetActiveSource(particles)
     RenderAllViews()
     SaveState(args.state.as_posix())
     if args.screenshot:
-        # ParaView captures the layout at its current on-screen size.
-        SaveScreenshot(args.screenshot.as_posix(), layout)
+        if is_headless:
+            SaveScreenshot(args.screenshot.as_posix(), layout, ImageResolution=[1600, 1000])
+        else:
+            # ParaView captures the layout at its current on-screen size.
+            SaveScreenshot(args.screenshot.as_posix(), layout)
 
 
 if __name__ == "__main__":

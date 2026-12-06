@@ -180,6 +180,13 @@ if CUDA.functional()
             "sim_duration = min(cfg.duration, last(ref_times))" => "sim_duration = 0.02",
         )
         run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_10", "SloshingImpact.jl"),
+            ("SloshingComparison_lateral_water.py",),
+            "boundary_mode = UpdatedMDBC" => "boundary_mode = NoMDBC",
+            "dx = 0.002" => "dx = 0.01",
+            "sim_duration = min(cfg.duration, last(ref_times))" => "sim_duration = 0.02",
+        )
+        run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_12", "FloatingBodyWaves.jl"),
             ("FloatingWavesComparison.py",),
             "dx = 0.004" => "dx = 0.02",

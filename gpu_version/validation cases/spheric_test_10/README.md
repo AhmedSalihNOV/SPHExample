@@ -22,4 +22,10 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_10/Sloshi
 
 - `case_name`: `"lateral_water"` (default), `"lateral_oil"`, `"roof_water"`, or `"roof_oil"`.
 - `dx`: particle spacing in metres (`0.002` default).
-- `open_paraview`: opens the animated rolling sloshing tank above the synchronized experimental vs GPU sensor pressure chart (`SloshingComparison_<case>.py` via [paraview_sloshing.py](paraview_sloshing.py)). Set to `false` for headless runs.
+- `boundary_mode`: `UpdatedMDBC` (default, using rotating walls via `PrescribedMotion` and 19 mm sensor-diaphragm wall pressure sampling), `SimpleMDBC`, or `NoMDBC`.
+- `open_paraview`: opens the animated rolling sloshing tank above the synchronized experimental vs GPU sensor pressure chart (`SloshingComparison_<case>.py` via [paraview_sloshing.py](paraview_sloshing.py)). Set to `false` for headless runs (which still render the comparison PNG via `pvpython` when available).
+
+## Physical notes
+
+- Water cases (`Re ≈ 9.8 × 10⁴`) use `ArtificialViscosity()` (`α = 0.02`, `c₀ = 20 √(gH)`) and `ComplexDensityDiffusion()`; sunflower-oil cases (`Re ≈ 1,748`, `ν₀ = 5 × 10⁻⁵ m²/s`) use `LaminarSPS()`.
+- Because the physical CEHINAV-UPM tank has a narrow `1x = 62 mm` breadth, 2D oil simulations omit front/back plexiglass wall Stokes boundary-layer drag and therefore predict stronger, earlier impacts than the `1x` experiment (as also noted in the SPHERIC Test 10 specification and published DualSPHysics/Suna 2D benchmarks).

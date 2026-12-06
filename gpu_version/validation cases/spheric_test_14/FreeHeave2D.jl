@@ -143,7 +143,7 @@ let
         SimulationTime = pause_time + 4.5,
         OutputTimes = 0.005,
         OutputVariables = ["Type", "Velocity", "Pressure"],
-        GPUDoublePosition = true,
+        GPUDoublePosition = false,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,

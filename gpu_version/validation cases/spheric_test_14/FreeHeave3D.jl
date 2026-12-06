@@ -22,9 +22,9 @@ let
     open_paraview = true        # Open cutaway fluid + synchronized heave chart in ParaView
 
     releases = Dict(
-        "float1_down" => (title = "Float 1, -74 mm release", file = "Fl1-0p074.txt", mass = 9.75, cog = 0.090, radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, offset = -0.074),
-        "float1_up"   => (title = "Float 1, +76 mm release", file = "Fl1+0p76.txt",  mass = 9.75, cog = 0.090, radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, offset =  0.076),
-        "float2_down" => (title = "Float 2, -88 mm release", file = "Fl2-0p088.txt", mass = 23.42, cog = 0.100, radius = 0.20, corner = 0.15, height = 0.33, draft = 0.230, offset = -0.088),
+        "float1_down" => (title = "Float 1, -74 mm release", file = "Fl1-0p074.txt", mass = 9.75,  cog = 0.090, radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, offset = -0.074, exp_delay = 0.065),
+        "float1_up"   => (title = "Float 1, +76 mm release", file = "Fl1+0p76.txt",  mass = 9.75,  cog = 0.090, radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, offset =  0.076, exp_delay = 0.005),
+        "float2_down" => (title = "Float 2, -88 mm release", file = "Fl2-0p088.txt", mass = 23.42, cog = 0.100, radius = 0.20, corner = 0.15, height = 0.33, draft = 0.230, offset = -0.088, exp_delay = 0.000),
     )
     release = releases[release_name]
 
@@ -33,7 +33,8 @@ let
     wall_top_z = 0.25
     sponge_width = 0.5
     sponge_rate = 12.0
-    pause_time = 0.0
+    # Match each official experimental file's pre-release hold (e.g. Fl1-0p074.txt releases at t ≈ 0.065 s).
+    pause_time = release.exp_delay
 
     SimConstants = SimulationConstants{FloatType}(Dimensions;
         dx = dx,
@@ -140,7 +141,7 @@ let
         SimulationTime = 4.5,
         OutputTimes = 0.005,
         OutputVariables = ["Type", "Velocity", "Pressure"],
-        GPUDoublePosition = true,
+        GPUDoublePosition = false,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,
@@ -178,14 +179,40 @@ let
     reference_path = joinpath(@__DIR__, "reference", release.file)
     if isfile(reference_path)
         records = CSV.File(joinpath(SimMetaData.SaveLocation, "FreeHeave3D_Floating.csv"))
+        sim_t = Float64.(records.Time)
+        sim_h = 1000.0 .* (Float64.(getproperty(records, Symbol("Center:2"))) .- equilibrium_center_z)
         history_csv = joinpath(SimMetaData.SaveLocation, "$(release_name).csv")
         CSV.write(history_csv, (;
-            time = records.Time,
-            heave_mm = 1000 .* (getproperty(records, Symbol("Center:2")) .- equilibrium_center_z),
+            time = sim_t,
+            heave_mm = sim_h,
             surge_mm = 1000 .* getproperty(records, Symbol("Center:0")),
             sway_mm = 1000 .* getproperty(records, Symbol("Center:1")),
         ))
-        write(joinpath(SimMetaData.SaveLocation, "$(release_name).toml"), "dx = $dx\nrelease_time = $pause_time\n")
+        # pause_time matches the reference file's own pre-release delay, so keep release_time = 0.0 in the plot metadata.
+        write(joinpath(SimMetaData.SaveLocation, "$(release_name).toml"), "dx = $dx\nrelease_time = 0.0\n")
+
+        ref_t, ref_h = Float64[], Float64[]
+        for line in eachline(reference_path)
+            s = strip(line)
+            isempty(s) && continue
+            cols = parse.(Float64, split(s))
+            push!(ref_t, cols[1])
+            push!(ref_h, cols[2])
+        end
+        keep = findall(t -> ref_t[1] <= t <= ref_t[end], sim_t)
+        if !isempty(keep)
+            sq = 0.0
+            for idx in keep
+                t = sim_t[idx]
+                j = clamp(searchsortedlast(ref_t, t), 1, length(ref_t) - 1)
+                w = (t - ref_t[j]) / (ref_t[j + 1] - ref_t[j])
+                h_exp = (1.0 - w) * ref_h[j] + w * ref_h[j + 1]
+                sq += (sim_h[idx] - h_exp)^2
+            end
+            rmse_mm = sqrt(sq / length(keep))
+            println("\n=== SPHERIC Test 14 3D ($(release_name), $(nameof(boundary_mode)), dx = $(dx) m) ===")
+            println("  Heave RMSE vs experiment = $(round(rmse_mm; digits = 2)) mm")
+        end
 
         py_path(p) = repr(replace(abspath(p), '\\' => '/'))
         state_file = joinpath(SimMetaData.SaveLocation, "FreeHeave_Comparison.py")
@@ -215,6 +242,9 @@ runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_heave.py"))))["build_view"
         else
             run(`$paraview --state=$state_file`; wait = false)
         end
+    elseif isfile(reference_path)
+        pvpython = Sys.which("pvpython")
+        pvpython !== nothing && run(`$pvpython --force-offscreen-rendering $state_file`)
     end
 
     return SimParticles

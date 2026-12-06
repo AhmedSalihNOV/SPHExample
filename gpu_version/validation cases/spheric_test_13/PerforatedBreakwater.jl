@@ -17,7 +17,7 @@ let
     FloatType = Float32
 
     breakwater = 1              # 1 (2 holes, B=0.20 m, H=0.08 m, T=1.2 s) or 2 (3 holes, B=0.15 m, H=0.10 m, T=1.0 s)
-    dx = 0.005         * 0.5         # Particle spacing [m] (official paper uses 0.0035; 0.005 is faster and resolves all slots)
+    dx = 0.005                  # Particle spacing [m] (official paper uses 0.0035; 0.005 is faster and resolves all slots)
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC
     open_paraview = true        # Open animated breakwater + 3-wall pressure comparison in ParaView
 
@@ -248,7 +248,7 @@ let
         SimulationTime = cfg.sim_time,
         OutputTimes = 0.02,
         OutputVariables = ["Pressure", "Velocity", "Density", "Type"],
-        GPUDoublePosition = true,
+        GPUDoublePosition = false,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,
@@ -292,11 +292,23 @@ let
         read(grp["Steps/Values"]), reshape(Float64.(read(grp["PointData/Pressure"])), n_probes, :)
     end
 
-    # Skip the initial ramp wave; search the first full regular wave train impacting the breakwater.
-    t_window_start = min(max(0.0, cfg.T_wave + L / c_group - 0.5 * cfg.T_wave), 0.5 * last(probe_times))
-    t_window_end = min(last(probe_times), t_window_start + 1.8 * cfg.T_wave)
+    # Skip the initial ramp wave; search the full regular wave train arriving at the breakwater
+    # (before piston re-reflection) with a 3-frame (60 ms) moving average to damp single-frame splash spikes.
+    t_window_start = cfg.T_wave + L / c_group
+    t_window_end = min(last(probe_times), t_window_start + 2.0 * cfg.T_wave)
     window_frames = findall(t -> t_window_start <= t <= t_window_end, probe_times)
     isempty(window_frames) && (window_frames = collect(eachindex(probe_times)))
+
+    nt_probes = length(probe_times)
+    dp_smooth = zeros(Float64, n_probes, nt_probes)
+    for i in 1:n_probes
+        p_h = max(0.0, Float64(SimConstants.ρ₀) * Float64(SimConstants.g) * (d - probe_meta[i].z))
+        raw = [isnan(probe_pressures[i, f]) ? 0.0 : (probe_pressures[i, f] - p_h) / 1000.0 for f in 1:nt_probes]
+        for f in 1:nt_probes
+            lo, hi = max(1, f - 1), min(nt_probes, f + 1)
+            dp_smooth[i, f] = sum(raw[lo:hi]) / (hi - lo + 1)
+        end
+    end
 
     wall_specs = (
         ("FRONT FACE", "front_face"),
@@ -304,24 +316,18 @@ let
         ("REAR INNER WALL", "rear_inner"),
     )
     front_peak_time = last(probe_times)
-    println("\n=== SPHERIC Test 13 (Breakwater $(cfg.tag), dx = $(dx) m): Dynamic Pressure Comparison ===")
+    println("\n=== SPHERIC Test 13 (Breakwater $(cfg.tag), $(nameof(boundary_mode)), dx = $(dx) m): Dynamic Pressure Comparison ===")
     for (wall_key, slug) in wall_specs
         idx = findall(m -> m.wall == wall_key, probe_meta)
         zs = [probe_meta[i].z for i in idx]
         swl_local = argmin(abs.(zs .- d))
         swl_idx = idx[swl_local]
-        p_hydro_swl = max(0.0, Float64(SimConstants.ρ₀) * Float64(SimConstants.g) * (d - zs[swl_local]))
-        swl_dp = [(isnan(probe_pressures[swl_idx, f]) ? 0.0 : (probe_pressures[swl_idx, f] - p_hydro_swl) / 1000.0) for f in window_frames]
+        swl_dp = [dp_smooth[swl_idx, f] for f in window_frames]
         best_frame = window_frames[argmax(swl_dp)]
         t_peak = probe_times[best_frame]
         wall_key == "FRONT FACE" && (front_peak_time = t_peak)
 
-        sim_dp = Float64[]
-        for (k_i, i) in enumerate(idx)
-            p_h = max(0.0, Float64(SimConstants.ρ₀) * Float64(SimConstants.g) * (d - zs[k_i]))
-            p_raw = probe_pressures[i, best_frame]
-            push!(sim_dp, isnan(p_raw) ? 0.0 : (p_raw - p_h) / 1000.0)
-        end
+        sim_dp = [dp_smooth[i, best_frame] for i in idx]
 
         CSV.write(joinpath(SimMetaData.SaveLocation, "$(slug)_sim.csv"), (; z_m = zs, delta_p_kpa = sim_dp))
         CSV.write(joinpath(SimMetaData.SaveLocation, "$(slug)_exp.csv"), (; z_m = first.(exp_ref[wall_key]), delta_p_kpa = last.(exp_ref[wall_key])))
@@ -370,6 +376,9 @@ runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_pressure_plot.py"))))["mak
         else
             run(`$paraview --state=$state_file`; wait = false)
         end
+    else
+        pvpython = Sys.which("pvpython")
+        pvpython !== nothing && run(`$pvpython --force-offscreen-rendering $state_file`)
     end
 
     return SimParticles

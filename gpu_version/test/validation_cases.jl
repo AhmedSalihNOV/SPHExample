@@ -37,8 +37,8 @@ const VALIDATION_DIR = joinpath(@__DIR__, "..", "validation cases")
     end
 end
 
-@testset "SPHERIC Tests 03, 05, 10, 12, 13 official reference fixtures" begin
-    for folder in ("spheric_test_03", "spheric_test_05", "spheric_test_10", "spheric_test_12", "spheric_test_13")
+@testset "SPHERIC Tests 02, 03, 05, 10, 12, 13 official reference fixtures" begin
+    for folder in ("spheric_test_02", "spheric_test_03", "spheric_test_05", "spheric_test_10", "spheric_test_12", "spheric_test_13")
         ref_dir = joinpath(VALIDATION_DIR, folder, "reference")
         hashes = TOML.parsefile(joinpath(ref_dir, "sha256.toml"))
         @test !isempty(hashes)
@@ -52,6 +52,7 @@ end
 
 @testset "Validation scripts parse cleanly" begin
     scripts = (
+        joinpath(VALIDATION_DIR, "spheric_test_02", "DamBreak3DObstacle.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_03", "LidDrivenCavity.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_04", "RippledBed.jl"),
         joinpath(VALIDATION_DIR, "spheric_test_05", "WetBedDamBreak.jl"),
@@ -139,6 +140,12 @@ if CUDA.functional()
             end
         end
 
+        run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_02", "DamBreak3DObstacle.jl"),
+            ("DamBreak3DComparison.py",),
+            "dx = 0.02" => "dx = 0.08",
+            "duration = 6.0" => "duration = 0.02",
+        )
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_03", "LidDrivenCavity.jl"),
             ("CavityComparison_Re100.py",),

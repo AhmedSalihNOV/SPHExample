@@ -780,7 +780,8 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
                            occ_ws::Union{Nothing, OccupiedCellsWorkspace} = nothing,
                            grid::Union{Nothing, CellGrid{D}} = nothing,
                            H = nothing, export_scale = nothing,
-                           export_grid::Bool = false) where {D}
+                           export_grid::Bool = false,
+                           async_output::Bool = false) where {D}
     dl.floating !== nothing && floating === nothing &&
         throw(ArgumentError("This output frame requires floating-body state when enqueuing its download."))
     reuse_order = rebuild_count !== nothing && dl.rebuild_count === rebuild_count
@@ -810,10 +811,14 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
     dl.grid_gpu_used = false
     if export_grid && occ_ws !== nothing && grid !== nothing && !isempty(dl.grid_linear) && !isempty(dl.grid_header)
         box_origin, box_dims, box_ncells = export_grid_box(grid, H, gpu.origin, export_scale)
-        if enqueue_occupied_cells_gpu!(occ_ws, dl.grid_linear, dl.grid_header,
+        dl.grid_box_origin = box_origin
+        dl.grid_box_dims = box_dims
+        use_collector_bitmask = async_output &&
+            length(gpu.Position) <= HOST_GRID_OCCUPANCY_MAX_PARTICLES &&
+            1 <= box_ncells <= Int64(DIRECT_BITMASK_MAX_WORDS) * 32 &&
+            !isempty(dl.fields) && first(dl.fields) === :Position
+        if !use_collector_bitmask && enqueue_occupied_cells_gpu!(occ_ws, dl.grid_linear, dl.grid_header,
                 gpu.Position, gpu.origin, export_scale, box_origin, box_dims, box_ncells)
-            dl.grid_box_origin = box_origin
-            dl.grid_box_dims = box_dims
             dl.grid_gpu_used = true
         end
     end
@@ -927,9 +932,17 @@ function collect_download!(frame::OutputDownload{D}, staging::OutputDownload{D};
             frame.grid_box_dims = staging.grid_box_dims
             frame.grid_gpu_used = true
         elseif export_scale !== nothing
-            # Rare outlier fallback or unplanned overshoot: compute from staging Position
-            # before the staging buffer returns to the producer.
-            occupied_cells_host(first(staging.buffers), export_scale, frame.grid_fallback; origin = staging.origin)
+            # Compute occupied cells on the collector thread before the staging buffer
+            # returns to the producer (fast bitmask when inside the grid box, with exact
+            # host fallback for outliers).
+            if occupied_cells_host_bitmask!(frame.grid_linear, frame.grid_header, first(staging.buffers),
+                    export_scale, staging.grid_box_origin, staging.grid_box_dims; origin = staging.origin)
+                frame.grid_box_origin = staging.grid_box_origin
+                frame.grid_box_dims = staging.grid_box_dims
+                frame.grid_gpu_used = true
+            else
+                occupied_cells_host(first(staging.buffers), export_scale, frame.grid_fallback; origin = staging.origin)
+            end
         end
     end
     return frame
@@ -1837,6 +1850,7 @@ mutable struct StepContext
     net_disp_rebuild::Bool
     l2_policy::Any
     tensile_instability_control::Any
+    rk4_state::Any
     StepContext() = new()
 end
 
@@ -2277,7 +2291,135 @@ boundaries. Without floating bodies, open boundaries, density observers or
 or commits it and selects the next timestep, in the same launch
 (`complete_final_step!`).
 """
+function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = true, finish_next::Bool = false)
+    (; gpu, cl, sup, red, state, SimKernel, SimConstants, FlagShift, HourGlass) = ctx
+    rk4 = ctx.rk4_state
+    grid = kernel_grid(cl)
+    position_stage, velocity_stage = predictor_arrays(sup, gpu)
+    density_stage = predictor_density(sup, gpu)
+    pair_signal = get(ctx, :pair_signal, sup.PairSignal)
+    use_vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu))
+    vel_rho = use_vel_rho ? accepted_vel_rho(gpu) : nothing
+    vel_rho_stage = use_vel_rho ? predictor_vel_rho(sup, gpu) : nothing
+    cell_overflow = get(ctx, :cell_overflow, nothing)
+    rebuild_limit = get(ctx, :rebuild_limit, SimKernel.h)
+    rebuild_skin = get(ctx, :rebuild_skin, zero(eltype(gpu.Density)))
+    net_disp_rebuild = get(ctx, :net_disp_rebuild, false)
+    boundary_mode = get(ctx, :boundary_mode, SimpleMDBC())
+    sampler = MotionStageSampler(nothing, get(ctx, :external_forces, ()), Val(false))
+
+    if finish_current
+        @phase HourGlass "01 Update TimeStep" timed launch_finish!(state, red, SimKernel, SimConstants;
+            diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,
+            dt_limit = Inf, pair_signal, rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild)
+    end
+
+    # Stage 1: evaluate RHS at y_n, initialize RK4 sums, build y_2 = y_n + 0.5 dt k_1.
+    enqueue_state_derivative!(ctx, state, timed, "04a RK4 Stage 1 MDBC", "04 RK4 Stage 1";
+        prepare_motion = false, prepared_forces = true, collect_pair_signal = false)
+    @phase HourGlass "05a RK4 Stage 1 Update" timed launch_rk4_stage!(
+        rk4.pos_sum, rk4.vel_sum, rk4.rho_sum,
+        position_stage, velocity_stage, density_stage,
+        gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density, sup.dρdtI,
+        gpu.Type, state, SimConstants, Val(1);
+        pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid, SimKernel,
+        boundary_mode, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
+        vel_rho_stage, cell_overflow,
+        shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift)
+
+    # Stage 2: evaluate RHS at y_2 (t + dt/2), accumulate (1/3) k_2, build y_3 = y_n + 0.5 dt k_2.
+    if boundary_mode isa ClonedPressureBoundary
+        @phase HourGlass "06a RK4 Stage 2 MDBC" timed enqueue_boundary_correction!(ctx, state, true; prepared = true)
+    else
+        prepare_periodic_bounds!(ctx, position_stage, state)
+    end
+    @phase HourGlass "06b RK4 Stage 2" timed launch_solver_interactions!(
+        ctx, position_stage, density_stage, velocity_stage, sup.PosCellsₙ⁺, state;
+        cleaning_half = true, collect_pair_signal = false)
+    @phase HourGlass "06c RK4 Stage 2 Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
+        gpu.Acceleration, position_stage, velocity_stage, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
+        half_time = true, prepared = true)
+    @phase HourGlass "06d RK4 Stage 2 Update" timed launch_rk4_stage!(
+        rk4.pos_sum, rk4.vel_sum, rk4.rho_sum,
+        position_stage, velocity_stage, density_stage,
+        gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density, sup.dρdtI,
+        gpu.Type, state, SimConstants, Val(2);
+        pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid, SimKernel,
+        boundary_mode, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
+        vel_rho_stage, cell_overflow,
+        shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift)
+
+    # Stage 3: evaluate RHS at y_3 (t + dt/2), accumulate (1/3) k_3, build y_4 = y_n + dt k_3.
+    if boundary_mode isa ClonedPressureBoundary
+        @phase HourGlass "07a RK4 Stage 3 MDBC" timed enqueue_boundary_correction!(ctx, state, true; prepared = true)
+    else
+        prepare_periodic_bounds!(ctx, position_stage, state)
+    end
+    @phase HourGlass "07b RK4 Stage 3" timed launch_solver_interactions!(
+        ctx, position_stage, density_stage, velocity_stage, sup.PosCellsₙ⁺, state;
+        cleaning_half = true, collect_pair_signal = false)
+    @phase HourGlass "07c RK4 Stage 3 Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
+        gpu.Acceleration, position_stage, velocity_stage, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
+        half_time = true, prepared = true)
+    @phase HourGlass "07d RK4 Stage 3 Update" timed launch_rk4_stage!(
+        rk4.pos_sum, rk4.vel_sum, rk4.rho_sum,
+        position_stage, velocity_stage, density_stage,
+        gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density, sup.dρdtI,
+        gpu.Type, state, SimConstants, Val(3);
+        pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid, SimKernel,
+        boundary_mode, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
+        vel_rho_stage, cell_overflow,
+        shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift)
+
+    # Stage 4: evaluate RHS at y_4 (t + dt), collect pair_signal, and commit final RK4 update.
+    if boundary_mode isa ClonedPressureBoundary
+        @phase HourGlass "08a RK4 Stage 4 MDBC" timed enqueue_boundary_correction!(ctx, state, true; prepared = true)
+    else
+        prepare_periodic_bounds!(ctx, position_stage, state)
+    end
+    @phase HourGlass "08b RK4 Stage 4" timed launch_solver_interactions!(
+        ctx, position_stage, density_stage, velocity_stage, sup.PosCellsₙ⁺, state;
+        cleaning_half = true, collect_pair_signal = true)
+    @phase HourGlass "08c RK4 Stage 4 Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
+        gpu.Acceleration, position_stage, velocity_stage, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
+        half_time = false, prepared = true)
+
+    fused_end = red.nblocks != 1 && !timed
+    batch_end = !fused_end ? nothing : (; done = state.blocks_done,
+        finish = !finish_next ? nothing : GPUKernels.finish_arguments(red, SimKernel, SimConstants;
+            diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler, dt_limit = Inf,
+            pair_signal, commit_previous = true, rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild))
+
+    @phase HourGlass "11 RK4 Final Update" timed launch_rk4_final!(
+        rk4.pos_sum, rk4.vel_sum, rk4.rho_sum,
+        gpu.Position, gpu.Velocity, gpu.Acceleration, gpu.Density, sup.dρdtI,
+        position_stage, velocity_stage, density_stage,
+        gpu.Type, sup.∇Cᵢ, sup.∇◌rᵢ, state, SimKernel, SimConstants, red, FlagShift;
+        boundary_mode,
+        pos_cells = sup.PosCells, CellID = gpu.CellID, grid,
+        commit_step = red.nblocks == 1,
+        next_inverse_density = get(ctx, :cache_final_state, false) ? sup.InvDensity : nothing,
+        next_pressure = get(ctx, :cache_final_state, false) ? sup.Pressure : nothing,
+        diagnostics = get(ctx, :diagnostics, nothing), particle_ids = gpu.ID,
+        damping = get(ctx, :damping, ()), pair_signal, batch_end,
+        vel_rho, cell_overflow, vel_rho_stage, shift_velocity = sup.ShiftVelocity)
+
+    if red.nblocks != 1 && !fused_end
+        if finish_next
+            launch_finish!(state, red, SimKernel, SimConstants;
+                diagnostics = get(ctx, :diagnostics, nothing), stage_sampler = sampler,
+                dt_limit = Inf, pair_signal, commit_previous = true,
+                rebuild_limit, cell_overflow, rebuild_skin, net_disp_rebuild)
+        else
+            @phase HourGlass "12 Update MetaData" timed launch_commit!(state)
+        end
+    end
+    return nothing
+end
+
 function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = true, finish_next::Bool = false)
+    get(ctx, :rk4_state, nothing) !== nothing &&
+        return enqueue_rk4_step!(ctx, timed; finish_current, finish_next)
     (; gpu, cl, sup, red, motion, state, SimKernel, SimConstants, SimDensityDiffusion, SimViscosity,
        FlagKernel, FlagShift, UseMDBC, SingleNeighbor, threads, lanes, bforces, HourGlass) = ctx
     grid      = kernel_grid(cl)
@@ -2870,7 +3012,7 @@ mutable struct _SimLoopArgs
     logger::Any; diagnostics::Any; divergence_cleaning::Any; density_observer::Any
     output_clip_times::Any; sample_deadline::Float64; clip_to_sample::Bool
     pair_signal::Any; pipeline::Any; stationary_walls::Bool
-    ghost_cache::Any; wall_dispatch::Any; l2_policy::Any
+    ghost_cache::Any; wall_dispatch::Any; l2_policy::Any; rk4_state::Any
     _SimLoopArgs() = new()
 end
 
@@ -2928,7 +3070,7 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
                         divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
                         sample_deadline = Inf, clip_to_sample::Bool = false, pair_signal = sup.PairSignal,
                         pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false,
-                        ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing) where {Dimensions, FloatType}
+                        ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing, rk4_state = nothing) where {Dimensions, FloatType}
     if state.reuse_loop_context && state.primed && state.cached_loop_state isa _CachedLoopState{FloatType}
         return _simulation_loop_cached!(
             state.cached_loop_state::_CachedLoopState{FloatType}, state, SimMetaData, gpu, cl,
@@ -2944,7 +3086,7 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
     a.output_clip_times = output_clip_times; a.sample_deadline = Float64(sample_deadline)
     a.clip_to_sample = clip_to_sample; a.pair_signal = pair_signal; a.pipeline = pipeline
     a.stationary_walls = stationary_walls; a.ghost_cache = ghost_cache; a.wall_dispatch = wall_dispatch
-    a.l2_policy = l2_policy
+    a.l2_policy = l2_policy; a.rk4_state = rk4_state
     return _simulation_loop_body!(a)
 end
 
@@ -3190,7 +3332,7 @@ end
     (; SimDensityDiffusion, SimViscosity, SimKernel, SimConstants, gpu, cl, sup, red, motion,
        floating, external_forces, damping, rotation, open_boundary, logger, diagnostics, divergence_cleaning,
        density_observer, output_clip_times, sample_deadline, clip_to_sample, pair_signal,
-       stationary_walls, ghost_cache, wall_dispatch, l2_policy) = a
+       stationary_walls, ghost_cache, wall_dispatch, l2_policy, rk4_state) = a
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     validate_shifting(SMode, SimMetaData.TimeSteppingMode, SimMetaData.VariableResolution)
     if divergence_cleaning !== nothing
@@ -3379,6 +3521,14 @@ end
     ctx.net_disp_rebuild = use_net_disp_rebuild
     ctx.l2_policy = l2_policy
     ctx.tensile_instability_control = Val(effective.tensile_instability_control)
+    ctx.rk4_state = if SimMetaData.TimeSteppingMode isa RK4TimeStepping
+        rk4_state !== nothing ? rk4_state :
+            (; pos_sum = CUDA.zeros(SVector{Dimensions, position_type(gpu)}, length(gpu)),
+               vel_sum = CUDA.zeros(SVector{Dimensions, FloatType}, length(gpu)),
+               rho_sum = CUDA.zeros(FloatType, length(gpu)))
+    else
+        nothing
+    end
 
     frame_time = next_output_time(SimMetaData)
     t_out = min(frame_time, sample_deadline)
@@ -3655,7 +3805,8 @@ function _run_enqueue_frame!(os::_RunOutputState, @nospecialize(dl))
     return enqueue_download!(dl, os.gpu; floating = os.floating,
         rebuild_count = os.reuse_output_order ? os.cl.nrebuilds : nothing,
         occ_ws = os.occ_ws, grid = os.cl.grid, H = os.SimKernel.H,
-        export_scale = os.export_scale, export_grid = os.current_grid_due)
+        export_scale = os.export_scale, export_grid = os.current_grid_due,
+        async_output = os.SimMetaData.GPUAsyncOutput)
 end
 
 function _run_write_frame!(os::_RunOutputState, @nospecialize(job::OutputFrameJob))
@@ -3975,7 +4126,18 @@ end
             throw(ArgumentError("SPH acoustic/force timestep diagnostics do not support the native rigid timestep controller"))
     end
     if SimMetaData.GPUTensileInstabilityControl && (SimTimeStepping isa DualSPHysicsSymplectic || SimMetaData.VariableResolution !== nothing)
-        throw(ArgumentError("GPUTensileInstabilityControl requires uniform-resolution SymplecticTimeStepping or SingleNeighborTimeStepping"))
+        throw(ArgumentError("GPUTensileInstabilityControl requires uniform-resolution SymplecticTimeStepping, SingleNeighborTimeStepping, or RK4TimeStepping"))
+    end
+    if SimTimeStepping isa RK4TimeStepping
+        SimMetaData.VariableResolution === nothing ||
+            throw(ArgumentError("RK4TimeStepping requires uniform resolution"))
+        SimOpenBoundaries === nothing ||
+            throw(ArgumentError("RK4TimeStepping does not support open boundaries"))
+        SimDivergenceCleaning === nothing ||
+            throw(ArgumentError("RK4TimeStepping does not support divergence cleaning"))
+        SimMotion === nothing && SimRotation === nothing &&
+            !any(g -> g.Motion !== nothing || g.Floating !== nothing || g.Type == Floating || g.Type == Moving, SimGeometry) ||
+            throw(ArgumentError("RK4TimeStepping currently supports stationary walls and fluid particles without prescribed motion or floating bodies"))
     end
     if SimMetaData.VariableResolution !== nothing
         return run_variable_resolution(; SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
@@ -4535,6 +4697,13 @@ end
     active_l2_policy, saved_l2_limit = activate_l2_set_aside!(SimL2Policy)
 
     final_floating = nothing
+    rk4_state = if SimTimeStepping isa RK4TimeStepping
+        (; pos_sum = CUDA.zeros(SVector{Dimensions, position_type(gpu)}, length(gpu)),
+           vel_sum = CUDA.zeros(SVector{Dimensions, FloatType}, length(gpu)),
+           rho_sum = CUDA.zeros(FloatType, length(gpu)))
+    else
+        nothing
+    end
     state.reuse_loop_context = SimStateSampling === nothing && SimDensityObserver === nothing &&
         cl.periodicity === nothing && sup.PeriodicImages === nothing &&
         !(SimTimeStepping isa DualSPHysicsSymplectic)
@@ -4565,7 +4734,7 @@ end
                                                                  floating = floating, external_forces, damping = device_damping, divergence_cleaning, rotation, open_boundary, logger = SimLogger, diagnostics,
                                                                  density_observer = SimDensityObserver, output_clip_times = SimOutputClipTimes,
                                                                  sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache, wall_dispatch,
-                                                                 l2_policy = active_l2_policy)
+                                                                 l2_policy = active_l2_policy, rk4_state)
             accepted_time = SimMetaData.TotalTime
             if sample_index <= length(sample_times) && accepted_time >= sample_deadline
                 if sample_floating

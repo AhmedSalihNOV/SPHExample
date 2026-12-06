@@ -48,6 +48,7 @@ include(joinpath(@__DIR__, "step_state.jl"))
 include(joinpath(@__DIR__, "workspace_reuse.jl"))
 
 include(joinpath(@__DIR__, "batch_commit.jl"))
+include(joinpath(@__DIR__, "rk4_timestepping.jl"))
 include(joinpath(@__DIR__, "reference_force_fusion.jl"))
 include(joinpath(@__DIR__, "timestep_diagnostics.jl"))
 include(joinpath(@__DIR__, "output_deadlines.jl"))

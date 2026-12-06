@@ -104,6 +104,7 @@ end
         S === NoShifting && K === NoKernelOutput && (B === NoMDBC || B === SimpleMDBC) &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
         !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
+        !(meta.TimeSteppingMode isa RK4TimeStepping) &&
         !meta.GPUSparseGrid
     effective = (; sph_kernel = typeof(kernel.kernel), kernel_regularization = kernel.η²,
         variable_resolution = meta.VariableResolution === nothing ? nothing :

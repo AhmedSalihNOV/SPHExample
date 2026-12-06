@@ -50,6 +50,7 @@ using ..GPUStepState: DeviceStep, StepState, I_STOP, STOP_REBUILD, STOP_PERIODIC
 export AbstractCellGrid, CellGrid, BrickGridMeta, SparseBrickGrid, LoadedBrickGrid, SparseHostGrid, BrickNeighborhood,
        CellListWorkspace, update_cell_list!, compact_nonzero!, unique_cells_host, occupied_cells_host,
        OccupiedCellsWorkspace, export_grid_box, enqueue_occupied_cells_gpu!, decode_occupied_cells!, occupied_cells_gpu!, gpu_occupied_cells_valid,
+       occupied_cells_host_bitmask!, HOST_GRID_OCCUPANCY_MAX_PARTICLES, DIRECT_BITMASK_MAX_WORDS,
        map_floor, cell_coords, linear_cell, local_coords, row_offsets, row_range, in_grid,
        reach, x_reach, axis_reach, axis_scale, bin_scale, gather_kernel!, thread_index, load_grid,
        kernel_grid, wall_cell_start, wall_row_mask, wall_mask_row, host_cell_grid, is_sparse, active_brick_count, active_cell_count,
@@ -4286,6 +4287,60 @@ function export_grid_box(grid::CellGrid{D, R, Rx}, H, origin::SVector{D, Float64
 end
 
 const DIRECT_BITMASK_MAX_WORDS = 512
+# For small async output frames where Position is already downloaded to host
+# memory, computing the compact bitmask on the collector CPU thread avoids
+# interrupting the GPU compute stream with memset + bitmask kernel + D2H copy.
+const HOST_GRID_OCCUPANCY_MAX_PARTICLES = 16_384
+
+function occupied_cells_host_bitmask!(linear_host::AbstractVector{Int32},
+                                      header_host::AbstractVector{Int32},
+                                      positions::AbstractVector{SVector{D, TP}},
+                                      export_scale,
+                                      box_origin::NTuple{D, Int32},
+                                      box_dims::NTuple{D, Int32};
+                                      origin::SVector{D, Float64} = zero(SVector{D, Float64})) where {D, TP}
+    n = length(positions)
+    n == 0 && return false
+    box_ncells = Int64(1)
+    for d in 1:D
+        dim_d = Int64(box_dims[d])
+        dim_d > 0 || return false
+        box_ncells *= dim_d
+    end
+    nwords = cld(Int(box_ncells), 32)
+    (1 <= nwords <= DIRECT_BITMASK_MAX_WORDS && nwords + 1 <= length(linear_host) && length(header_host) >= 2) || return false
+    @inbounds for w in 1:(nwords + 1)
+        linear_host[w] = Int32(0)
+    end
+    shifted = !iszero(origin)
+    o1 = box_origin[1]; n1 = box_dims[1]
+    o2 = box_origin[2]; n2 = box_dims[2]
+    o3 = D == 3 ? box_origin[3] : Int32(0)
+    n3 = D == 3 ? box_dims[3] : Int32(1)
+    @inbounds for i in eachindex(positions)
+        x = positions[i]
+        pos = shifted ? (SVector{D, Float64}(x) + origin) : x
+        all(isfinite, pos) || return false
+        c = cell_coords(pos, export_scale)
+        l1 = c[1] - o1
+        l2 = c[2] - o2
+        in_box = (l1 >= Int32(0)) & (l1 < n1) & (l2 >= Int32(0)) & (l2 < n2)
+        idx0 = if D == 2
+            l1 + n1 * l2
+        else
+            l3 = c[3] - o3
+            in_box &= (l3 >= Int32(0)) & (l3 < n3)
+            l1 + n1 * (l2 + n2 * l3)
+        end
+        in_box || return false
+        w = Int(idx0 >> Int32(5)) + 1
+        bits = reinterpret(UInt32, linear_host[w]) | (UInt32(1) << (idx0 & Int32(31)))
+        linear_host[w] = reinterpret(Int32, bits)
+    end
+    @inbounds header_host[1] = -Int32(nwords)
+    @inbounds header_host[2] = Int32(0)
+    return true
+end
 
 @inline function gpu_occupied_cells_valid(header::AbstractVector{Int32}, linear::AbstractVector{Int32})
     isempty(header) && return false

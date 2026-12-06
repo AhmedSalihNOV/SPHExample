@@ -8,7 +8,7 @@ export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShif
        KernelOutputMode, NoKernelOutput, StoreKernelOutput,
        MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, ClonedPressureBoundary,
        LogMode, NoLog, StoreLog,
-       TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, DualSPHysicsSymplectic,
+       TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, RK4TimeStepping, DualSPHysicsSymplectic,
        OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, SLIM_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
 
 # CPU-compatible mode types mirror the CPU package. They select code paths at compile
@@ -149,6 +149,18 @@ struct StoreLog <: LogMode end
 abstract type TimeSteppingMode end
 struct SymplecticTimeStepping     <: TimeSteppingMode end
 struct SingleNeighborTimeStepping <: TimeSteppingMode end
+"""
+    RK4TimeStepping()
+
+Classical four-stage, fourth-order explicit Runge–Kutta time integrator for
+uniform-resolution GPU runs (`NoMDBC`, `SimpleMDBC`, or `UpdatedMDBC`, periodic
+or nonperiodic, with optional `ConsistentShifting` and
+`GPUTensileInstabilityControl`). Uses running weighted-sum accumulators so only
+one extra accumulator tuple (`20` B/particle in 2D `Float32`, `28` B/particle
+in 3D `Float32`) is allocated on top of the predictor buffers, and executes
+inside CUDA graph step batching.
+"""
+struct RK4TimeStepping            <: TimeSteppingMode end
 """
     DualSPHysicsSymplectic(; cache_periodic_queries = false, ...)
 

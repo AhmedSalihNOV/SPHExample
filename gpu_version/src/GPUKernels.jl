@@ -79,6 +79,7 @@ using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlu
     is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion, shifting_free_surface
 
 export launch_interactions!, launch_symmetric_interactions!, launch_mdbc!, launch_motion!, launch_half_step!, launch_final_step!,
+       launch_rk4_stage!, launch_rk4_final!,
        launch_prepare_interactions!, launch_refresh_vel_rho_p!, launch_finish!, launch_commit!, launch_step_reduction!, launch_squared_step_reduction!, launch_pos_cells!,
        step_map, step_reduce, choose_lanes, radial_interactions_supported, symmetric_interactions_supported,
        symmetric_interaction_blocks, SYMMETRIC_DEFAULT_THREADS, scalar_sps_supported, ELEMENTWISE_THREADS
@@ -5297,6 +5298,288 @@ end
         pos_cells, CellID, grid, inverse_density, next_inverse_density, next_pressure,
         diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n), cleaning, pair_signal, batch_end,
         vel_rho, cell_overflow, vel_rho_half, acc_source, Val(clear_rate), shift_velocity)
+    return nothing
+end
+
+#---------------------------------------------------------------
+# Classical 4-stage, 4th-order Runge–Kutta (RK4) stage and final kernels.
+# Uses running weighted-sum accumulators (pos_sum, vel_sum, rho_sum) so only
+# one extra accumulator set is allocated alongside the stage state arrays.
+#---------------------------------------------------------------
+
+function rk4_stage_kernel!(pos_sum, vel_sum, rho_sum,
+                           Positionₛ, Velocityₛ, ρₛ,
+                           Position, Velocity, Acceleration, Density, dρdtI,
+                           ParticleType, step, SimConstants,
+                           PosCellsₛ, CellID, gridarg, H, boundary_mode,
+                           InvDensityₛ, Pressureₛ, ::Val{Stage}, n::Int32,
+                           vel_rho_stage = nothing, cell_overflow = nothing, vel_rho_src = nothing,
+                           shift_velocity = nothing, ∇Cᵢ = nothing, h = zero(eltype(Density)),
+                           ::Val{FlagShift} = Val(false)) where {Stage, FlagShift}
+    step_active(step) || return nothing
+    i = thread_index()
+    T = eltype(Density)
+    ov = zero(T)
+    if i <= n
+        dt = step_dt(step)
+        w = Stage == 1 ? (one(T) / T(6)) : (one(T) / T(3))
+        α_dt = Stage == 3 ? dt : (dt / T(2))
+        (; g, ρ₀) = SimConstants
+        ρ₀⁻¹ = inv(ρ₀)
+        canonical_src = is_canonical_vel_rho(vel_rho_src, Velocity, Density)
+        canonical_stg = is_canonical_vel_rho(vel_rho_stage, Velocityₛ, ρₛ)
+        @inbounds begin
+            type = ParticleType[i]
+            if type == Frozen
+                if Stage == 1
+                    pos_sum[i] = zero(eltype(pos_sum))
+                    vel_sum[i] = zero(eltype(vel_sum))
+                    rho_sum[i] = zero(T)
+                end
+                x = load_vec(Position, i)
+                v, ρ = if canonical_src
+                    vr = load_vel_rho(vel_rho_src, i)
+                    vr.vel, vr.rho
+                else
+                    Velocity[i], Density[i]
+                end
+                store_vec!(Positionₛ, i, x)
+                if canonical_stg
+                    store_vel_rho_state!(vel_rho_stage, i, v, ρ, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
+                else
+                    Velocityₛ[i] = v
+                    ρₛ[i] = ρ
+                    store_vel_rho!(vel_rho_stage, i, v, ρ)
+                end
+                store_inverse_density!(InvDensityₛ, i, ρ)
+                if Pressureₛ !== nothing
+                    store_pressure!(Pressureₛ, i, particle_pressure(ρ, type, SimConstants.c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
+                end
+                ov = store_pos_cell_overflow!(PosCellsₛ, cell_overflow, i, x, CellID, gridarg, H, Int32(2))
+            else
+                ML = MotionLimiterValue(T, type)
+                x₀ = load_vec(Position, i)
+                v₀, ρ₀_i = if canonical_src
+                    vr = load_vel_rho(vel_rho_src, i)
+                    vr.vel, vr.rho
+                else
+                    Velocity[i], Density[i]
+                end
+                # Current stage velocity k_r = v_s (equals v₀ on stage 1, Velocityₛ on stages 2..3).
+                v_cur = if Stage == 1
+                    v₀
+                elseif canonical_stg
+                    load_vel_rho(vel_rho_stage, i).vel
+                else
+                    Velocityₛ[i]
+                end
+                δv = (is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid) ?
+                    shift_velocity[i] : zero(v_cur)
+                v_adv = v_cur + δv
+                acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+                acc = acc_in + ConstructGravitySVector(acc_in, g * GravityFactorValue(T, type))
+
+                if Stage == 1
+                    pos_sum[i] = w * v_adv
+                    vel_sum[i] = w * acc
+                    rho_sum[i] = w * rate_in
+                else
+                    pos_sum[i] += w * v_adv
+                    vel_sum[i] += w * acc
+                    rho_sum[i] += w * rate_in
+                end
+
+                x_next = x₀ + (α_dt * ML) * v_adv
+                v_next = v₀ + (α_dt * ML) * acc
+                ρ_next = limit_density(ρ₀_i + α_dt * rate_in, ρ₀, ML)
+
+                store_vec!(Positionₛ, i, x_next)
+                if canonical_stg
+                    store_vel_rho_state!(vel_rho_stage, i, v_next, ρ_next, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
+                else
+                    Velocityₛ[i] = v_next
+                    ρₛ[i] = ρ_next
+                    store_vel_rho!(vel_rho_stage, i, v_next, ρ_next)
+                end
+                store_inverse_density!(InvDensityₛ, i, ρ_next)
+                if Pressureₛ !== nothing
+                    store_pressure!(Pressureₛ, i, particle_pressure(ρ_next, type, SimConstants.c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
+                end
+                ov = store_pos_cell_overflow!(PosCellsₛ, cell_overflow, i, x_next, CellID, gridarg, H, Int32(2))
+            end
+        end
+    end
+    block_update_cell_overflow!(cell_overflow, ov, Int32(2))
+    return nothing
+end
+
+function launch_rk4_stage!(pos_sum, vel_sum, rho_sum,
+                           Positionₛ, Velocityₛ, ρₛ,
+                           Position, Velocity, Acceleration, Density, dρdtI,
+                           ParticleType, step, SimConstants, stage::Val;
+                           pos_cells = nothing, CellID = nothing, grid = nothing, SimKernel = nothing,
+                           boundary_mode = SimpleMDBC(), inverse_density = nothing, pressure = nothing,
+                           vel_rho_stage = nothing, cell_overflow = nothing,
+                           shift_velocity = nothing, ∇Cᵢ = nothing, flag_shift::Val = Val(false))
+    n = length(Position)
+    n == 0 && return nothing
+    canonical_stg = vel_rho_pair(Velocityₛ, ρₛ)
+    vel_rho_stage = vel_rho_stage === nothing ? canonical_stg : vel_rho_stage
+    vel_rho_src = vel_rho_pair(Velocity, Density)
+    H = SimKernel === nothing ? zero(eltype(Density)) : SimKernel.H
+    h = SimKernel === nothing ? zero(eltype(Density)) : SimKernel.h
+    @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) rk4_stage_kernel!(
+        pos_sum, vel_sum, rho_sum,
+        Positionₛ, Velocityₛ, ρₛ,
+        Position, Velocity, Acceleration, Density, dρdtI,
+        ParticleType, step, SimConstants,
+        pos_cells, CellID, grid, H, boundary_mode,
+        inverse_density, pressure, stage, Int32(n),
+        vel_rho_stage, cell_overflow, vel_rho_src,
+        shift_velocity, ∇Cᵢ, h, flag_shift)
+    return nothing
+end
+
+function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
+                           Position, Velocity, Acceleration, Density, dρdtI,
+                           Positionₛ, Velocityₛ, ρₛ,
+                           ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
+                           partial, ::Val{FlagShift}, boundary_mode,
+                           PosCells, CellID, gridarg, NextInvDensity, NextPressure,
+                           diagnostic_partial, particle_ids, damping, ::Val{CommitStep}, n::Int32,
+                           pair_signal = nothing, batch_end = nothing,
+                           vel_rho = nothing, cell_overflow = nothing, vel_rho_stage = nothing,
+                           shift_velocity = nothing) where {FlagShift, CommitStep}
+    step_active(step) || return nothing
+    dt = step_dt(step)
+    (; g, ρ₀) = SimConstants
+    ρ₀⁻¹ = inv(ρ₀)
+    T = eltype(Density)
+    w6 = one(T) / T(6)
+    canonical_dst = is_canonical_vel_rho(vel_rho, Velocity, Density)
+    canonical_stg = is_canonical_vel_rho(vel_rho_stage, Velocityₛ, ρₛ)
+    acc_red = SVector{3, T}(zero(T), T(Inf), zero(T))
+    acc_ov = zero(T)
+    acc_diagnostic = diagnostic_init(diagnostic_partial)
+
+    i = thread_index()
+    stride = blockDim().x * gridDim().x
+    @inbounds while i <= n
+        type = ParticleType[i]
+        if type == Frozen
+            ρ = canonical_dst ? load_vel_rho(vel_rho, i).rho : Density[i]
+            if !canonical_dst
+                store_vel_rho!(vel_rho, i, Velocity[i], ρ)
+            end
+            store_inverse_density!(NextInvDensity, i, ρ)
+            if NextPressure !== nothing
+                store_pressure!(NextPressure, i, particle_pressure(ρ, type, SimConstants.c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
+            end
+            i += stride
+            continue
+        end
+        ML = MotionLimiterValue(T, type)
+        v_old, ρ_old = if canonical_dst
+            vr = load_vel_rho(vel_rho, i)
+            vr.vel, vr.rho
+        else
+            Velocity[i], Density[i]
+        end
+        v_s4, ρ_s4 = if canonical_stg
+            vr_s = load_vel_rho(vel_rho_stage, i)
+            vr_s.vel, vr_s.rho
+        else
+            Velocityₛ[i], ρₛ[i]
+        end
+        acc_in, rate_in = load_acc_rate(Acceleration, dρdtI, i)
+        acc4 = acc_in + ConstructGravitySVector(acc_in, g * GravityFactorValue(T, type))
+        δv = (is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid) ?
+            shift_velocity[i] : zero(v_s4)
+
+        v_avg = pos_sum[i] + w6 * (v_s4 + δv)
+        a_avg = vel_sum[i] + w6 * acc4
+        r_avg = rho_sum[i] + w6 * rate_in
+
+        ρ = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_s4 :
+            limit_density(ρ_old + dt * r_avg, ρ₀, ML)
+        if !canonical_dst
+            Density[i] = ρ
+        end
+        store_inverse_density!(NextInvDensity, i, ρ)
+        if NextPressure !== nothing
+            store_pressure!(NextPressure, i, particle_pressure(ρ, type, SimConstants.c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
+        end
+
+        store_acc!(Acceleration, dρdtI, i, a_avg, r_avg)
+        v = v_old + (dt * ML) * a_avg
+        old_x = load_vec(Position, i)
+        x = old_x + (dt * ML) * v_avg
+        if FlagShift === true
+            D = length(v)
+            A = 2; A_FST = 0; A_FSM = D
+            A_FSC = (∇◌rᵢ[i] - A_FST) / (A_FSM - A_FST)
+            δxᵢ = A_FSC < 0 ? zero(v) : -A_FSC * A * SimKernel.h * norm(v_avg) * dt * ∇Cᵢ[i]
+            x += δxᵢ * ML
+        elseif is_planar_shifting(Val(FlagShift)) && type == Fluid
+            x += planar_shifting_displacement(∇Cᵢ[i], v_avg, dt, SimKernel.h, SimConstants.dx, shifting_fraction(FlagShift))
+        end
+        store_vec!(Position, i, x)
+        v = damped_velocity(damping, x, v, type, dt, step_time(step) + dt)
+        if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
+            shift_velocity[i] = consistent_shifting_velocity(
+                ∇Cᵢ[i], v, step_umax(step), SimConstants.c₀, dt, SimKernel.h, SimConstants.dx,
+                shifting_fraction(FlagShift), shifting_strength(FlagShift))
+        end
+        if canonical_dst
+            store_vel_rho_state!(vel_rho, i, v, ρ, SimConstants.c₀, ρ₀, ρ₀⁻¹, SimConstants.BackgroundPressure)
+        else
+            Velocity[i] = v
+            store_vel_rho!(vel_rho, i, v, ρ)
+        end
+        acc_ov = max(acc_ov, store_pos_cell_overflow!(PosCells, cell_overflow, i, x, CellID, gridarg, SimKernel.H))
+
+        values = step_values(x, v, a_avg, old_x, SimKernel.h, SimKernel.η², pair_signal)
+        acc_red = step_reduce(acc_red, values)
+        acc_diagnostic = diagnostic_accumulate(acc_diagnostic, values, particle_ids, i)
+        i += stride
+    end
+
+    store_step_statistics!(partial, acc_red, pair_signal)
+    block_update_cell_overflow!(cell_overflow, acc_ov, Int32(1))
+    diagnostic_store!(diagnostic_partial, acc_diagnostic)
+    CommitStep && threadIdx().x == 1 && commit_kernel!(step)
+    complete_final_step!(batch_end, step)
+    return nothing
+end
+
+function launch_rk4_final!(pos_sum, vel_sum, rho_sum,
+                           Position, Velocity, Acceleration, Density, dρdtI,
+                           Positionₛ, Velocityₛ, ρₛ,
+                           ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
+                           red::ReductionWorkspace, FlagShift::Val;
+                           boundary_mode = SimpleMDBC(),
+                           pos_cells = nothing, CellID = nothing, grid = nothing, commit_step::Bool = false,
+                           next_inverse_density = nothing, next_pressure = nothing,
+                           diagnostics = nothing, particle_ids = nothing, damping = (),
+                           pair_signal = nothing, batch_end = nothing,
+                           vel_rho = nothing, cell_overflow = nothing, vel_rho_stage = nothing,
+                           shift_velocity = nothing)
+    n = length(Position)
+    n == 0 && return nothing
+    canonical_dst = vel_rho_pair(Velocity, Density)
+    vel_rho = vel_rho === nothing ? canonical_dst : vel_rho
+    canonical_stg = vel_rho_pair(Velocityₛ, ρₛ)
+    vel_rho_stage = vel_rho_stage === nothing ? canonical_stg : vel_rho_stage
+    diagnostic_partial = diagnostics === nothing ? nothing : diagnostics.reduction.partial
+    @cuda always_inline=(batch_end !== nothing) threads=ELEMENTWISE_THREADS blocks=red.nblocks rk4_final_kernel!(
+        pos_sum, vel_sum, rho_sum,
+        Position, Velocity, Acceleration, Density, dρdtI,
+        Positionₛ, Velocityₛ, ρₛ,
+        ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
+        red.partial, FlagShift, boundary_mode,
+        pos_cells, CellID, grid, next_inverse_density, next_pressure,
+        diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n),
+        pair_signal, batch_end, vel_rho, cell_overflow, vel_rho_stage, shift_velocity)
     return nothing
 end
 

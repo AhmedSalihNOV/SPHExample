@@ -15,8 +15,8 @@ let
     FloatType = Float32
 
     reynolds = 100            # Benchmark Reynolds number: 50, 100, or 150
-    dx = 0.0125               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
-    boundary_mode = NoMDBC    # NoMDBC, SimpleMDBC, or UpdatedMDBC
+    dx = 0.025               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
+    boundary_mode = UpdatedMDBC    # NoMDBC, SimpleMDBC, or UpdatedMDBC
     open_paraview = true      # Open particles + drag comparison charts in ParaView
 
     tank_size = SVector(10.0, 5.0)
@@ -109,7 +109,7 @@ let
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        PlanarShifting,
+        ConsistentShifting,
         NoKernelOutput,
         boundary_mode,
         StoreLog,
@@ -120,6 +120,7 @@ let
         OutputTimes = 0.02,
         OutputVariables = ["Density", "Pressure", "Velocity", "Type", "GroupMarker"],
         GPUDoublePosition = true,
+        GPUTensileInstabilityControl = true,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,
@@ -178,10 +179,52 @@ let
             end
             pf = zero(SVector{2, Float64})
             vf = zero(pf)
+            # Reconstruct moving-square center for UpdatedMDBC tangential no-slip velocity mirroring.
+            mirror_tangent = boundary_mode <: SPHExampleGPU.SimulationMetaDataConfiguration.ClonedPressureBoundary
+            bc_sum = zero(SVector{2, Float64})
+            bc_cnt = 0
+            if mirror_tangent
+                for i in eachindex(types)
+                    if markers[i] == Square.GroupMarker && types[i] == Int(Moving)
+                        bc_sum += pos[i]
+                        bc_cnt += 1
+                    end
+                end
+            end
+            bc_cur = bc_cnt > 0 ? bc_sum / bc_cnt : body_center
             for i in eachindex(types)
                 (markers[i] == Square.GroupMarker && types[i] == Int(Moving)) || continue
                 ix, iy = cell(pos[i])
                 pi = EquationOfStateGamma7(rho[i], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
+                v_visc_i = vel[i]
+                if mirror_tangent
+                    rel = pos[i] - bc_cur
+                    gap = body_size / 2 - abs.(rel)
+                    off = SVector(ntuple(d -> isapprox(gap[d], minimum(gap); atol = 1e-10) ?
+                        2 * (rel[d] >= 0 ? 1 : -1) * gap[d] : 0.0, 2))
+                    off_n = sqrt(sum(abs2, off))
+                    if off_n > 1e-12
+                        gp = pos[i] + off
+                        n_hat = off / off_n
+                        gix, giy = cell(gp)
+                        vnum = zero(SVector{2, Float64}); wden = 0.0
+                        for cy in giy-1:giy+1, cx in gix-1:gix+1
+                            nbs = get(fluid_cells, (cx, cy), nothing)
+                            nbs === nothing && continue
+                            for j in nbs
+                                d2g = sum(abs2, gp - pos[j])
+                                0 < d2g < k64.H² || continue
+                                wg = Wᵢⱼ(k64, sqrt(d2g) * k64.h⁻¹) * (c64.m₀ / rho[j])
+                                vnum += wg * vel[j]; wden += wg
+                            end
+                        end
+                        if wden > 0.0
+                            dv_rel = (vnum / wden) - vel[i]
+                            dv_t = dv_rel - (dv_rel[1] * n_hat[1] + dv_rel[2] * n_hat[2]) * n_hat
+                            v_visc_i = vel[i] - dv_t
+                        end
+                    end
+                end
                 for cy in iy-1:iy+1, cx in ix-1:ix+1
                     neighbors = get(fluid_cells, (cx, cy), nothing)
                     neighbors === nothing && continue
@@ -193,7 +236,7 @@ let
                         pj = EquationOfStateGamma7(rho[j], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
                         pf += -c64.m₀^2 * (pi + pj) / (rho[i] * rho[j]) * grad
                         visc, _ = compute_viscosity(SimViscosity, k64, c64, nothing, sep,
-                            vel[i] - vel[j], grad, d2, rho[i], rho[j], inv(rho[i]), inv(rho[j]), 1, 2)
+                            v_visc_i - vel[j], grad, d2, rho[i], rho[j], inv(rho[i]), inv(rho[j]), 1, 2)
                         vf += c64.m₀ * visc
                     end
                 end

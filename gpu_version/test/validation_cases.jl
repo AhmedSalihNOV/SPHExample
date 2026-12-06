@@ -163,7 +163,7 @@ if CUDA.functional()
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_06", "MovingSquare.jl"),
             ("ForceComparison_Re100.py",),
-            "dx = 0.0125" => "dx = 0.1",
+            "dx = 0.025" => "dx = 0.1",
             "SimulationTime = 8.0" => "SimulationTime = 0.04",
         )
         run_patched_script(

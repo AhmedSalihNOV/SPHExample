@@ -95,7 +95,7 @@ let
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        PlanarShifting,
+        ConsistentShifting,
         NoKernelOutput,
         boundary_mode,
         StoreLog,
@@ -108,6 +108,7 @@ let
         GPUDoublePosition = true,
         GPUBoundaryForces = false,
         GPUMaxStepsPerSync = 128,
+        GPUTensileInstabilityControl = true,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,
@@ -209,6 +210,13 @@ args = SimpleNamespace(
 )
 runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_cavity.py"))))["make_cavity_plot"](args)
 """)
+
+    pvpython = Sys.which("pvpython")
+    if pvpython !== nothing
+        run(`$pvpython --force-offscreen-rendering $state_file`)
+        pvsm_file = joinpath(SimMetaData.SaveLocation, "CavityComparison_Re$(Re).pvsm")
+        isfile(pvsm_file) && (state_file = pvsm_file)
+    end
 
     if open_paraview
         paraview = Sys.which("paraview")

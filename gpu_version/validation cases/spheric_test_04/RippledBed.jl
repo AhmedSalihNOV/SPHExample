@@ -85,7 +85,7 @@ let
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        PlanarShifting,
+        ConsistentShifting,
         NoKernelOutput,
         boundary_mode,
         StoreLog,
@@ -97,6 +97,7 @@ let
         OutputVariables = ["Velocity", "Density", "Pressure", "Type"],
         Periodicity = PeriodicBoundary{Dimensions}(1; min = 0, max = length_x),
         GPUDoublePosition = true,
+        GPUTensileInstabilityControl = true,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,

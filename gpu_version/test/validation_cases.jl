@@ -161,6 +161,13 @@ if CUDA.functional()
             "duration = wet_depth_mm == 38 ? 0.62 : 0.56" => "duration = 0.04",
         )
         run_patched_script(
+            joinpath(VALIDATION_DIR, "spheric_test_05", "WetBedDamBreak.jl"),
+            ("WetBedComparison_d18.py",),
+            "boundary_mode = NoMDBC" => "boundary_mode = UpdatedMDBC",
+            "dx = 0.002" => "dx = 0.01",
+            "duration = wet_depth_mm == 38 ? 0.62 : 0.56" => "duration = 0.04",
+        )
+        run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_06", "MovingSquare.jl"),
             ("ForceComparison_Re100.py",),
             "dx = 0.025" => "dx = 0.1",

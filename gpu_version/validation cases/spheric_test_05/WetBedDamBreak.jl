@@ -17,7 +17,7 @@ let
 
     wet_depth_mm = 18          # Wet bed depth [mm]: 18, 38, or 0 (dry bed)
     dx = 0.002                 # Particle spacing [m] (2 mm default; 1 mm for fine resolution)
-    boundary_mode = NoMDBC     # NoMDBC (recommended for thin rising gate), SimpleMDBC, or UpdatedMDBC
+    boundary_mode = NoMDBC     # NoMDBC (default), SimpleMDBC, or UpdatedMDBC
     open_paraview = true       # Open animated dam break + Janosi experimental overlay in ParaView
 
     tank_length = 2.0          # Flume length [m]
@@ -77,17 +77,13 @@ let
 
     if boundary_mode !== NoMDBC
         wall_ghosts = [2 * SVector(clamp(p[1], 0.0, tank_length), max(p[2], 0.0)) - p for p in walls]
+        # Reflect gate particles across the vertical gate faces only (never downward into the floor at t = 0),
+        # and break exact center-layer ties toward the deeper reservoir side so the reservoir face keeps at least
+        # two active boundary layers above the wet-bed depth.
         gate_ghosts = [begin
             d_left = p[1] - dam_length
             d_right = x_gate_hi - p[1]
-            d_bot = p[2]
-            q = if d_bot <= min(d_left, d_right)
-                SVector(p[1], 0.0)
-            elseif d_left <= d_right
-                SVector(dam_length, p[2])
-            else
-                SVector(x_gate_hi, p[2])
-            end
+            q = SVector(d_left <= d_right + 1e-9 ? dam_length : x_gate_hi, p[2])
             2 * q - p
         end for p in gate]
         Tank = SPHGeometry{Dimensions, FloatType}(

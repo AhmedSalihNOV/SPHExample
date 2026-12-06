@@ -17,7 +17,7 @@ let
 
     wet_depth_mm = 18          # Wet bed depth [mm]: 18, 38, or 0 (dry bed)
     dx = 0.002                 # Particle spacing [m] (2 mm default; 1 mm for fine resolution)
-    boundary_mode = NoMDBC     # NoMDBC, SimpleMDBC, or UpdatedMDBC
+    boundary_mode = NoMDBC     # NoMDBC (recommended for thin rising gate), SimpleMDBC, or UpdatedMDBC
     open_paraview = true       # Open animated dam break + Janosi experimental overlay in ParaView
 
     tank_length = 2.0          # Flume length [m]
@@ -25,7 +25,8 @@ let
     dam_length = 0.38          # Reservoir length behind gate [m]
     dam_height = 0.15          # Initial reservoir depth d₀ [m]
     wet_depth = wet_depth_mm / 1000.0
-    gate_speed = 1.5           # Upward gate removal speed [m/s]
+    gate_speed = 1.5           # Terminal upward gate velocity [m/s]
+    gate_ramp_time = 0.08      # Constant-acceleration startup from rest to 1.5 m/s (Janosi et al. 2004 pulley lift)
     gate_thick = max(3 * dx, 0.006)
     duration = wet_depth_mm == 38 ? 0.62 : 0.56
 
@@ -39,7 +40,7 @@ let
         g = 9.81,
         c₀ = 20.0 * sqrt(9.81 * dam_height),
         ν₀ = 1e-6,
-        α = 0.02,
+        α = 0.04,
         δᵩ = 0.1,
         CFL = 0.2,
     )
@@ -77,7 +78,16 @@ let
     if boundary_mode !== NoMDBC
         wall_ghosts = [2 * SVector(clamp(p[1], 0.0, tank_length), max(p[2], 0.0)) - p for p in walls]
         gate_ghosts = [begin
-            q = SVector(p[1] < dam_length + 0.5 * gate_thick ? dam_length : x_gate_hi, p[2])
+            d_left = p[1] - dam_length
+            d_right = x_gate_hi - p[1]
+            d_bot = p[2]
+            q = if d_bot <= min(d_left, d_right)
+                SVector(p[1], 0.0)
+            elseif d_left <= d_right
+                SVector(dam_length, p[2])
+            else
+                SVector(x_gate_hi, p[2])
+            end
             2 * q - p
         end for p in gate]
         Tank = SPHGeometry{Dimensions, FloatType}(
@@ -108,10 +118,33 @@ let
     )
     SimulationGeometry = [Tank, Gate, Water]
 
-    # Constant upward gate removal at 1.5 m/s (stops once well clear of the water surface).
+    # Smooth constant-acceleration gate lift from rest to 1.5 m/s over gate_ramp_time,
+    # then constant 1.5 m/s until well clear of the water surface.
     gate_lift_time = 0.25
+    gate_times = collect(0.0:0.002:(duration + 0.02))
+    gate_pos = SVector{2, Float64}[]
+    gate_vel = SVector{2, Float64}[]
+    for t in gate_times
+        if gate_ramp_time > 0.0 && t <= gate_ramp_time
+            acc = gate_speed / gate_ramp_time
+            y = 0.5 * acc * t^2
+            v = acc * t
+        else
+            dt_lin = t - gate_ramp_time
+            y0 = 0.5 * gate_speed * gate_ramp_time
+            if dt_lin <= gate_lift_time
+                y = y0 + gate_speed * dt_lin
+                v = gate_speed
+            else
+                y = y0 + gate_speed * gate_lift_time
+                v = 0.0
+            end
+        end
+        push!(gate_pos, SVector(0.0, y))
+        push!(gate_vel, SVector(0.0, v))
+    end
     GateMotion = PrescribedMotion(Gate.GroupMarker;
-        translation = MotionSequence([KinematicSegment(gate_lift_time; velocity = (0.0, gate_speed))]),
+        translation = SampledTrajectory(gate_times, gate_pos; velocities = gate_vel),
     )
 
     # Combine uniform animation frames with exact experimental snapshot times.
@@ -122,7 +155,7 @@ let
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        ConsistentShifting,
+        NoShifting,
         NoKernelOutput,
         boundary_mode,
         StoreLog,
@@ -134,7 +167,6 @@ let
         OutputVariables = ["Velocity", "Pressure", "Density", "Type"],
         GPUDoublePosition = true,
         GPUClipTimeStepToOutput = true,
-        GPUTensileInstabilityControl = true,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,
         OpenLogFile = true,
@@ -202,24 +234,28 @@ let
                 pts = root["Points"][:, cols]
                 types = root["PointData/Type"][cols]
 
-                # Upper envelope y_sim(x) of fluid particles in [0.38, 1.04] m.
+                # Physical upper free-surface envelope y_sim(x) (+0.5 dx above particle centers) in [0.38, 1.04] m.
                 y_sim = fill(0.0, length(xs_grid))
                 for p_i in eachindex(types)
                     types[p_i] == Int(Fluid) || continue
-                    px, py = Float64(pts[1, p_i]), Float64(pts[2, p_i])
+                    px, py = Float64(pts[1, p_i]), Float64(pts[2, p_i]) + 0.5 * dx
                     (0.38 <= px <= 1.04 && py >= 0.0) || continue
                     b = clamp(round(Int, (px - 0.38) / dx_bin) + 1, 1, length(xs_grid))
                     py > y_sim[b] && (y_sim[b] = py)
                 end
                 CSV.write(joinpath(SimMetaData.SaveLocation, "snap$(snap_idx)_sim.csv"), (; x_m = xs_grid, y_m = y_sim))
 
-                # Compare experimental profile points against simulated upper free-surface envelope.
-                errs = Float64[]
+                # Compare upper free-surface envelopes (excluding overhanging jet undersides and entrapped air-pocket loops).
+                y_exp_bin = fill(-1.0, length(xs_grid))
                 for (xe, ye) in zip(exp_x, exp_y)
                     0.38 <= xe <= 1.04 || continue
                     b = clamp(round(Int, (xe - 0.38) / dx_bin) + 1, 1, length(xs_grid))
-                    push!(errs, abs(y_sim[b] - ye))
+                    ye > y_exp_bin[b] && (y_exp_bin[b] = ye)
                 end
+                keep_bins = findall(>=(0.0), y_exp_bin)
+                CSV.write(joinpath(SimMetaData.SaveLocation, "snap$(snap_idx)_exp_env.csv"),
+                    (; x_m = xs_grid[keep_bins], y_m = y_exp_bin[keep_bins]))
+                errs = [abs(y_sim[b] - y_exp_bin[b]) for b in keep_bins]
                 mae_mm = 1000.0 * sum(errs) / max(1, length(errs))
                 push!(all_err, mae_mm)
                 println("  Snapshot $snap_idx (t = $(t_snap) s): mean |Δy| = $(round(mae_mm; digits = 2)) mm")
@@ -243,6 +279,12 @@ args = SimpleNamespace(
 )
 runpy.run_path($(py_path(joinpath(@__DIR__, "paraview_wet_bed.py"))))["make_wet_bed_plot"](args)
 """)
+        pvpython = Sys.which("pvpython")
+        if pvpython !== nothing
+            run(`$pvpython --force-offscreen-rendering $state_file`)
+            pvsm_file = joinpath(SimMetaData.SaveLocation, "WetBedComparison_d$(wet_depth_mm).pvsm")
+            isfile(pvsm_file) && (state_file = pvsm_file)
+        end
     else
         state_file = joinpath(SimMetaData.SaveLocation, "WetBedDamBreak_SingleVTKHDFStateFile.py")
     end

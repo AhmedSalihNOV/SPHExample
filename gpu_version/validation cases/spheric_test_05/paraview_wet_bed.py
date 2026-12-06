@@ -90,10 +90,23 @@ def make_wet_bed_plot(args):
                 vp, cells = vtkPoints(), vtkCellArray()
                 for x, y in pts:
                     vp.InsertNextPoint(x, y, 0.02)
-                if len(pts) >= 2:
-                    cells.InsertNextCell(len(pts))
-                    for k in range(len(pts)):
-                        cells.InsertCellPoint(k)
+                # Split polyline across large jumps so entrapped air-pocket contours stay separate from the free surface.
+                seg = []
+                for k in range(len(pts)):
+                    if seg:
+                        dx = pts[k][0] - pts[k - 1][0]
+                        dy = pts[k][1] - pts[k - 1][1]
+                        if (dx * dx + dy * dy) > 0.04 * 0.04:
+                            if len(seg) >= 2:
+                                cells.InsertNextCell(len(seg))
+                                for idx_pt in seg:
+                                    cells.InsertCellPoint(idx_pt)
+                            seg = []
+                    seg.append(k)
+                if len(seg) >= 2:
+                    cells.InsertNextCell(len(seg))
+                    for idx_pt in seg:
+                        cells.InsertCellPoint(idx_pt)
                 out.SetPoints(vp)
                 out.SetLines(cells)
                 """)
@@ -140,9 +153,10 @@ def make_wet_bed_plot(args):
         chart.ShowLeftAxisGrid = 1
         chart.ShowLegend = 1
 
+        exp_chart_file = f"snap{snap_id}_exp_env.csv" if (results / f"snap{snap_id}_exp_env.csv").is_file() else f"snap{snap_id}_exp.csv"
         for fname, label, color, lstyle, mstyle in (
             (f"snap{snap_id}_sim.csv", "SPHExampleGPU", (0.12, 0.47, 0.71), "1", "0"),
-            (f"snap{snap_id}_exp.csv", "Exp. (Janosi 2004)", (0.10, 0.10, 0.10), "0", "4"),
+            (exp_chart_file, "Exp. (Janosi 2004)", (0.10, 0.10, 0.10), "0", "4"),
         ):
             csv_path = results / fname
             if not csv_path.is_file():

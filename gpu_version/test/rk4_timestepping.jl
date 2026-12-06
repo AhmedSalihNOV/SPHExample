@@ -204,6 +204,32 @@ using StructArrays
             Water = SPHGeometry{2, Float32}(fluid; Density = hydrostatic_density(fluid, c), GroupMarker = 2, Type = Fluid)
             geom = [Tank, Water]
             mot = PrescribedMotion(1; rotation = SampledTrajectory(ts, angs), center = (0.0, 0.0))
+
+            # NoMDBC + PrescribedMotion with GPUCompactBuffers = true (0-length GhostPoints/GhostNormals)
+            TankNoMDBC = SPHGeometry{2, Float32}(walls; Density = c.ρ₀, GroupMarker = 1, Type = Moving)
+            geom_nomdbc = [TankNoMDBC, Water]
+            mktempdir() do save
+                meta = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "RK4RotNoMDBC", SaveLocation = save, SimulationTime = 0.06,
+                    OutputTimes = 0.03, OutputVariables = String[], GPUDoublePosition = true,
+                    GPUCompactBuffers = true, GPUTensileInstabilityControl = true,
+                    ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                )
+                host = AllocateDataStructures(geom_nomdbc, meta); logger = SimulationLogger(save)
+                try
+                    redirect_stdout(devnull) do
+                        RunSimulation(SimGeometry = geom_nomdbc, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                            SimLogger = logger, SimParticles = host, SimViscosity = Laminar(ν₀ = 0.01),
+                            SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(), SimTimeStepping = RK4TimeStepping(),
+                            SimMotion = mot)
+                    end
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+                @test all(isfinite, host.Density)
+                @test all(p -> all(isfinite, p), host.Position)
+            end
+
             mktempdir() do save
                 meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
                     SimulationName = "RK4Rot", SaveLocation = save, SimulationTime = 0.06,

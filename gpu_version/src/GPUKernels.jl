@@ -5570,12 +5570,16 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
             store_vel_rho!(vel_rho, i, v, ρ)
         end
         acc_ov = max(acc_ov, store_pos_cell_overflow!(PosCells, cell_overflow, i, x, CellID, gridarg, SimKernel.H))
-        if GhostPoints !== nothing && type == Moving
+        if (boundary_mode isa SimpleMDBC || boundary_mode isa ClonedPressureBoundary) &&
+                type == Moving && GhostPoints !== nothing && GhostNormals !== nothing
             slot = BoundarySlots === nothing ? i : BoundarySlots[i]
             slot == 0 || (GhostPoints[slot] = x + GhostNormals[slot])
         end
 
         values = step_values(x, v, a_avg, old_x, SimKernel.h, SimKernel.η², pair_signal)
+        if is_concentration_shifting(Val(FlagShift)) && type == Fluid
+            values = setindex(values, max(values[3], T(norm(Positionₛ[i] - old_x))), 3)
+        end
         acc_red = step_reduce(acc_red, values)
         acc_diagnostic = diagnostic_accumulate(acc_diagnostic, values, particle_ids, i)
         i += stride

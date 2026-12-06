@@ -5,7 +5,7 @@ function uniform_nested_case(T=Float32;scheme=SymplecticTimeStepping())
     regions = (VariableResolutionBox((-0.8,-0.8),(0.8,0.8)),VariableResolutionBox((-0.3,-0.3),(0.3,0.3)))
     function level(dx,extent)
         points = [SVector(x,y) for x in -extent:dx:extent for y in -extent:dx:extent]
-        constants = SimulationConstants{T}(2;dx,c₀=10,g=0,α=0,δᵩ=0)
+        constants = SimulationConstants{T}(2;dx,c₀=10,g=0,δᵩ=0)
         geometry = [SPHGeometry{2,T}(;Particles=particle_struct_array(points,constants.ρ₀;
             Velocity=fill(SVector{2,T}(1,0),length(points))),Type=Fluid,GroupMarker=2)]
         return (;geometry,constants,kernel=SPHKernelInstance{2,T}(WendlandC2();h=T(dx)))

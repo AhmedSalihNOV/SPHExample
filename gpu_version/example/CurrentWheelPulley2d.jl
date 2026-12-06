@@ -34,9 +34,9 @@ let
         PulleyJoint(60,61;Ratio = 0.3/0.05),
     )
     SimRigidBodyDynamics = RigidBodyDynamics(Joints = joints,Iterations = iterations)
-    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*560571.42857/1000),α = 0.05,CFL = 0.2)
+    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*560571.42857/1000),CFL = 0.2)
     SimKernel = SPHKernelInstance{Dimensions,FloatType}(WendlandC2();h = FloatType(sqrt(2)*dx),η² = FloatType((0.1sqrt(2)*dx)^2))
-    SimViscosity = ArtificialViscosity(boundary_factor = 0)
+    SimViscosity = ArtificialViscosity(α = 0.05; boundary_factor = 0)
     SimDensityDiffusion = FourtakasDensityDiffusion()
     SimMotion = nothing
     SimMeasurements = nothing

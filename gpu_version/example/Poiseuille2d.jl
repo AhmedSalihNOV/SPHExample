@@ -40,7 +40,6 @@ let
         ρ₀  = 1000,
         g   = 0,
         c₀  = 1,
-        ν₀  = 1e-6,
         CFL = 0.2,
     )
 
@@ -106,7 +105,7 @@ let
     # viscosity, without shifting or density diffusion. Julia uses symplectic
     # stepping; the distributed DualSPHysics case selects Verlet (40 steps).
     SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(sqrt(2) * dx))
-    SimViscosity        = LaminarSPS()
+    SimViscosity        = LaminarSPS(ν₀ = 1e-6)
     SimDensityDiffusion = ZeroDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

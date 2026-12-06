@@ -37,7 +37,7 @@ if CUDA.functional()
             positions=[point(0.01,0.4),point(0.99,0.2),point(0.98,0.22),point(0.025,0.425),point(0.5,0.3)]
             geometry=[SPHGeometry{D,T}(Particles=particle_struct_array(positions,T(1000);
                 Density=T[1002,1003,1005,1001,1004],Velocity=[SVector{D,T}(ntuple(d->T(0.02*(i-d)),D)) for i in 1:5]),GroupMarker=1,Type=Fluid)]
-            constants=SimulationConstants{T}(D;dx=0.02,c₀=20,g=9.81,ν₀=1e-6)
+            constants=SimulationConstants{T}(D;dx=0.02,c₀=20,g=9.81)
             kernel=SPHKernelInstance{D,T}(WendlandC2();h=T(0.04))
             for diffusion in (LinearDensityDiffusion(),ComplexDensityDiffusion(),FourtakasDensityDiffusion()),
                 viscosity in (ArtificialViscosity(),LaminarSPS())

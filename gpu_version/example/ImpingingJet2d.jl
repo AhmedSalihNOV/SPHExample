@@ -55,7 +55,7 @@ function impinging_jet_setup(; spacing=0.0005,duration=0.1,output_interval=0.000
         OutputTimes=output_interval,VisualizeInParaview=false,OpenLogFile=false,
         ExportSingleVTKHDF=true,GPUDoublePosition=false,GPUUseGraph=use_graph,
         GPUCacheInteractionFields=cache_interaction_fields,GPUClipTimeStepToOutput=true)
-    constants = SimulationConstants{T}(2;dx=dx,ρ₀=reference_density,g=9.81,c₀=230,CFL=0.1,ν₀=1e-6)
+    constants = SimulationConstants{T}(2;dx=dx,ρ₀=reference_density,g=9.81,c₀=230,CFL=0.1)
     kernel = SPHKernelInstance{2,T}(WendlandC2();h=T(sqrt(2)*dx))
     return (;geometry,flow,metadata,constants,kernel)
 end
@@ -68,7 +68,7 @@ function run_impinging_jet(;kwargs...)
     try
         return RunSimulation(SimGeometry=geometry,SimMetaData=metadata,
             SimParticles=AllocateDataStructures(geometry,metadata),SimConstants=constants,
-            SimKernel=kernel,SimLogger=logger,SimViscosity=LaminarSPS(),
+            SimKernel=kernel,SimLogger=logger,SimViscosity=LaminarSPS(ν₀=1e-6),
             SimDensityDiffusion=FourtakasDensityDiffusion(full=true),SimTimeStepping=SymplecticTimeStepping(),
             SimOpenBoundaries=flow)
     finally

@@ -30,7 +30,7 @@ function run_static_slope(aligned; duration = 0.5, directory = mktempdir())
         [SVector(i*spacing,j*spacing) for i in 1:nx-1 for j in 1:ceil(Int,depth/spacing)-1
             if j*spacing >= bed(i*spacing)+spacing-1e-10]
     end
-    constants = SimulationConstants{T}(2; dx=spacing, c₀=20sqrt(9.81depth), α=0.05, δᵩ=0.1, CFL=0.2)
+    constants = SimulationConstants{T}(2; dx=spacing, c₀=20sqrt(9.81depth), δᵩ=0.1, CFL=0.2)
     h = 1.2sqrt(2)*spacing
     kernel = SPHKernelInstance{2,T}(WendlandC2(); h=T(h), η²=T((0.1h)^2))
     geometry = [SPHGeometry{2,T}(fixed; Density=constants.ρ₀, Type=Fixed, GroupMarker=1),
@@ -49,7 +49,7 @@ function run_static_slope(aligned; duration = 0.5, directory = mktempdir())
         redirect_stdout(devnull) do
             RunSimulation(; SimGeometry=geometry, SimConstants=constants, SimKernel=kernel,
                 SimParticles=particles, SimMetaData=metadata, SimLogger=logger,
-                SimViscosity=ArtificialViscosity(), SimDensityDiffusion=LinearDensityDiffusion(),
+                SimViscosity=ArtificialViscosity(α=0.05), SimDensityDiffusion=LinearDensityDiffusion(),
                 SimTimeStepping=SymplecticTimeStepping())
         end
     finally

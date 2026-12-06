@@ -36,9 +36,9 @@ let
     SimRigidBodyDynamics = RigidBodyDynamics(Contacts = RigidContacts(ParticleDiameter = dx,Margin = 0.5dx,
         Friction = variant == :blocks ? 0.7 : 0.15,FixedFriction = 0.35,
         Restitution = 0.6,FixedRestitution = variant == :blocks ? 0.65 : 0.8,FixedGroups = (10,)),Iterations = iterations)
-    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7configuration.B/1000),α = 0.05,CFL = 0.2)
+    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7configuration.B/1000),CFL = 0.2)
     SimKernel = SPHKernelInstance{Dimensions,FloatType}(WendlandC2();h = FloatType(sqrt(3)*dx),η² = FloatType((0.1sqrt(3)*dx)^2))
-    SimViscosity = ArtificialViscosity(boundary_factor = variant == :blocks ? 1 : 0)
+    SimViscosity = ArtificialViscosity(α = 0.05; boundary_factor = variant == :blocks ? 1 : 0)
     SimDensityDiffusion = FourtakasDensityDiffusion()
     SimMotion = nothing
     SimMeasurements = nothing

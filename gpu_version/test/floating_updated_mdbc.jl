@@ -123,7 +123,7 @@ if CUDA.functional()
                     VisualizeInParaview=false,OpenLogFile=false,GPUUseGraph=graph,GPUMaxStepsPerSync=graph ? 32 : 1,
                     GPUDoublePosition=true,GPUCacheInteractionFields=true,GPUClipTimeStepToOutput=true,
                     OutputVariables=["Type","GhostPoints","Pressure"])
-                constants = SimulationConstants{T}(D;dx=0.02,c₀=25,g=0,ν₀=1e-6)
+                constants = SimulationConstants{T}(D;dx=0.02,c₀=25,g=0)
                 kernel = SPHKernelInstance{D,T}(WendlandC2();h=0.08)
                 particles = AllocateDataStructures(geometry,meta)
                 logger = SimulationLogger(save)

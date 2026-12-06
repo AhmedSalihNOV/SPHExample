@@ -33,7 +33,7 @@ function external_forces_3d_geometry(; dx = 0.02, FloatType = Float32)
     water_level = maximum(last, left)
     depth = water_level - minimum(last, left)
     constants = SimulationConstants{T}(3; dx, g = 9.81, c₀ = 40sqrt(9.81depth),
-        CFL = 0.25, α = 0.1, δᵩ = 0.1)
+        CFL = 0.25, δᵩ = 0.1)
     geometry = [SPHGeometry{3,T}(points;
         Density = hydrostatic_density(points, constants; water_level), GroupMarker = marker,
         Type = marker <= 2 ? Fixed : Fluid) for (marker, points) in enumerate((walls, sphere, left, right))]
@@ -70,7 +70,7 @@ function run_external_forces_3d(; FloatType = Float32, dx = 0.02, simulation_tim
         return RunSimulation(SimGeometry = case.geometry, SimMetaData = meta, SimParticles = particles,
             SimConstants = case.constants, SimKernel = SPHKernelInstance{3,T}(WendlandC2(); h = T(0.8sqrt(3) * dx)),
             SimLogger = logger, SimTimeStepping = SymplecticTimeStepping(),
-            SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
+            SimViscosity = ArtificialViscosity(α = 0.1), SimDensityDiffusion = LinearDensityDiffusion(),
             SimExternalForces = case.forces)
     finally
         isopen(logger.LoggerIo) && close(logger.LoggerIo)

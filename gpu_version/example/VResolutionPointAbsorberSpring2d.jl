@@ -64,7 +64,6 @@ function point_absorber_spring_case(;
             c₀  = sound_speed,
             γ   = 7,
             g   = 9.81,
-            α   = viscosity,
             δᵩ  = diffusion,
             CFL = CFL,
         )
@@ -84,6 +83,7 @@ function point_absorber_spring_case(;
     motion = PrescribedMotion(10; translation = trajectory)
 
     return (; coarse, fine, region, motion, spring, depth, sound_speed,
+        viscosity = ArtificialViscosity(α = viscosity),
         simulation_time = Float64(duration), output_interval = Float64(output_interval),
         save_location = abspath(save_location))
 end
@@ -134,7 +134,7 @@ function run_point_absorber_spring(;
             "Resolution", "Spacing", "Mass", "Owned", "IsBuffer"],
         metadata_options...,
     )
-    viscosity = ArtificialViscosity()
+    viscosity = case.viscosity
     density_diffusion = LinearDensityDiffusion()
     time_stepping = SymplecticTimeStepping()
     visualize = metadata.VisualizeInParaview

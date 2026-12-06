@@ -26,7 +26,7 @@ end
     @test Point(1.025, 1.02) in shapes.lid
     @test Point(0.5, 0.5) in shapes.fluid
     @test constants.ρ₀ == 10.0
-    @test constants.ν₀ == 0.01
+    @test lid_driven_cavity_2d_viscosity().ν₀ == 0.01
     @test constants.c₀ == 10.0
     @test iszero(constants.g)
     @test constants.ρ₀ * LID_CAVITY_LID_SPEED * LID_CAVITY_LENGTH /

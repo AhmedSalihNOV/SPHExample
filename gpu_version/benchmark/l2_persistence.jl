@@ -52,7 +52,7 @@ function dambreak_3d_517k(::Type{T}, save; dx = T(0.006)) where {T}
         SPHGeometry{3, T}(wall_pts; Density = 1000, GroupMarker = 1, Type = Fixed),
         SPHGeometry{3, T}(fluid_pts; Density = 1000, GroupMarker = 2, Type = Fluid),
     ]
-    consts = SimulationConstants{T}(dx = dx, c₀ = T(33.14), α = T(0.1), m₀ = T(1000) * dx^3, CFL = T(0.2))
+    consts = SimulationConstants{T}(dx = dx, c₀ = T(33.14), m₀ = T(1000) * dx^3, CFL = T(0.2))
     meta = SimulationMetaData{3, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
         SimulationName = "DamBreak3D_517k", SaveLocation = save,
         SimulationTime = T(0.008), OutputTimes = T(0.008),
@@ -61,7 +61,7 @@ function dambreak_3d_517k(::Type{T}, save; dx = T(0.006)) where {T}
     )
     return (; SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
               SimKernel = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3 * Float64(dx)^2))),
-              SimViscosity = ArtificialViscosity(),
+              SimViscosity = ArtificialViscosity(α = 0.1),
               SimDensityDiffusion = LinearDensityDiffusion(),
               SimTimeStepping = SymplecticTimeStepping(),
               ParticleNormalsPath = nothing)

@@ -40,8 +40,6 @@ let
         ρ₀ = 1000.0,
         g = 9.81,
         c₀ = 25.0,
-        ν₀ = 1e-6,
-        α = 0.01,
         δᵩ = 0.1,
         CFL = 0.2,
     )
@@ -149,7 +147,7 @@ let
         OpenLogFile = true,
     )
 
-    SimViscosity = Laminar()
+    SimViscosity = Laminar(ν₀ = 1e-6)
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

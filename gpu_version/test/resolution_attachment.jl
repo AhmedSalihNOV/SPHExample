@@ -5,7 +5,7 @@ const VR = SPHExampleGPU.VariableResolution
 function attachment_case(::Type{T}=Float32; floating=false, gravity=0, details=nothing, wall_ghosts=false, wet=false) where T
     region = VariableResolutionBox((-1.0,-1.0),(1.0,1.0))
     function level(dx)
-        constants = SimulationConstants{T}(2;dx,c₀=10,g=gravity,α=0,δᵩ=0)
+        constants = SimulationConstants{T}(2;dx,c₀=10,g=gravity,δᵩ=0)
         kernel = SPHKernelInstance{2,T}(WendlandC2();h=T(dx))
         positions = wet ? [SVector(x,y) for x in -1.5:dx:1.5 for y in -1.5:dx:1.5 if max(abs(x),abs(y)) > 0.22] :
             [SVector(-1.3,0.0),SVector(0.7,0.7)]

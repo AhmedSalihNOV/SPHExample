@@ -13,20 +13,18 @@ using SPHExampleGPU
 
         for D in (2, 3), (density, spacing) in ((1050, 0.03), (T(1017), T(0.04)))
             constants = @inferred SimulationConstants{T}(D; ρ₀ = density, dx = spacing,
-                g = 0, c₀ = 30, γ = 5, α = 0.02, ν₀ = 2e-6)
+                g = 0, c₀ = 30, γ = 5)
             @test constants isa SimulationConstants{T}
             @test constants.m₀ === T(density * spacing^D)
             @test constants.ρ₀ === T(density)
             @test constants.dx === T(spacing)
             @test constants.g === zero(T)
-            @test constants.α === T(0.02)
-            @test constants.ν₀ === T(2e-6)
             @test constants.γ⁻¹ ≈ inv(constants.γ)
             @test constants.Cb ≈ constants.c₀^2 * constants.ρ₀ / constants.γ
             @test constants.Cb⁻¹ ≈ inv(constants.Cb)
             if D == 2
                 @test constants === SimulationConstants{T}(; ρ₀ = density, dx = spacing,
-                    g = 0, c₀ = 30, γ = 5, α = 0.02, ν₀ = 2e-6)
+                    g = 0, c₀ = 30, γ = 5)
             end
 
             explicit = SimulationConstants{T}(D; ρ₀ = density, dx = spacing, m₀ = 0.125,
@@ -37,9 +35,70 @@ using SPHExampleGPU
             @test explicit.γ⁻¹ === T(0.25)
         end
 
+        @test_throws MethodError SimulationConstants{T}(α = 0.02)
+        @test_throws MethodError SimulationConstants{T}(ν₀ = 1e-6)
+        @test_throws MethodError SimulationConstants{T}(BlinConstant = 0.0066)
+        @test_throws MethodError SimulationConstants{T}(SmagorinskyConstant = 0.12)
+
         for D in (-1, 0, 1, 4)
             @test_throws ArgumentError SimulationConstants{T}(D)
             @test_throws ArgumentError SimulationConstants{T}(D; m₀ = 0.125)
         end
+    end
+end
+
+@testset "viscosity model parameters" begin
+    @test ArtificialViscosity() === ArtificialViscosity(0.01; boundary_factor = 1)
+    @test ArtificialViscosity(0.02).α === 0.02
+    @test ArtificialViscosity(α = 0.03).α === 0.03
+    @test ArtificialViscosity(alpha = 0.04; boundary_factor = 0) === ArtificialViscosity(0.04; boundary_factor = 0)
+    @test ArtificialViscosity(0).α === 0.0
+    @test_throws ArgumentError ArtificialViscosity(-0.01)
+    @test_throws ArgumentError ArtificialViscosity(NaN)
+    @test_throws ArgumentError ArtificialViscosity(0.01; boundary_factor = -1)
+    @test_throws ArgumentError ArtificialViscosity(α = 0.01, alpha = 0.02)
+
+    @test Laminar() === Laminar(1e-6)
+    @test Laminar(0.01).ν₀ === 0.01
+    @test Laminar(ν₀ = 0.02).ν₀ === 0.02
+    @test Laminar(ν = 0.03).ν₀ === 0.03
+    @test Laminar(nu = 0.04).ν₀ === 0.04
+    @test Laminar(0).ν₀ === 0.0
+    @test_throws ArgumentError Laminar(-1e-6)
+    @test_throws ArgumentError Laminar(Inf)
+    @test_throws ArgumentError Laminar(ν₀ = 1e-6, nu = 1e-6)
+    @test_throws ArgumentError Laminar(ν = 1e-6, nu = 1e-6)
+
+    @test LaminarSPS() === LaminarSPS(1e-6, 0.12, 0.0066)
+    @test LaminarSPS(5e-5).ν₀ === 5e-5
+    @test LaminarSPS(nu = 5e-5, SmagorinskyConstant = 0.15, BlinConstant = 0.005) === LaminarSPS(5e-5, 0.15, 0.005)
+    @test_throws ArgumentError LaminarSPS(-1e-6)
+    @test_throws ArgumentError LaminarSPS(ν₀ = 1e-6, nu = 1e-6)
+    @test_throws ArgumentError LaminarSPS(1e-6; SmagorinskyConstant = -0.1)
+    @test_throws ArgumentError LaminarSPS(1e-6; BlinConstant = -0.1)
+
+    for T in (Float32, Float64)
+        constants = SimulationConstants{T}(2; dx = T(0.02), c₀ = T(35), m₀ = T(1000 * 0.02^2))
+        kernel = SPHKernelInstance{2,T}(WendlandC2(); dx = constants.dx)
+        x = SVector{2,T}(T(0.01), zero(T))
+        v = SVector{2,T}(T(-1), T(0.5))
+        grad = SVector{2,T}(T(-50), zero(T))
+        d2 = sum(abs2, x)
+        ρi, ρj = T(1005), T(995)
+
+        f1, _ = compute_viscosity(ArtificialViscosity(0.02), kernel, constants, nothing, x, v, grad, d2, ρi, ρj, inv(ρi), inv(ρj), 1, 2)
+        f2, _ = compute_viscosity(ArtificialViscosity(0.04), kernel, constants, nothing, x, v, grad, d2, ρi, ρj, inv(ρi), inv(ρj), 1, 2)
+        @test f1 isa SVector{2,T}
+        @test f2 ≈ 2 * f1
+
+        l1, _ = compute_viscosity(Laminar(1e-4), kernel, constants, nothing, x, v, grad, d2, ρi, ρj, inv(ρi), inv(ρj), 1, 2)
+        l2, _ = compute_viscosity(Laminar(3e-4), kernel, constants, nothing, x, v, grad, d2, ρi, ρj, inv(ρi), inv(ρj), 1, 2)
+        @test l1 isa SVector{2,T}
+        @test l2 ≈ 3 * l1
+
+        s1, _ = compute_viscosity(LaminarSPS(1e-4), kernel, constants, nothing, x, v, grad, d2, ρi, ρj, inv(ρi), inv(ρj), 1, 2)
+        s2, _ = compute_viscosity(LaminarSPS(3e-4), kernel, constants, nothing, x, v, grad, d2, ρi, ρj, inv(ρi), inv(ρj), 1, 2)
+        @test s1 isa SVector{2,T}
+        @test s2 - s1 ≈ l2 - l1
     end
 end

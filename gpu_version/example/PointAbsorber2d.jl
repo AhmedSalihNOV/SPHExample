@@ -38,9 +38,9 @@ let
     # this physical X-Z plane. Its planar motion is therefore pure heave.
     SimRigidBodyDynamics = variant == :point_line ? RigidBodyDynamics(Joints = (
         PointLineJoint(60;Point = (2,0,0.4),Direction = (0,0,1),LockRotation = true),),Iterations = iterations) : nothing
-    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*213017.14286/1000),α = 0.01,CFL = 0.2)
+    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*213017.14286/1000),CFL = 0.2)
     SimKernel = SPHKernelInstance{Dimensions,FloatType}(WendlandC2();h = FloatType(1.2sqrt(2)*dx),η² = FloatType((0.1*1.2sqrt(2)*dx)^2))
-    SimViscosity = ArtificialViscosity(boundary_factor = 0)
+    SimViscosity = ArtificialViscosity(α = 0.01; boundary_factor = 0)
     SimDensityDiffusion = FourtakasDensityDiffusion()
     SimMotion,piston_state = regular_piston_motion(20,Val(Dimensions);height = 0.1,period = 1.2,depth = 0.4,
         duration = simulation_time,ramp_periods = 1)

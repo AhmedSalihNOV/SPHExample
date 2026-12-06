@@ -212,7 +212,7 @@ using Bumper
 
     Base.@propagate_inbounds function ComputeInteractions!(SimDensityDiffusion::SDD, SimViscosity::SV, SimKernel, SimMetaData, SimConstants, SimParticles, SimThreadedArrays, Position, Density, Pressure, Velocity, i, j, MotionLimiter, ichunk) where {SDD<:SPHDensityDiffusion, SV<:SPHViscosity}
         (; FlagOutputKernelValues) = SimMetaData
-        (; ρ₀, m₀, α, γ, g, c₀, δᵩ, Cb, Cb⁻¹, ν₀, dx, SmagorinskyConstant, BlinConstant) = SimConstants
+        (; ρ₀, m₀, γ, g, c₀, δᵩ, Cb, Cb⁻¹, dx) = SimConstants
 
         (; h⁻¹, h, η², H², αD) = SimKernel
 
@@ -285,7 +285,7 @@ using Bumper
     end
 
     Base.@propagate_inbounds function ComputeInteractionsMDBC!(SimKernel, SimMetaData::SimulationMetaData{Dimensions, FloatType}, SimConstants, Position, Density, ParticleType, GhostPoints, i, j) where {Dimensions, FloatType}
-        (; ρ₀, m₀, α, γ, g, c₀, δᵩ, Cb, Cb⁻¹, ν₀, dx, SmagorinskyConstant, BlinConstant) = SimConstants
+        (; ρ₀, m₀, γ, g, c₀, δᵩ, Cb, Cb⁻¹, dx) = SimConstants
 
         (; h⁻¹, h, η², H², αD) = SimKernel
 

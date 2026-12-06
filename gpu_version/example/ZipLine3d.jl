@@ -48,7 +48,6 @@ let
         ρ₀  = 1000,
         g   = 9.81,
         c₀  = 20sqrt(9.81 * 0.8),
-        α   = 0.01,
         CFL = 0.2,
     )
 
@@ -114,7 +113,7 @@ let
     )
 
     SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(1.3sqrt(3) * dx))
-    SimViscosity        = ArtificialViscosity()
+    SimViscosity        = ArtificialViscosity(α = 0.01)
     SimDensityDiffusion = ZeroDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

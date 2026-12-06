@@ -22,7 +22,7 @@ function run_multiple_floating_cylinders(output_dir; simtime = 2.0, dx = 0.05)
     relative_weights = [0.7, 1.0, 1.2, 1.5]
     horizontal_positions = [-3.0, -1.0, 1.0, 3.0]
     constants = SimulationConstants{T}(; dx, g = 9.81,
-        c₀ = 30 * sqrt(9.81 * 0.8), CFL = 0.2, δᵩ = 0.1, ν₀ = 1e-6)
+        c₀ = 30 * sqrt(9.81 * 0.8), CFL = 0.2, δᵩ = 0.1)
     regions = [ParticleRegion("Cylinder_$b",
         circle((horizontal_positions[b], depth), radius; segments = 128),
         Floating; sampling = :conforming) for b in eachindex(relative_weights)]
@@ -50,7 +50,7 @@ function run_multiple_floating_cylinders(output_dir; simtime = 2.0, dx = 0.05)
         SimConstants = constants,
         SimKernel = SPHKernelInstance{2, T}(WendlandC2(); h = T(1.2 * sqrt(2) * dx)),
         SimLogger = SimulationLogger(output_dir), SimParticles = particles,
-        SimViscosity = LaminarSPS(), SimDensityDiffusion = LinearDensityDiffusion(),
+        SimViscosity = LaminarSPS(ν₀ = 1e-6), SimDensityDiffusion = LinearDensityDiffusion(),
         SimTimeStepping = SymplecticTimeStepping())
     return metadata
 end

@@ -4,7 +4,7 @@ let
     Dimensions = 2
     FloatType  = Float64
 
-    SimConstantsDambreak = SimulationConstants{FloatType}(dx=0.01,c₀=88.14487860902641, δᵩ = 0.1, CFL=0.5, α = 0.01)
+    SimConstantsDambreak = SimulationConstants{FloatType}(dx=0.01,c₀=88.14487860902641, δᵩ = 0.1, CFL=0.5)
 
     # Create Geometry instances
     FixedBoundary = Geometry{Dimensions, FloatType}(
@@ -50,9 +50,12 @@ let
     # Artificial viscosity formulation.
     # using Parameters
     # using LinearAlgebra
-    # struct MyTurbulenceModel <: SPHViscosity end
-    # @inline function SPHExample.compute_viscosity(::MyTurbulenceModel, SimKernel, SimConstants, SimParticles, xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, i, j)
-    #     @unpack ρ₀, m₀, α, γ, g, c₀, δᵩ, Cb, Cb⁻¹, ν₀, dx, SmagorinskyConstant, BlinConstant = SimConstants
+    # struct MyTurbulenceModel <: SPHViscosity
+    #     α::Float64
+    # end
+    # @inline function SPHExample.compute_viscosity(model::MyTurbulenceModel, SimKernel, SimConstants, SimParticles, xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, i, j)
+    #     @unpack ρ₀, m₀, γ, g, c₀, δᵩ, Cb, Cb⁻¹, dx = SimConstants
+    #     α = model.α
     #     @unpack h, η² = SimKernel
 
     #     dᵢⱼ =  sqrt(abs(dot(xᵢⱼ,xᵢⱼ)))
@@ -79,7 +82,7 @@ let
         SimKernel            = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); dx = SimConstantsDambreak.dx),
         SimLogger            = SimLogger,
         SimParticles         = SimParticles,
-        SimViscosity         = ArtificialViscosity(),
+        SimViscosity         = ArtificialViscosity(α = 0.01),
         SimDensityDiffusion  = LinearDensityDiffusion(),
         ParticleNormalsPath  = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_GhostNodes_ThreeLayers.csv"
     )

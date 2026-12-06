@@ -77,7 +77,7 @@ end
 @testset "radial pair algebra and supported combinations" begin
     rng = MersenneTwister(5813)
     for T in (Float32, Float64), D in (2, 3)
-        constants = SimulationConstants{T}(dx = T(0.02), c₀ = T(35), m₀ = T(1000 * 0.02^D), ν₀ = T(1e-4))
+        constants = SimulationConstants{T}(dx = T(0.02), c₀ = T(35), m₀ = T(1000 * 0.02^D))
         kernel = SPHKernelInstance{D,T}(WendlandC2(); dx = constants.dx)
         @test GK.radial_interactions_supported(kernel, LinearDensityDiffusion(), ArtificialViscosity())
         @test !GK.radial_interactions_supported(kernel, ComplexDensityDiffusion(), ArtificialViscosity())
@@ -126,7 +126,7 @@ end
                     end
                 end
             end
-            for viscosity in (ZeroViscosity(), ArtificialViscosity(), Laminar()), v in (x, -x, zero(x))
+            for viscosity in (ZeroViscosity(), ArtificialViscosity(), Laminar(1e-4)), v in (x, -x, zero(x))
                 expected, _ = compute_viscosity(viscosity, kernel, constants, nothing,
                     x, v, gradient, d², T(1007), T(995), inv(T(1007)), inv(T(995)), 1, 2)
                 actual = VM.radial_viscosity(viscosity, kernel, constants, x, v, gradient,
@@ -158,10 +158,11 @@ end
 @testset "rank-one SPS contraction preserves the modeled stress" begin
     rng = MersenneTwister(9137)
     for T in (Float32, Float64), D in (2, 3)
-        constants = SimulationConstants{T}(dx = T(0.02), m₀ = T(1000 * 0.02^D), ν₀ = T(1e-4))
+        constants = SimulationConstants{T}(dx = T(0.02), m₀ = T(1000 * 0.02^D))
+        sps = LaminarSPS(1e-4)
         for kind in (WendlandC2(), CubicSpline{T}())
             kernel = SPHKernelInstance{D,T}(kind; dx = constants.dx)
-            @test GK.scalar_sps_supported(kernel, LaminarSPS())
+            @test GK.scalar_sps_supported(kernel, sps)
             for index in 1:100
                 x = SVector{D,T}(randn(rng, T, D)) * T(0.01)
                 v = index % 10 == 0 ? zero(x) : SVector{D,T}(randn(rng, T, D))
@@ -169,10 +170,10 @@ end
                 gradient = SVector{D,T}(randn(rng, T, D)) * T(100)
                 ρᵢ, ρⱼ = T(900) + T(200) * rand(rng, T), T(900) + T(200) * rand(rng, T)
                 for sign in (one(T), -one(T))
-                    reference, _ = compute_viscosity(LaminarSPS(), kernel, constants, nothing,
+                    reference, _ = compute_viscosity(sps, kernel, constants, nothing,
                         sign * x, sign * v, sign * gradient, dot(x, x),
                         ρᵢ, ρⱼ, inv(ρᵢ), inv(ρⱼ), 1, 2)
-                    scalar = VM.scalar_sps_viscosity(kernel, constants, sign * x, sign * v,
+                    scalar = VM.scalar_sps_viscosity(sps, kernel, constants, sign * x, sign * v,
                         sign * gradient, dot(x, x), ρᵢ, ρⱼ, inv(ρᵢ), inv(ρⱼ))
                     @test isapprox(scalar, reference; rtol = T === Float32 ? 8e-6 : 8e-14,
                         atol = T === Float32 ? 1e-9 : 1e-18)
@@ -184,7 +185,7 @@ end
 end
 
 function interaction_fixture(D, T, TP; reach = 1, kernel_type = WendlandC2())
-    constants = SimulationConstants{T}(dx = T(0.02), c₀ = T(35), m₀ = T(1000 * 0.02^D), ν₀ = T(1e-4))
+    constants = SimulationConstants{T}(dx = T(0.02), c₀ = T(35), m₀ = T(1000 * 0.02^D))
     kernel = SPHKernelInstance{D,T}(kernel_type; dx = constants.dx)
     points = [SVector{D,TP}(ntuple(d -> TP(idx[d]) * TP(0.02), D))
         for idx in CartesianIndices(ntuple(_ -> 0:3, D))][:]

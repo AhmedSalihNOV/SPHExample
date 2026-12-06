@@ -16,7 +16,7 @@ using ..SimulationMetaDataConfiguration: DualSPHysicsSymplectic, SymplecticTimeS
 using ..VariableResolutionConfiguration: VariableResolutionBox, VariableResolutionConfig
 using ..SPHKernels
 using ..SPHDensityDiffusionModels: SPHDensityDiffusion, LinearDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, AbstractFourtakasDiffusion
-using ..SPHViscosityModels: ArtificialViscosity
+using ..SPHViscosityModels: SPHViscosity, ArtificialViscosity
 using ..PreProcess: AllocateDataStructures
 using ..SPHCellList: upload_particles, GPUSupportArrays, rebuild_cell_list!, dual_time_step
 using ..GPUCellGrid
@@ -216,7 +216,7 @@ function rebuild_domain!(domain)
         support = domain.support, kernel = domain.kernel, discard_acceleration = true, sort_inactive = false)
 end
 
-function domain_force_stage!(domain, position, velocity, density, pairs, time; density_diffusion=LinearDensityDiffusion())
+function domain_force_stage!(domain, position, velocity, density, pairs, time; density_diffusion=LinearDensityDiffusion(), viscosity=ArtificialViscosity())
     (; particles, cells, support, kernel, constants) = domain
     step = HostStep(0.0, time)
     launch_pos_cells!(pairs, position, particles.CellID, cells.grid_dev, step, kernel)
@@ -225,7 +225,7 @@ function domain_force_stage!(domain, position, velocity, density, pairs, time; d
     launch_interactions!(support.dρdtI, particles.Acceleration, particles.Kernel, particles.KernelGradient,
         support.∇Cᵢ, support.∇◌rᵢ, position, density, velocity, particles.Type,
         cells.CellStart, particles.CellID, cells.grid_dev, step,
-        density_diffusion, ArtificialViscosity(), kernel, constants,
+        density_diffusion, viscosity, kernel, constants,
         Val(false), Val(false); boundary_forces = Val(false), pos_cells = pairs,
         viscous_dt = support.dual_state.viscous, fastmath = false)
     criteria = GPUKernels.launch_dual_criteria!(support.dual_state, velocity, particles.Acceleration, particles.Type)
@@ -233,14 +233,14 @@ function domain_force_stage!(domain, position, velocity, density, pairs, time; d
     return dual_time_step(criteria, kernel, constants, scheme)
 end
 
-function predictor_force_stage!(domain, time; density_diffusion=LinearDensityDiffusion())
+function predictor_force_stage!(domain, time; density_diffusion=LinearDensityDiffusion(), viscosity=ArtificialViscosity())
     p,s,half = domain.particles,domain.support,domain.predictor
     q = half.particles
     @cuda threads=128 blocks=cld(length(p),128) copy_predictor_kernel!(
         q.Position,q.Velocity,q.Density,q.Type,q.ID,q.GroupMarker,q.GhostPoints,q.GhostNormals,
         s.Positionₙ⁺,s.Velocityₙ⁺,s.ρₙ⁺,p.Type,p.GroupMarker,p.GhostPoints,p.GhostNormals,Int32(length(p)))
     rebuild_domain!(half)
-    limit = domain_force_stage!(half,q.Position,q.Velocity,q.Density,half.support.PosCells,time; density_diffusion)
+    limit = domain_force_stage!(half,q.Position,q.Velocity,q.Density,half.support.PosCells,time; density_diffusion, viscosity)
     @cuda threads=128 blocks=cld(length(p),128) scatter_predictor_kernel!(
         p.Acceleration,s.dρdtI,s.ρₙ⁺,q.Acceleration,half.support.dρdtI,q.Density,q.ID,Int32(length(p)))
     return limit
@@ -305,13 +305,13 @@ function validate_resolution_physics(coarse_constants,fine_constants,coarse_kern
         isapprox(constants.m₀, constants.ρ₀ * constants.dx^D; rtol = 1e-5) ||
             throw(ArgumentError("resolution domains require mass = reference density * spacing^dimension"))
         isfinite(constants.γ) && constants.γ > 0 && isfinite(constants.CFL) && constants.CFL > 0 &&
-            all(v -> isfinite(v) && v >= 0,(constants.g,constants.α,constants.δᵩ,constants.BackgroundPressure)) ||
-            throw(ArgumentError("gamma and CFL must be positive; gravity, viscosity, diffusion and background pressure must be finite and nonnegative"))
+            all(v -> isfinite(v) && v >= 0,(constants.g,constants.δᵩ,constants.BackgroundPressure)) ||
+            throw(ArgumentError("gamma and CFL must be positive; gravity, diffusion and background pressure must be finite and nonnegative"))
         kernel.k == 2 || throw(ArgumentError("Wendland support radius must be 2h"))
     end
     isapprox(coarse_constants.dx / fine_constants.dx, region.ratio; rtol = 1e-5) || throw(ArgumentError("domain spacings do not match the refinement ratio"))
     isapprox(coarse_kernel.h / fine_kernel.h, region.ratio; rtol = 1e-5) || throw(ArgumentError("domain smoothing lengths do not match the refinement ratio"))
-    for field in (:ρ₀, :c₀, :g, :γ, :γ⁻¹, :Cb, :α, :δᵩ, :CFL, :BackgroundPressure)
+    for field in (:ρ₀, :c₀, :g, :γ, :γ⁻¹, :Cb, :δᵩ, :CFL, :BackgroundPressure)
         getproperty(coarse_constants,field) == getproperty(fine_constants,field) || throw(ArgumentError("domain constants must agree on $field"))
     end
     return nothing
@@ -354,7 +354,8 @@ function run_variable_resolution_simulation(; coarse_geometry, fine_geometry, co
         fine_constants, coarse_kernel, fine_kernel, region::VariableResolutionBox,
         simulation_time = 1.0, output_interval = 0.0025, save_location,
         particle_reserve = nothing, include_buffers = false, execution = :gpu,
-        batch_steps = 32, use_graphs = true, density_diffusion::SPHDensityDiffusion = LinearDensityDiffusion())
+        batch_steps = 32, use_graphs = true, density_diffusion::SPHDensityDiffusion = LinearDensityDiffusion(),
+        viscosity::SPHViscosity = ArtificialViscosity())
     region isa VariableResolutionBox{2} ||
         throw(ArgumentError("the standalone variable-resolution driver is 2D; use RunSimulation for 3D"))
     CUDA.functional() || error("variable resolution requires a functional CUDA device")
@@ -372,7 +373,7 @@ function run_variable_resolution_simulation(; coarse_geometry, fine_geometry, co
     return with_resolution_logger(output) do logger,timer
         @timeit timer "00 Initialization" begin
             settings = (; coarse_constants, fine_constants, coarse_kernel, fine_kernel,
-                coarse_geometry, fine_geometry, coarse_reserve, fine_reserve, region, simulation_time, output_interval, execution, batch_steps, use_graphs, density_diffusion)
+                coarse_geometry, fine_geometry, coarse_reserve, fine_reserve, region, simulation_time, output_interval, execution, batch_steps, use_graphs, density_diffusion, viscosity)
             initialize_resolution_log!(logger,settings)
             coarse = make_resolution_domain(coarse_geometry, coarse_constants, coarse_kernel, limits, false, coarse_reserve; resident = execution == :gpu)
             fine = make_resolution_domain(fine_geometry, fine_constants, fine_kernel, limits, true, fine_reserve; resident = execution == :gpu)
@@ -382,7 +383,7 @@ function run_variable_resolution_simulation(; coarse_geometry, fine_geometry, co
             execution == :host && foreach(rebuild_domain!, domains)
             exchange_buffers!(coarse, fine, limits)
             exchange_buffers!(fine, coarse, limits)
-            device_state === nothing || prepare_resolution_graph!(domains, limits, device_state; batch_steps, use_graphs, density_diffusion)
+            device_state === nothing || prepare_resolution_graph!(domains, limits, device_state; batch_steps, use_graphs, density_diffusion, viscosity)
             CUDA.synchronize()
         end
         log_line(logger,logger.ValuesToPrint)
@@ -431,14 +432,14 @@ function run_variable_resolution_simulation(; coarse_geometry, fine_geometry, co
                 deadline = min(length(times) * Float64(output_interval), Float64(simulation_time))
                 @timeit timer "01 Solver" begin
                     if device_state !== nothing
-                        advance_resolution!(domains, limits, device_state, deadline; batch_steps, use_graphs, density_diffusion)
+                        advance_resolution!(domains, limits, device_state, deadline; batch_steps, use_graphs, density_diffusion, viscosity)
                         time = device_state.fh[GPUStepState.F_TIME]
                         iterations = Int(device_state.ih[GPUStepState.I_ITER])
                     end
                     while device_state === nothing && time < deadline
                         limits_dt = map(domains) do d
                             p,s = d.particles,d.support
-                            domain_force_stage!(d,p.Position,p.Velocity,p.Density,s.PosCells,time; density_diffusion)
+                            domain_force_stage!(d,p.Position,p.Velocity,p.Density,s.PosCells,time; density_diffusion, viscosity)
                         end
                         dt = min(limits_dt...,previous_limit,deadline-time)
                         isfinite(dt) && dt > 0 || error("nonpositive or nonfinite VRes timestep")
@@ -447,7 +448,7 @@ function run_variable_resolution_simulation(; coarse_geometry, fine_geometry, co
                             p,s,c = d.particles,d.support,d.constants
                             GPUKernels.launch_dual_predictor!(s.Positionₙ⁺,s.Velocityₙ⁺,s.ρₙ⁺,
                                 p.Position,p.Velocity,p.Density,p.Acceleration,s.dρdtI,p.Type,dt,c)
-                            previous_limit = min(previous_limit,predictor_force_stage!(d,time+dt/2; density_diffusion))
+                            previous_limit = min(previous_limit,predictor_force_stage!(d,time+dt/2; density_diffusion, viscosity))
                             GPUKernels.launch_dual_corrector!(p.Position,p.Velocity,p.Density,s.Positionₙ⁺,
                                 s.ρₙ⁺,p.Acceleration,s.dρdtI,p.Type,dt,c)
                             retire_particles!(d,limits)

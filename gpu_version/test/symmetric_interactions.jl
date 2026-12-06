@@ -53,7 +53,7 @@ using LinearAlgebra
         @test cfg_r2.effective.cell_subdivision == 2
 
         # 3D N3L uses partitioned cell lists by default; 2D stays single-kernel unpartitioned
-        consts3 = SimulationConstants{Float32}(3; dx = 0.02, c₀ = 33.14, α = 0.1, CFL = 0.2)
+        consts3 = SimulationConstants{Float32}(3; dx = 0.02, c₀ = 33.14, CFL = 0.2)
         kern3 = SPHKernelInstance{3, Float32}(WendlandC2(); dx = consts3.dx)
         meta_3d = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
             SimulationName = "Sym3D", SaveLocation = tempdir(),
@@ -166,7 +166,7 @@ using LinearAlgebra
 
         @testset "3D single-step force/dρdt parity (canonical VelRho4 + packed 16B AccRate, unpartitioned & partitioned R=1/2)" begin
             T = Float32
-            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, α = 0.1, CFL = 0.2)
+            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, CFL = 0.2)
             kern = SPHKernelInstance{3, T}(WendlandC2(); dx = consts.dx)
             wall_pos = SVector{3, Float64}[SVector(x, y, 0.0) for x in 0.0:0.02:0.12 for y in 0.0:0.02:0.12]
             wall_rho = T[1000.0f0 + 4.0f0 + 0.3f0 * Float32(k % 7) for k in eachindex(wall_pos)]
@@ -204,7 +204,7 @@ using LinearAlgebra
                     sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
                     gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID,
                     SPHExampleGPU.GPUCellGrid.kernel_grid(cl), step_h,
-                    LinearDensityDiffusion(), ArtificialViscosity(), kern, consts, Val(false), Val(false);
+                    LinearDensityDiffusion(), ArtificialViscosity(α = 0.1), kern, consts, Val(false), Val(false);
                     threads = 128, lanes = Val(4), boundary_forces = Val(bf),
                     radial = Val(true), fastmath = true, always_inline = true,
                     frozen_particles = Val(false), vel_rho = vr,
@@ -219,7 +219,7 @@ using LinearAlgebra
                 SPHExampleGPU.GPUKernels.launch_symmetric_interactions!(
                     sup.N3LAcc, sup.dρdtI, gpu.Position, gpu.Density, gpu.Velocity, gpu.Type,
                     cl.CellStart, gpu.CellID, SPHExampleGPU.GPUCellGrid.kernel_grid(cl), step_h,
-                    LinearDensityDiffusion(), ArtificialViscosity(), kern, consts;
+                    LinearDensityDiffusion(), ArtificialViscosity(α = 0.1), kern, consts;
                     boundary_forces = Val(bf), frozen_particles = Val(false),
                     fastmath = true, always_inline = true, vel_rho = vr,
                     wall_cell_start = wcs, wall_row_mask = wrm, n_fluid_dev = nfd, n_fluid = nf,
@@ -241,7 +241,7 @@ using LinearAlgebra
 
         @testset "End-to-end 3D partitioned N3L v2 (R=1 and R=2, bf=false/true, Symplectic & SingleNeighbor)" begin
             T = Float32
-            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, α = 0.1, m₀ = 1000 * 0.02^3, CFL = 0.2)
+            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, m₀ = 1000 * 0.02^3, CFL = 0.2)
             kern = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3 * 0.02^2)))
             wall_pos = SVector{3, Float64}[SVector(x, y, z) for x in 0.0:0.02:0.12 for y in 0.0:0.02:0.12 for z in (-0.02, 0.0)]
             fluid_pos = SVector{3, Float64}[SVector(x, y, z) for x in 0.02:0.02:0.10 for y in 0.02:0.02:0.10 for z in 0.02:0.02:0.10]
@@ -266,7 +266,7 @@ using LinearAlgebra
                 res = RunSimulation(;
                     SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
                     SimKernel = kern, SimLogger = logger, SimParticles = parts,
-                    SimViscosity = ArtificialViscosity(), SimDensityDiffusion = LinearDensityDiffusion(),
+                    SimViscosity = ArtificialViscosity(α = 0.1), SimDensityDiffusion = LinearDensityDiffusion(),
                     SimTimeStepping = scheme,
                 )
                 close(logger.LoggerIo)

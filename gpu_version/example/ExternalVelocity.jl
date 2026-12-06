@@ -56,10 +56,10 @@ let
         Materials = variant in (:breaking_wall,:many_blocks) ? (20 => RigidMaterial(Friction = 0.45,Restitution = 0.8),) : ())
     SimRigidBodyDynamics = RigidBodyDynamics(Joints = joints,Contacts = contacts,Velocities = velocities,Springs = springs,
         Iterations = iterations,MaxTimeStep = variant == :ship ? nothing : max_timestep)
-    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = configuration.sound,α = variant == :ship ? 0.05 : 0.01,CFL = 0.2)
+    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = configuration.sound,CFL = 0.2)
     smoothing_length = sqrt(Dimensions)*dx
     SimKernel = SPHKernelInstance{Dimensions,FloatType}(WendlandC2();h = FloatType(smoothing_length),η² = FloatType((0.1smoothing_length)^2))
-    SimViscosity = ArtificialViscosity(boundary_factor = 1)
+    SimViscosity = ArtificialViscosity(α = variant == :ship ? 0.05 : 0.01; boundary_factor = 1)
     SimDensityDiffusion = variant in (:hauling,:ship) ? FourtakasDensityDiffusion() : ZeroDensityDiffusion()
     SimMotion = nothing
     SimMeasurements = nothing

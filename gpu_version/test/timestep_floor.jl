@@ -28,7 +28,8 @@ if CUDA.functional()
         points = [SVector(0.1,0.1),SVector(0.125,0.1)]
         geometry = [SPHGeometry{2,Float64}(Particles=particle_struct_array(points,1000.;
             Velocity=[SVector(-1.,0.),SVector(1.,0.)]),GroupMarker=1,Type=Fluid)]
-        constants = SimulationConstants{Float64}(2; dx=0.025,c₀=160,g=0,ν₀=0.01,α=0)
+        constants = SimulationConstants{Float64}(2; dx=0.025,c₀=160,g=0)
+        viscosity = Laminar(ν₀=0.01)
         kernel = SPHKernelInstance{2,Float64}(WendlandC2(); dx=0.025)
         particles = AllocateDataStructures(geometry,metadata)
         gpu = upload_particles(particles,metadata)
@@ -38,7 +39,7 @@ if CUDA.functional()
         function evaluate(rates)
             SPHExampleGPU.GPUKernels.launch_interactions!(support.dρdtI,gpu.Acceleration,gpu.Kernel,gpu.KernelGradient,
                 support.∇Cᵢ,support.∇◌rᵢ,gpu.Position,gpu.Density,gpu.Velocity,gpu.Type,
-                cells.CellStart,gpu.CellID,cells.grid_dev,HostStep(0.,0.),ZeroDensityDiffusion(),Laminar(),
+                cells.CellStart,gpu.CellID,cells.grid_dev,HostStep(0.,0.),ZeroDensityDiffusion(),viscosity,
                 kernel,constants,Val(false),Val(false); lanes=Val(1),viscous_dt=rates,fastmath=false)
             return Array(gpu.Acceleration)
         end
@@ -48,7 +49,7 @@ if CUDA.functional()
         @test maximum(norm,reference) > 1e-3
         @test measured ≈ reference rtol=1e-12 atol=1e-12
         @test maximum(Array(rates)) > 0
-        @test SPHExampleGPU.SPHCellList.reference_viscous_limit(Laminar(),kernel,constants) ≈ kernel.h^2/(8constants.ν₀)
+        @test SPHExampleGPU.SPHCellList.reference_viscous_limit(viscosity,kernel,constants) ≈ kernel.h^2/(8viscosity.ν₀)
         @test isinf(SPHExampleGPU.SPHCellList.reference_viscous_limit(ArtificialViscosity(),kernel,constants))
         mktempdir() do directory
             metadata.SaveLocation = directory

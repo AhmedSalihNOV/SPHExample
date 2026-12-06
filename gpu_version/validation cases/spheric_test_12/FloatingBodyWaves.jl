@@ -108,7 +108,6 @@ let
         ρ₀ = 1000.0,
         g = 9.81,
         c₀ = 15.0 * sqrt(9.81 * (water_level - water_bottom)),
-        α = 0.01,
         δᵩ = 0.1,
         CFL = 0.2,
     )
@@ -187,7 +186,7 @@ let
     )
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(1.2 * sqrt(2) * dx))
-    SimViscosity = ArtificialViscosity()
+    SimViscosity = ArtificialViscosity(α = 0.01)
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

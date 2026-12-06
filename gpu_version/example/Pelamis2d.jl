@@ -40,7 +40,7 @@ let
     end
     sound_speed = 20sqrt(9.81*1.45) # sampled fluid column: z = 0.025 to 1.475
     SimConstants = SimulationConstants{FloatType}(Dimensions;
-        dx = dx,ρ₀ = 1000,g = 9.81,c₀ = sound_speed,α = 0.01,CFL = 0.2)
+        dx = dx,ρ₀ = 1000,g = 9.81,c₀ = sound_speed,CFL = 0.2)
     Beach = SPHGeometry{Dimensions,FloatType}(points[21];Density = densities[21],GroupMarker = 21,Type = Fixed)
     Piston = SPHGeometry{Dimensions,FloatType}(points[20];Density = densities[20],GroupMarker = 20,Type = Moving)
     segments = [SPHGeometry{Dimensions,FloatType}(points[g];Density = densities[g],GroupMarker = g,Type = Floating,
@@ -86,7 +86,7 @@ let
         ExportSingleVTKHDF = true,GPUDoublePosition = true,GPUBoundaryForces = false,
         GPUUseGraph = use_graph,GPUMaxStepsPerSync = 64,GPUCellSubdivision = 1,GPUClipTimeStepToOutput = true)
     SimKernel = SPHKernelInstance{Dimensions,FloatType}(WendlandC2();h = FloatType(1.1sqrt(2)*dx),η² = FloatType((0.1*1.1sqrt(2)*dx)^2))
-    SimViscosity = ArtificialViscosity(boundary_factor = 0)
+    SimViscosity = ArtificialViscosity(α = 0.01; boundary_factor = 0)
     SimDensityDiffusion = FourtakasDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

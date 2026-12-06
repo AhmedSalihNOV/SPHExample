@@ -1147,7 +1147,7 @@ relerr(a, b) = maximum(abs.(a .- b) ./ max.(abs.(b), eps(eltype(b))))
         # particle array (which in the corrector loop would hold the wrong
         # state), so `SimParticles = nothing` has to work.
         T  = Float64
-        consts = SimulationConstants{T}(dx = 0.02, c₀ = 42.0, δᵩ = 0.1, α = 0.02, ν₀ = 1e-4)
+        consts = SimulationConstants{T}(dx = 0.02, c₀ = 42.0, δᵩ = 0.1)
         kern   = SPHKernelInstance{2, T}(WendlandC2(); dx = consts.dx)
         xᵢⱼ    = SVector{2, T}(0.011, -0.007)
         vᵢⱼ    = SVector{2, T}(0.3, 0.1)
@@ -1155,7 +1155,7 @@ relerr(a, b) = maximum(abs.(a .- b) ./ max.(abs.(b), eps(eltype(b))))
         ∇W     = ∇Wᵢⱼ(kern, sqrt(d²) * kern.h⁻¹, xᵢⱼ)
         ρᵢ, ρⱼ = T(1003.5), T(998.2)
         types  = [Fluid, Fluid]
-        for model in (ZeroViscosity(), ArtificialViscosity(), Laminar(), LaminarSPS())
+        for model in (ZeroViscosity(), ArtificialViscosity(α = 0.02), Laminar(ν₀ = 1e-4), LaminarSPS(ν₀ = 1e-4))
             Πᵢ, Πⱼ = compute_viscosity(model, kern, consts, nothing, xᵢⱼ, vᵢⱼ, ∇W, d²,
                                        ρᵢ, ρⱼ, inv(ρᵢ), inv(ρⱼ), 1, 2)
             @test all(isfinite, Πᵢ) && all(isfinite, Πⱼ)

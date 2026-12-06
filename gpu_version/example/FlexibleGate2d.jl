@@ -23,9 +23,9 @@ let
     joints = Tuple(HingeJoint(10+b,b == 5 ? 0 : 11+b;Anchor = (0.5,0,0.2b),Axis = (0,1,0),
         Stiffness = 750,Damping = 50) for b in 1:5)
     SimRigidBodyDynamics = RigidBodyDynamics(Joints = joints,Iterations = iterations)
-    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*330737.14286/1000),α = 0.02,CFL = 0.2)
+    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*330737.14286/1000),CFL = 0.2)
     SimKernel = SPHKernelInstance{Dimensions,FloatType}(WendlandC2();h = FloatType(sqrt(2)*dx),η² = FloatType((0.1sqrt(2)*dx)^2))
-    SimViscosity = ArtificialViscosity(boundary_factor = 0)
+    SimViscosity = ArtificialViscosity(α = 0.02; boundary_factor = 0)
     SimDensityDiffusion = FourtakasDensityDiffusion()
     SimMotion = nothing
     SimMeasurements = nothing

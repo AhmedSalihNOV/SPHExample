@@ -25,9 +25,9 @@ end
     @test case.spring.Stiffness == 100 && case.spring.Damping == 500
     @test case.spring.RestLength ≈ 0.325
     @test body.Floating.RelativeWeight*case.fine.constants.m₀*length(body.Particles) ≈ 25.1625
+    @test case.viscosity.α == 0.05
     for level in (case.coarse,case.fine)
         @test level.constants.γ == 7
-        @test level.constants.α == 0.05f0
         @test level.constants.δᵩ == 0.1f0
         @test level.constants.CFL == 0.2f0
         @test level.kernel.h ≈ 1.2sqrt(2) * level.constants.dx

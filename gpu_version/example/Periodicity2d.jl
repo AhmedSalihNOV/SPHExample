@@ -28,7 +28,7 @@ function periodicity_2d_geometry(; dx = 0.002, FloatType = Float32)
     # DualSPHysics computes sound speed from the deepest local water column.
     T = FloatType
     depth = maximum(last, filter(x -> x[1] < 0.25, fluid)) - minimum(last, filter(x -> x[1] < 0.25, fluid))
-    constants = SimulationConstants{T}(2; dx = T(dx), α = T(0.2), δᵩ = T(0.1),
+    constants = SimulationConstants{T}(2; dx = T(dx), δᵩ = T(0.1),
         g = T(9.81), c₀ = T(10sqrt(9.81depth)), CFL = T(0.2))
     left_level = maximum(last, filter(x -> x[1] < 0.25, fluid))
     right_level = maximum(last, filter(x -> x[1] > 0.30, fluid))
@@ -38,7 +38,8 @@ function periodicity_2d_geometry(; dx = 0.002, FloatType = Float32)
         SPHGeometry{2, T}(fluid; Density = densities, GroupMarker = 2, Type = Fluid),
     ]
     periodicity = PeriodicBoundary{2}(1; min = -0.01 - dx / 2, max = 0.8 + dx / 2, shift = (0, 0.3))
-    return (; geometry, constants, periodicity, sampled)
+    viscosity = ArtificialViscosity(α = 0.2)
+    return (; geometry, constants, viscosity, periodicity, sampled)
 end
 
 """
@@ -71,7 +72,7 @@ function run_periodicity_2d(; FloatType = Float32, dx = 0.002, simulation_time =
         return RunSimulation(SimGeometry = case.geometry, SimMetaData = meta, SimParticles = particles,
             SimConstants = case.constants, SimKernel = SPHKernelInstance{2, T}(WendlandC2(); h = T(0.866025sqrt(2) * dx)),
             SimLogger = logger, SimTimeStepping = SymplecticTimeStepping(),
-            SimViscosity = ArtificialViscosity(), SimDensityDiffusion = ComplexDensityDiffusion())
+            SimViscosity = ArtificialViscosity(α = 0.2), SimDensityDiffusion = ComplexDensityDiffusion())
     finally
         isopen(logger.LoggerIo) && close(logger.LoggerIo)
     end

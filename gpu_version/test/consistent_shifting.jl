@@ -56,7 +56,7 @@ end
 if CUDA.functional()
     @testset "ConsistentShifting exact ALE pair-flux parity (2D/3D, Float32/Float64, partitioned/unpartitioned)" begin
         for D in (2, 3), T in (Float32, Float64), partitioned in (false, true)
-            c = SimulationConstants{T}(D; dx = T(0.05), ρ₀ = T(1000.0), c₀ = T(20.0), g = zero(T), α = zero(T))
+            c = SimulationConstants{T}(D; dx = T(0.05), ρ₀ = T(1000.0), c₀ = T(20.0), g = zero(T))
             k = SPHKernelInstance{D, T}(WendlandC2(); h = T(1.5 * 0.05))
             p1 = SVector{D, Float64}(ntuple(d -> d == 1 ? 0.50 : 0.50, D))
             p2 = SVector{D, Float64}(ntuple(d -> d == 1 ? 0.54 : 0.50, D))
@@ -158,7 +158,7 @@ if CUDA.functional()
             push!(pos, SVector(x, y)); push!(vel, SVector{2, Float32}(u, v))
             push!(rho, Float32(ρ0 * (1.0 + 7.0 * p / (ρ0 * c0^2))^(1 / 7)))
         end
-        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = ρ0, g = 0.0, c₀ = c0, ν₀ = ν, α = 0.0, δᵩ = 0.1, CFL = 0.2)
+        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = ρ0, g = 0.0, c₀ = c0, δᵩ = 0.1, CFL = 0.2)
         k = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(2.0 * dx))
         geom = [SPHGeometry{2, Float32}(Particles = particle_struct_array(pos, c.ρ₀; Velocity = vel, Density = rho), GroupMarker = 1, Type = Fluid)]
 
@@ -176,7 +176,7 @@ if CUDA.functional()
                 res = try
                     redirect_stdout(devnull) do
                         RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
-                            SimLogger = logger, SimParticles = host, SimViscosity = Laminar(),
+                            SimLogger = logger, SimParticles = host, SimViscosity = Laminar(ν₀ = ν),
                             SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(), SimTimeStepping = scheme)
                     end
                 finally
@@ -212,7 +212,7 @@ if CUDA.functional()
             logger_dual = SimulationLogger(save)
             try
                 @test_throws ArgumentError RunSimulation(SimGeometry = geom, SimMetaData = meta_dual, SimConstants = c, SimKernel = k,
-                    SimLogger = logger_dual, SimParticles = host_dual, SimViscosity = Laminar(),
+                    SimLogger = logger_dual, SimParticles = host_dual, SimViscosity = Laminar(ν₀ = ν),
                     SimDensityDiffusion = ZeroDensityDiffusion(), SimTimeStepping = DualSPHysicsSymplectic())
             finally
                 isopen(logger_dual.LoggerIo) && close(logger_dual.LoggerIo)
@@ -223,7 +223,7 @@ if CUDA.functional()
     @testset "ConsistentShifting free-surface normal projection (Sun et al. 2019 Eq. 20–21)" begin
         # 2D slab of fluid above a 4-layer solid floor plus one isolated splash particle in air.
         dx = 0.02
-        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, α = 0.02, δᵩ = 0.1)
+        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, δᵩ = 0.1)
         k = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx))
         wall_pos = SVector{2, Float64}[]
         fluid_pos = SVector{2, Float64}[]
@@ -302,7 +302,7 @@ if CUDA.functional()
         # End-to-end 2D free-surface dam-break smoke run with ConsistentShifting (default free_surface=true) + TIC.
         mktempdir() do save
             dx_db = 0.02
-            c_db = SimulationConstants{Float32}(2; dx = dx_db, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, α = 0.02, δᵩ = 0.1, CFL = 0.2)
+            c_db = SimulationConstants{Float32}(2; dx = dx_db, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, δᵩ = 0.1, CFL = 0.2)
             k_db = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx_db))
             w_pts = SVector{2, Float64}[]
             f_pts = SVector{2, Float64}[]
@@ -324,7 +324,7 @@ if CUDA.functional()
             res_db = try
                 redirect_stdout(devnull) do
                     RunSimulation(SimGeometry = geom_db, SimMetaData = meta_db, SimConstants = c_db, SimKernel = k_db,
-                        SimLogger = logger_db, SimParticles = host_db, SimViscosity = ArtificialViscosity(),
+                        SimLogger = logger_db, SimParticles = host_db, SimViscosity = ArtificialViscosity(α = 0.02),
                         SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
                 end
             finally
@@ -340,7 +340,7 @@ if CUDA.functional()
 
         # 3D free-surface normal projection check (interior exact, free-surface normal eliminated, splash zeroed).
         dx3 = 0.04
-        c3 = SimulationConstants{Float32}(3; dx = dx3, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, α = 0.02, δᵩ = 0.1)
+        c3 = SimulationConstants{Float32}(3; dx = dx3, ρ₀ = 1000.0, c₀ = 20.0, g = 9.81, δᵩ = 0.1)
         k3 = SPHKernelInstance{3, Float32}(WendlandC2(); h = Float32(1.5 * dx3))
         w3 = SVector{3, Float64}[]; f3 = SVector{3, Float64}[]
         for kz in -3:-1, j in 0:10, i in 0:10; push!(w3, SVector(i * dx3, j * dx3, kz * dx3)); end

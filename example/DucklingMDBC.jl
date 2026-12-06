@@ -4,7 +4,7 @@ let
     Dimensions = 3
     FloatType  = Float64
     
-    SimConstantsWedge = SimulationConstants{FloatType}(dx=0.01,c₀=23.43842998154953, δᵩ = 0.1, CFL=0.2, α=0.02, m₀=0.001)
+    SimConstantsWedge = SimulationConstants{FloatType}(dx=0.01,c₀=23.43842998154953, δᵩ = 0.1, CFL=0.2, m₀=0.001)
 
     # Assuming SimConstantsWedge is defined somewhere else with the field `dx`
     FixedBoundary = Geometry{Dimensions, FloatType}(
@@ -42,7 +42,7 @@ let
     )
 
     SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); dx = SimConstantsWedge.dx, k = 1.5)
-    SimViscosity        = ArtificialViscosity()
+    SimViscosity        = ArtificialViscosity(α = 0.02)
     SimDensityDiffusion = LinearDensityDiffusion()
 
     SimLogger = SimulationLogger(SimMetaDataWedge.SaveLocation)

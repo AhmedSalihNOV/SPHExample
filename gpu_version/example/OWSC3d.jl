@@ -23,9 +23,9 @@ let
         weights = Dict(15 => 0.461),details = Dict(15 => flap))
     SimRigidBodyDynamics = RigidBodyDynamics(Joints = (
         HingeJoint(15;Anchor = (0,0,0),Axis = (0,1,0),Stiffness = 15,Damping = 100),),Iterations = iterations)
-    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*378385.71429/1000),α = 0.01,CFL = 0.2)
+    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*378385.71429/1000),CFL = 0.2)
     SimKernel = SPHKernelInstance{Dimensions,FloatType}(WendlandC2();h = FloatType(1.2sqrt(3)*dx),η² = FloatType((0.1*1.2sqrt(3)*dx)^2))
-    SimViscosity = ArtificialViscosity(boundary_factor = 0)
+    SimViscosity = ArtificialViscosity(α = 0.01; boundary_factor = 0)
     SimDensityDiffusion = FourtakasDensityDiffusion()
     SimMotion,piston_state = regular_piston_motion(20,Val(Dimensions);height = 0.15,period = 2.,depth = 1.3,
         duration = simulation_time,ramp_periods = 1)

@@ -405,9 +405,18 @@ constants_3d = SimulationConstants{Float32}(3; ρ₀ = 1000, dx = 0.02) # m₀ =
 The 2D convention assumes unit out-of-plane depth (one metre in SI units).
 Only dimensions 2 and 3 are supported. An explicit `m₀` overrides the default;
 all other keywords work as before. The existing keyword-only constructor,
-`SimulationConstants{T}(; ...)`, retains its 2D mass default. The dimension-aware
-constructor returns the same `SimulationConstants{T}` type and selects only
-the default mass; use the same dimension for the geometry, kernel and metadata.
+`SimulationConstants{T}(; ...)`, retains its 2D mass default. The dimension-aware constructor returns the same `SimulationConstants{T}` type
+and selects only the default mass; use the same dimension for the geometry,
+kernel and metadata.
+
+Viscosity parameters belong to the chosen `SPHViscosity` model rather than
+`SimulationConstants` (`ArtificialViscosity(α = 0.01; boundary_factor = 1)` or
+`alpha`, `Laminar(ν₀ = 1e-6)` or `ν` / `nu`, and `LaminarSPS(ν₀ = 1e-6;
+SmagorinskyConstant = 0.12, BlinConstant = 0.0066)`). On the GPU, `launch_interactions!`
+converts the active model to the kernel's working float type on the host so
+`Float32` CUDA kernels receive pure `Float32` parameters without FP64
+conversions, while `SimulationConstants` drops unused viscosity fields across
+all device kernels.
 
 Run the constructor regressions without a GPU from the repository root:
 

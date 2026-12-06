@@ -27,5 +27,5 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_10/Sloshi
 
 ## Physical notes
 
-- Water cases (`Re ≈ 9.8 × 10⁴`) use `ArtificialViscosity()` (`α = 0.02`, `c₀ = 20 √(gH)`) and `ComplexDensityDiffusion()`; sunflower-oil cases (`Re ≈ 1,748`, `ν₀ = 5 × 10⁻⁵ m²/s`) use `LaminarSPS()`.
+- Water cases (`Re ≈ 9.8 × 10⁴`) use `ArtificialViscosity(α = 0.02)` (`c₀ = 20 √(gH)`) and `ComplexDensityDiffusion()`; sunflower-oil cases (`Re ≈ 1,748`) use `LaminarSPS(ν₀ = 5e-5)`.
 - Because the physical CEHINAV-UPM tank has a narrow `1x = 62 mm` breadth, 2D oil simulations omit front/back plexiglass wall Stokes boundary-layer drag and therefore predict stronger, earlier impacts than the `1x` experiment (as also noted in the SPHERIC Test 10 specification and published DualSPHysics/Suna 2D benchmarks).

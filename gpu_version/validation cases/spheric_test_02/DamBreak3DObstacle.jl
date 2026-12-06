@@ -41,8 +41,6 @@ let
         ρ₀ = 1000.0,
         g = 9.81,
         c₀ = 16.0 * sqrt(9.81 * dam_z),
-        ν₀ = 1e-6,
-        α = 0.01,
         δᵩ = 0.1,
         CFL = 0.2,
     )
@@ -162,7 +160,7 @@ let
         OpenLogFile = true,
     )
 
-    SimViscosity = ArtificialViscosity(; boundary_factor = 0.0)
+    SimViscosity = ArtificialViscosity(α = 0.01; boundary_factor = 0.0)
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

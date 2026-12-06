@@ -27,7 +27,7 @@ let
         throw(ArgumentError("simulation_time and output_interval must be finite and positive"))
 
     SimConstants = SimulationConstants{FloatType}(Dimensions;
-        dx = dx, ρ₀ = 1000, g = 9.81, c₀ = 100, α = 0.01, CFL = 0.2)
+        dx = dx, ρ₀ = 1000, g = 9.81, c₀ = 100, CFL = 0.2)
 
     # GenCase clips the box to pointmin=(4,0.5,-0.1), pointmax=(6,9.5,7.5).
     # Only its bottom is sampled; the upper x/y bounds are exclusive.
@@ -74,7 +74,7 @@ let
         GPUClipTimeStepToOutput = true,
     )
     SimKernel           = SPHKernelInstance{Dimensions,FloatType}(WendlandC2(); h = FloatType(sqrt(3)*dx))
-    SimViscosity        = ArtificialViscosity()
+    SimViscosity        = ArtificialViscosity(α = 0.01)
     SimDensityDiffusion = ZeroDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

@@ -37,7 +37,8 @@ function rz_flow_case(; dx = 0.005, duration = 9.0, visualize = true,
     water_bottom, water_level = extrema(last, water)
     constants = SimulationConstants{Float32}(2;
         dx, ρ₀ = 1000, g = 9.81,
-        c₀ = 20sqrt(9.81 * (water_level - water_bottom)), α = 0.05, CFL = 0.2)
+        c₀ = 20sqrt(9.81 * (water_level - water_bottom)), CFL = 0.2)
+    viscosity = ArtificialViscosity(α = 0.05)
     density(points) = hydrostatic_density(points, constants; water_level)
     geometry = [
         SPHGeometry{2,Float32}(walls; Density = density(walls),
@@ -66,5 +67,5 @@ function rz_flow_case(; dx = 0.005, duration = 9.0, visualize = true,
     # DualSPHysics uses eta² = (0.1h)², rather than the package default.
     kernel = SPHKernelInstance{2,Float32}(WendlandC2();
         h = Float32(smoothing_length), η² = Float32((0.1 * smoothing_length)^2))
-    return (; geometry, constants, metadata, kernel, relaxation)
+    return (; geometry, constants, metadata, kernel, viscosity, relaxation)
 end

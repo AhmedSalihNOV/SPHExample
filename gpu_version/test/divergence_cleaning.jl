@@ -51,7 +51,7 @@ function fixture(D,T; double_position = true,cache = false,fuse = false,backgrou
     host.Type[2] = Frozen
     host.Type[3] = Moving
     host.Type[4] = Floating
-    constants = SimulationConstants{T}(D; dx,c₀=20,g=0,α=0,CFL=0.2,BackgroundPressure=background_pressure)
+    constants = SimulationConstants{T}(D; dx,c₀=20,g=0,CFL=0.2,BackgroundPressure=background_pressure)
     kernel = SPHKernelInstance{D,T}(WendlandC2(); dx)
     gpu = upload_particles(host,metadata)
     support = GPUSupportArrays{D,T}(gpu,metadata; fuse_predictor=fuse)
@@ -213,7 +213,7 @@ if CUDA.functional()
         sup = GPUSupportArrays{2,T}(n; periodic=true,cache_interaction_fields=true,shifting=false)
         cl = CellListWorkspace{2,T}(n; periodicity=metadata.Periodicity)
         kernel = SPHKernelInstance{2,T}(WendlandC2(); dx)
-        constants = SimulationConstants{T}(2; dx,c₀=c0,g=0,α=0)
+        constants = SimulationConstants{T}(2; dx,c₀=c0,g=0)
         scalar = DC.CleaningWorkspace(DivergenceCleaning(sigma=0.05),n,T)
         DR.rebuild_cell_list!(gpu,cl,kernel.H⁻¹; support=sup,kernel)
         fill!(sup.InvDensity,1/rho)
@@ -259,7 +259,7 @@ if CUDA.functional()
     end
 
     function moving_square_smoke_case(; dx=0.1, duration=0.12, interval=0.04, save, graph=true, cfl=0.1)
-        constants = SimulationConstants{Float32}(2; dx, ρ₀=1000.0, g=0.0, c₀=40.0, ν₀=0.01, α=0.0, δᵩ=0.1, CFL=cfl)
+        constants = SimulationConstants{Float32}(2; dx, ρ₀=1000.0, g=0.0, c₀=40.0, δᵩ=0.1, CFL=cfl)
         kernel = SPHKernelInstance{2,Float32}(WendlandC2(); h=Float32(sqrt(2)*dx))
         nx, ny = round(Int, 10.0 / dx), round(Int, 5.0 / dx)
         bx0, by0, bn = round(Int, 1.0 / dx), round(Int, 2.0 / dx), round(Int, 1.0 / dx)
@@ -308,7 +308,7 @@ if CUDA.functional()
             redirect_stdout(io) do
                 try
                     RunSimulation(SimGeometry=case.geometry,SimMetaData=case.metadata,SimConstants=case.constants,
-                        SimKernel=case.kernel,SimLogger=logger,SimParticles=host,SimViscosity=Laminar(),
+                        SimKernel=case.kernel,SimLogger=logger,SimParticles=host,SimViscosity=Laminar(ν₀=0.01),
                         SimDensityDiffusion=ZeroGravityLinearDensityDiffusion(),SimTimeStepping=SymplecticTimeStepping(),
                         SimMotion=case.motion,SimDivergenceCleaning=cleaning)
                 finally
@@ -360,7 +360,7 @@ if CUDA.functional()
                 metadata = SimulationMetaData{D,T,NoShifting,NoKernelOutput,B,NoLog}(
                     SimulationName="CleaningWall",SaveLocation=directory,SimulationTime=0.0002,
                     OutputTimes=[0.0002],VisualizeInParaview=false,OpenLogFile=false,GPUUseGraph=true)
-                constants = SimulationConstants{T}(D; dx=0.04,c₀=20,g=0,α=0)
+                constants = SimulationConstants{T}(D; dx=0.04,c₀=20,g=0)
                 kernel = SPHKernelInstance{D,T}(WendlandC2(); dx=constants.dx)
                 host = AllocateDataStructures(geometry,metadata)
                 logger = SimulationLogger(directory)
@@ -393,7 +393,7 @@ if CUDA.functional()
                 SimulationName="CleaningPeriodic",SaveLocation=directory,SimulationTime=0.02,OutputTimes=[0.02],
                 VisualizeInParaview=false,OpenLogFile=false,GPUDoublePosition=true,GPUUseGraph=true,
                 GPUClipTimeStepToOutput=true,GPUPeriodicImages=false,Periodicity=PeriodicBoundary{2,Float64}(1; min=0,max=1))
-            constants = SimulationConstants{Float32}(2; dx=0.05,c₀=20,g=0,α=0)
+            constants = SimulationConstants{Float32}(2; dx=0.05,c₀=20,g=0)
             kernel = SPHKernelInstance{2,Float32}(WendlandC2(); dx=constants.dx)
             host = AllocateDataStructures(geometry,metadata)
             logger = SimulationLogger(directory)

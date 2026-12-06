@@ -442,9 +442,9 @@ if CUDA.functional()
         function run_3d_vr(; fast::Bool, async::Bool)
             dx_c = 0.08f0
             dx_f = 0.04f0
-            c_c = SimulationConstants{Float32}(3; dx = dx_c, ρ₀ = 1000f0, g = 9.81f0, c₀ = 20f0, CFL = 0.2f0, ν₀ = 1f-6, δᵩ = 0.1f0)
+            c_c = SimulationConstants{Float32}(3; dx = dx_c, ρ₀ = 1000f0, g = 9.81f0, c₀ = 20f0, CFL = 0.2f0, δᵩ = 0.1f0)
             k_c = SPHKernelInstance{3,Float32}(WendlandC2(); h = dx_c)
-            c_f = SimulationConstants{Float32}(3; dx = dx_f, ρ₀ = 1000f0, g = 9.81f0, c₀ = 20f0, CFL = 0.2f0, ν₀ = 1f-6, δᵩ = 0.1f0)
+            c_f = SimulationConstants{Float32}(3; dx = dx_f, ρ₀ = 1000f0, g = 9.81f0, c₀ = 20f0, CFL = 0.2f0, δᵩ = 0.1f0)
             k_f = SPHKernelInstance{3,Float32}(WendlandC2(); h = dx_f)
             region3 = VariableResolutionBox((-0.24, -0.24, -0.24), (0.24, 0.24, 0.24))
             function make_3d_box(dx, lo, hi, wall_z)

@@ -17,7 +17,7 @@ Base.include(expr -> expr isa Expr && expr.head === :call && first(expr.args) ==
     @test case.periodicity.upper ≈ 0.801
     @test case.periodicity.translation ≈ SVector(-0.812, 0.3)
     @test isempty(intersect(Set(case.sampled[1].positions), Set(case.sampled[2].positions)))
-    @test case.constants.α == 0.2f0
+    @test case.viscosity.α == 0.2
     @test case.constants.c₀ ≈ 15.5347f0 rtol = 1e-4
 end
 
@@ -437,7 +437,7 @@ if CUDA.functional()
         pos = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for j in 0:N-1 for i in 0:N-1]
         v0 = SVector{2, Float32}(1.0f0, 0.7f0)
         vel = fill(v0, length(pos))
-        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0, ν₀ = 0.01, α = 0.0, δᵩ = 0.1, CFL = 0.2)
+        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0, δᵩ = 0.1, CFL = 0.2)
         k = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * sqrt(2) * dx))
         geom = [SPHGeometry{2, Float32}(Particles = particle_struct_array(pos, c.ρ₀; Velocity = vel), GroupMarker = 1, Type = Fluid)]
         pbox = PeriodicBox{2}((0.0, 0.0), (1.0, 1.0))
@@ -451,7 +451,7 @@ if CUDA.functional()
             res = try
                 redirect_stdout(devnull) do
                     RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
-                        SimLogger = logger, SimParticles = host, SimViscosity = Laminar(),
+                        SimLogger = logger, SimParticles = host, SimViscosity = Laminar(ν₀ = 0.01),
                         SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
                 end
             finally

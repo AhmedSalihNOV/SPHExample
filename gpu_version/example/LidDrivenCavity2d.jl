@@ -115,7 +115,7 @@ function run_lid_driven_cavity_2d(;
         SimKernel = kernel,
         SimLogger = logger,
         SimParticles = particles,
-        SimViscosity = Laminar(),
+        SimViscosity = lid_driven_cavity_2d_viscosity(),
         SimDensityDiffusion = density_diffusion ? ZeroGravityLinearDensityDiffusion() :
                               ZeroDensityDiffusion(),
         SimTimeStepping = SymplecticTimeStepping(),
@@ -184,10 +184,17 @@ function lid_driven_cavity_2d_constants(
         ρ₀,
         g = zero(T),
         c₀ = T(LID_CAVITY_SOUND_SPEED),
-        ν₀ = μ / ρ₀,
         CFL = T(0.2),
     )
 end
+
+"""
+    lid_driven_cavity_2d_viscosity()
+
+Kinematic viscosity model for the Re = 100 lid-driven cavity:
+`ν₀ = μ / ρ₀ = 0.01 m²/s`.
+"""
+lid_driven_cavity_2d_viscosity() = Laminar(ν₀ = LID_CAVITY_DYNAMIC_VISCOSITY / LID_CAVITY_DENSITY)
 
 """
     lid_driven_cavity_ghost_node(x, dx; side_length = 1.0)

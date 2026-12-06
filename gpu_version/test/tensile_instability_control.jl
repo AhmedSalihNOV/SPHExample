@@ -31,7 +31,7 @@ if CUDA.functional()
     @testset "TIC exact pair-force parity (interior activation and free-surface suppression)" begin
         for D in (2, 3), T in (Float32, Float64), partitioned in (false, true)
             dx = 0.05
-            c = SimulationConstants{T}(D; dx = T(dx), ρ₀ = T(1000.0), c₀ = T(20.0), g = zero(T), α = zero(T))
+            c = SimulationConstants{T}(D; dx = T(dx), ρ₀ = T(1000.0), c₀ = T(20.0), g = zero(T))
             k = SPHKernelInstance{D, T}(WendlandC2(); h = T(1.5 * dx))
             # Build a small lattice so center particles are interior (λ_min(B) >= 0.75)
             # while boundary-layer particles are on a free surface (λ_min(B) < 0.75).
@@ -145,7 +145,7 @@ if CUDA.functional()
             push!(pos, SVector(x, y)); push!(vel, SVector{2, Float32}(u, v))
             push!(rho, Float32(ρ0 * (1.0 + 7.0 * p / (ρ0 * c0^2))^(1 / 7)))
         end
-        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = ρ0, g = 0.0, c₀ = c0, ν₀ = ν, α = 0.0, δᵩ = 0.1, CFL = 0.2)
+        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = ρ0, g = 0.0, c₀ = c0, δᵩ = 0.1, CFL = 0.2)
         k = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(2.0 * dx))
         geom = [SPHGeometry{2, Float32}(Particles = particle_struct_array(pos, c.ρ₀; Velocity = vel, Density = rho), GroupMarker = 1, Type = Fluid)]
 
@@ -161,7 +161,7 @@ if CUDA.functional()
             res = try
                 redirect_stdout(devnull) do
                     RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
-                        SimLogger = logger, SimParticles = host, SimViscosity = Laminar(),
+                        SimLogger = logger, SimParticles = host, SimViscosity = Laminar(ν₀ = ν),
                         SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
                 end
             finally
@@ -181,7 +181,7 @@ if CUDA.functional()
             logger_dual = SimulationLogger(save)
             try
                 @test_throws ArgumentError RunSimulation(SimGeometry = geom, SimMetaData = meta_dual, SimConstants = c, SimKernel = k,
-                    SimLogger = logger_dual, SimParticles = host_dual, SimViscosity = Laminar(),
+                    SimLogger = logger_dual, SimParticles = host_dual, SimViscosity = Laminar(ν₀ = ν),
                     SimDensityDiffusion = ZeroDensityDiffusion(), SimTimeStepping = DualSPHysicsSymplectic())
             finally
                 isopen(logger_dual.LoggerIo) && close(logger_dual.LoggerIo)

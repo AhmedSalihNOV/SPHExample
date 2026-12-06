@@ -88,7 +88,7 @@ end
 
 function dambreak_2d_mdbc(::Type{T}, save) where {T}
     D = 2
-    consts = SimulationConstants{T}(dx=0.01, c₀=88.14487860902641, δᵩ=0.1, CFL=0.5, α=0.01)
+    consts = SimulationConstants{T}(dx=0.01, c₀=88.14487860902641, δᵩ=0.1, CFL=0.5)
     geom = [
         SPHGeometry{D,T}(CSVFile=inputpath("dam_break_2d", "DamBreak2d_Dp0.02_MDBC_Bound_ThreeLayers.csv"),
                       GroupMarker=1, Type=Fixed),
@@ -100,14 +100,14 @@ function dambreak_2d_mdbc(::Type{T}, save) where {T}
         ExportSingleVTKHDF=true, ExportGridCells=false)
     return (SimGeometry=geom, SimMetaData=meta, SimConstants=consts,
             SimKernel=SPHKernelInstance{D,T}(WendlandC2(); dx=consts.dx),
-            SimViscosity=ArtificialViscosity(), SimDensityDiffusion=LinearDensityDiffusion(),
+            SimViscosity=ArtificialViscosity(α=0.01), SimDensityDiffusion=LinearDensityDiffusion(),
             SimTimeStepping=BENCH_TIME_STEPPING,
             ParticleNormalsPath=inputpath("dam_break_2d", "DamBreak2d_Dp0.02_MDBC_GhostNodes_ThreeLayers.csv"))
 end
 
 function moving_square_2d(::Type{T}, save; dx = 0.04) where {T}
     D = 2
-    consts = SimulationConstants{T}(dx=dx, c₀=28, δᵩ=0.1, g=0, Cb=112000, α=1e-6, CFL=0.2)
+    consts = SimulationConstants{T}(dx=dx, c₀=28, δᵩ=0.1, g=0, Cb=112000, CFL=0.2)
     geom = [
         SPHGeometry{D,T}(CSVFile=inputpath("moving_square_2d", "MovingSquare_Dp$(dx)_Fixed.csv"),
                       GroupMarker=1, Type=Fixed),
@@ -123,14 +123,14 @@ function moving_square_2d(::Type{T}, save; dx = 0.04) where {T}
         ExportSingleVTKHDF=true, ExportGridCells=false)
     return (SimGeometry=geom, SimMetaData=meta, SimConstants=consts,
             SimKernel=SPHKernelInstance{D,T}(WendlandC2(); dx=consts.dx, k=T(sqrt(2))),
-            SimViscosity=LaminarSPS(), SimDensityDiffusion=ZeroGravityLinearDensityDiffusion(),
+            SimViscosity=LaminarSPS(ν₀=1e-6), SimDensityDiffusion=ZeroGravityLinearDensityDiffusion(),
             SimTimeStepping=BENCH_TIME_STEPPING,
             ParticleNormalsPath=nothing)
 end
 
 function dambreak_3d(::Type{T}, save; dx = 0.02) where {T}
     D = 3
-    consts = SimulationConstants{T}(dx=dx, c₀=33.14, α=0.1, m₀=1000*dx^3, CFL=0.2)
+    consts = SimulationConstants{T}(dx=dx, c₀=33.14, m₀=1000*dx^3, CFL=0.2)
     geom = [
         SPHGeometry{D,T}(CSVFile=inputpath("dam_break_3d", "DamBreak3d_Dp$(dx)_Bound.csv"),
                       GroupMarker=1, Type=Fixed),
@@ -142,14 +142,14 @@ function dambreak_3d(::Type{T}, save; dx = 0.02) where {T}
         ExportSingleVTKHDF=true, ExportGridCells=false)
     return (SimGeometry=geom, SimMetaData=meta, SimConstants=consts,
             SimKernel=SPHKernelInstance{D,T}(WendlandC2(); h=T(sqrt(3*dx^2))),
-            SimViscosity=ArtificialViscosity(), SimDensityDiffusion=LinearDensityDiffusion(),
+            SimViscosity=ArtificialViscosity(α=0.1), SimDensityDiffusion=LinearDensityDiffusion(),
             SimTimeStepping=BENCH_TIME_STEPPING,
             ParticleNormalsPath=nothing)
 end
 
 function duckling_3d_mdbc(::Type{T}, save; dx = 0.01) where {T}
     D = 3
-    consts = SimulationConstants{T}(dx=dx, c₀=23.43842998154953, δᵩ=0.1, CFL=0.2, α=0.02,
+    consts = SimulationConstants{T}(dx=dx, c₀=23.43842998154953, δᵩ=0.1, CFL=0.2,
                                     m₀=1000*dx^3)
     geom = [
         SPHGeometry{D,T}(CSVFile=inputpath("case_duckling_mdbc", "CaseDuckling_Dp$(dx)_Bound_MDBC.csv"),
@@ -162,7 +162,7 @@ function duckling_3d_mdbc(::Type{T}, save; dx = 0.01) where {T}
         ExportSingleVTKHDF=true, ExportGridCells=false)
     return (SimGeometry=geom, SimMetaData=meta, SimConstants=consts,
             SimKernel=SPHKernelInstance{D,T}(WendlandC2(); dx=consts.dx, k=T(1.5)),
-            SimViscosity=ArtificialViscosity(), SimDensityDiffusion=LinearDensityDiffusion(),
+            SimViscosity=ArtificialViscosity(α=0.02), SimDensityDiffusion=LinearDensityDiffusion(),
             SimTimeStepping=BENCH_TIME_STEPPING,
             ParticleNormalsPath=inputpath("case_duckling_mdbc", "CaseDuckling_Dp$(dx)_GhostNodes.csv"))
 end

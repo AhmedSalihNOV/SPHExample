@@ -31,7 +31,6 @@ function falling_wedge_case(;
             c₀ = 80,
             γ = 7,
             g = 9.81,
-            α = 0.01,
             δᵩ = 0.1,
             CFL = 0.2,
         )
@@ -72,7 +71,7 @@ function falling_wedge_case(;
         end
         groups
     end
-    return (;geometry,constants,kernels,regions,initial_velocity,body_mass,duration,output_interval,save_location=abspath(save_location))
+    return (;geometry,constants,kernels,viscosity=ArtificialViscosity(α = 0.01; boundary_factor = 1),regions,initial_velocity,body_mass,duration,output_interval,save_location=abspath(save_location))
 end
 
 "Run three coupled GPU levels and save particles, wedge and both moving boxes in one VTKHDF."
@@ -119,7 +118,7 @@ function run_falling_wedge(;particle_reserve=nothing,visualize=true,graphs=true,
         OutputVariables = ["Velocity","Density","Pressure","Type","ID","GroupMarker",
             "Resolution","Spacing","Mass","Owned","IsBuffer"],
     )
-    viscosity = ArtificialViscosity(;boundary_factor=1)
+    viscosity = case.viscosity
     diffusion = FourtakasDensityDiffusion(;full=true)
     stepping = SymplecticTimeStepping()
     damping = (DampingZone((1.0,0.0),(1.5,0.0);rate=100),

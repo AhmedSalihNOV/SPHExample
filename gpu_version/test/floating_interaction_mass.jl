@@ -15,7 +15,7 @@ if CUDA.functional()
                 GroupMarker = 1,Type = Floating,Floating = FloatingDetails{T}(RelativeWeight = 2)),
                 SPHGeometry{D,T}(Particles = particle_struct_array([vector(0.05)],T(1005);Velocity = [vector(-1)]),GroupMarker = 2,Type = Fluid)]
             host = AllocateDataStructures(geometry)
-            constants = SimulationConstants{T}(D;dx = 0.05,g = 0,c₀ = 20,α = 0.02)
+            constants = SimulationConstants{T}(D;dx = 0.05,g = 0,c₀ = 20)
             kernel = SPHKernelInstance{D,T}(WendlandC2();h = T(0.1))
             gpu = upload_particles(host)
             cl = CellListWorkspace{D,T}(length(gpu))
@@ -26,7 +26,7 @@ if CUDA.functional()
                 rate,acceleration = CUDA.zeros(T,2),CUDA.zeros(V,2)
                 K.launch_interactions!(rate,acceleration,nothing,nothing,nothing,nothing,
                     gpu.Position,gpu.Density,gpu.Velocity,gpu.Type,cl.CellStart,gpu.CellID,cl.grid_dev,
-                    S.HostStep(T(0.001),zero(T)),ZeroDensityDiffusion(),ArtificialViscosity(),kernel,constants,
+                    S.HostStep(T(0.001),zero(T)),ZeroDensityDiffusion(),ArtificialViscosity(α = 0.02),kernel,constants,
                     Val(false),Val(false);native_rigid = Val(true),fastmath = false,
                     interaction_mass = custom ? (;values = CuArray(mass),groups = gpu.GroupMarker) : nothing)
                 return Array(rate),Array(acceleration)

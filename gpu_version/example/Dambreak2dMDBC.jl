@@ -20,7 +20,6 @@ function run_dambreak_2d()
         c₀ = 88.14487860902641,
         δᵩ = 0.1,
         CFL = 0.5,
-        α = 0.01,
     )
 
     # Create SPHGeometry instances
@@ -99,11 +98,14 @@ function run_dambreak_2d()
     # Artificial viscosity formulation.
     # using Parameters
     # using LinearAlgebra
-    # struct MyTurbulenceModel <: SPHViscosity end
+    # struct MyTurbulenceModel <: SPHViscosity
+    #     α::Float64
+    # end
     # The densities of the evaluated state and their reciprocals are passed in
     # (ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹); do not read them from SimParticles.
-    # @inline function SPHExampleGPU.compute_viscosity(::MyTurbulenceModel, SimKernel, SimConstants, SimParticles, xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j)
-    #     @unpack ρ₀, m₀, α, γ, g, c₀, δᵩ, Cb, Cb⁻¹, ν₀, dx, SmagorinskyConstant, BlinConstant = SimConstants
+    # @inline function SPHExampleGPU.compute_viscosity(model::MyTurbulenceModel, SimKernel, SimConstants, SimParticles, xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j)
+    #     @unpack ρ₀, m₀, γ, g, c₀, δᵩ, Cb, Cb⁻¹, dx = SimConstants
+    #     α = typeof(m₀)(model.α)
     #     @unpack h, η² = SimKernel
 
     #     invd²η²   =  1.0 / (d² + η²)

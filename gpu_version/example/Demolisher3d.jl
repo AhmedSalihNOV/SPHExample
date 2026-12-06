@@ -27,7 +27,7 @@ let
         throw(ArgumentError("simulation_time and output_interval must be finite and positive"))
 
     SimConstants = SimulationConstants{FloatType}(Dimensions;
-        dx = dx, ρ₀ = 1000, g = 9.81, c₀ = 100, α = 0.01, CFL = 0.2)
+        dx = dx, ρ₀ = 1000, g = 9.81, c₀ = 100, CFL = 0.2)
 
     # The open container occupies [0,11] × [2,8] × [0,3]. Shared edges
     # occur once, giving 67,541 fixed nodes on the five reference faces.
@@ -98,7 +98,7 @@ let
         GPUClipTimeStepToOutput = true,
     )
     SimKernel           = SPHKernelInstance{Dimensions,FloatType}(WendlandC2(); h = FloatType(sqrt(3)*dx))
-    SimViscosity        = ArtificialViscosity()
+    SimViscosity        = ArtificialViscosity(α = 0.01)
     SimDensityDiffusion = ZeroDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

@@ -26,7 +26,7 @@ using LinearAlgebra
     end
 
     @testset "Effective configuration reporting" begin
-        consts = SimulationConstants{Float32}(3; dx = 0.02, c₀ = 33.14, α = 0.1, CFL = 0.2)
+        consts = SimulationConstants{Float32}(3; dx = 0.02, c₀ = 33.14, CFL = 0.2)
         kern = SPHKernelInstance{3, Float32}(WendlandC2(); dx = consts.dx)
         meta = SimulationMetaData{3, Float32}(SimulationName = "TaylorCfg", SaveLocation = tempdir())
         c_ti = effective_configuration(meta, kern, TaylorFourtakasDensityDiffusion(), ArtificialViscosity(); particle_count = 1000)
@@ -41,7 +41,7 @@ using LinearAlgebra
 
     @testset "Pair-level parity (including gamma != 7 fallback)" begin
         for T in (Float32, Float64)
-            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, α = 0.1, CFL = 0.2)
+            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, CFL = 0.2)
             kern = SPHKernelInstance{3, T}(WendlandC2(); dx = consts.dx)
             x = SVector{3, T}(0.015, -0.01, 0.02)
             grad = ∇Wᵢⱼ(kern, norm(x) * kern.h⁻¹, x)
@@ -65,7 +65,7 @@ using LinearAlgebra
             @test c_tay[2] == -c_tay[1]
 
             # Non-7 gamma must fall back to exact power in TaylorFourtakasDensityDiffusion
-            consts_g5 = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, α = 0.1, γ = 5, CFL = 0.2)
+            consts_g5 = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, γ = 5, CFL = 0.2)
             g5_ref = compute_density_diffusion(FourtakasDensityDiffusion(), kern, consts_g5, parts,
                 x, grad, d2, ρi, ρj, inv(ρi), inv(ρj), 1, 2, types)
             g5_tay = compute_density_diffusion(TaylorFourtakasDensityDiffusion(), kern, consts_g5, parts,
@@ -78,7 +78,7 @@ using LinearAlgebra
     if CUDA.functional()
         @testset "End-to-end 3D GPU RunSimulation parity" begin
             T = Float32
-            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, α = 0.1, m₀ = 1000 * 0.02^3, CFL = 0.2)
+            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, m₀ = 1000 * 0.02^3, CFL = 0.2)
             kern = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3 * 0.02^2)))
             wall_pos = SVector{3, Float64}[SVector(x, y, z) for x in 0.0:0.02:0.12 for y in 0.0:0.02:0.12 for z in (-0.02, 0.0)]
             fluid_pos = SVector{3, Float64}[SVector(x, y, z) for x in 0.02:0.02:0.10 for y in 0.02:0.02:0.10 for z in 0.02:0.02:0.10]
@@ -102,7 +102,7 @@ using LinearAlgebra
                 res = RunSimulation(;
                     SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
                     SimKernel = kern, SimLogger = logger, SimParticles = parts,
-                    SimViscosity = ArtificialViscosity(), SimDensityDiffusion = diff_model,
+                    SimViscosity = ArtificialViscosity(α = 0.1), SimDensityDiffusion = diff_model,
                     SimTimeStepping = SymplecticTimeStepping(),
                 )
                 close(logger.LoggerIo)

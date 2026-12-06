@@ -300,7 +300,7 @@ end
     vⱼ::SVector{D, Float32}, ρⱼ::Float32, ρⱼ⁻¹::Float32, Pⱼ::Float32, wallⱼ::Bool, forceⱼ::Bool,
     SimDensityDiffusion, SimViscosity,
     h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     diff_coeff::Float32, hydro_coeff::Float32,
     boundary_visc_factor::Float32, ::Val{UnitBoundaryVisc}, ::Val{TrackSignal}
 ) where {D, UnitBoundaryVisc, TrackSignal}
@@ -338,20 +338,20 @@ end
 
     if forceᵢ | forceⱼ
         Pfac = (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹)
-        if SimViscosity isa ArtificialViscosity
+        if SimViscosity isa Val{ArtificialViscosity}
             visc = 0.0f0
             if v_dot_x < 0.0f0
                 mean_rho = 0.5f0 * (ρᵢ + ρⱼ)
                 mu = h * v_dot_x * inv_d2
-                visc = -m₀ * (-α * c₀ * mu) / mean_rho
+                visc = -m₀ * (-visc_coeff * c₀ * mu) / mean_rho
                 if !UnitBoundaryVisc && (wallᵢ | wallⱼ)
                     visc *= boundary_visc_factor
                 end
             end
             f_vec = ((-m₀ * Pfac + visc) * rf) * xᵢⱼ
-        elseif SimViscosity isa Laminar
+        elseif SimViscosity isa Val{Laminar}
             ∇W = rf * xᵢⱼ
-            term = (4.0f0 * m₀ * ν₀ * (rf * r2)) * inv_d2 / (ρᵢ + ρⱼ)
+            term = (4.0f0 * m₀ * visc_coeff * (rf * r2)) * inv_d2 / (ρᵢ + ρⱼ)
             f_vec = (-m₀ * Pfac) * ∇W + term * vᵢⱼ
         else
             f_vec = (-m₀ * Pfac * rf) * xᵢⱼ
@@ -369,7 +369,7 @@ end
     vⱼ::SVector{D, Float32}, ρⱼ::Float32, ρⱼ⁻¹::Float32, Pⱼ::Float32,
     SimDensityDiffusion, SimViscosity,
     h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     diff_coeff::Float32, hydro_coeff::Float32, ::Val{TrackSignal}
 ) where {D, TrackSignal}
     d = sqrt(r2)
@@ -401,17 +401,17 @@ end
     end
 
     Pfac = (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹)
-    if SimViscosity isa ArtificialViscosity
+    if SimViscosity isa Val{ArtificialViscosity}
         visc = 0.0f0
         if v_dot_x < 0.0f0
             mean_rho = 0.5f0 * (ρᵢ + ρⱼ)
             mu = h * v_dot_x * inv_d2
-            visc = -m₀ * (-α * c₀ * mu) / mean_rho
+            visc = -m₀ * (-visc_coeff * c₀ * mu) / mean_rho
         end
         f_vec = ((-m₀ * Pfac + visc) * rf) * xᵢⱼ
-    elseif SimViscosity isa Laminar
+    elseif SimViscosity isa Val{Laminar}
         ∇W = rf * xᵢⱼ
-        term = (4.0f0 * m₀ * ν₀ * (rf * r2)) * inv_d2 / (ρᵢ + ρⱼ)
+        term = (4.0f0 * m₀ * visc_coeff * (rf * r2)) * inv_d2 / (ρᵢ + ρⱼ)
         f_vec = (-m₀ * Pfac) * ∇W + term * vᵢⱼ
     else
         f_vec = (-m₀ * Pfac * rf) * xᵢⱼ
@@ -426,7 +426,7 @@ end
     vⱼ::SVector{D, Float32}, ρⱼ::Float32, ρⱼ⁻¹::Float32, Pⱼ::Float32,
     SimDensityDiffusion, SimViscosity,
     h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     diff_coeff::Float32, boundary_visc_factor::Float32,
     ::Val{UnitBoundaryVisc}, ::Val{TrackSignal}
 ) where {D, UnitBoundaryVisc, TrackSignal}
@@ -453,20 +453,20 @@ end
     end
 
     Pfac = (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹)
-    if SimViscosity isa ArtificialViscosity
+    if SimViscosity isa Val{ArtificialViscosity}
         visc = 0.0f0
         if v_dot_x < 0.0f0
             mean_rho = 0.5f0 * (ρᵢ + ρⱼ)
             mu = h * v_dot_x * inv_d2
-            visc = -m₀ * (-α * c₀ * mu) / mean_rho
+            visc = -m₀ * (-visc_coeff * c₀ * mu) / mean_rho
             if !UnitBoundaryVisc
                 visc *= boundary_visc_factor
             end
         end
         f_vec = ((-m₀ * Pfac + visc) * rf) * xᵢⱼ
-    elseif SimViscosity isa Laminar
+    elseif SimViscosity isa Val{Laminar}
         ∇W = rf * xᵢⱼ
-        term = (4.0f0 * m₀ * ν₀ * (rf * r2)) * inv_d2 / (ρᵢ + ρⱼ)
+        term = (4.0f0 * m₀ * visc_coeff * (rf * r2)) * inv_d2 / (ρᵢ + ρⱼ)
         f_vec = (-m₀ * Pfac) * ∇W + term * vᵢⱼ
     else
         f_vec = (-m₀ * Pfac * rf) * xᵢⱼ
@@ -482,7 +482,7 @@ end
     vⱼ::SVector{D, Float32}, ρⱼ::Float32, ρⱼ⁻¹::Float32, Pⱼ::Float32,
     SimDensityDiffusion, SimViscosity,
     h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     diff_coeff::Float32, boundary_visc_factor::Float32,
     ::Val{UnitBoundaryVisc}, ::Val{TrackSignal}
 ) where {D, UnitBoundaryVisc, TrackSignal}
@@ -504,20 +504,20 @@ end
     end
 
     Pfac = (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹)
-    if SimViscosity isa ArtificialViscosity
+    if SimViscosity isa Val{ArtificialViscosity}
         visc = 0.0f0
         if v_dot_x < 0.0f0
             mean_rho = 0.5f0 * (ρᵢ + ρⱼ)
             mu = h * v_dot_x * inv_d2
-            visc = -m₀ * (-α * c₀ * mu) / mean_rho
+            visc = -m₀ * (-visc_coeff * c₀ * mu) / mean_rho
             if !UnitBoundaryVisc
                 visc *= boundary_visc_factor
             end
         end
         f_vec = ((-m₀ * Pfac + visc) * rf) * xᵢⱼ
-    elseif SimViscosity isa Laminar
+    elseif SimViscosity isa Val{Laminar}
         ∇W = rf * xᵢⱼ
-        term = (4.0f0 * m₀ * ν₀ * (rf * r2)) * inv_d2 / (ρᵢ + ρⱼ)
+        term = (4.0f0 * m₀ * visc_coeff * (rf * r2)) * inv_d2 / (ρᵢ + ρⱼ)
         f_vec = (-m₀ * Pfac) * ∇W + term * vᵢⱼ
     else
         f_vec = (-m₀ * Pfac * rf) * xᵢⱼ
@@ -538,7 +538,7 @@ end
     AccOut, dρdtI, Position, Velocity, Density, ParticleType, vel_rho, InvDensity, Pressure,
     SimDensityDiffusion, SimViscosity,
     H²::Float32, h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     ρ₀⁻¹::Float32, Cb::Float32, p_bg::Float32, diff_coeff::Float32, hydro_coeff::Float32,
     boundary_visc_factor::Float32, ::Val{UnitBoundaryVisc}, ::Val{HasBg},
     ::Val{BoundaryForces}, ::Val{FrozenParticles}, ::Val{CheckGt}, ::Val{TrackSignal}, ::Val{P}
@@ -579,7 +579,7 @@ end
                             xᵢⱼ, r2, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, wallᵢ, forceᵢ,
                             vⱼ, ρⱼ, ρⱼ⁻¹, Pⱼ, wallⱼ, forceⱼ,
                             SimDensityDiffusion, SimViscosity,
-                            h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, diff_coeff, hydro_coeff,
+                            h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, diff_coeff, hydro_coeff,
                             boundary_visc_factor, Val(UnitBoundaryVisc), Val(TrackSignal))
                         if TrackSignal
                             pr_i = max(pr_i, pr)
@@ -622,7 +622,7 @@ end
     AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
     SimDensityDiffusion, SimViscosity,
     H²::Float32, h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     ρ₀⁻¹::Float32, Cb::Float32, p_bg::Float32, diff_coeff::Float32, hydro_coeff::Float32,
     ::Val{HasBg}, ::Val{TrackSignal}, ::Val{P}
 ) where {D, HasBg, TrackSignal, P}
@@ -657,7 +657,7 @@ end
                     xᵢⱼ, r2, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ,
                     vⱼ, ρⱼ, ρⱼ⁻¹, Pⱼ,
                     SimDensityDiffusion, SimViscosity,
-                    h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, diff_coeff, hydro_coeff, Val(TrackSignal))
+                    h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, diff_coeff, hydro_coeff, Val(TrackSignal))
                 if TrackSignal
                     pr_i = max(pr_i, pr)
                 end
@@ -684,7 +684,7 @@ end
     AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
     SimDensityDiffusion, SimViscosity,
     H²::Float32, h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     ρ₀⁻¹::Float32, Cb::Float32, p_bg::Float32, diff_coeff::Float32,
     boundary_visc_factor::Float32, ::Val{UnitBoundaryVisc}, ::Val{HasBg},
     ::Val{BoundaryForces}, ::Val{TrackSignal}, ::Val{P}
@@ -720,7 +720,7 @@ end
                     xᵢⱼ, r2, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ,
                     vⱼ, ρⱼ, ρⱼ⁻¹, Pⱼ,
                     SimDensityDiffusion, SimViscosity,
-                    h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, diff_coeff,
+                    h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, diff_coeff,
                     boundary_visc_factor, Val(UnitBoundaryVisc), Val(TrackSignal))
                 if TrackSignal
                     pr_i = max(pr_i, pr)
@@ -757,7 +757,7 @@ end
     AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
     SimDensityDiffusion, SimViscosity,
     H²::Float32, h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     ρ₀⁻¹::Float32, Cb::Float32, p_bg::Float32, diff_coeff::Float32,
     boundary_visc_factor::Float32, ::Val{UnitBoundaryVisc}, ::Val{HasBg},
     ::Val{TrackSignal}, ::Val{P}
@@ -794,7 +794,7 @@ end
                     xᵢⱼ, r2, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ,
                     vⱼ, ρⱼ, ρⱼ⁻¹, Pⱼ,
                     SimDensityDiffusion, SimViscosity,
-                    h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, diff_coeff,
+                    h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, diff_coeff,
                     boundary_visc_factor, Val(UnitBoundaryVisc), Val(TrackSignal))
                 if TrackSignal
                     pr_i = max(pr_i, pr)
@@ -833,7 +833,7 @@ function symmetric_interaction_kernel!(
     ParticleType, CellStart, CellID, gridarg, step,
     SimDensityDiffusion, SimViscosity,
     H²::Float32, h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     ρ₀::Float32, ρ₀⁻¹::Float32, Cb::Float32, p_bg::Float32,
     diff_coeff::Float32, hydro_coeff::Float32,
     InvDensity, Pressure, vel_rho, n::Int32,
@@ -909,7 +909,7 @@ function symmetric_interaction_kernel!(
             xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, wallᵢ, forceᵢ, p, l, sub_mask,
             AccOut, dρdtI, Position, Velocity, Density, ParticleType, vel_rho, InvDensity, Pressure,
             SimDensityDiffusion, SimViscosity,
-            H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
+            H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
             boundary_visc_factor, Val(UnitBoundaryVisc), Val(HasBg),
             Val(BoundaryForces), Val(FrozenParticles), Val(true), track_signal, Val(P))
 
@@ -926,7 +926,7 @@ function symmetric_interaction_kernel!(
                     xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, wallᵢ, forceᵢ, p, l, sub_mask,
                     AccOut, dρdtI, Position, Velocity, Density, ParticleType, vel_rho, InvDensity, Pressure,
                     SimDensityDiffusion, SimViscosity,
-                    H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
+                    H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
                     boundary_visc_factor, Val(UnitBoundaryVisc), Val(HasBg),
                     Val(BoundaryForces), Val(FrozenParticles), Val(false), track_signal, Val(P))
             end
@@ -946,7 +946,7 @@ function symmetric_interaction_kernel!(
                         xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, wallᵢ, forceᵢ, p, l, sub_mask,
                         AccOut, dρdtI, Position, Velocity, Density, ParticleType, vel_rho, InvDensity, Pressure,
                         SimDensityDiffusion, SimViscosity,
-                        H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
+                        H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
                         boundary_visc_factor, Val(UnitBoundaryVisc), Val(HasBg),
                         Val(BoundaryForces), Val(FrozenParticles), Val(false), track_signal, Val(P))
                 end
@@ -979,7 +979,7 @@ function symmetric_partitioned_ff_kernel!(
     FluidCellStart, n_fluid_dev, CellID, gridarg, step,
     SimDensityDiffusion, SimViscosity,
     H²::Float32, h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     ρ₀::Float32, ρ₀⁻¹::Float32, Cb::Float32, p_bg::Float32,
     diff_coeff::Float32, hydro_coeff::Float32,
     InvDensity, Pressure, vel_rho,
@@ -1061,7 +1061,7 @@ function symmetric_partitioned_ff_kernel!(
                         xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, p, l, sub_mask,
                         AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
                         SimDensityDiffusion, SimViscosity,
-                        H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
+                        H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
                         Val(HasBg), track_signal, Val(P))
                 end
             else
@@ -1083,7 +1083,7 @@ function symmetric_partitioned_ff_kernel!(
                             xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, p, l, sub_mask,
                             AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
                             SimDensityDiffusion, SimViscosity,
-                            H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
+                            H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
                             Val(HasBg), track_signal, Val(P))
                     end
                 end
@@ -1113,7 +1113,7 @@ function symmetric_partitioned_fw_kernel!(
     WallCellStart, WallRowMask, n_fluid_dev, CellID, gridarg, step,
     SimDensityDiffusion, SimViscosity,
     H²::Float32, h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     ρ₀::Float32, ρ₀⁻¹::Float32, Cb::Float32, p_bg::Float32,
     diff_coeff::Float32,
     InvDensity, Pressure, vel_rho,
@@ -1203,7 +1203,7 @@ function symmetric_partitioned_fw_kernel!(
                             xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, p, l, sub_mask,
                             AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
                             SimDensityDiffusion, SimViscosity,
-                            H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff,
+                            H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff,
                             boundary_visc_factor, Val(UnitBoundaryVisc), Val(HasBg),
                             Val(BoundaryForces), track_signal, Val(P))
                     end
@@ -1220,7 +1220,7 @@ function symmetric_partitioned_fw_kernel!(
                             xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, p, l, sub_mask,
                             AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
                             SimDensityDiffusion, SimViscosity,
-                            H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff,
+                            H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff,
                             boundary_visc_factor, Val(UnitBoundaryVisc), Val(HasBg),
                             Val(BoundaryForces), track_signal, Val(P))
                     end
@@ -1248,7 +1248,7 @@ function symmetric_partitioned_wall_wall_kernel!(
     WallCellStart, n_fluid_dev, CellID, gridarg, step,
     SimDensityDiffusion, SimViscosity,
     H::Float32, H⁻¹::Float32, H²::Float32, h::Float32, h⁻¹::Float32, η²::Float32, αD_grad::Float32,
-    m₀::Float32, c₀::Float32, α::Float32, ν₀::Float32,
+    m₀::Float32, c₀::Float32, visc_coeff::Float32,
     ρ₀::Float32, ρ₀⁻¹::Float32, Cb::Float32, p_bg::Float32,
     diff_coeff::Float32,
     InvDensity, Pressure, vel_rho, cell_overflow, n::Int32,
@@ -1336,7 +1336,7 @@ function symmetric_partitioned_wall_wall_kernel!(
                         xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, p, l, sub_mask,
                         AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
                         SimDensityDiffusion, SimViscosity,
-                        H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff,
+                        H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff,
                         boundary_visc_factor, Val(UnitBoundaryVisc), Val(HasBg),
                         track_signal, Val(P))
                 end
@@ -1359,7 +1359,7 @@ function symmetric_partitioned_wall_wall_kernel!(
                             xᵢ, vᵢ, ρᵢ, ρᵢ⁻¹, Pᵢ, p, l, sub_mask,
                             AccOut, dρdtI, Position, Velocity, Density, vel_rho, InvDensity, Pressure,
                             SimDensityDiffusion, SimViscosity,
-                            H², h, h⁻¹, η², αD_grad, m₀, c₀, α, ν₀, ρ₀⁻¹, Cb, p_bg, diff_coeff,
+                            H², h, h⁻¹, η², αD_grad, m₀, c₀, visc_coeff, ρ₀⁻¹, Cb, p_bg, diff_coeff,
                             boundary_visc_factor, Val(UnitBoundaryVisc), Val(HasBg),
                             track_signal, Val(P))
                     end
@@ -1417,6 +1417,9 @@ function launch_symmetric_interactions!(
     thr = threads >= 32 && threads % 32 == 0 ? Int(threads) : SYMMETRIC_DEFAULT_THREADS
     boundary_visc_factor = SimViscosity isa ArtificialViscosity ? Float32(SimViscosity.boundary_factor) : 1.0f0
     unit_bvisc = Val(boundary_visc_factor == 1.0f0)
+    visc_tag = Val(typeof(SimViscosity))
+    visc_coeff = SimViscosity isa ArtificialViscosity ? Float32(SimViscosity.α) :
+                 SimViscosity isa Laminar ? Float32(SimViscosity.ν₀) : 0.0f0
     ρ₀ = Float32(SimConstants.ρ₀)
     ρ₀⁻¹ = inv(ρ₀)
     c₀ = Float32(SimConstants.c₀)
@@ -1456,8 +1459,6 @@ function launch_symmetric_interactions!(
         eta2_f = Float32(SimKernel.η²)
         aD_f = Float32(SimKernel.αD_grad)
         m0_f = Float32(SimConstants.m₀)
-        alpha_f = Float32(SimConstants.α)
-        nu0_f = Float32(SimConstants.ν₀)
         l2_win = resolve_l2_window(l2_policy, Position, Velocity, vel_rho, CellStart, AccOut, dρdtI)
 
         use_concurrent = wall_dispatch !== nothing && fluid_blocks > 0 && (run_fw || run_walls)
@@ -1471,9 +1472,9 @@ function launch_symmetric_interactions!(
                 @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fluid_blocks symmetric_partitioned_ff_kernel!(
                     AccOut, dρdtI, Position, Density, Velocity,
                     CellStart, n_fluid_dev, CellID, grid, step,
-                    SimDensityDiffusion, SimViscosity,
+                    SimDensityDiffusion, visc_tag,
                     H2_f, h_f, hinv_f, eta2_f, aD_f,
-                    m0_f, c₀, alpha_f, nu0_f,
+                    m0_f, c₀, visc_coeff,
                     ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
                     inverse_density, pressure, vel_rho,
                     frozen_particles, pair_signal, has_bg, group_size)
@@ -1485,9 +1486,9 @@ function launch_symmetric_interactions!(
                 if run_fw
                     fw_raw_args = (AccOut, dρdtI, Position, Density, Velocity,
                         wall_cell_start, wall_row_mask, n_fluid_dev, CellID, grid, step,
-                        SimDensityDiffusion, SimViscosity,
+                        SimDensityDiffusion, visc_tag,
                         H2_f, h_f, hinv_f, eta2_f, aD_f,
-                        m0_f, c₀, alpha_f, nu0_f,
+                        m0_f, c₀, visc_coeff,
                         ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff,
                         inverse_density, pressure, vel_rho,
                         boundary_forces, frozen_particles,
@@ -1499,9 +1500,9 @@ function launch_symmetric_interactions!(
                 if run_walls
                     wall_raw_args = (AccOut, dρdtI, Position, Density, Velocity,
                         wall_cell_start, n_fluid_dev, CellID, grid, step,
-                        SimDensityDiffusion, SimViscosity,
+                        SimDensityDiffusion, visc_tag,
                         H_f, Hinv_f, H2_f, h_f, hinv_f, eta2_f, aD_f,
-                        m0_f, c₀, alpha_f, nu0_f,
+                        m0_f, c₀, visc_coeff,
                         ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff,
                         inverse_density, pressure, vel_rho, cell_overflow, Int32(n),
                         frozen_particles, spherical_row_clip,
@@ -1523,9 +1524,9 @@ function launch_symmetric_interactions!(
                 @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fluid_blocks symmetric_partitioned_ff_kernel!(
                     AccOut, dρdtI, Position, Density, Velocity,
                     CellStart, n_fluid_dev, CellID, grid, step,
-                    SimDensityDiffusion, SimViscosity,
+                    SimDensityDiffusion, visc_tag,
                     H2_f, h_f, hinv_f, eta2_f, aD_f,
-                    m0_f, c₀, alpha_f, nu0_f,
+                    m0_f, c₀, visc_coeff,
                     ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
                     inverse_density, pressure, vel_rho,
                     frozen_particles, pair_signal, has_bg, group_size)
@@ -1536,9 +1537,9 @@ function launch_symmetric_interactions!(
                 @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=fluid_blocks symmetric_partitioned_fw_kernel!(
                     AccOut, dρdtI, Position, Density, Velocity,
                     wall_cell_start, wall_row_mask, n_fluid_dev, CellID, grid, step,
-                    SimDensityDiffusion, SimViscosity,
+                    SimDensityDiffusion, visc_tag,
                     H2_f, h_f, hinv_f, eta2_f, aD_f,
-                    m0_f, c₀, alpha_f, nu0_f,
+                    m0_f, c₀, visc_coeff,
                     ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff,
                     inverse_density, pressure, vel_rho,
                     boundary_forces, frozen_particles,
@@ -1550,9 +1551,9 @@ function launch_symmetric_interactions!(
                 @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=wall_blocks symmetric_partitioned_wall_wall_kernel!(
                     AccOut, dρdtI, Position, Density, Velocity,
                     wall_cell_start, n_fluid_dev, CellID, grid, step,
-                    SimDensityDiffusion, SimViscosity,
+                    SimDensityDiffusion, visc_tag,
                     H_f, Hinv_f, H2_f, h_f, hinv_f, eta2_f, aD_f,
-                    m0_f, c₀, alpha_f, nu0_f,
+                    m0_f, c₀, visc_coeff,
                     ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff,
                     inverse_density, pressure, vel_rho, cell_overflow, Int32(n),
                     frozen_particles, spherical_row_clip,
@@ -1571,9 +1572,9 @@ function launch_symmetric_interactions!(
         @cuda always_inline=always_inline fastmath=fastmath threads=thr blocks=blocks symmetric_interaction_kernel!(
             AccOut, dρdtI, Position, Density, Velocity, ParticleType,
             CellStart, CellID, grid, step,
-            SimDensityDiffusion, SimViscosity,
+            SimDensityDiffusion, visc_tag,
             Float32(SimKernel.H²), Float32(SimKernel.h), Float32(SimKernel.h⁻¹), Float32(SimKernel.η²), Float32(SimKernel.αD_grad),
-            Float32(SimConstants.m₀), c₀, Float32(SimConstants.α), Float32(SimConstants.ν₀),
+            Float32(SimConstants.m₀), c₀, visc_coeff,
             ρ₀, ρ₀⁻¹, Cb, p_bg, diff_coeff, hydro_coeff,
             inverse_density, pressure, vel_rho, Int32(n),
             boundary_forces, frozen_particles, pair_signal, boundary_visc_factor, unit_bvisc, has_bg, group_size)

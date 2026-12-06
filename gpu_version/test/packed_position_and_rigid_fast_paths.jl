@@ -6,7 +6,7 @@ using StaticArrays
 @testset "16-byte Pos4 packing (GPUPackPosition)" begin
     T = Float32
     dx = 0.04
-    constants = SimulationConstants{T}(3; dx = dx, c₀ = 25.0, α = 0.05, CFL = 0.2)
+    constants = SimulationConstants{T}(3; dx = dx, c₀ = 25.0, CFL = 0.2)
     kernel = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3) * dx))
     off = SVector(50.0, -20.0, 12.0)
 
@@ -122,7 +122,7 @@ end
     # 1. 3D coupled fluid + hinged floating body + contacts on translated domain
     T = Float32
     dx = 0.04
-    constants = SimulationConstants{T}(3; dx = dx, c₀ = 30.0, α = 0.05, CFL = 0.2)
+    constants = SimulationConstants{T}(3; dx = dx, c₀ = 30.0, CFL = 0.2)
     kernel = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3) * dx))
     off = SVector(12.0, -7.0, 3.0)
     wall_pts = SVector{3, Float64}[]
@@ -222,7 +222,7 @@ end
 
     # 3. 2D planar coupled fluid + hinged body + contacts with translated origin
     dx2 = 0.04
-    c2 = SimulationConstants{T}(2; dx = dx2, c₀ = 25.0, α = 0.05, CFL = 0.2)
+    c2 = SimulationConstants{T}(2; dx = dx2, c₀ = 25.0, CFL = 0.2)
     k2 = SPHKernelInstance{2, T}(WendlandC2(); h = T(sqrt(2) * dx2))
     off2 = SVector(25.0, -8.0)
     w2 = SVector{2, Float64}[]

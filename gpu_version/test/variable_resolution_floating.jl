@@ -75,14 +75,14 @@ end
     mktempdir() do path
         dx, half_width, depth, h_fac = 0.05, 0.8, 0.8, 1.0
         box = VariableResolutionBox((-0.60, -0.60, -0.625), (0.60, 0.60, 0.50))
-        constants = SimulationConstants{Float32}(3; dx, ρ₀ = 1000.0, g = 9.81, c₀ = 25.0, CFL = 0.2, ν₀ = 1e-6, δᵩ = 0.1)
+        constants = SimulationConstants{Float32}(3; dx, ρ₀ = 1000.0, g = 9.81, c₀ = 25.0, CFL = 0.2, δᵩ = 0.1)
         kernel = SPHKernelInstance{3, Float32}(WendlandC2(); h = Float32(h_fac * dx))
         coarse_all = _sample_float_tank(constants, kernel; dx, half_width, depth)
         coarse_geometry = coarse_all[1:2]
 
         fine_dx = dx / box.ratio
         fine_constants = SimulationConstants{Float32}(3; dx = fine_dx, ρ₀ = constants.ρ₀, g = constants.g,
-            c₀ = constants.c₀, CFL = constants.CFL, ν₀ = constants.ν₀, δᵩ = constants.δᵩ)
+            c₀ = constants.c₀, CFL = constants.CFL, δᵩ = constants.δᵩ)
         fine_kernel = SPHKernelInstance{3, Float32}(WendlandC2(); h = Float32(h_fac * fine_dx))
         limits = SPHExampleGPU.VariableResolution.resolution_limits(box, Float64(kernel.h), Float64(fine_kernel.h))
         fine_geometry = filter(g -> !isempty(g.Particles),

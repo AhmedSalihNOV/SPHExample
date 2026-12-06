@@ -242,7 +242,7 @@ if CUDA.functional()
             meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, UpdatedMDBC}(
                 SimulationName = "GalileanUpdatedMDBC", SaveLocation = mktempdir(), GPUDoublePosition = true,
                 GPUCompactBuffers = true, VisualizeInParaview = false, OpenLogFile = false)
-            constants = SimulationConstants{T}(2; dx, c₀ = T(20), g = zero(T), ν₀ = T(0.02))
+            constants = SimulationConstants{T}(2; dx, c₀ = T(20), g = zero(T))
             kernel = SPHKernelInstance{2, T}(WendlandC2(); dx)
             host = AllocateDataStructures(geometry, meta)
             gpu = upload_particles(host, meta)
@@ -265,7 +265,7 @@ if CUDA.functional()
             rate_inviscid = Array(sup.dρdtI)
             launch_interactions!(sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
                 gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID, cl.grid_dev, step,
-                ZeroDensityDiffusion(), Laminar(), kernel, constants, Val(false), Val(false);
+                ZeroDensityDiffusion(), Laminar(ν₀ = 0.02), kernel, constants, Val(false), Val(false);
                 pos_cells = sup.PosCells, boundary_data = sup.boundary_data, boundary_forces = Val(true))
             @test Array(gpu.Acceleration) ≈ acc_inviscid atol = 20eps(T)
             @test Array(sup.dρdtI) ≈ rate_inviscid atol = 20eps(T)

@@ -67,8 +67,6 @@ let
         ρ₀ = ρ0,
         g = 0.0,
         c₀ = c0,
-        ν₀ = ν,
-        α = 0.0,
         δᵩ = 0.1,
         CFL = 0.2,
         BackgroundPressure = p_bg,
@@ -132,7 +130,7 @@ let
         OpenLogFile = true,
     )
 
-    SimViscosity = isfinite(Re) ? Laminar() : ZeroViscosity()
+    SimViscosity = isfinite(Re) ? Laminar(ν₀ = ν) : ZeroViscosity()
     SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
     SimMeasurements = MeasurementConfig(
         pressure_probes = [MeasurementProbe("center", (0.5 * L, 0.5 * L))],

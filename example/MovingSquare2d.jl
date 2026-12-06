@@ -11,7 +11,6 @@ let
         δᵩ = 0.1,
         g  = 0,
         Cb = 112000,
-        α  = 1e-6,
         CFL=0.2
     )
 
@@ -78,7 +77,7 @@ let
         SimLogger           = SimLogger,
         SimParticles        = SimParticles,
         SimKernel           = SimKernel,
-        SimViscosity        = LaminarSPS(),
+        SimViscosity        = LaminarSPS(ν₀ = 1e-6),
         SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
     )
 end

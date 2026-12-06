@@ -162,7 +162,7 @@ function wheel_periodic_geometry(c::WheelPeriodicConfig = WheelPeriodicConfig();
     validate_wheel_config(c)
     T = FloatType
     constants = SimulationConstants{T}(3; dx = c.particle_spacing, ρ₀ = c.reference_density,
-        c₀ = c.sound_speed, g = c.gravity, α = c.artificial_viscosity, δᵩ = c.density_diffusion, CFL = c.cfl)
+        c₀ = c.sound_speed, g = c.gravity, δᵩ = c.density_diffusion, CFL = c.cfl)
     periodicity = PeriodicBoundary{3}(c.periodic_axis; min = c.periodic_min, max = c.periodic_max, shift = c.periodic_shift)
     kernel = SPHKernelInstance{3,T}(WendlandC2(); dx = constants.dx)
     constraints = FloatingConstraints{3,T}(HingePoint = c.wheel_center,
@@ -242,7 +242,7 @@ function run_wheel_periodic_3d(c::WheelPeriodicConfig = WheelPeriodicConfig();
         return RunSimulation(SimGeometry = setup.case.geometry, SimMetaData = setup.meta,
             SimParticles = setup.particles, SimConstants = setup.case.constants,
             SimKernel = setup.case.kernel, SimLogger = logger,
-            SimTimeStepping = SingleNeighborTimeStepping(), SimViscosity = ArtificialViscosity(),
+            SimTimeStepping = SingleNeighborTimeStepping(), SimViscosity = ArtificialViscosity(α = c.artificial_viscosity),
             SimDensityDiffusion = LinearDensityDiffusion())
     finally
         isopen(logger.LoggerIo) && close(logger.LoggerIo)

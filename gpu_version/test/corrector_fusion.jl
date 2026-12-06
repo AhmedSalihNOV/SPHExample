@@ -191,7 +191,7 @@ using LinearAlgebra
 
         @testset "3D partitioned end-to-end parity (canonical VelRho4 + AccRate)" begin
             T = Float32
-            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, α = 0.1, CFL = 0.2)
+            consts = SimulationConstants{T}(3; dx = 0.02, c₀ = 33.14, CFL = 0.2)
             kern = SPHKernelInstance{3, T}(WendlandC2(); dx = consts.dx)
             wall_pos = [SVector{3, Float64}(x, y, 0.0) for x in 0.0:0.02:0.14 for y in 0.0:0.02:0.14]
             fluid_pos = [SVector{3, Float64}(x, y, z) for x in 0.02:0.02:0.12 for y in 0.02:0.02:0.12 for z in 0.02:0.02:0.10]
@@ -391,7 +391,7 @@ using LinearAlgebra
         @testset "Floating UpdatedMDBC + Laminar + Damping fused corrector parity (3D, Symplectic & SingleNeighbor)" begin
             T = Float32
             dx = T(0.05)
-            consts = SimulationConstants{T}(3; dx, ρ₀ = T(1000), g = T(9.81), c₀ = T(25), ν₀ = T(1e-6), CFL = T(0.2), δᵩ = T(0.1))
+            consts = SimulationConstants{T}(3; dx, ρ₀ = T(1000), g = T(9.81), c₀ = T(25), CFL = T(0.2), δᵩ = T(0.1))
             kern = SPHKernelInstance{3, T}(WendlandC2(); h = T(2.0 * dx))
             hw, depth = 0.30, 0.25
             nx, nz = round(Int, 2hw / dx), round(Int, depth / dx)

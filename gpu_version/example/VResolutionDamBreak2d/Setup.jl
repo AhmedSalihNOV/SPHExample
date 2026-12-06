@@ -25,7 +25,7 @@ function vresolution_dambreak_case(; dx = 0.01, ratio = 2, duration = 1.0,
     sound_speed = 10sqrt(2 * 9.81)
     function level_case(spacing, fine)
         constants = SimulationConstants{T}(2; dx = spacing, c₀ = sound_speed,
-            γ = γ, α = 0.05, δᵩ = 0.1, CFL = 0.2)
+            γ = γ, δᵩ = 0.1, CFL = 0.2)
         kernel = SPHKernelInstance{2,T}(WendlandC2(); h = T(1.5spacing), η² = T((0.1 * 1.5spacing)^2))
         # A shared lattice avoids duplicate floor/wall corner particles.
         nx, ny = round(Int,4 / spacing), round(Int,3 / spacing)
@@ -58,7 +58,7 @@ function vresolution_dambreak_case(; dx = 0.01, ratio = 2, duration = 1.0,
     tank = polyline([(0.0,3.0),(0.0,0.0),(4.0,0.0),(4.0,3.0)]; thickness = 5dx, side = :right)
     water = rectangle((0.0,0.0),1.0,2.0)
     refinement = rectangle(Tuple(region.lower),region.upper[1]-region.lower[1],region.upper[2]-region.lower[2])
-    return (; coarse, fine, region, simulation_time = duration, output_interval,
+    return (; coarse, fine, region, viscosity = ArtificialViscosity(α = 0.05), simulation_time = duration, output_interval,
         save_location = abspath(save_location), shapes = (; tank,water,refinement))
 end
 
@@ -73,7 +73,8 @@ function run_vresolution_dambreak(; particle_reserve = nothing, include_buffers 
         coarse_kernel = case.coarse.kernel, fine_kernel = case.fine.kernel,
         region = case.region, simulation_time = case.simulation_time,
         output_interval = case.output_interval, save_location = case.save_location,
-        particle_reserve, include_buffers, execution, batch_steps, use_graphs, density_diffusion)
+        particle_reserve, include_buffers, execution, batch_steps, use_graphs, density_diffusion,
+        viscosity = case.viscosity)
     SavePolygonVTKHDF(joinpath(result.output,"DamBreak2D_VRes_Geometry.vtkhdf"),case.shapes)
     return result
 end
@@ -109,7 +110,7 @@ function run_vresolution_dambreak_solver(; particle_reserve=nothing,include_buff
     logger = SimulationLogger(meta.SaveLocation)
     result = try
         RunSimulation(;SimGeometry=case.coarse.geometry,SimMetaData=meta,SimConstants=case.coarse.constants,
-            SimKernel=case.coarse.kernel,SimParticles=particles,SimLogger=logger,SimViscosity=ArtificialViscosity(),
+            SimKernel=case.coarse.kernel,SimParticles=particles,SimLogger=logger,SimViscosity=case.viscosity,
             SimDensityDiffusion=density_diffusion,SimTimeStepping=time_stepping)
     finally
         isopen(logger.LoggerIo) && close(logger.LoggerIo)

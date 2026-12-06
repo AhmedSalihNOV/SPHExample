@@ -14,7 +14,7 @@ function dual_time_step(criteria, kernel, constants, scheme)
 end
 
 reference_viscous_limit(viscosity,kernel,constants) = Inf
-reference_viscous_limit(::Laminar,kernel,constants) = constants.ν₀ > 0 ? Float64(kernel.h)^2/(8Float64(constants.ν₀)) : Inf
+reference_viscous_limit(viscosity::Laminar,kernel,constants) = viscosity.ν₀ > 0 ? Float64(kernel.h)^2/(8Float64(viscosity.ν₀)) : Inf
 
 function dual_force_stage!(position,velocity,density,pairs,gpu,cl,sup,kernel,constants,diffusion,viscosity,meta,step, shifting = Val(false))
     images = sup.dual_state.images

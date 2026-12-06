@@ -33,7 +33,6 @@ function run_floating_cylinder_2d()
         c₀ = 30 * sqrt(9.81 * 0.8),
         δᵩ = 0.1,
         CFL = 0.2,
-        ν₀ = 1e-6,
     )
 
     input_dir =
@@ -133,7 +132,7 @@ function run_floating_cylinder_2d()
         SimKernel = SimKernel,
         SimLogger = SimLogger,
         SimParticles = SimParticles,
-        SimViscosity = LaminarSPS(),
+        SimViscosity = LaminarSPS(ν₀ = 1e-6),
         SimDensityDiffusion = LinearDensityDiffusion(),
         SimTimeStepping = SingleNeighborTimeStepping(),
     )
@@ -180,7 +179,6 @@ floating_cylinder_simulation_constants(FloatType = Float64; dx = 0.025) =
         c₀ = 30 * sqrt(9.81 * 0.8),
         δᵩ = 0.1,
         CFL = 0.2,
-        ν₀ = 1e-6,
     )
 
 """

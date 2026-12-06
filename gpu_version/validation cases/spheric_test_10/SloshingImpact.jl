@@ -43,8 +43,6 @@ let
         ρ₀ = cfg.rho,
         g = 9.81,
         c₀ = 20.0 * sqrt(9.81 * cfg.depth),
-        ν₀ = cfg.nu,
-        α = 0.02,
         δᵩ = 0.1,
         CFL = 0.2,
     )
@@ -133,7 +131,7 @@ let
     )
 
     # Water sloshing (Re ≈ 9.8e4) uses low-dissipation artificial viscosity; oil (Re ≈ 1748) uses physical LaminarSPS.
-    SimViscosity = is_oil ? LaminarSPS() : ArtificialViscosity()
+    SimViscosity = is_oil ? LaminarSPS(ν₀ = cfg.nu) : ArtificialViscosity(α = 0.02)
     SimDensityDiffusion = ComplexDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

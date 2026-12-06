@@ -61,6 +61,7 @@ using ..SPHKernels
 using ..AuxiliaryFunctions: llvm_assume
 using ..GPUL2Policy: resolve_l2_window, with_l2_window, set_stream_access_policy!, reset_stream_access_policy!
 using ..SPHViscosityModels
+using ..SPHViscosityModels: ArtificialViscosityLike, LaminarLike, LaminarSPSLike, device_viscosity
 using ..SPHDensityDiffusionModels
 using ..SimulationEquations
 using ..SimulationGeometry
@@ -694,7 +695,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                              ::Val{FuseReferenceForces} = Val(false), cleaning = nothing, pair_signal = nothing, density_budget = nothing,
                              ::Val{ShortRowBitWalk} = Val(false), ::Val{SkipDBCWallPairs} = Val(false),
                              vel_rho = nothing, cell_overflow = nothing, ::Val{SphClip} = Val(false),
-                             boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
+                             boundary_visc_factor::T = SimViscosity isa ArtificialViscosityLike ? T(SimViscosity.boundary_factor) : one(T),
                              corrector_output = nothing,
                              ::Val{TIC} = Val(false),
                              ShiftVelocity = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FastMath, NativeRigid, PreloadTypes, FuseReferenceForces, ShortRowBitWalk, SkipDBCWallPairs, SphClip, TIC}
@@ -848,9 +849,9 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         radial_grad = viscous_dt === nothing &&
                             (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
                             SPHKernels.has_radial_gradient(SimKernel)
-                        laminar_radial = radial_grad && SimViscosity isa Laminar
+                        laminar_radial = radial_grad && SimViscosity isa LaminarLike
                         defer_grad = radial_grad && !FlagKernel && FlagShift === false && !TIC && cleaning === nothing &&
-                            SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
+                            SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike} &&
                             SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
                         if radial_grad || viscous_dt !== nothing
                             if FlagKernel
@@ -880,7 +881,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                         volume_j = mass_j * ρⱼ⁻¹
                         vᵢⱼ  = vᵢ - vⱼ
                         need_v_dot_x = (viscous_dt !== nothing) || (pair_signal !== nothing) || (corrector_output !== nothing) ||
-                            radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosity)
+                            radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosityLike)
                         v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
                         need_inv_d2 = (viscous_dt !== nothing) || (pair_signal !== nothing) || (corrector_output !== nothing) ||
                             !(SimDensityDiffusion isa ZeroDensityDiffusion) || !(SimViscosity isa ZeroViscosity)
@@ -999,13 +1000,13 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             end
                             viscous_velocity = boundary_data === nothing ? vᵢⱼ :
                                 viscous_vᵢ - boundary_viscous_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
-                            if viscous_dt !== nothing && SimViscosity isa ArtificialViscosity
+                            if viscous_dt !== nothing && SimViscosity isa ArtificialViscosityLike
                                 dot_velocity = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
                                 mu = SimKernel.h * dot_velocity * inverse_distance
                                 coefficient = dot_velocity < zero(T) ?
-                                    (-SimConstants.α * c₀ * mu / ((ρᵢ + ρⱼ) / 2)) * m₀ : zero(T)
+                                    (-T(SimViscosity.α) * c₀ * mu / ((ρᵢ + ρⱼ) / 2)) * m₀ : zero(T)
                                 visc = -coefficient * ∇ᵢWᵢⱼ
-                            elseif (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
+                            elseif (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
                                 visc_v_dot_x = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
                                 visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                                     visc_v_dot_x, ρᵢ, ρⱼ, inverse_distance)
@@ -1013,14 +1014,14 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                                     xᵢⱼ², viscous_velocity, radial_factor, ρᵢ, ρⱼ, inverse_distance)
                             elseif ScalarSPS
-                                v1 = SPHViscosityModels.scalar_sps_viscosity(SimKernel, SimConstants,
+                                v1 = SPHViscosityModels.scalar_sps_viscosity(SimViscosity, SimKernel, SimConstants,
                                     sgn * xᵢⱼ, sgn * viscous_velocity, sgn * ∇ᵢWᵢⱼ, xᵢⱼ²,
                                     ρa, ρb, ρa⁻¹, ρb⁻¹, inverse_distance)
                                 visc = sgn * v1
-                            elseif Radial && !(SimViscosity isa LaminarSPS)
+                            elseif Radial && !(SimViscosity isa LaminarSPSLike)
                                 visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                                     xᵢⱼ, viscous_velocity, ∇ᵢWᵢⱼ, ρᵢ, ρⱼ, inverse_distance)
-                            elseif SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar}
+                            elseif SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike}
                                 visc, _ = compute_viscosity(SimViscosity, SimKernel, SimConstants, SimParticles,
                                                             xᵢⱼ, viscous_velocity, ∇ᵢWᵢⱼ, xᵢⱼ²,
                                                             ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, inverse_distance)
@@ -1031,7 +1032,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 visc  = sgn * v1
                             end
 
-                            if SimViscosity isa ArtificialViscosity && (is_wall(typeᵢ) || is_wall(ParticleType[j]))
+                            if SimViscosity isa ArtificialViscosityLike && (is_wall(typeᵢ) || is_wall(ParticleType[j]))
                                 visc *= boundary_visc_factor
                             end
                             interaction_mass === nothing || (visc *= mass_j/m₀)
@@ -1041,7 +1042,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                             Pfac = viscous_dt === nothing ? (Pᵢ + Pⱼ) * (ρᵢ⁻¹ * ρⱼ⁻¹) : (Pᵢ + Pⱼ) / (ρᵢ * ρⱼ)
                             f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
                                 tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
-                            if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity && viscous_dt === nothing
+                            if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike && viscous_dt === nothing
                                 if defer_grad
                                     acc += ((-mass_j * (Pfac + f_ab) + visc) * radial_factor) * xᵢⱼ
                                 else
@@ -1258,9 +1259,9 @@ preserving reference pair orientation after sorting periodic sources.
     q   = dᵢⱼ * h⁻¹
     radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
-    laminar_radial = radial_grad && SimViscosity isa Laminar
+    laminar_radial = radial_grad && SimViscosity isa LaminarLike
     defer_grad = radial_grad && !FlagKernel && FlagShift === false && !(∇C isa _FreeSurfaceShiftAcc) && cleaning === nothing &&
-        SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
+        SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike} &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
     if radial_grad
         if FlagKernel
@@ -1286,7 +1287,7 @@ preserving reference pair orientation after sorting periodic sources.
         volume_j = mass_eff * ρⱼ⁻¹
     end
     vᵢⱼ = vᵢ - vⱼ
-    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (SimViscosity isa ArtificialViscosity)
+    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (SimViscosity isa ArtificialViscosityLike)
     v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
     need_inv_d2 = (pair_signal !== nothing) || !(SimDensityDiffusion isa ZeroDensityDiffusion) || !(SimViscosity isa ZeroViscosity)
     inverse_distance = need_inv_d2 ? one(T) / (xᵢⱼ² + SimKernel.η²) : zero(T)
@@ -1358,20 +1359,20 @@ preserving reference pair orientation after sorting periodic sources.
         dρdt += i_first ? D1 : D2
     end
 
-    if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
+    if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
         visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
             v_dot_x, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
     elseif laminar_radial
         visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
             xᵢⱼ², vᵢⱼ, radial_factor, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
     elseif ScalarSPS
-        v1 = SPHViscosityModels.scalar_sps_viscosity(SimKernel, SimConstants,
+        v1 = SPHViscosityModels.scalar_sps_viscosity(SimViscosity, SimKernel, SimConstants,
             sgn * xᵢⱼ, sgn * vᵢⱼ, sgn * ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, inverse_distance)
         visc = sgn * v1
-    elseif Radial && !(SimViscosity isa LaminarSPS)
+    elseif Radial && !(SimViscosity isa LaminarSPSLike)
         visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
             xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, ρᵢ, ρⱼ, inverse_distance)
-    elseif SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar}
+    elseif SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike}
         visc, _ = compute_viscosity(SimViscosity, SimKernel, SimConstants, SimParticles,
             xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, inverse_distance)
     else
@@ -1384,7 +1385,7 @@ preserving reference pair orientation after sorting periodic sources.
     f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
         tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
     neg_p_term = (Pᵢ + Pⱼ) * (neg_p_scale * ρⱼ⁻¹) - mass_eff * f_ab
-    if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
+    if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
         if defer_grad
             acc += ((neg_p_term + visc) * radial_factor) * xᵢⱼ
         else
@@ -1426,7 +1427,7 @@ end
         ::Val{FuseReferenceForces}, boundary_data, offsets, InvDensity, Pressure,
         interaction_mass, ρ₀⁻¹, cleaning, pair_signal, vel_rho = nothing,
         owner_i::Int32 = i, anchor_i::Int32 = Int32(0), pair_order = nothing,
-        boundary_visc_factor = SimViscosity isa ArtificialViscosity ? typeof(ρᵢ)(SimViscosity.boundary_factor) : one(typeof(ρᵢ)),
+        boundary_visc_factor = SimViscosity isa ArtificialViscosityLike ? typeof(ρᵢ)(SimViscosity.boundary_factor) : one(typeof(ρᵢ)),
         ::Val{StationaryFixedJ} = Val(false),
         ::Val{UnitRadialScale} = Val(false),
         ::Val{UnitMass} = Val(false),
@@ -1439,9 +1440,9 @@ end
     q   = dᵢⱼ * h⁻¹
     radial_grad = (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
         SPHKernels.has_radial_gradient(SimKernel)
-    laminar_radial = radial_grad && SimViscosity isa Laminar
+    laminar_radial = radial_grad && SimViscosity isa LaminarLike
     defer_grad = radial_grad && !FlagKernel && FlagShift === false && !(∇C isa _FreeSurfaceShiftAcc) && cleaning === nothing &&
-        SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar} &&
+        SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike} &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion}
     if radial_grad
         if FlagKernel
@@ -1483,7 +1484,7 @@ end
         volume_j = mass_j * ρⱼ⁻¹
     end
     vᵢⱼ = (StationaryFixedJ && boundary_data === nothing) ? vᵢ : (vᵢ - vⱼ)
-    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosity)
+    need_v_dot_x = (pair_signal !== nothing) || radial_grad || (boundary_data === nothing && SimViscosity isa ArtificialViscosityLike)
     v_dot_x = need_v_dot_x ? dot(vᵢⱼ, xᵢⱼ) : zero(T)
     need_inv_d2 = (pair_signal !== nothing) ||
         !(SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractComplexDiffusion, AbstractFourtakasDiffusion}) ||
@@ -1510,7 +1511,7 @@ end
     # Fluid-Wall and Wall-Wall pairs never contribute to Linear/Complex/Fourtakas
     # density diffusion; only models that act across boundaries need `i_first`.
     need_order = !(SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractComplexDiffusion, AbstractFourtakasDiffusion}) ||
-                 !(SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar})
+                 !(SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike})
     i_first = if need_order
         if pair_order !== nothing
             same_cell = anchor_i == @inbounds(pair_order.cells[j])
@@ -1572,7 +1573,7 @@ end
         end
         viscous_velocity = boundary_data === nothing ? vᵢⱼ :
             viscous_vᵢ - boundary_viscous_velocity(boundary_data, Velocity, ParticleType, j, slotⱼ)
-        if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
+        if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
             visc_v_dot_x = boundary_data === nothing ? v_dot_x : dot(viscous_velocity, xᵢⱼ)
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                 visc_v_dot_x, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
@@ -1580,13 +1581,13 @@ end
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                 xᵢⱼ², viscous_velocity, radial_factor, ρᵢ, ρⱼ, inverse_distance, Val(UnitMass))
         elseif ScalarSPS
-            v1 = SPHViscosityModels.scalar_sps_viscosity(SimKernel, SimConstants,
+            v1 = SPHViscosityModels.scalar_sps_viscosity(SimViscosity, SimKernel, SimConstants,
                 sgn * xᵢⱼ, sgn * viscous_velocity, sgn * ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, inverse_distance)
             visc = sgn * v1
-        elseif Radial && !(SimViscosity isa LaminarSPS)
+        elseif Radial && !(SimViscosity isa LaminarSPSLike)
             visc = SPHViscosityModels.radial_viscosity(SimViscosity, SimKernel, SimConstants,
                 xᵢⱼ, viscous_velocity, ∇ᵢWᵢⱼ, ρᵢ, ρⱼ, inverse_distance)
-        elseif SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar}
+        elseif SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike}
             visc, _ = compute_viscosity(SimViscosity, SimKernel, SimConstants, SimParticles,
                 xᵢⱼ, viscous_velocity, ∇ᵢWᵢⱼ, xᵢⱼ², ρa, ρb, ρa⁻¹, ρb⁻¹, ia, ja, inverse_distance)
         else
@@ -1595,7 +1596,7 @@ end
             visc = sgn * v1
         end
 
-        if SimViscosity isa ArtificialViscosity && (wallᵢ || wallⱼ)
+        if SimViscosity isa ArtificialViscosityLike && (wallᵢ || wallⱼ)
             visc *= boundary_visc_factor
         end
         (UnitMass || interaction_mass === nothing) || (visc *= mass_j / m₀)
@@ -1605,7 +1606,7 @@ end
         f_ab = InvDensity === nothing ? tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx) :
             tensile_correction(SimKernel, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx, ρᵢ⁻¹, ρⱼ⁻¹)
         neg_p_term = (Pᵢ + Pⱼ) * (neg_p_scale * ρⱼ⁻¹) - mass_j * f_ab
-        if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosity
+        if (Radial || FuseReferenceForces) && SimViscosity isa ArtificialViscosityLike
             if defer_grad
                 acc += ((neg_p_term + visc) * radial_factor) * xᵢⱼ
             else
@@ -1656,7 +1657,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                                                ::Val{FastMath} = Val(false),
                                                periodicity = nothing, periodic_bounds = nothing,
                                                target_indices = nothing, pair_order = nothing,
-                                               boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
+                                               boundary_visc_factor::T = SimViscosity isa ArtificialViscosityLike ? T(SimViscosity.boundary_factor) : one(T),
                                                corrector_output = nothing,
                                                WallRowMask = nothing,
                                                ::Val{TIC} = Val(false),
@@ -2160,7 +2161,7 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
                                               ::Val{SphClip} = Val(false),
                                               periodicity = nothing, periodic_bounds = nothing,
                                               target_indices = nothing, pair_order = nothing,
-                                              boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
+                                              boundary_visc_factor::T = SimViscosity isa ArtificialViscosityLike ? T(SimViscosity.boundary_factor) : one(T),
                                               ::Val{NativeRigid} = Val(false),
                                               corrector_output = nothing) where {D, T, FlagKernel, FlagShift, BoundaryForces, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, SkipWallWall, SphClip, NativeRigid}
     step_active(step) || return nothing
@@ -2555,7 +2556,7 @@ function unified_partitioned_interaction_kernel!(
         pair_signal, ::Val{ShortRowBitWalk},
         vel_rho = nothing, cell_overflow = nothing,
         ::Val{SphClip} = Val(false), ::Val{FastMath} = Val(false),
-        boundary_visc_factor::T = SimViscosity isa ArtificialViscosity ? T(SimViscosity.boundary_factor) : one(T),
+        boundary_visc_factor::T = SimViscosity isa ArtificialViscosityLike ? T(SimViscosity.boundary_factor) : one(T),
         corrector_output = nothing,
         ::Val{TIC} = Val(false)) where {D, T, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
     step_active(step) || return nothing
@@ -2593,7 +2594,7 @@ function unified_partitioned_interaction_kernel!(
         acc = zero(SVector{D, T})
         hoist_alpha_grad = (SimKernel isa SPHKernelInstance{<:WendlandC2}) &&
             (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
-            (SimViscosity isa Union{ZeroViscosity, ArtificialViscosity, Laminar}) &&
+            (SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike}) &&
             (SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion})
         hoist_m0 = (D == 2) && hoist_alpha_grad && interaction_mass === nothing &&
             (SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion})
@@ -3294,7 +3295,8 @@ end
     use_radial = Val(options.radial)
     use_scalar_sps = Val(options.scalar_sps)
     T_work = typeof(SimConstants.ρ₀)
-    boundary_visc_factor = SimViscosity isa ArtificialViscosity ? T_work(SimViscosity.boundary_factor) : one(T_work)
+    boundary_visc_factor = SimViscosity isa ArtificialViscosityLike ? T_work(SimViscosity.boundary_factor) : one(T_work)
+    SimViscosity = device_viscosity(T_work, SimViscosity)
     if pair_signal isa PairSignalPartials
         base_blocks = cld(n * K, threads)
         valid_len = wall_cell_start === nothing ?

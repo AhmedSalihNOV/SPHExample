@@ -245,7 +245,8 @@ function damping_case20(; variant = :plane_mdbc, dx = nothing, duration = nothin
     viscosity_alpha = variant in (:plane_mdbc, :plane) ? 0.02 : 0.01
     constants = SimulationConstants{T}(dimension; dx,
         c₀ = 20 * sqrt(9.81 * water_level),
-        CFL = 0.2, α = viscosity_alpha, δᵩ = 0.1)
+        CFL = 0.2, δᵩ = 0.1)
+    viscosity = ArtificialViscosity(α = viscosity_alpha; boundary_factor = 0)
 
     if variant in (:plane_mdbc, :plane)
         geometry, shapes = damping_plane_geometry(dx, constants, T)
@@ -317,7 +318,7 @@ function damping_case20(; variant = :plane_mdbc, dx = nothing, duration = nothin
             for x in (2, 5)
         ],
     ) : nothing
-    return (; geometry, shapes, constants, kernel, damping = zone, metadata,
+    return (; geometry, shapes, constants, kernel, viscosity, damping = zone, metadata,
         measurements, motion, dimension, variant, dx)
 end
 
@@ -339,7 +340,7 @@ function run_damping_case20(; kwargs...)
         SimKernel = case.kernel,
         SimLogger = logger,
         SimParticles = particles,
-        SimViscosity = ArtificialViscosity(boundary_factor = 0),
+        SimViscosity = case.viscosity,
         SimDensityDiffusion = LinearDensityDiffusion(),
         SimTimeStepping = SymplecticTimeStepping(),
         SimDamping = case.damping,

@@ -74,7 +74,7 @@ end
 if CUDA.functional()
     @testset "Boundary pair-force parity with GPU solver" begin
         for T in (Float32, Float64), background_pressure in (0, 101325)
-            constants = SimulationConstants{T}(2; dx = 0.025, c₀ = 40, g = 0, ν₀ = 0.01, BackgroundPressure = background_pressure)
+            constants = SimulationConstants{T}(2; dx = 0.025, c₀ = 40, g = 0, BackgroundPressure = background_pressure)
             kernel = SPHKernelInstance{2, T}(WendlandC2(); h = T(sqrt(2) * 0.025))
             geometry = [
                 SPHGeometry{2, T}([SVector(1.99, 2.5)]; Density = 1001, Type = Moving, GroupMarker = 3),
@@ -98,7 +98,7 @@ if CUDA.functional()
                 return Array(gpu.Acceleration)
             end
             pressure = eval_acc(ZeroViscosity())
-            total = eval_acc(Laminar())
+            total = eval_acc(Laminar(ν₀ = 0.01))
             pos, vel, rho = Array(gpu.Position), Array(gpu.Velocity), Array(gpu.Density)
             i = findfirst(==(3), Array(gpu.GroupMarker))
             j = findfirst(==(2), Array(gpu.GroupMarker))
@@ -108,7 +108,7 @@ if CUDA.functional()
             pi = EquationOfStateGamma7(rho[i], constants.c₀, constants.ρ₀, inv(constants.ρ₀), constants.BackgroundPressure)
             pj = EquationOfStateGamma7(rho[j], constants.c₀, constants.ρ₀, inv(constants.ρ₀), constants.BackgroundPressure)
             expected_pressure = -constants.m₀^2 * (pi + pj) / (rho[i] * rho[j]) * grad
-            visc_acc, _ = compute_viscosity(Laminar(), kernel, constants, nothing, sep,
+            visc_acc, _ = compute_viscosity(Laminar(ν₀ = 0.01), kernel, constants, nothing, sep,
                 vel[i] - vel[j], grad, d2, rho[i], rho[j], inv(rho[i]), inv(rho[j]), 1, 2)
             expected_viscous = constants.m₀ * visc_acc
             tol = T == Float32 ? 1e-4 : 1e-11

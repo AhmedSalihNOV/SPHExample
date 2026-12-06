@@ -27,9 +27,9 @@ let
         HingeJoint(11,15;Anchor = (3.65,0,3.),Axis = (0,1,0),Damping = 100),
     )
     SimRigidBodyDynamics = RigidBodyDynamics(Joints = joints,Iterations = iterations)
-    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*3363821.7332/1000),α = 0.01,CFL = 0.2)
+    SimConstants = SimulationConstants{FloatType}(Dimensions;dx,g = 9.81,c₀ = sqrt(7*3363821.7332/1000),CFL = 0.2)
     SimKernel = SPHKernelInstance{Dimensions,FloatType}(WendlandC2();h = FloatType(1.5sqrt(3)*dx),η² = FloatType((0.1*1.5sqrt(3)*dx)^2))
-    SimViscosity = ArtificialViscosity(boundary_factor = 1)
+    SimViscosity = ArtificialViscosity(α = 0.01; boundary_factor = 1)
     SimDensityDiffusion = FourtakasDensityDiffusion()
     SimMotion = nothing
     SimMeasurements = nothing

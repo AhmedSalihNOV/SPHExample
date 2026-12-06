@@ -17,35 +17,113 @@ abstract type SPHViscosity end
 struct ZeroViscosity <: SPHViscosity end
 
 """
-    ArtificialViscosity(; boundary_factor = 1)
+    ArtificialViscosity(α = 0.01; boundary_factor = 1)
+    ArtificialViscosity(; α = 0.01, boundary_factor = 1)
+    ArtificialViscosity(; alpha = 0.01, boundary_factor = 1)
 
 Monaghan style artificial viscosity for shock capturing and preventing
-particle interpenetration. `boundary_factor` multiplies wall-pair viscosity
-in the GPU interaction loop; zero selects the inviscid walls used by the
-DualSPHysics piston-wave examples. The default preserves existing behavior.
+particle interpenetration, parameterized by the dimensionless coefficient `α`.
+`boundary_factor` multiplies wall-pair viscosity in the GPU interaction loop;
+zero selects the inviscid walls used by the DualSPHysics piston-wave examples.
+The defaults (`α = 0.01`, `boundary_factor = 1`) preserve existing behavior.
 """
 struct ArtificialViscosity <: SPHViscosity
+    α::Float64
     boundary_factor::Float64
-    function ArtificialViscosity(; boundary_factor = 1)
+    function ArtificialViscosity(α::Real; boundary_factor::Real = 1)
+        isfinite(α) && α >= 0 || throw(ArgumentError("α must be finite and nonnegative"))
         isfinite(boundary_factor) && boundary_factor >= 0 || throw(ArgumentError("boundary_factor must be finite and nonnegative"))
-        return new(Float64(boundary_factor))
+        return new(Float64(α), Float64(boundary_factor))
     end
 end
 
+function ArtificialViscosity(; α = nothing, alpha = nothing, boundary_factor::Real = 1)
+    α !== nothing && alpha !== nothing && throw(ArgumentError("Specify only one of `α` or `alpha`"))
+    val = α !== nothing ? α : alpha !== nothing ? alpha : 0.01
+    return ArtificialViscosity(val; boundary_factor)
+end
+
 """
-    Laminar()
+    Laminar(ν₀ = 1e-6)
+    Laminar(; ν₀ = 1e-6)
+    Laminar(; ν = 1e-6)
+    Laminar(; nu = 1e-6)
 
 Standard laminar viscosity governed by the kinematic viscosity `ν₀`.
 """
-struct Laminar <: SPHViscosity end
+struct Laminar <: SPHViscosity
+    ν₀::Float64
+    function Laminar(ν₀::Real)
+        isfinite(ν₀) && ν₀ >= 0 || throw(ArgumentError("ν₀ must be finite and nonnegative"))
+        return new(Float64(ν₀))
+    end
+end
+
+function Laminar(; ν₀ = nothing, ν = nothing, nu = nothing)
+    count(!isnothing, (ν₀, ν, nu)) <= 1 || throw(ArgumentError("Specify only one of `ν₀`, `ν`, or `nu`"))
+    val = ν₀ !== nothing ? ν₀ : ν !== nothing ? ν : nu !== nothing ? nu : 1e-6
+    return Laminar(val)
+end
 
 """
-    LaminarSPS()
+    LaminarSPS(ν₀ = 1e-6; SmagorinskyConstant = 0.12, BlinConstant = 0.0066)
+    LaminarSPS(; ν₀ = 1e-6, SmagorinskyConstant = 0.12, BlinConstant = 0.0066)
+    LaminarSPS(; ν = 1e-6, SmagorinskyConstant = 0.12, BlinConstant = 0.0066)
+    LaminarSPS(; nu = 1e-6, SmagorinskyConstant = 0.12, BlinConstant = 0.0066)
 
-Hybrid model combining `Laminar` viscosity with a Smagorinsky type
+Hybrid model combining `Laminar` viscosity (`ν₀`) with a Smagorinsky type
 sub-particle scale turbulence closure.
 """
-struct LaminarSPS <: SPHViscosity end
+struct LaminarSPS <: SPHViscosity
+    ν₀::Float64
+    SmagorinskyConstant::Float64
+    BlinConstant::Float64
+    function LaminarSPS(ν₀::Real, SmagorinskyConstant::Real, BlinConstant::Real)
+        isfinite(ν₀) && ν₀ >= 0 || throw(ArgumentError("ν₀ must be finite and nonnegative"))
+        isfinite(SmagorinskyConstant) && SmagorinskyConstant >= 0 || throw(ArgumentError("SmagorinskyConstant must be finite and nonnegative"))
+        isfinite(BlinConstant) && BlinConstant >= 0 || throw(ArgumentError("BlinConstant must be finite and nonnegative"))
+        return new(Float64(ν₀), Float64(SmagorinskyConstant), Float64(BlinConstant))
+    end
+end
+
+LaminarSPS(ν₀::Real; SmagorinskyConstant::Real = 0.12, BlinConstant::Real = 0.0066) =
+    LaminarSPS(ν₀, SmagorinskyConstant, BlinConstant)
+
+function LaminarSPS(; ν₀ = nothing, ν = nothing, nu = nothing,
+                    SmagorinskyConstant::Real = 0.12, BlinConstant::Real = 0.0066)
+    count(!isnothing, (ν₀, ν, nu)) <= 1 || throw(ArgumentError("Specify only one of `ν₀`, `ν`, or `nu`"))
+    val = ν₀ !== nothing ? ν₀ : ν !== nothing ? ν : nu !== nothing ? nu : 1e-6
+    return LaminarSPS(val, SmagorinskyConstant, BlinConstant)
+end
+
+# Working-precision device representations constructed on the host at launch so
+# Float32 CUDA kernels receive pure Float32 scalars with zero FP64 instructions.
+struct _DeviceArtificialViscosity{T<:AbstractFloat} <: SPHViscosity
+    α::T
+    boundary_factor::T
+end
+
+struct _DeviceLaminar{T<:AbstractFloat} <: SPHViscosity
+    ν₀::T
+end
+
+struct _DeviceLaminarSPS{T<:AbstractFloat} <: SPHViscosity
+    ν₀::T
+    SmagorinskyConstant::T
+    BlinConstant::T
+end
+
+const ArtificialViscosityLike = Union{ArtificialViscosity, _DeviceArtificialViscosity}
+const LaminarLike = Union{Laminar, _DeviceLaminar}
+const LaminarSPSLike = Union{LaminarSPS, _DeviceLaminarSPS}
+
+@inline device_viscosity(::Type{T}, v::ArtificialViscosity) where {T<:AbstractFloat} =
+    _DeviceArtificialViscosity{T}(T(v.α), T(v.boundary_factor))
+@inline device_viscosity(::Type{T}, v::Laminar) where {T<:AbstractFloat} =
+    _DeviceLaminar{T}(T(v.ν₀))
+@inline device_viscosity(::Type{T}, v::LaminarSPS) where {T<:AbstractFloat} =
+    _DeviceLaminarSPS{T}(T(v.ν₀), T(v.SmagorinskyConstant), T(v.BlinConstant))
+@inline device_viscosity(::Type{T}, v::SPHViscosity) where {T<:AbstractFloat} = v
 
 
 """
@@ -77,11 +155,13 @@ built in models never touch it.
 end
 
 # Artificial viscosity formulation.
-@inline function compute_viscosity(::ArtificialViscosity, SimKernel, SimConstants, SimParticles,
+@inline function compute_viscosity(model::ArtificialViscosityLike, SimKernel, SimConstants, SimParticles,
                                    xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j,
                                    invdᵢⱼ²η² = one(eltype(ρᵢ)) / (d² + SimKernel.η²))
-    (; m₀, α, c₀) = SimConstants
+    (; m₀, c₀) = SimConstants
     (; h) = SimKernel
+    T = typeof(m₀)
+    α = T(model.α)
 
     v_dot_x = dot(vᵢⱼ, xᵢⱼ)
     if v_dot_x < 0
@@ -96,10 +176,12 @@ end
 end
 
 # Laminar viscosity formulation.
-@inline function compute_viscosity(::Laminar, SimKernel, SimConstants, SimParticles,
+@inline function compute_viscosity(model::LaminarLike, SimKernel, SimConstants, SimParticles,
                                    xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j,
                                    invdᵢⱼ²η² = one(eltype(ρᵢ)) / (d² + SimKernel.η²))
-    (; m₀, ν₀) = SimConstants
+    (; m₀) = SimConstants
+    T = typeof(m₀)
+    ν₀ = T(model.ν₀)
 
     term = (4 * m₀ * ν₀ * dot(xᵢⱼ, ∇ᵢWᵢⱼ)) * invdᵢⱼ²η² / (ρᵢ + ρⱼ)
     return term * vᵢⱼ, -term * vᵢⱼ
@@ -107,41 +189,49 @@ end
 
 @inline radial_viscosity(::ZeroViscosity, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance) = zero(x)
 
-@inline function radial_viscosity(::ArtificialViscosity, kernel, constants, v_dot_x::Real, ρᵢ, ρⱼ, inverse_distance, ::Val{UnitMass} = Val(false)) where {UnitMass}
+@inline function radial_viscosity(model::ArtificialViscosityLike, kernel, constants, v_dot_x::Real, ρᵢ, ρⱼ, inverse_distance, ::Val{UnitMass} = Val(false)) where {UnitMass}
     T = typeof(v_dot_x)
+    α = T(model.α)
     if v_dot_x < zero(T)
-        coeff = UnitMass ? ((T(2) * (constants.α * constants.c₀)) * kernel.h) :
-                           (((T(2) * constants.m₀) * (constants.α * constants.c₀)) * kernel.h)
+        coeff = UnitMass ? ((T(2) * (α * constants.c₀)) * kernel.h) :
+                           (((T(2) * constants.m₀) * (α * constants.c₀)) * kernel.h)
         return (coeff * (v_dot_x * inverse_distance)) / (ρᵢ + ρⱼ)
     end
     return zero(T)
 end
 
-@inline function radial_viscosity(model::ArtificialViscosity, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance)
+@inline function radial_viscosity(model::ArtificialViscosityLike, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance)
     return radial_viscosity(model, kernel, constants, dot(v, x), ρᵢ, ρⱼ, inverse_distance) * gradient
 end
 
-@inline function radial_viscosity(::Laminar, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance)
-    term = (4 * constants.m₀ * constants.ν₀ * dot(x, gradient)) * inverse_distance / (ρᵢ + ρⱼ)
+@inline function radial_viscosity(model::LaminarLike, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance)
+    T = typeof(constants.m₀)
+    ν₀ = T(model.ν₀)
+    term = (4 * constants.m₀ * ν₀ * dot(x, gradient)) * inverse_distance / (ρᵢ + ρⱼ)
     return term * v
 end
 
-@inline function radial_viscosity(::Laminar, kernel, constants, d²::Real, v, radial_factor::Real, ρᵢ, ρⱼ, inverse_distance, ::Val{UnitMass} = Val(false)) where {UnitMass}
-    coeff = UnitMass ? (4 * constants.ν₀) : (4 * constants.m₀ * constants.ν₀)
+@inline function radial_viscosity(model::LaminarLike, kernel, constants, d²::Real, v, radial_factor::Real, ρᵢ, ρⱼ, inverse_distance, ::Val{UnitMass} = Val(false)) where {UnitMass}
+    T = typeof(d²)
+    ν₀ = T(model.ν₀)
+    coeff = UnitMass ? (T(4) * ν₀) : (T(4) * constants.m₀ * ν₀)
     term = (coeff * (radial_factor * d²)) * inverse_distance / (ρᵢ + ρⱼ)
     return term * v
 end
 
 # LaminarSPS: with sub-grid scale stresses.
-@inline function compute_viscosity(::LaminarSPS, SimKernel, SimConstants, SimParticles,
+@inline function compute_viscosity(model::LaminarSPSLike, SimKernel, SimConstants, SimParticles,
                                    xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j,
                                    invdᵢⱼ²η² = one(eltype(ρᵢ)) / (d² + SimKernel.η²))
-    (; m₀, dx, SmagorinskyConstant, BlinConstant) = SimConstants
+    (; m₀, dx) = SimConstants
+    T = eltype(xᵢⱼ)
+    ν₀ = T(model.ν₀)
+    SmagorinskyConstant = T(model.SmagorinskyConstant)
+    BlinConstant = T(model.BlinConstant)
 
-    t1, t2 = compute_viscosity(Laminar(), SimKernel, SimConstants, SimParticles,
+    t1, t2 = compute_viscosity(_DeviceLaminar{T}(ν₀), SimKernel, SimConstants, SimParticles,
                                xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j, invdᵢⱼ²η²)
 
-    T        = eltype(xᵢⱼ)
     Iᴹ       = diagm(one.(xᵢⱼ))
     third    = T(1)/3
     twothird = T(2)/3
@@ -174,11 +264,11 @@ end
     return t1 + dτdtᵢ, t2 + dτdtⱼ
 end
 
-@inline function scalar_sps_viscosity(kernel, constants, x, v, gradient, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹,
+@inline function scalar_sps_viscosity(model::LaminarSPSLike, kernel, constants, x, v, gradient, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹,
                                       invdᵢⱼ²η² = one(eltype(ρᵢ)) / (d² + kernel.η²))
-    laminar, _ = compute_viscosity(Laminar(), kernel, constants, nothing,
-        x, v, gradient, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, 1, 2, invdᵢⱼ²η²)
     T = eltype(x)
+    laminar, _ = compute_viscosity(_DeviceLaminar{T}(T(model.ν₀)), kernel, constants, nothing,
+        x, v, gradient, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, 1, 2, invdᵢⱼ²η²)
     ci = constants.m₀ * ρⱼ⁻¹
     cj = constants.m₀ * ρᵢ⁻¹
     vv = dot(v, v)
@@ -190,12 +280,12 @@ end
     base_norm = sqrt(s2)
     norm_i = abs(ci) * base_norm
     norm_j = abs(cj) * base_norm
-    smagorinsky = (constants.SmagorinskyConstant * constants.dx)^2
+    smagorinsky = (T(model.SmagorinskyConstant) * constants.dx)^2
     νti = smagorinsky * norm_i
     νtj = smagorinsky * norm_j
     shear = T(2) * (νti * ρᵢ * ci + νtj * ρⱼ * cj)
     isotropic = (T(1) / T(3)) * shear * vg -
-        (T(2) / T(3)) * constants.BlinConstant * constants.dx^2 * (ρᵢ * norm_i^2 + ρⱼ * norm_j^2)
+        (T(2) / T(3)) * T(model.BlinConstant) * constants.dx^2 * (ρᵢ * norm_i^2 + ρⱼ * norm_j^2)
     stress_gradient = (-shear * gg) * v + isotropic * gradient
     return laminar + (constants.m₀ * ρᵢ⁻¹ * ρⱼ⁻¹) * stress_gradient
 end

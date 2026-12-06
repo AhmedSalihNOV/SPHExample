@@ -31,8 +31,6 @@ let
         ρ₀ = 1000.0,
         g = 0.0,
         c₀ = 10.0 * U_lid,
-        ν₀ = U_lid * L / Re,
-        α = 0.0,
         δᵩ = 0.1,
         CFL = 0.2,
     )
@@ -114,7 +112,7 @@ let
         OpenLogFile = true,
     )
 
-    SimViscosity = Laminar()
+    SimViscosity = Laminar(ν₀ = U_lid * L / Re)
     SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
     SimMeasurements = MeasurementConfig(velocity_probes = vel_probes)
 

@@ -99,7 +99,7 @@ function report_fixture(output_dir)
         ),
     ]
     kernel = (; kernel = "WendlandC2", h = 0.03, dx = 0.02)
-    viscosity = (; model = "ArtificialViscosity", boundary_factor = 1.0)
+    viscosity = ArtificialViscosity(α = 0.02, boundary_factor = 1.0)
     density_diffusion = (; model = "LinearDensityDiffusion")
     return (; result, constants, metadata, geometry, kernel, viscosity, density_diffusion)
 end
@@ -169,8 +169,8 @@ end
         @test occursin("Wedge \\\"draft\\\"", source)
         @test occursin("table.header([Parameter], [Value], [Description], repeat: true)", source)
         @test occursin("Reference fluid density used by the equation of state", source)
-        @test occursin("Kinematic viscosity used by the selected viscous model", source)
-        @test occursin("Smagorinsky coefficient used by the SPS viscosity model", source)
+        @test occursin("ArtificialViscosity", source)
+        @test occursin("[#text(\"α\")], [#text(\"0.02\")]", source)
         @test occursin("[#text(\"BackgroundPressure\")], [#text(\"1234\")]", source)
         @test occursin("Constant pressure offset added by the equation of state", source)
         @test occursin("[#text(\"Pressure (Pa)\")], [#text(\"-2648\")], [#text(\"-706.99\")], [#text(\"1234\")]", source)

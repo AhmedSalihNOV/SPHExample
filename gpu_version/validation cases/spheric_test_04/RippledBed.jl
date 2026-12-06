@@ -30,7 +30,6 @@ let
         ρ₀ = 1000,
         g = 0,
         c₀ = 10.0,
-        ν₀ = 1e-6,
         CFL = 0.2,
     )
 
@@ -110,7 +109,7 @@ let
         linear_acceleration = [SVector(amplitude * ω * cos(ω * t), 0.0) for t in force_times],
     )
 
-    SimViscosity = Laminar()
+    SimViscosity = Laminar(ν₀ = 1e-6)
     SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

@@ -20,7 +20,6 @@ let
         c₀ = 23.43842998154953,
         δᵩ = 0.1,
         CFL = 0.2,
-        α = 0.02,
     )
 
     FixedBoundary = SPHGeometry{Dimensions, FloatType}(
@@ -87,7 +86,7 @@ let
         dx = SimConstantsDuckling.dx,
         k = FloatType(1.5),
     )
-    SimViscosity = ArtificialViscosity()
+    SimViscosity = ArtificialViscosity(α = 0.02)
     SimDensityDiffusion = LinearDensityDiffusion()
     SimTimeStepping = SymplecticTimeStepping()
 

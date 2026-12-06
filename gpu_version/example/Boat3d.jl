@@ -59,7 +59,7 @@ function boat_setup(stl_path=joinpath(@__DIR__,"data","current_hull","principal_
     geometry = open_channel_geometry([
         region(points,1,Fluid),region(seeds(inlet),2,Fluid),region(seeds(outlet),3,Fluid),
         region(sort!(collect(wall_set);by=Tuple),10,Fixed),region(hull.positions,20,Fixed)],flow)
-    constants = SimulationConstants{T}(3;dx,g=9.81,c₀=60,α=0.02,CFL=0.2)
+    constants = SimulationConstants{T}(3;dx,g=9.81,c₀=60,CFL=0.2)
     kernel = SPHKernelInstance{3,T}(sph_kernel;h=T(h))
     metadata = SimulationMetaData{3,T,NoShifting,NoKernelOutput,NoMDBC,StoreLog}(
         SimulationName="Boat3D",SaveLocation=save_location,SimulationTime=duration,
@@ -79,7 +79,7 @@ function run_boat(stl_path=joinpath(@__DIR__,"data","current_hull","principal_hu
     try
         return RunSimulation(SimGeometry=geometry,SimMetaData=metadata,
             SimParticles=AllocateDataStructures(geometry,metadata),SimConstants=constants,
-            SimKernel=kernel,SimLogger=logger,SimViscosity=ArtificialViscosity(boundary_factor=0),
+            SimKernel=kernel,SimLogger=logger,SimViscosity=ArtificialViscosity(α=0.02;boundary_factor=0),
             SimDensityDiffusion=FourtakasDensityDiffusion(),SimTimeStepping=SymplecticTimeStepping(),
             SimOpenBoundaries=flow)
     finally

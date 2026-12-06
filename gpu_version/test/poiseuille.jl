@@ -40,7 +40,7 @@ end
         @test case.periodicity.translation ≈ SVector(-0.005, 0)
         @test SPHExampleGPU.PeriodicBoundaries.wrap_periodic_position(SVector(0.00501, 0), case.periodicity) ≈ SVector(1e-5, 0)
         @test case.constants.g == 0
-        @test case.constants.ν₀ == T(1e-6)
+        @test case.viscosity.ν₀ == 1e-6
         @test case.constants.m₀ ≈ T(4e-7)
         @test case.constants.c₀ == 1
         @test case.constants.CFL == T(0.2)

@@ -143,7 +143,7 @@ if CUDA.functional()
         end
     end
     function pairwise_moving_square_case(; dx=0.1, duration=0.1, interval=0.05, save)
-        constants = SimulationConstants{Float32}(2; dx, ρ₀=1000.0, g=0.0, c₀=40.0, ν₀=0.01, α=0.0, δᵩ=0.1, CFL=0.2)
+        constants = SimulationConstants{Float32}(2; dx, ρ₀=1000.0, g=0.0, c₀=40.0, δᵩ=0.1, CFL=0.2)
         kernel = SPHKernelInstance{2,Float32}(WendlandC2(); h=Float32(sqrt(2)*dx))
         nx, ny = round(Int, 10.0 / dx), round(Int, 5.0 / dx)
         bx0, by0, bn = round(Int, 1.0 / dx), round(Int, 2.0 / dx), round(Int, 1.0 / dx)
@@ -194,11 +194,11 @@ if CUDA.functional()
                 case.metadata.GPUTimestepDiagnosticsEvery = 1
                 @test_throws ArgumentError RunSimulation(SimGeometry=case.geometry,SimMetaData=case.metadata,
                     SimConstants=case.constants,SimKernel=case.kernel,SimParticles=host,SimLogger=logger,
-                    SimViscosity=Laminar(),SimDensityDiffusion=ZeroGravityLinearDensityDiffusion(),SimTimeStepping=SymplecticTimeStepping())
+                    SimViscosity=Laminar(ν₀=0.01),SimDensityDiffusion=ZeroGravityLinearDensityDiffusion(),SimTimeStepping=SymplecticTimeStepping())
                 case.metadata.GPUTimestepDiagnosticsEvery = 0
                 RunSimulation(SimGeometry=case.geometry,SimMetaData=case.metadata,SimConstants=case.constants,
                     SimKernel=case.kernel,SimParticles=host,SimLogger=logger,SimMotion=case.motion,
-                    SimViscosity=Laminar(),SimDensityDiffusion=ZeroGravityLinearDensityDiffusion(),SimTimeStepping=SymplecticTimeStepping())
+                    SimViscosity=Laminar(ν₀=0.01),SimDensityDiffusion=ZeroGravityLinearDensityDiffusion(),SimTimeStepping=SymplecticTimeStepping())
             finally
                 close(logger.LoggerIo)
             end

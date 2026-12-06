@@ -74,7 +74,6 @@ function run_wavemaker(; FloatType = Float32, dx = 0.02, simulation_time = 10.0,
         g = 9.81,
         c₀ = 20sqrt(9.81 * sampled_depth),
         CFL = 0.2,
-        α = 0.02,
         δᵩ = 0.1,
     )
 
@@ -141,7 +140,7 @@ function run_wavemaker(; FloatType = Float32, dx = 0.02, simulation_time = 10.0,
             domain_max = (xmax + border, 2.0, zmax + border + 0.5 * (zmax - zmin + 2border)),
             density_min = 700.0, density_max = 1300.0, fast_math, cache_periodic_queries, periodic_images)
     end
-    viscosity = ArtificialViscosity()
+    viscosity = ArtificialViscosity(α = 0.02)
     probes = measurements ? MeasurementConfig(
         water_column_probes = [WaterColumnProbe("WG0", (1.0, 1.0, 0.0); radius = 2dx)],
     ) : nothing

@@ -235,7 +235,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
     time = (SimulationTime = 1e-4, VisualizeInParaview = false, OpenLogFile = false)
 
     # example/StillWedgeMiddleSquareMDBC.jl (2D SimpleMDBC with CSV/normals path)
-    c2mdbc = SimulationConstants{T}(dx = dx, c₀ = 88.14487860902641, δᵩ = 0.1, CFL = 0.5, α = 0.01)
+    c2mdbc = SimulationConstants{T}(dx = dx, c₀ = 88.14487860902641, δᵩ = 0.1, CFL = 0.5)
     mdbc_2d = (
         SimGeometry  = [SPHGeometry{2, T}(CSVFile = g2.bound, GroupMarker = 1, Type = Fixed),
                         SPHGeometry{2, T}(CSVFile = g2.fluid, GroupMarker = 2, Type = Fluid)],
@@ -296,7 +296,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
     )
 
     # example/MovingSquare2d.jl
-    c2move = SimulationConstants{T}(dx = dx, c₀ = 28, δᵩ = 0.1, g = 0, Cb = 112000, α = 1e-6, CFL = 0.2)
+    c2move = SimulationConstants{T}(dx = dx, c₀ = 28, δᵩ = 0.1, g = 0, Cb = 112000, CFL = 0.2)
     moving_2d = (
         SimGeometry  = [SPHGeometry{2, T}(CSVFile = g2.bound, GroupMarker = 1, Type = Fixed),
                         SPHGeometry{2, T}(CSVFile = g2.fluid, GroupMarker = 2, Type = Fluid),
@@ -374,7 +374,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
     )
 
     # example/DucklingMDBC.jl & example/DucklingMeasurements.jl
-    c3mdbc = SimulationConstants{T}(dx = dx, c₀ = 23.43842998154953, δᵩ = 0.1, CFL = 0.2, α = 0.02,
+    c3mdbc = SimulationConstants{T}(dx = dx, c₀ = 23.43842998154953, δᵩ = 0.1, CFL = 0.2,
                                     m₀ = 1000 * dx^3)
     mdbc_3d = (
         SimGeometry  = [SPHGeometry{3, T}(CSVFile = g3.bound, GroupMarker = 1, Type = Fixed),
@@ -384,7 +384,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
                            OutputTimes = time.SimulationTime, ExportGridCells = true, time...),
         SimConstants = c3mdbc,
         SimKernel    = SPHKernelInstance{3, T}(WendlandC2(); dx = c3mdbc.dx, k = T(1.5)),
-        SimViscosity = ArtificialViscosity(),
+        SimViscosity = ArtificialViscosity(α = 0.02),
         SimDensityDiffusion = LinearDensityDiffusion(),
         ParticleNormalsPath = g3.ghost,
     )
@@ -403,7 +403,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
                            OutputTimes = time.SimulationTime, ExportGridCells = false, time...),
         SimConstants = c3mdbc,
         SimKernel    = mdbc_3d.SimKernel,
-        SimViscosity = ArtificialViscosity(),
+        SimViscosity = ArtificialViscosity(α = 0.02),
         SimDensityDiffusion = LinearDensityDiffusion(),
         ParticleNormalsPath = g3.ghost,
         SimMeasurements = measurements_3d,
@@ -411,7 +411,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
 
     # example/Dambreak3d.jl (3D DBC with origin-shifted Float32 positions,
     # GPUCellSubdivision = 2, and GPUXCellSubdivision = 4)
-    c3dbc = SimulationConstants{T}(dx = dx, c₀ = 33.14, α = 0.1, m₀ = 1000 * dx^3, CFL = 0.2)
+    c3dbc = SimulationConstants{T}(dx = dx, c₀ = 33.14, m₀ = 1000 * dx^3, CFL = 0.2)
     dbc_3d = (
         SimGeometry  = [SPHGeometry{3, T}(CSVFile = g3.bound, GroupMarker = 1, Type = Fixed),
                         SPHGeometry{3, T}(CSVFile = g3.fluid, GroupMarker = 2, Type = Fluid)],
@@ -421,7 +421,7 @@ function _precompile_cases(dir::String, ::Type{T}) where {T}
                            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUDoublePosition = false, time...),
         SimConstants = c3dbc,
         SimKernel    = SPHKernelInstance{3, T}(WendlandC2(); h = T(sqrt(3 * dx^2))),
-        SimViscosity = ArtificialViscosity(),
+        SimViscosity = ArtificialViscosity(α = 0.1),
         SimDensityDiffusion = LinearDensityDiffusion(),
         ParticleNormalsPath = nothing,
     )

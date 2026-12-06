@@ -70,7 +70,6 @@ const PHYSICAL_CONSTANT_DESCRIPTIONS = Dict(
     :ρ₀ => "Reference fluid density used by the equation of state and particle-mass default.",
     :dx => "Initial particle spacing, which sets the spatial resolution of the particle layout.",
     :m₀ => "Per-particle mass; the dimension-aware default is ρ₀ × dx^D for D = 2 or 3.",
-    :α => "Artificial-viscosity coefficient controlling dissipative momentum interactions.",
     :g => "Positive magnitude of gravitational acceleration used in the simulation.",
     :c₀ => "Numerical speed of sound used by the weakly-compressible equation of state.",
     :γ => "Adiabatic exponent used by the equation of state.",
@@ -79,9 +78,6 @@ const PHYSICAL_CONSTANT_DESCRIPTIONS = Dict(
     :CFL => "Courant-Friedrichs-Lewy factor used to limit the adaptive timestep.",
     :Cb => "Equation-of-state coefficient derived from c₀², ρ₀ and γ.",
     :Cb⁻¹ => "Reciprocal of the equation-of-state coefficient Cb.",
-    :ν₀ => "Kinematic viscosity used by the selected viscous model.",
-    :BlinConstant => "Model coefficient used by the Blin viscosity formulation.",
-    :SmagorinskyConstant => "Smagorinsky coefficient used by the SPS viscosity model.",
     :BackgroundPressure => "Constant pressure offset added by the equation of state, in pascals.",
 )
 

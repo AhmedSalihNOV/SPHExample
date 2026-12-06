@@ -29,7 +29,6 @@ let
         dx  = dx,
         c₀  = 10sqrt(water_height * 9.81),
         γ   = 7,
-        α   = 0.05,
         δᵩ  = 0.1,
         CFL = 0.2,
     )
@@ -107,7 +106,7 @@ let
         OutputVariables = ["Velocity", "Density", "Pressure", "Type", "ID", "Resolution", "Spacing", "Mass", "Owned", "IsBuffer"],
     )
 
-    SimViscosity        = ArtificialViscosity()
+    SimViscosity        = ArtificialViscosity(α = 0.05)
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)

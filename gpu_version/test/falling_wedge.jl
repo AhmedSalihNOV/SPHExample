@@ -9,7 +9,8 @@ const REGIONS = (VariableResolutionBox((-0.65,1.15),(0.65,2.0)),VariableResoluti
     case = falling_wedge_case(;dx=0.02,regions=REGIONS)
     @test map(c -> c.dx,case.constants) == (0.02f0,0.01f0,0.005f0)
     @test all(k.h ≈ 2c.dx for (k,c) in zip(case.kernels,case.constants))
-    @test all(c -> c.c₀ == 80 && c.α == 0.01f0,case.constants)
+    @test all(c -> c.c₀ == 80,case.constants)
+    @test case.viscosity.α == 0.01
     body = last(last(case.geometry))
     @test body.Type == Floating && body.GroupMarker == 51
     @test body.Floating.InitialVelocity == (0.0,-6.15)

@@ -17,7 +17,6 @@ let
         c₀ = 23.43842998154953,
         δᵩ = 0.1,
         CFL = 0.2,
-        α = 0.02,
     )
 
     # Assuming SimConstantsWedge is defined somewhere else with the field `dx`
@@ -60,7 +59,7 @@ let
         dx = SimConstantsWedge.dx,
         k = FloatType(1.5),
     )
-    SimViscosity = ArtificialViscosity()
+    SimViscosity = ArtificialViscosity(α = 0.02)
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaDataWedge.SaveLocation)

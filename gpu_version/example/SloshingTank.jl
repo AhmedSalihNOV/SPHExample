@@ -33,7 +33,7 @@ function sloshing_tank_geometry(; dx = 0.002, FloatType = Float32, driving_mode 
     water_level = maximum(last, fluid.positions)
     depth = water_level - minimum(last, fluid.positions)
     constants = SimulationConstants{T}(2; dx, g = 9.81, c₀ = 30sqrt(9.81 * depth),
-        CFL = 0.2, α = 0.05, δᵩ = 0.1)
+        CFL = 0.2, δᵩ = 0.1)
     geometry = [
         SPHGeometry{2,T}(boundary.positions; Density = constants.ρ₀, GroupMarker = 1,
             Type = driving_mode == :rotation ? Moving : Fixed),
@@ -131,7 +131,7 @@ function run_sloshing_tank(; driving_mode = SLOSHING_DRIVING_MODE, FloatType = F
     try
         return RunSimulation(SimGeometry = case.geometry, SimMetaData = meta, SimParticles = particles,
             SimConstants = case.constants, SimKernel = case.kernel, SimLogger = logger,
-            SimTimeStepping = time_stepping, SimViscosity = ArtificialViscosity(),
+            SimTimeStepping = time_stepping, SimViscosity = ArtificialViscosity(α = 0.05),
             SimDensityDiffusion = ComplexDensityDiffusion(), SimExternalForces = force,
             SimRotation = rotation, SimMeasurements = probes)
     finally

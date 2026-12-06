@@ -15,7 +15,7 @@ let
         SimKernel = case.kernel,
         SimLogger = logger,
         SimParticles = particles,
-        SimViscosity = ArtificialViscosity(),
+        SimViscosity = case.viscosity,
         SimDensityDiffusion = ZeroDensityDiffusion(),
         SimTimeStepping = SymplecticTimeStepping(),
         SimDamping = case.relaxation,

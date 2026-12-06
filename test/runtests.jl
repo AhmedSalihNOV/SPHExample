@@ -8,21 +8,72 @@ include("logging.jl")
 include("measurements.jl")
 measurement_output_tests(SPHExample)
 
-@testset "laminar viscosity" begin
+@testset "viscosity models" begin
+    @test ArtificialViscosity().α === 0.01
+    @test ArtificialViscosity(0.02).α === 0.02
+    @test ArtificialViscosity(α = 0.03).α === 0.03
+    @test ArtificialViscosity(alpha = 0.04).α === 0.04
+    @test ArtificialViscosity(0).α === 0.0
+    @test_throws ArgumentError ArtificialViscosity(-0.01)
+    @test_throws ArgumentError ArtificialViscosity(NaN)
+    @test_throws ArgumentError ArtificialViscosity(α = 0.01, alpha = 0.02)
+
+    @test Laminar().ν₀ === 1e-6
+    @test Laminar(0.3).ν₀ === 0.3
+    @test Laminar(ν₀ = 0.2).ν₀ === 0.2
+    @test Laminar(ν = 0.25).ν₀ === 0.25
+    @test Laminar(nu = 0.35).ν₀ === 0.35
+    @test Laminar(0).ν₀ === 0.0
+    @test_throws ArgumentError Laminar(-1e-6)
+    @test_throws ArgumentError Laminar(Inf)
+    @test_throws ArgumentError Laminar(ν₀ = 1e-6, nu = 1e-6)
+    @test_throws ArgumentError Laminar(ν = 1e-6, nu = 1e-6)
+
+    sps_default = LaminarSPS()
+    @test sps_default.ν₀ === 1e-6
+    @test sps_default.SmagorinskyConstant === 0.12
+    @test sps_default.BlinConstant === 0.0066
+    @test LaminarSPS(5e-5).ν₀ === 5e-5
+    @test LaminarSPS(nu = 5e-5, SmagorinskyConstant = 0.15, BlinConstant = 0.005) === LaminarSPS(5e-5, 0.15, 0.005)
+    @test_throws ArgumentError LaminarSPS(-1e-6)
+    @test_throws ArgumentError LaminarSPS(ν₀ = 1e-6, nu = 1e-6)
+    @test_throws ArgumentError LaminarSPS(1e-6; SmagorinskyConstant = -0.1)
+    @test_throws ArgumentError LaminarSPS(1e-6; BlinConstant = -0.1)
+
+    @test_throws MethodError SimulationConstants{Float64}(α = 0.02)
+    @test_throws MethodError SimulationConstants{Float64}(ν₀ = 1e-6)
+
     T = Float64
-    sc = SimulationConstants{T}(m₀=2, ν₀=0.3)
-    ker = SPHKernelInstance{2,T}(WendlandC2(); dx=sc.dx)
-    particles = (Density = T[1000, 1200],)
+    sc = SimulationConstants{T}(m₀ = 2)
+    ker = SPHKernelInstance{2,T}(WendlandC2(); dx = sc.dx)
+    particles = (Density = T[1000, 1200], Velocity = [SVector{2,T}(1, 2), SVector{2,T}(0, 0)])
     x = SVector{2,T}(0.5, 0)
     v = SVector{2,T}(1, 2)
     grad = SVector{2,T}(-3, 0)
     d² = sum(abs2, x)
-    force, reaction = compute_viscosity(Laminar(), ker, sc, particles,
-                                        x, v, grad, d², 1, 2)
-    factor = (4 * sc.m₀ * sc.ν₀ * dot(x, grad)) /
+
+    lam = Laminar(ν₀ = 0.3)
+    force, reaction = compute_viscosity(lam, ker, sc, particles, x, v, grad, d², 1, 2)
+    factor = (4 * sc.m₀ * lam.ν₀ * dot(x, grad)) /
              ((particles.Density[1] + particles.Density[2]) * (d² + ker.η²))
     @test force ≈ factor * v
     @test reaction == -force
+
+    av1 = ArtificialViscosity(α = 0.02)
+    av2 = ArtificialViscosity(α = 0.04)
+    v_approach = SVector{2,T}(-1, 0)
+    f1, r1 = compute_viscosity(av1, ker, sc, particles, x, v_approach, grad, d², 1, 2)
+    f2, r2 = compute_viscosity(av2, ker, sc, particles, x, v_approach, grad, d², 1, 2)
+    @test f2 ≈ 2 * f1
+    @test r1 == -f1
+
+    sps_lo = LaminarSPS(ν₀ = 0.1)
+    sps_hi = LaminarSPS(ν₀ = 0.3)
+    fs_lo, _ = compute_viscosity(sps_lo, ker, sc, particles, x, v, grad, d², 1, 2)
+    fs_hi, _ = compute_viscosity(sps_hi, ker, sc, particles, x, v, grad, d², 1, 2)
+    fl_lo, _ = compute_viscosity(Laminar(0.1), ker, sc, particles, x, v, grad, d², 1, 2)
+    fl_hi, _ = compute_viscosity(Laminar(0.3), ker, sc, particles, x, v, grad, d², 1, 2)
+    @test fs_hi - fs_lo ≈ fl_hi - fl_lo
 end
 
 @testset "time stepping" begin

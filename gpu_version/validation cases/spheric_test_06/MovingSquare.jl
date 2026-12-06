@@ -28,8 +28,6 @@ let
         ρ₀ = 1000.0,
         g = 0.0,
         c₀ = 160.0,
-        ν₀ = 1.0 / reynolds,
-        α = 0.0,
         δᵩ = 0.1,
         CFL = 0.2,
     )
@@ -126,7 +124,7 @@ let
         OpenLogFile = true,
     )
 
-    SimViscosity = Laminar()
+    SimViscosity = Laminar(ν₀ = 1.0 / reynolds)
     SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
@@ -155,8 +153,7 @@ let
     # Compute pressure & viscous drag histories from MovingSquare.vtkhdf for ParaView comparison.
     AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables)
     c64 = SimulationConstants{Float64}(Dimensions; dx = dx, ρ₀ = Float64(SimConstants.ρ₀),
-        g = Float64(SimConstants.g), c₀ = Float64(SimConstants.c₀), ν₀ = Float64(SimConstants.ν₀),
-        α = Float64(SimConstants.α), δᵩ = Float64(SimConstants.δᵩ),
+        g = Float64(SimConstants.g), c₀ = Float64(SimConstants.c₀), δᵩ = Float64(SimConstants.δᵩ),
         BackgroundPressure = Float64(SimConstants.BackgroundPressure))
     k64 = SPHKernelInstance{Dimensions, Float64}(WendlandC2(); h = Float64(SimKernel.h))
     drag_rows = NamedTuple[]

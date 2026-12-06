@@ -164,7 +164,7 @@ end
                         SPHGeometry{3, Float32}(wall_pts; Density = 1000, GroupMarker = 1, Type = Fixed),
                         SPHGeometry{3, Float32}(fluid_pts; Density = 1000, GroupMarker = 2, Type = Fluid),
                     ]
-                    consts = SimulationConstants{Float32}(dx = dx, c₀ = 25.0f0, α = 0.1f0, m₀ = 1000.0f0 * dx^3, CFL = 0.2f0)
+                    consts = SimulationConstants{Float32}(dx = dx, c₀ = 25.0f0, m₀ = 1000.0f0 * dx^3, CFL = 0.2f0)
                     meta = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
                         SimulationName = "L2Mini", SaveLocation = save,
                         SimulationTime = 0.002f0, OutputTimes = 0.002f0,
@@ -179,7 +179,7 @@ end
                             SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
                             SimKernel = SPHKernelInstance{3, Float32}(WendlandC2(); h = Float32(sqrt(3) * dx)),
                             SimLogger = logger, SimParticles = particles,
-                            SimViscosity = ArtificialViscosity(),
+                            SimViscosity = ArtificialViscosity(α = 0.1),
                             SimDensityDiffusion = LinearDensityDiffusion(),
                             SimTimeStepping = SymplecticTimeStepping(),
                             SimL2Policy = policy,

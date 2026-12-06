@@ -4,7 +4,7 @@ module GPUDivergenceCleaning
 using CUDA, StaticArrays
 using ..SimulationGeometry: Fluid
 using ..SimulationEquations: EquationOfStateGamma7
-using ..SimulationMetaDataConfiguration: SymplecticTimeStepping, periodic_images_enabled
+using ..SimulationMetaDataConfiguration: SymplecticTimeStepping, RK4TimeStepping, periodic_images_enabled
 using ..GPUReductions: ReductionWorkspace, launch_reduce!, block_reduce_store!, block_reduce, REDUCE_THREADS
 
 export DivergenceCleaning
@@ -65,7 +65,7 @@ end
 function validate_cleaning(model, meta, kernel, scheme; open_boundary = nothing, floating = false)
     model === nothing && return nothing
     model isa DivergenceCleaning || throw(ArgumentError("SimDivergenceCleaning must be DivergenceCleaning or nothing"))
-    scheme isa SymplecticTimeStepping || throw(ArgumentError("DivergenceCleaning requires SymplecticTimeStepping"))
+    scheme isa Union{SymplecticTimeStepping, RK4TimeStepping} || throw(ArgumentError("DivergenceCleaning requires SymplecticTimeStepping or RK4TimeStepping"))
     meta.VariableResolution === nothing || throw(ArgumentError("DivergenceCleaning does not support variable resolution"))
     !periodic_images_enabled(meta,kernel) || throw(ArgumentError("DivergenceCleaning requires GPUPeriodicImages=false for periodic cases"))
     open_boundary === nothing || throw(ArgumentError("DivergenceCleaning does not support open-boundary particle activation"))
@@ -117,6 +117,33 @@ end
 @inline cleaning_commit!(::Nothing, i, type, dt) = nothing
 @inline function cleaning_commit!(fields, i, type, dt)
     @inbounds fields.psi[i] = type == Fluid ? fields.psi[i] + dt*fields.derivative[i] : zero(eltype(fields.psi))
+    return nothing
+end
+
+@inline cleaning_rk4_stage!(::Nothing, psi_sum, i, type, dt, ::Val{Stage}) where {Stage} = nothing
+@inline function cleaning_rk4_stage!(fields, psi_sum, i, type, dt, ::Val{Stage}) where {Stage}
+    T = eltype(fields.psi)
+    w = Stage == 1 ? (one(T) / T(6)) : (one(T) / T(3))
+    α_dt = Stage == 3 ? dt : (dt / T(2))
+    @inbounds begin
+        d = type == Fluid ? fields.derivative[i] : zero(T)
+        if Stage == 1
+            psi_sum[i] = w * d
+        else
+            psi_sum[i] += w * d
+        end
+        fields.half[i] = type == Fluid ? fields.psi[i] + α_dt * d : zero(T)
+    end
+    return nothing
+end
+
+@inline cleaning_rk4_final!(::Nothing, psi_sum, i, type, dt) = nothing
+@inline function cleaning_rk4_final!(fields, psi_sum, i, type, dt)
+    T = eltype(fields.psi)
+    @inbounds begin
+        d = type == Fluid ? fields.derivative[i] : zero(T)
+        fields.psi[i] = type == Fluid ? fields.psi[i] + dt * (psi_sum[i] + (one(T) / T(6)) * d) : zero(T)
+    end
     return nothing
 end
 

@@ -153,11 +153,15 @@ struct SingleNeighborTimeStepping <: TimeSteppingMode end
     RK4TimeStepping()
 
 Classical four-stage, fourth-order explicit Runge–Kutta time integrator for
-uniform-resolution GPU runs (`NoMDBC`, `SimpleMDBC`, or `UpdatedMDBC`, periodic
-or nonperiodic, with optional `ConsistentShifting` and
-`GPUTensileInstabilityControl`). Uses running weighted-sum accumulators so only
-one extra accumulator tuple (`20` B/particle in 2D `Float32`, `28` B/particle
-in 3D `Float32`) is allocated on top of the predictor buffers, and executes
+uniform-resolution GPU runs. Supports all uniform-resolution boundary modes
+(`NoMDBC`, `SimpleMDBC`, `UpdatedMDBC`, `UpdatedMDBCNoPenetration`, `DBCPlus`),
+shifting modes (`NoShifting`, `PlanarShifting`, `ConsistentShifting`),
+`GPUTensileInstabilityControl`, `Periodicity` (translated and periodic images),
+prescribed motion/rotation (`SimMotion`, `SimRotation`, `MotionDetails`),
+2D/3D floating rigid bodies (with constraints and springs), `SimDamping`,
+`SimExternalForces`, `SimOpenBoundaries`, `SimDivergenceCleaning`, and
+`GPUWorkspace`. Uses running weighted-sum accumulators (`20` B/particle in 2D
+`Float32`, `28` B/particle in 3D `Float32`, `0` B when unused) and executes
 inside CUDA graph step batching.
 """
 struct RK4TimeStepping            <: TimeSteppingMode end

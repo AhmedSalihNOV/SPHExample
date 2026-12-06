@@ -74,6 +74,7 @@ using ..GPUPairwiseTimesteps: reset_pair_signal!, store_pair_signal!, acoustic_d
 using ..GPUPairwiseTimesteps: PairSignalPartials, pair_signal_accumulator, reduced_pair_signal
 using ..GPUPairwiseTimesteps: integration_pair_maximum, compact_pair_signal!
 using ..GPUDivergenceCleaning: cleaning_psi, cleaning_derivative!, cleaning_predict!, cleaning_commit!,
+    cleaning_rk4_stage!, cleaning_rk4_final!,
     signal_value, store_signal!, cleaning_timestep, initialize_signal!
 using ..SimulationMetaDataConfiguration: NoMDBC, SimpleMDBC, UpdatedMDBC, DBCPlus, ClonedPressureBoundary, DualSPHysicsSymplectic,
     is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, shifting_strength, shifting_repulsion, shifting_free_surface
@@ -5310,9 +5311,10 @@ end
 function rk4_stage_kernel!(pos_sum, vel_sum, rho_sum,
                            Positionₛ, Velocityₛ, ρₛ,
                            Position, Velocity, Acceleration, Density, dρdtI,
-                           ParticleType, step, SimConstants,
+                           ParticleType, GroupMarker, motion, step, SimConstants,
                            PosCellsₛ, CellID, gridarg, H, boundary_mode,
                            InvDensityₛ, Pressureₛ, ::Val{Stage}, n::Int32,
+                           cleaning = nothing, psi_sum = nothing,
                            vel_rho_stage = nothing, cell_overflow = nothing, vel_rho_src = nothing,
                            shift_velocity = nothing, ∇Cᵢ = nothing, h = zero(eltype(Density)),
                            ::Val{FlagShift} = Val(false)) where {Stage, FlagShift}
@@ -5330,6 +5332,7 @@ function rk4_stage_kernel!(pos_sum, vel_sum, rho_sum,
         canonical_stg = is_canonical_vel_rho(vel_rho_stage, Velocityₛ, ρₛ)
         @inbounds begin
             type = ParticleType[i]
+            cleaning_rk4_stage!(cleaning, psi_sum, i, type, dt, Val(Stage))
             if type == Frozen
                 if Stage == 1
                     pos_sum[i] = zero(eltype(pos_sum))
@@ -5365,7 +5368,6 @@ function rk4_stage_kernel!(pos_sum, vel_sum, rho_sum,
                 else
                     Velocity[i], Density[i]
                 end
-                # Current stage velocity k_r = v_s (equals v₀ on stage 1, Velocityₛ on stages 2..3).
                 v_cur = if Stage == 1
                     v₀
                 elseif canonical_stg
@@ -5391,6 +5393,18 @@ function rk4_stage_kernel!(pos_sum, vel_sum, rho_sum,
 
                 x_next = x₀ + (α_dt * ML) * v_adv
                 v_next = v₀ + (α_dt * ML) * acc
+                if motion.active && type == Moving
+                    grp = GroupMarker[i]
+                    if motion.has[grp]
+                        t_stage = step_time(step) + (Stage == 3 ? dt : (dt / T(2)))
+                        active_m = (t_stage >= motion.start[grp]) & (t_stage <= motion.start[grp] + motion.duration[grp])
+                        v_m = active_m ? motion.velocity[grp] * motion.direction[grp] : zero(v_next)
+                        v_next = v_m
+                        if motion.move_particles[grp]
+                            x_next = x₀ + α_dt * v_m
+                        end
+                    end
+                end
                 ρ_next = limit_density(ρ₀_i + α_dt * rate_in, ρ₀, ML)
 
                 store_vec!(Positionₛ, i, x_next)
@@ -5416,9 +5430,10 @@ end
 function launch_rk4_stage!(pos_sum, vel_sum, rho_sum,
                            Positionₛ, Velocityₛ, ρₛ,
                            Position, Velocity, Acceleration, Density, dρdtI,
-                           ParticleType, step, SimConstants, stage::Val;
+                           ParticleType, GroupMarker, motion, step, SimConstants, stage::Val;
                            pos_cells = nothing, CellID = nothing, grid = nothing, SimKernel = nothing,
                            boundary_mode = SimpleMDBC(), inverse_density = nothing, pressure = nothing,
+                           cleaning = nothing, psi_sum = nothing,
                            vel_rho_stage = nothing, cell_overflow = nothing,
                            shift_velocity = nothing, ∇Cᵢ = nothing, flag_shift::Val = Val(false))
     n = length(Position)
@@ -5432,9 +5447,10 @@ function launch_rk4_stage!(pos_sum, vel_sum, rho_sum,
         pos_sum, vel_sum, rho_sum,
         Positionₛ, Velocityₛ, ρₛ,
         Position, Velocity, Acceleration, Density, dρdtI,
-        ParticleType, step, SimConstants,
+        ParticleType, GroupMarker, motion, step, SimConstants,
         pos_cells, CellID, grid, H, boundary_mode,
         inverse_density, pressure, stage, Int32(n),
+        cleaning, psi_sum,
         vel_rho_stage, cell_overflow, vel_rho_src,
         shift_velocity, ∇Cᵢ, h, flag_shift)
     return nothing
@@ -5443,10 +5459,12 @@ end
 function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
                            Position, Velocity, Acceleration, Density, dρdtI,
                            Positionₛ, Velocityₛ, ρₛ,
-                           ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
+                           ParticleType, GroupMarker, motion, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
                            partial, ::Val{FlagShift}, boundary_mode,
+                           GhostPoints, GhostNormals, BoundarySlots,
                            PosCells, CellID, gridarg, NextInvDensity, NextPressure,
                            diagnostic_partial, particle_ids, damping, ::Val{CommitStep}, n::Int32,
+                           cleaning = nothing, psi_sum = nothing,
                            pair_signal = nothing, batch_end = nothing,
                            vel_rho = nothing, cell_overflow = nothing, vel_rho_stage = nothing,
                            shift_velocity = nothing) where {FlagShift, CommitStep}
@@ -5460,12 +5478,14 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
     canonical_stg = is_canonical_vel_rho(vel_rho_stage, Velocityₛ, ρₛ)
     acc_red = SVector{3, T}(zero(T), T(Inf), zero(T))
     acc_ov = zero(T)
+    cleaning_speed = zero(T)
     acc_diagnostic = diagnostic_init(diagnostic_partial)
 
     i = thread_index()
     stride = blockDim().x * gridDim().x
     @inbounds while i <= n
         type = ParticleType[i]
+        cleaning_rk4_final!(cleaning, psi_sum, i, type, dt)
         if type == Frozen
             ρ = canonical_dst ? load_vel_rho(vel_rho, i).rho : Density[i]
             if !canonical_dst
@@ -5505,6 +5525,7 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
         if !canonical_dst
             Density[i] = ρ
         end
+        cleaning_speed = max(cleaning_speed, signal_value(cleaning, type, ρ, SimConstants))
         store_inverse_density!(NextInvDensity, i, ρ)
         if NextPressure !== nothing
             store_pressure!(NextPressure, i, particle_pressure(ρ, type, SimConstants.c₀, ρ₀, boundary_mode, ρ₀⁻¹, SimConstants.BackgroundPressure))
@@ -5514,6 +5535,18 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
         v = v_old + (dt * ML) * a_avg
         old_x = load_vec(Position, i)
         x = old_x + (dt * ML) * v_avg
+        if motion.active && type == Moving
+            grp = GroupMarker[i]
+            if motion.has[grp]
+                t_end = step_time(step) + dt
+                active_m = (t_end >= motion.start[grp]) & (t_end <= motion.start[grp] + motion.duration[grp])
+                v_m = active_m ? motion.velocity[grp] * motion.direction[grp] : zero(v)
+                v = v_m
+                if motion.move_particles[grp]
+                    x = old_x + dt * v_m
+                end
+            end
+        end
         if FlagShift === true
             D = length(v)
             A = 2; A_FST = 0; A_FSM = D
@@ -5537,6 +5570,10 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
             store_vel_rho!(vel_rho, i, v, ρ)
         end
         acc_ov = max(acc_ov, store_pos_cell_overflow!(PosCells, cell_overflow, i, x, CellID, gridarg, SimKernel.H))
+        if GhostPoints !== nothing && type == Moving
+            slot = BoundarySlots === nothing ? i : BoundarySlots[i]
+            slot == 0 || (GhostPoints[slot] = x + GhostNormals[slot])
+        end
 
         values = step_values(x, v, a_avg, old_x, SimKernel.h, SimKernel.η², pair_signal)
         acc_red = step_reduce(acc_red, values)
@@ -5546,6 +5583,7 @@ function rk4_final_kernel!(pos_sum, vel_sum, rho_sum,
 
     store_step_statistics!(partial, acc_red, pair_signal)
     block_update_cell_overflow!(cell_overflow, acc_ov, Int32(1))
+    store_signal!(cleaning, cleaning_speed)
     diagnostic_store!(diagnostic_partial, acc_diagnostic)
     CommitStep && threadIdx().x == 1 && commit_kernel!(step)
     complete_final_step!(batch_end, step)
@@ -5555,12 +5593,14 @@ end
 function launch_rk4_final!(pos_sum, vel_sum, rho_sum,
                            Position, Velocity, Acceleration, Density, dρdtI,
                            Positionₛ, Velocityₛ, ρₛ,
-                           ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
+                           ParticleType, GroupMarker, motion, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
                            red::ReductionWorkspace, FlagShift::Val;
                            boundary_mode = SimpleMDBC(),
+                           ghost_points = nothing, ghost_normals = nothing, boundary_slots = nothing,
                            pos_cells = nothing, CellID = nothing, grid = nothing, commit_step::Bool = false,
                            next_inverse_density = nothing, next_pressure = nothing,
                            diagnostics = nothing, particle_ids = nothing, damping = (),
+                           cleaning = nothing, psi_sum = nothing,
                            pair_signal = nothing, batch_end = nothing,
                            vel_rho = nothing, cell_overflow = nothing, vel_rho_stage = nothing,
                            shift_velocity = nothing)
@@ -5575,10 +5615,12 @@ function launch_rk4_final!(pos_sum, vel_sum, rho_sum,
         pos_sum, vel_sum, rho_sum,
         Position, Velocity, Acceleration, Density, dρdtI,
         Positionₛ, Velocityₛ, ρₛ,
-        ParticleType, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
+        ParticleType, GroupMarker, motion, ∇Cᵢ, ∇◌rᵢ, step, SimKernel, SimConstants,
         red.partial, FlagShift, boundary_mode,
+        ghost_points, ghost_normals, boundary_slots,
         pos_cells, CellID, grid, next_inverse_density, next_pressure,
         diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n),
+        cleaning, psi_sum,
         pair_signal, batch_end, vel_rho, cell_overflow, vel_rho_stage, shift_velocity)
     return nothing
 end

@@ -62,7 +62,7 @@ function validate_workspace_run(kwargs)
     scheme = kwargs[:SimTimeStepping]
     supported = workspace_modes(meta) && meta.Periodicity === nothing &&
         meta.VariableResolution === nothing && meta.GPUTimestepDiagnosticsEvery == 0 &&
-        scheme isa Union{SymplecticTimeStepping, SingleNeighborTimeStepping} &&
+        scheme isa Union{SymplecticTimeStepping, SingleNeighborTimeStepping, RK4TimeStepping} &&
         all(g -> g.Type in (Fixed, Fluid) && g.Motion === nothing, geometry) &&
         all(t -> t in (Fixed, Fluid), kwargs[:SimParticles].Type)
     for name in (:SimExternalForces, :SimRigidBodyDynamics, :SimOpenBoundaries, :SimDamping,

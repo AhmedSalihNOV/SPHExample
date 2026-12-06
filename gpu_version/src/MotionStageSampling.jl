@@ -31,11 +31,15 @@ end
 @inline sample_force_stages!(force::ExternalForce, step, single) = nothing
 @inline function sample_force_stages!(force::NamedTuple, step, ::Val{SingleNeighbor}) where {SingleNeighbor}
     time = step_time(step)
+    dt = step_dt(step)
     @inbounds begin
         if !SingleNeighbor
             force.sample[1] = sample_force(force.history, time + zero(time))
         end
-        force.sample[2] = sample_force(force.history, time + step_dt(step) / 2)
+        force.sample[2] = sample_force(force.history, time + dt / 2)
+        if length(force.sample) >= 3
+            force.sample[3] = sample_force(force.history, time + dt)
+        end
     end
     return nothing
 end

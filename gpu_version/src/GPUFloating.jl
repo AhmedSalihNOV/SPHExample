@@ -31,6 +31,7 @@ device, so the step stays capturable as a CUDA graph.
 module GPUFloating
 
 export FloatingArrays, initialize_floating_velocities!, launch_floating_forces!, launch_floating_update!,
+       prepare_floating_rk4, launch_floating_rk4_stage!, launch_floating_rk4_final!,
        launch_floating_particles!, launch_floating_derivative!, floating_state, update_floating_indices!, freeze_body_state!,
        launch_floating_springs!, floating_spring_state, attach_rigid_dynamics, prepare_rigid_stage!, solve_rigid_stage!, zero_rigid_interactions!, rigid_configuration,
        initialize_rigid_velocities!, rigid_joint_errors, rigid_dynamics_state, rigid_timestep_controller
@@ -714,6 +715,256 @@ function launch_floating_update!(floating, step, g, final::Bool, ::Val{3}; carri
                 f.omega, f.omega_half, f.orientation, f.orientation_half, f.turn, f.rotation,
                 f.acceleration, f.angular_acceleration, f.load_force, f.load_torque)
     @cuda threads=128 blocks=cld(Int(f.nbodies), 128) floating_update_kernel!(device, step, T(g), Val(3), Val(final), Val(carried), Val(cache_derivative))
+    return nothing
+end
+
+#---------------------------------------------------------------
+# RK4 floating rigid-body accumulators and stage/final kernels
+#---------------------------------------------------------------
+
+prepare_floating_rk4(::Nothing) = nothing
+function prepare_floating_rk4(floating)
+    floating.active || return nothing
+    nstate = max(Int(floating.nbodies), 1)
+    return (;
+        center_sum  = CUDA.zeros(eltype(floating.velocity), nstate),
+        vel_sum     = CUDA.zeros(eltype(floating.velocity), nstate),
+        omega_sum   = CUDA.zeros(eltype(floating.omega), nstate),
+        ang_acc_sum = CUDA.zeros(eltype(floating.angular_acceleration), nstate),
+    )
+end
+
+function floating_rk4_stage_kernel!(f, rk4, step, g::T, ::Val{D}, ::Val{Stage}, ::Val{CacheDerivative}) where {T, D, Stage, CacheDerivative}
+    step_active(step) || return nothing
+    b = thread_index()
+    b > f.nbodies && return nothing
+    dt = step_dt(step)
+    time = step_time(step)
+    w = Stage == 1 ? (one(T) / T(6)) : (one(T) / T(3))
+    α_dt = Stage == 3 ? dt : (dt / T(2))
+    gvec = SVector{D, T}(ntuple(d -> d == D ? -g : zero(T), Val(D)))
+    stride = D == 2 ? 3 : 6
+    @inbounds begin
+        f.frozen[b] != 0 && return nothing
+        base = stride * (b - 1)
+        F = SVector{D, T}(ntuple(d -> f.force[base + d], Val(D)))
+        τ = D == 2 ? f.force[base + 3] : SVector{3, T}(f.force[base + 4], f.force[base + 5], f.force[base + 6])
+        for d in 1:stride
+            f.force[base + d] = zero(T)
+        end
+        if Stage == 1
+            f.center_n[b] = f.center[b]
+        end
+        Cₙ = f.center_n[b]
+        Vₙ = f.velocity[b]
+        ωₙ = f.omega[b]
+        qₙ = body_orientation(f, b, Val(D))
+        C_cur = Stage == 1 ? Cₙ : f.center_half[b]
+        V_cur = Stage == 1 ? Vₙ : f.velocity_half[b]
+        ω_cur = Stage == 1 ? ωₙ : f.omega_half[b]
+        q_cur = Stage == 1 ? qₙ : half_orientation(f, b, Val(D))
+
+        c_con = f.constraints[b]
+        if c_con.active
+            V_cur = constrained_velocity(V_cur, c_con)
+            ω_cur = constrained_omega(ω_cur, c_con, Val(D))
+            Vₙ = constrained_velocity(Vₙ, c_con)
+            ωₙ = constrained_omega(ωₙ, c_con, Val(D))
+            a, α = constrained_derivative(f, b, F, τ, gvec, C_cur, q_cur, ω_cur, Val(D))
+        elseif D == 2
+            a = F / f.mass[b] + gvec
+            α = τ / f.inertia[b]
+        else
+            a = F / f.mass[b] + gvec
+            α = angular_acceleration(q_cur, ω_cur, τ, f.inertia[b], f.inertia_inv[b])
+        end
+        if CacheDerivative
+            f.acceleration[b] = a
+            f.angular_acceleration[b] = α
+        end
+
+        held = time < f.pause[b]
+        if held
+            if Stage == 1
+                rk4.center_sum[b]  = zero(Vₙ)
+                rk4.vel_sum[b]     = zero(a)
+                rk4.omega_sum[b]   = zero(ωₙ)
+                rk4.ang_acc_sum[b] = zero(α)
+            end
+            f.velocity_half[b] = zero(Vₙ)
+            f.omega_half[b]    = zero(ωₙ)
+            f.center_half[b]   = Cₙ
+            f.turn[b]          = zero(ωₙ)
+            D == 3 && (f.orientation_half[b] = qₙ)
+        else
+            if Stage == 1
+                rk4.center_sum[b]  = w * V_cur
+                rk4.vel_sum[b]     = w * a
+                rk4.omega_sum[b]   = w * ω_cur
+                rk4.ang_acc_sum[b] = w * α
+            else
+                rk4.center_sum[b]  += w * V_cur
+                rk4.vel_sum[b]     += w * a
+                rk4.omega_sum[b]   += w * ω_cur
+                rk4.ang_acc_sum[b] += w * α
+            end
+            v_next = Vₙ + α_dt * a
+            ω_next = ωₙ + α_dt * α
+            if c_con.active
+                v_next = constrained_velocity(v_next, c_con)
+                ω_next = constrained_omega(ω_next, c_con, Val(D))
+            end
+            turn_s = α_dt * ω_cur
+            f.turn[b] = turn_s
+            f.omega_half[b] = ω_next
+            if c_con.active && c_con.hinge
+                r0 = Cₙ - typeof(Cₙ)(c_con.point)
+                c_next = typeof(Cₙ)(c_con.point) + rotate_hinge_offset(r0, turn_s)
+                f.center_half[b] = c_next
+                f.velocity_half[b] = angular_cross(ω_next, SVector{D, T}(c_next - typeof(Cₙ)(c_con.point)))
+            else
+                f.center_half[b] = Cₙ + α_dt * V_cur
+                f.velocity_half[b] = v_next
+            end
+            D == 3 && (f.orientation_half[b] = advance_orientation(qₙ, turn_s))
+        end
+        if D == 2
+            s, c = sincos(f.turn[b])
+            f.rotation[b] = SVector{2, T}(s, c)
+        else
+            U = eltype(eltype(f.rotation))
+            f.rotation[b] = rotation_coefficients(SVector{3, U}(f.turn[b]))
+        end
+    end
+    return nothing
+end
+
+function floating_rk4_final_kernel!(f, rk4, step, g::T, ::Val{D}) where {T, D}
+    step_active(step) || return nothing
+    b = thread_index()
+    b > f.nbodies && return nothing
+    dt = step_dt(step)
+    time = step_time(step)
+    w6 = one(T) / T(6)
+    gvec = SVector{D, T}(ntuple(d -> d == D ? -g : zero(T), Val(D)))
+    stride = D == 2 ? 3 : 6
+    @inbounds begin
+        f.frozen[b] != 0 && return nothing
+        base = stride * (b - 1)
+        F = SVector{D, T}(ntuple(d -> f.force[base + d], Val(D)))
+        τ = D == 2 ? f.force[base + 3] : SVector{3, T}(f.force[base + 4], f.force[base + 5], f.force[base + 6])
+        f.load_force[b] = F
+        f.load_torque[b] = τ
+        for d in 1:stride
+            f.force[base + d] = zero(T)
+        end
+        Cₙ = f.center_n[b]
+        Vₙ = f.velocity[b]
+        ωₙ = f.omega[b]
+        qₙ = body_orientation(f, b, Val(D))
+        C_s4 = f.center_half[b]
+        V_s4 = f.velocity_half[b]
+        ω_s4 = f.omega_half[b]
+        q_s4 = half_orientation(f, b, Val(D))
+
+        c_con = f.constraints[b]
+        if c_con.active
+            V_s4 = constrained_velocity(V_s4, c_con)
+            ω_s4 = constrained_omega(ω_s4, c_con, Val(D))
+            Vₙ = constrained_velocity(Vₙ, c_con)
+            ωₙ = constrained_omega(ωₙ, c_con, Val(D))
+            a4, α4 = constrained_derivative(f, b, F, τ, gvec, C_s4, q_s4, ω_s4, Val(D))
+        elseif D == 2
+            a4 = F / f.mass[b] + gvec
+            α4 = τ / f.inertia[b]
+        else
+            a4 = F / f.mass[b] + gvec
+            α4 = angular_acceleration(q_s4, ω_s4, τ, f.inertia[b], f.inertia_inv[b])
+        end
+        a_avg = rk4.vel_sum[b] + w6 * a4
+        α_avg = rk4.ang_acc_sum[b] + w6 * α4
+        f.acceleration[b] = a_avg
+        f.angular_acceleration[b] = α_avg
+
+        held = time < f.pause[b]
+        if held
+            f.velocity[b] = zero(Vₙ)
+            f.omega[b]    = zero(ωₙ)
+            f.center[b]   = Cₙ
+            f.turn[b]     = zero(ωₙ)
+        else
+            v_avg = rk4.center_sum[b] + w6 * V_s4
+            ω_avg = rk4.omega_sum[b] + w6 * ω_s4
+            v_new = Vₙ + dt * a_avg
+            ω_new = ωₙ + dt * α_avg
+            if c_con.active
+                v_new = constrained_velocity(v_new, c_con)
+                ω_new = constrained_omega(ω_new, c_con, Val(D))
+            end
+            turn_f = dt * ω_avg
+            f.turn[b] = turn_f
+            f.omega[b] = ω_new
+            if c_con.active && c_con.hinge
+                r0 = Cₙ - typeof(Cₙ)(c_con.point)
+                c_new = typeof(Cₙ)(c_con.point) + rotate_hinge_offset(r0, turn_f)
+                f.center[b] = c_new
+                f.velocity[b] = angular_cross(ω_new, SVector{D, T}(c_new - typeof(Cₙ)(c_con.point)))
+            else
+                f.center[b] = Cₙ + dt * v_avg
+                f.velocity[b] = v_new
+            end
+            if D == 2
+                f.angle[b] += turn_f
+            else
+                f.orientation[b] = advance_orientation(qₙ, turn_f)
+            end
+        end
+        if D == 2
+            s, c = sincos(f.turn[b])
+            f.rotation[b] = SVector{2, T}(s, c)
+        else
+            U = eltype(eltype(f.rotation))
+            f.rotation[b] = rotation_coefficients(SVector{3, U}(f.turn[b]))
+        end
+    end
+    return nothing
+end
+
+function launch_floating_rk4_stage!(floating, rk4, step, g, stage::Val; spring_forces::Bool = true, cache_derivative::Bool = false)
+    floating.nbodies == 0 && return nothing
+    spring_forces && launch_floating_springs!(floating, step, stage !== Val(1))
+    D = floating_dimension(floating.center)
+    T = eltype(floating.force)
+    f = floating
+    device = D == 2 ?
+        (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.center, f.center_n, f.center_half,
+           f.velocity, f.velocity_half, f.omega, f.omega_half, f.angle, f.turn, f.rotation,
+           f.acceleration, f.angular_acceleration, f.load_force, f.load_torque) :
+        (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.inertia_inv,
+           f.center, f.center_n, f.center_half, f.velocity, f.velocity_half,
+           f.omega, f.omega_half, f.orientation, f.orientation_half, f.turn, f.rotation,
+           f.acceleration, f.angular_acceleration, f.load_force, f.load_torque)
+    @cuda threads=128 blocks=cld(Int(f.nbodies), 128) floating_rk4_stage_kernel!(
+        device, rk4, step, T(g), Val(D), stage, Val(cache_derivative))
+    return nothing
+end
+
+function launch_floating_rk4_final!(floating, rk4, step, g; spring_forces::Bool = true)
+    floating.nbodies == 0 && return nothing
+    spring_forces && launch_floating_springs!(floating, step, true)
+    D = floating_dimension(floating.center)
+    T = eltype(floating.force)
+    f = floating
+    device = D == 2 ?
+        (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.center, f.center_n, f.center_half,
+           f.velocity, f.velocity_half, f.omega, f.omega_half, f.angle, f.turn, f.rotation,
+           f.acceleration, f.angular_acceleration, f.load_force, f.load_torque) :
+        (; f.nbodies, f.frozen, f.constraints, f.force, f.pause, f.mass, f.inertia, f.inertia_inv,
+           f.center, f.center_n, f.center_half, f.velocity, f.velocity_half,
+           f.omega, f.omega_half, f.orientation, f.orientation_half, f.turn, f.rotation,
+           f.acceleration, f.angular_acceleration, f.load_force, f.load_torque)
+    @cuda threads=128 blocks=cld(Int(f.nbodies), 128) floating_rk4_final_kernel!(
+        device, rk4, step, T(g), Val(D))
     return nothing
 end
 

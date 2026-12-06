@@ -222,9 +222,9 @@ if CUDA.functional()
         run_patched_script(
             joinpath(VALIDATION_DIR, "spheric_test_14", "FreeHeave3D.jl"),
             ("FreeHeave_Comparison.py", "FreeHeave3D_SingleVTKHDFStateFile.py"),
-            "dx = 0.025" => "dx = 0.05",
-            "half_width = 1.2" => "half_width = 0.8",
-            "sponge_width = 0.5" => "sponge_width = 0.2",
+            "dx = 0.020" => "dx = 0.05",
+            "half_width = 1.5" => "half_width = 0.8",
+            "sponge_width = 0.6" => "sponge_width = 0.2",
             "SimulationTime = 4.5" => "SimulationTime = 0.01",
         )
         run_patched_script(

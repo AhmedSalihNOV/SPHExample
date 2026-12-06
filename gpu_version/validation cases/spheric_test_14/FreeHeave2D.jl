@@ -55,7 +55,7 @@ let
 
     function in_section(p)
         z = p[2] - base
-        return z <= release.height && hypot(max(abs(p[1]) - core, 0.0), max(release.corner - z, 0.0)) <= release.corner
+        return 0.0 <= z <= release.height && hypot(max(abs(p[1]) - core, 0.0), max(release.corner - z, 0.0)) <= release.corner
     end
 
     function project_section(p)
@@ -69,25 +69,33 @@ let
             dir = iszero(off) ? SVector(1.0, 0.0) : off / norm(off)
             push!(candidates, SVector(side * (core + release.corner * dir[1]), cz + release.corner * dir[2]))
         end
-        return candidates[argmin(norm.(candidates .- Ref(p)))]
+        out = candidates[argmin(norm.(candidates .- Ref(p)))]
+        if norm(out - p) < 1e-6
+            out = p + (0.25 * dx) * SVector(side, p[2] <= base + 1e-5 ? -1.0 : 0.0)
+        end
+        return out
     end
 
     nx = round(Int, 2 * half_width / dx)
     nz = round(Int, depth / dx)
     layers = ceil(Int, SimKernel.H / dx)
-    top_idx = ceil(Int, (depth + max(wall_top_z, base + release.height)) / dx)
     wall_top_idx = ceil(Int, (depth + wall_top_z) / dx)
+
+    body = SVector{2, Float64}[]
+    nx_b = ceil(Int, release.radius / dx)
+    nz_b = floor(Int, release.height / dx)
+    for kb in 0:nz_b, ib in -nx_b:nx_b-1
+        p = SVector((ib + 0.5) * dx, base + (kb + 0.5) * dx)
+        in_section(p) && push!(body, p)
+    end
 
     wall = SVector{2, Float64}[]
     water = SVector{2, Float64}[]
-    body = SVector{2, Float64}[]
-    for iz in -layers:top_idx, ix in -layers:nx+layers-1
+    for iz in -layers:wall_top_idx, ix in -layers:nx+layers-1
         p = SVector((ix + 0.5 - nx / 2) * dx, (iz + 0.5) * dx - depth)
         if iz < 0 || !(0 <= ix < nx)
-            iz <= wall_top_idx && push!(wall, p)
-        elseif in_section(p)
-            push!(body, p)
-        elseif iz < nz
+            push!(wall, p)
+        elseif iz < nz && !in_section(p)
             push!(water, p)
         end
     end
@@ -106,7 +114,8 @@ let
     hydro(points) = hydrostatic_density(points, SimConstants; water_level = 0.0)
 
     if boundary_mode !== NoMDBC
-        wall_ghosts = [2 * SVector(clamp(p[1], -half_width, half_width), max(p[2], -depth)) - p for p in wall]
+        wall_half = 0.5 * nx * dx
+        wall_ghosts = [2 * SVector(clamp(p[1], -wall_half, wall_half), max(p[2], -depth)) - p for p in wall]
         body_ghosts = [2 * project_section(p) - p for p in body]
         Tank = SPHGeometry{Dimensions, FloatType}(
             Particles = StructArray((; Position = wall, Density = FloatType.(hydro(wall)), GhostPoints = wall_ghosts, GhostNormals = wall_ghosts .- wall)),

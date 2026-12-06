@@ -17,7 +17,7 @@ let
 
     # Choose "float1_down", "float1_up", or "float2_down".
     release_name = "float1_down"
-    dx = 0.025
+    dx = 0.020
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, UpdatedMDBC, or UpdatedMDBCNoPenetration
     open_paraview = true        # Open cutaway fluid + synchronized heave chart in ParaView
 
@@ -29,9 +29,9 @@ let
     release = releases[release_name]
 
     depth = 0.8
-    half_width = 1.2
+    half_width = 1.5
     wall_top_z = 0.25
-    sponge_width = 0.5
+    sponge_width = 0.6
     sponge_rate = 12.0
     # Match each official experimental file's pre-release hold (e.g. Fl1-0p074.txt releases at t ≈ 0.065 s).
     pause_time = release.exp_delay
@@ -50,14 +50,25 @@ let
         h = FloatType(2.0 * dx),
     )
 
-    base = release.offset - release.draft
-    equilibrium_center_z = release.cog - release.draft
+    # Compute exact Archimedes equilibrium draft for the rounded-bottom cylinder so static buoyancy matches mass.
     core = release.radius - release.corner
+    submerged_corner_volume = let n_int = 10_000, dz = release.corner / 10_000, v = 0.0
+        for k_i in 0:n_int-1
+            z_i = (k_i + 0.5) * dz
+            r_i = core + sqrt(max(0.0, release.corner^2 - (release.corner - z_i)^2))
+            v += π * r_i^2 * dz
+        end
+        v
+    end
+    exact_draft = release.corner + (release.mass / Float64(SimConstants.ρ₀) - submerged_corner_volume) / (π * release.radius^2)
+
+    base = release.offset - exact_draft
+    equilibrium_center_z = release.cog - exact_draft
 
     function in_float(p)
         z = p[3] - base
         r = hypot(p[1], p[2])
-        return z <= release.height && hypot(max(r - core, 0.0), max(release.corner - z, 0.0)) <= release.corner
+        return 0.0 <= z <= release.height && hypot(max(r - core, 0.0), max(release.corner - z, 0.0)) <= release.corner
     end
 
     function project_float(p)
@@ -73,25 +84,35 @@ let
         end
         q = candidates[argmin(norm.(candidates .- Ref(SVector(r, p[3]))))]
         dir = iszero(r) ? SVector(1.0, 0.0) : SVector(p[1], p[2]) / r
-        return SVector(q[1] * dir[1], q[1] * dir[2], q[2])
+        out = SVector(q[1] * dir[1], q[1] * dir[2], q[2])
+        if norm(out - p) < 1e-6
+            out = p + (0.25 * dx) * SVector(dir[1], dir[2], p[3] <= base + 1e-5 ? -1.0 : 0.0)
+        end
+        return out
     end
 
     nx = round(Int, 2 * half_width / dx)
     nz = round(Int, depth / dx)
     layers = ceil(Int, SimKernel.H / dx)
-    top_idx = max(nz - 1, ceil(Int, (depth + base + release.height) / dx))
     wall_top_idx = ceil(Int, (depth + wall_top_z) / dx)
+
+    # Discretize the float in its own body-local frame (always 0.5 dx inside base) so discrete buoyancy is
+    # invariant to release offset and never places a boundary particle directly on the analytical surface.
+    body = SVector{3, Float64}[]
+    nxy_b = ceil(Int, release.radius / dx)
+    nz_b = floor(Int, release.height / dx)
+    for kb in 0:nz_b, jb in -nxy_b:nxy_b-1, ib in -nxy_b:nxy_b-1
+        p = SVector((ib + 0.5) * dx, (jb + 0.5) * dx, base + (kb + 0.5) * dx)
+        in_float(p) && push!(body, p)
+    end
 
     wall = SVector{3, Float64}[]
     water = SVector{3, Float64}[]
-    body = SVector{3, Float64}[]
-    for iz in -layers:max(top_idx, wall_top_idx), iy in -layers:nx+layers-1, ix in -layers:nx+layers-1
+    for iz in -layers:wall_top_idx, iy in -layers:nx+layers-1, ix in -layers:nx+layers-1
         p = SVector((ix + 0.5 - nx / 2) * dx, (iy + 0.5 - nx / 2) * dx, (iz + 0.5) * dx - depth)
         if iz < 0 || !(0 <= ix < nx && 0 <= iy < nx)
-            iz <= wall_top_idx && push!(wall, p)
-        elseif in_float(p)
-            push!(body, p)
-        elseif iz < nz
+            push!(wall, p)
+        elseif iz < nz && !in_float(p)
             push!(water, p)
         end
     end
@@ -104,7 +125,8 @@ let
     hydro(points) = hydrostatic_density(points, SimConstants; water_level = 0.0)
 
     if boundary_mode !== NoMDBC
-        wall_ghosts = [2 * SVector(clamp(p[1], -half_width, half_width), clamp(p[2], -half_width, half_width), max(p[3], -depth)) - p for p in wall]
+        wall_half = 0.5 * nx * dx
+        wall_ghosts = [2 * SVector(clamp(p[1], -wall_half, wall_half), clamp(p[2], -wall_half, wall_half), max(p[3], -depth)) - p for p in wall]
         body_ghosts = [2 * project_float(p) - p for p in body]
         Tank = SPHGeometry{Dimensions, FloatType}(
             Particles = StructArray((; Position = wall, Density = FloatType.(hydro(wall)), GhostPoints = wall_ghosts, GhostNormals = wall_ghosts .- wall)),
@@ -138,7 +160,7 @@ let
         SimulationName = "FreeHeave3D",
         SaveLocation = joinpath(@__DIR__, "runs", "3d_$(release_name)"),
         SimulationTime = 4.5,
-        OutputTimes = 0.005,
+        OutputTimes = 0.01,
         OutputVariables = ["Type", "Velocity", "Pressure"],
         GPUDoublePosition = false,
         ExportSingleVTKHDF = true,

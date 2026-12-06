@@ -278,14 +278,17 @@ if CUDA.functional()
             pos = Array(gpu.Position)
             typ = Array(gpu.Type)
 
-            # Find representative particles: interior near floor, flat top free-surface, perturbed free-surface, splash.
-            idx_int = findfirst(i -> typ[i] == Fluid && abs(pos[i][1] - 12 * dx) < 1e-6 && abs(pos[i][2] - 2 * dx) < 1e-6, eachindex(pos))
+            # Find representative particles: deep interior (>H from floor), wall-adjacent, flat top free-surface, perturbed free-surface, splash.
+            idx_int = findfirst(i -> typ[i] == Fluid && abs(pos[i][1] - 12 * dx) < 1e-6 && abs(pos[i][2] - 6 * dx) < 1e-6, eachindex(pos))
+            idx_wall_adj = findfirst(i -> typ[i] == Fluid && abs(pos[i][1] - 12 * dx) < 1e-6 && abs(pos[i][2] - 2 * dx) < 1e-6, eachindex(pos))
             idx_top = findfirst(i -> typ[i] == Fluid && abs(pos[i][1] - 10 * dx) < 1e-6 && abs(pos[i][2] - 12 * dx) < 1e-6, eachindex(pos))
             idx_pert = findfirst(i -> typ[i] == Fluid && abs(pos[i][1] - 12.25 * dx) < 1e-6 && abs(pos[i][2] - 12 * dx) < 1e-6, eachindex(pos))
             idx_splash = findfirst(i -> typ[i] == Fluid && abs(pos[i][2] - 25 * dx) < 1e-6, eachindex(pos))
 
-            # Interior particle (even close to the bottom wall) is bit-exact unmodified.
-            @test gc_fs[idx_int] == gc_raw[idx_int]
+            # Deep interior particle is unmodified (within Float32 FMA roundoff); wall-adjacent interior particle cannot shift into wall.
+            @test gc_fs[idx_int] ≈ gc_raw[idx_int] atol = 1e-5
+            @test gc_fs[idx_wall_adj] ≈ gc_raw[idx_wall_adj] atol = 1e-5
+            @test gc_fs[idx_wall_adj][2] <= 1e-5
             # Raw ∇C on top free surface has a large spurious normal component (y < 0); projection eliminates it.
             @test abs(gc_raw[idx_top][2]) > 5.0
             @test abs(gc_fs[idx_top][2]) < 1e-3 * abs(gc_raw[idx_top][2])
@@ -377,11 +380,11 @@ if CUDA.functional()
         end
         gc3_fs = eval3d(ConsistentShifting); gc3_raw = eval3d(CSNoFS)
         pos3 = Array(gpu3.Position); typ3 = Array(gpu3.Type)
-        i3_int = findfirst(i -> typ3[i] == Fluid && norm(pos3[i] - SVector(5 * dx3, 5 * dx3, 2 * dx3)) < 1e-6, eachindex(pos3))
+        i3_int = findfirst(i -> typ3[i] == Fluid && norm(pos3[i] - SVector(5 * dx3, 5 * dx3, 4 * dx3)) < 1e-6, eachindex(pos3))
         i3_top = findfirst(i -> typ3[i] == Fluid && norm(pos3[i] - SVector(4 * dx3, 5 * dx3, 8 * dx3)) < 1e-6, eachindex(pos3))
         i3_prt = findfirst(i -> typ3[i] == Fluid && norm(pos3[i] - SVector(5.25 * dx3, 5 * dx3, 8 * dx3)) < 1e-6, eachindex(pos3))
         i3_spl = findfirst(i -> typ3[i] == Fluid && pos3[i][3] > 15 * dx3, eachindex(pos3))
-        @test gc3_fs[i3_int] == gc3_raw[i3_int]
+        @test gc3_fs[i3_int] ≈ gc3_raw[i3_int] atol = 1e-5
         @test abs(gc3_raw[i3_top][3]) > 3.0
         @test abs(gc3_fs[i3_top][3]) < 1e-3 * abs(gc3_raw[i3_top][3])
         @test abs(gc3_fs[i3_prt][1]) > 0.5 * abs(gc3_raw[i3_prt][1])

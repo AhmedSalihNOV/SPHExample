@@ -200,6 +200,7 @@ end
 struct _FreeSurfaceShiftAcc{D, T, M}
     grad::SVector{D, T}
     grad_plain::SVector{D, T}
+    wall_dir::SVector{D, T}
     B::SVector{M, T}
 end
 
@@ -208,7 +209,8 @@ end
 
 @inline function _init_shift_acc(::Val{D}, ::Type{T}, ::Val{FlagShift}, ::Val{TIC} = Val(false)) where {D, T, FlagShift, TIC}
     if (is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)) || TIC
-        return _FreeSurfaceShiftAcc(zero(SVector{D, T}), zero(SVector{D, T}), _zero_sym_tensor(Val(D), T))
+        z = zero(SVector{D, T})
+        return _FreeSurfaceShiftAcc(z, z, z, _zero_sym_tensor(Val(D), T))
     end
     return zero(SVector{D, T})
 end
@@ -232,13 +234,15 @@ end
     )
 end
 
-@inline _accum_shift_grad(acc::SVector{D, T}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T) where {D, T} =
+@inline _accum_shift_grad(acc::SVector{D, T}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T, wall_j::Bool = false) where {D, T} =
     acc + (weight * vol) * g
 
-@inline function _accum_shift_grad(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T) where {D, T, M}
+@inline function _accum_shift_grad(acc::_FreeSurfaceShiftAcc{D, T, M}, x::SVector{D, T}, g::SVector{D, T}, vol::T, weight::T, wall_j::Bool = false) where {D, T, M}
+    g_vol = vol * g
     return _FreeSurfaceShiftAcc{D, T, M}(
-        acc.grad + (weight * vol) * g,
-        acc.grad_plain + vol * g,
+        acc.grad + weight * g_vol,
+        acc.grad_plain + g_vol,
+        wall_j ? (acc.wall_dir + g_vol) : acc.wall_dir,
         _accum_sym_tensor(acc.B, x, g, vol),
     )
 end
@@ -247,6 +251,7 @@ end
     return _FreeSurfaceShiftAcc{D, T, M}(
         lanes_sum(acc.grad, Val(K)),
         lanes_sum(acc.grad_plain, Val(K)),
+        lanes_sum(acc.wall_dir, Val(K)),
         lanes_sum(acc.B, Val(K)),
     )
 end
@@ -310,25 +315,40 @@ end
     return rhs
 end
 
-@inline function project_free_surface_gradient(∇C::SVector{D, T}, ∇C_plain::SVector{D, T}, B) where {D, T}
+@inline function project_free_surface_gradient(∇C::SVector{D, T}, ∇C_plain::SVector{D, T}, wall_dir::SVector{D, T}, B) where {D, T}
     λmin = _sym_min_eigenvalue(B)
-    λmin >= T(0.90) && return ∇C
-    λmin <= T(0.20) && return zero(SVector{D, T})
-    n_raw = _sym_solve_normal(B, -∇C_plain)
-    n2 = dot(n_raw, n_raw)
-    wt = clamp((λmin - T(0.20)) / T(0.15), zero(T), one(T))
-    wn = clamp((λmin - T(0.75)) / T(0.15), zero(T), one(T))
-    if n2 > T(1e-20)
-        n_hat = n_raw * (one(T) / sqrt(n2))
-        return wt * (∇C - (one(T) - wn) * dot(∇C, n_hat) * n_hat)
+    g_out = if λmin >= T(0.90)
+        ∇C
+    elseif λmin <= T(0.20)
+        zero(SVector{D, T})
+    else
+        n_raw = _sym_solve_normal(B, -∇C_plain)
+        n2 = dot(n_raw, n_raw)
+        wt = clamp((λmin - T(0.20)) / T(0.15), zero(T), one(T))
+        wn = clamp((λmin - T(0.75)) / T(0.15), zero(T), one(T))
+        if n2 > T(1e-20)
+            n_hat = n_raw * (one(T) / sqrt(n2))
+            wt * (∇C - (one(T) - wn) * dot(∇C, n_hat) * n_hat)
+        else
+            wt * wn * ∇C
+        end
     end
-    return wt * wn * ∇C
+    # Enforce the Sun et al. (2019) Eq. 22 wall no-normal-shifting condition
+    # (δu · n_w = 0) on wall-adjacent fluid particles: wall_dir = ∑_{j∈wall} Vⱼ ∇ᵢWᵢⱼ
+    # points into the wall, so projecting out the wall-normal component prevents
+    # both wall penetration and the spurious -ρᵢ ∇·δu density sink along walls.
+    w2 = dot(wall_dir, wall_dir)
+    if w2 > T(1e-20)
+        nw = wall_dir * (one(T) / sqrt(w2))
+        g_out = g_out - dot(g_out, nw) * nw
+    end
+    return g_out
 end
 
 @inline _finalize_shift_grad(∇C::SVector, ::Val) = ∇C
 @inline function _finalize_shift_grad(acc::_FreeSurfaceShiftAcc, ::Val{FlagShift}) where {FlagShift}
     if is_consistent_shifting(Val(FlagShift)) && shifting_free_surface(FlagShift)
-        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.B)
+        return project_free_surface_gradient(acc.grad, acc.grad_plain, acc.wall_dir, acc.B)
     end
     return acc.grad
 end
@@ -1049,7 +1069,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                     wr2 = wr * wr
                                     w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
                                 end
-                                ∇C = _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep)
+                                ∇C = _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep, is_wall(ParticleType[j]))
                             end
                         elseif FlagShift === true
                             MLcond = MLᵢ * MotionLimiterValue(T, ParticleType[j])
@@ -1611,7 +1631,7 @@ end
                 wr2 = wr * wr
                 w_rep = one(T) + T(shifting_repulsion(FlagShift)) * (wr2 * wr2)
             end
-            ∇C = _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep)
+            ∇C = _accum_shift_grad(∇C, xᵢⱼ, ∇ᵢWᵢⱼ, volume_j, w_rep, wallⱼ)
         end
     elseif FlagShift === true
         MLcond = MLᵢ * MotionLimiterValue(T, typeⱼ)
@@ -4351,16 +4371,18 @@ include("UpdatedMDBC.jl")
     return clamp.(displacement, -limit, limit)
 end
 
-@inline function consistent_shifting_velocity(gradient::SVector{D, T}, velocity, u_global, dt, h, dx,
+@inline function consistent_shifting_velocity(gradient::SVector{D, T}, velocity, u_global, c₀, dt, h, dx,
                                               fraction::Float64, strength::Float64) where {D, T}
-    # Sun et al. (2019) Eq. 19 uses the global flow speed scale U_max so shifting
-    # stays active at hyperbolic stagnation points where local velocity vanishes.
-    u_scale = max(norm(SVector{D, Float64}(velocity)), Float64(u_global))
+    # Sun et al. (2019) Eq. 19 uses the global flow speed scale U_max (capped at
+    # Ma = 0.1 * c₀ so an isolated jet/splash cannot trigger runaway shifting) so
+    # shifting stays active at hyperbolic stagnation points where local velocity vanishes.
+    u_cap = 0.1 * Float64(c₀)
+    u_scale = min(max(norm(SVector{D, Float64}(velocity)), Float64(u_global)), u_cap)
     u_scale == 0.0 && return zero(SVector{D, T})
     du = (-strength * Float64(h) * u_scale) * SVector{D, Float64}(gradient)
     dunorm = norm(du)
     dunorm == 0.0 && return zero(SVector{D, T})
-    cap_v = isinf(fraction) ? Inf : fraction * u_scale
+    cap_v = isinf(fraction) ? (0.05 * Float64(c₀)) : min(fraction * u_scale, 0.05 * Float64(c₀))
     cap_x = Float64(dt) > 0.0 ? (0.2 * Float64(dx) / Float64(dt)) : Inf
     cap = min(cap_v, cap_x)
     if dunorm > cap
@@ -4432,7 +4454,7 @@ end
             vₙ⁺ = vₙ⁺ + acc * dt₂ * ML
             if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && !Carried && type == Fluid && ∇Cᵢ !== nothing
                 shift_velocity[i] = consistent_shifting_velocity(
-                    ∇Cᵢ[i], vₙ⁺, step_umax(step), step_dt(step), h, SimConstants.dx,
+                    ∇Cᵢ[i], vₙ⁺, step_umax(step), c₀, step_dt(step), h, SimConstants.dx,
                     shifting_fraction(FlagShift), shifting_strength(FlagShift))
             end
             store_vec!(Positionₙ⁺, i, xₙ⁺)
@@ -5089,7 +5111,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
         v = damped_velocity(damping, x, v, type, dt, step_time(step) + dt)
         if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
             shift_velocity[i] = consistent_shifting_velocity(
-                ∇Cᵢ[i], v, step_umax(step), dt, SimKernel.h, SimConstants.dx,
+                ∇Cᵢ[i], v, step_umax(step), SimConstants.c₀, dt, SimKernel.h, SimConstants.dx,
                 shifting_fraction(FlagShift), shifting_strength(FlagShift))
         end
         if canonical_dst

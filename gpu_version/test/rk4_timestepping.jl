@@ -387,7 +387,56 @@ using StructArrays
             end
         end
 
-        # 7. Unsupported VariableResolution fails explicitly.
+        # 7. Fused RK4 stage & final integration parity against unfused RK4.
+        @testset "Fused RK4 stage and final integration matches unfused RK4" begin
+            c = SimulationConstants{Float32}(2; dx = 0.05, ρ₀ = 1000.0, g = 9.81, c₀ = 25.0, δᵩ = 0.1, CFL = 0.3)
+            k = SPHKernelInstance{2, Float32}(WendlandC2(); dx = 0.05f0)
+            walls = SVector{2, Float64}[]; fluid = SVector{2, Float64}[]
+            for j in -2:8, i in -2:10
+                p = SVector((i + 0.5) * 0.05, (j + 0.5) * 0.05)
+                if i < 0 || i >= 8 || j < 0
+                    push!(walls, p)
+                elseif j < 5
+                    push!(fluid, p)
+                end
+            end
+            geom = [
+                SPHGeometry{2, Float32}(walls; Density = c.ρ₀, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, Float32}(fluid; Density = hydrostatic_density(fluid, c), GroupMarker = 2, Type = Fluid),
+            ]
+            function run_rk4_fusion(fp::Bool, fc::Bool)
+                mktempdir() do save
+                    meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                        SimulationName = "RK4Fuse", SaveLocation = save, SimulationTime = 0.05,
+                        OutputTimes = 0.05, OutputVariables = String[], GPUDoublePosition = false,
+                        GPURadialInteractions = true, GPUFusePredictor = fp, GPUFuseCorrector = fc,
+                        GPUBoundaryForces = false, ExportSingleVTKHDF = true,
+                        VisualizeInParaview = false, OpenLogFile = false,
+                    )
+                    host = AllocateDataStructures(geom, meta); logger = SimulationLogger(save)
+                    try
+                        res = redirect_stdout(devnull) do
+                            RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                                SimLogger = logger, SimParticles = host, SimViscosity = ArtificialViscosity(),
+                                SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = RK4TimeStepping())
+                        end
+                        return host, meta.Iteration, res.configuration.effective
+                    finally
+                        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                    end
+                end
+            end
+            h_unfused, s_u, cfg_u = run_rk4_fusion(false, false)
+            h_fused,   s_f, cfg_f = run_rk4_fusion(true, true)
+            @test !cfg_u.fuse_predictor && !cfg_u.fuse_corrector
+            @test cfg_f.fuse_predictor && cfg_f.fuse_corrector
+            @test s_u == s_f
+            iu = sortperm(h_unfused.ID); if_ = sortperm(h_fused.ID)
+            @test maximum(i -> maximum(abs, h_unfused.Position[iu[i]] - h_fused.Position[if_[i]]), eachindex(iu)) < 1e-4
+            @test maximum(i -> abs(h_unfused.Density[iu[i]] - h_fused.Density[if_[i]]), eachindex(iu)) < 1e-1
+        end
+
+        # 8. Unsupported VariableResolution fails explicitly.
         @testset "Unsupported VariableResolution with RK4TimeStepping throws ArgumentError" begin
             c = SimulationConstants{Float32}(2; dx = 0.05, c₀ = 20.0, CFL = 0.2)
             k = SPHKernelInstance{2, Float32}(WendlandC2(); dx = 0.05f0)

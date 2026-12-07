@@ -183,13 +183,19 @@ end
         periodicity = meta.Periodicity,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
-            (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
-            meta.TimeSteppingMode isa SymplecticTimeStepping && meta.Periodicity === nothing && meta.VariableResolution === nothing,
-        fuse_corrector = !use_symmetric && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
-            !meta.GPULegacyTimestep && S === NoShifting && (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
-            (meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
             meta.Periodicity === nothing && meta.VariableResolution === nothing &&
-            meta.GPUTimestepDiagnosticsEvery == 0,
+            ((meta.TimeSteppingMode isa SymplecticTimeStepping &&
+                (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary)) ||
+             (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting &&
+                (B === NoMDBC || B === SimpleMDBC) &&
+                !(meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2))),
+        fuse_corrector = !use_symmetric && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
+            !meta.GPULegacyTimestep && S === NoShifting &&
+            meta.Periodicity === nothing && meta.VariableResolution === nothing &&
+            meta.GPUTimestepDiagnosticsEvery == 0 &&
+            (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
+                (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary)) ||
+             (meta.TimeSteppingMode isa RK4TimeStepping && (B === NoMDBC || B === SimpleMDBC))),
         boundary_forces = meta.GPUBoundaryForces, deterministic_sort = meta.GPUDeterministicSort,
         clip_timestep_to_output = meta.GPUClipTimeStepToOutput,
         interaction_threads = meta.GPUInteractionThreads, lanes_per_particle = lanes,

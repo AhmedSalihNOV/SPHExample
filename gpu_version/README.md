@@ -4403,6 +4403,23 @@ Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolut
     (`1.122×`)** on 2D `StillWedge` `UpdatedMDBC`, **+6.1% (`1.061×`, `R = 1`)**
     and **+5.0% (`1.050×`, `R = 2`)** on a 3D `UpdatedMDBC` tank (`N = 17,748`,
     `max |Δx| = 1.8e-7`).
+  - **Dead predictor `Acceleration`/`dρdtI` write elimination & fused `RK4TimeStepping`:**
+    `predictor_outputs(ctx)` passes `store_acc = Val(false)` when no
+    `density_observer` is active, eliminating dead global-memory writes of
+    `Acceleration` and `dρdtI` on every fused Symplectic predictor pass (while
+    preserving `store_acc = Val(true)` for standalone low-level
+    `launch_interactions!` callers). Extending `GPUFusePredictor` (ping-pong
+    stage buffers for stages 1–3, `NoMDBC`/`SimpleMDBC`, `NoShifting`, non-`SphClip`)
+    and `GPUFuseCorrector` (stage 4 combine + squared-norm reduction) to
+    `RK4TimeStepping()` cuts stationary RK4 from `9 → 5` launches/step and
+    removes all four full-array `Acceleration`/`dρdtI` round-trips per step.
+    On RTX A1000 (`sm_86`, 7-round paired warmed alternating A/B,
+    `GPUBoundaryForces = false`), fused RK4 gains **+15.95%** (`548.9 → 473.4 ms`,
+    7/7 wins) on `StillWedge` (`N = 3,027`, 8,503 steps, **+16.75%** loop /
+    **+11.4%** wall with 401 frames + grid), **+21.79%** (`1132.9 → 930.2 ms`,
+    7/7 wins, reaching the theoretical `2.006×` Symplectic ratio) on 2D
+    `StillWedge` (`N = 47,790`, 2,126 steps), and **+3.68%** (`210.9 → 203.4 ms`)
+    on a 3D `NoMDBC` tank (`N = 30,081`).
 
 ### Reusing GPU workspaces for parameter sweeps
 

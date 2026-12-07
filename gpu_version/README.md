@@ -4413,13 +4413,21 @@ Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolut
     and `GPUFuseCorrector` (stage 4 combine + squared-norm reduction) to
     `RK4TimeStepping()` cuts stationary RK4 from `9 → 5` launches/step and
     removes all four full-array `Acceleration`/`dρdtI` round-trips per step.
-    On RTX A1000 (`sm_86`, 7-round paired warmed alternating A/B,
+    Fused RK4 also covers stationary `ClonedPressureBoundary`
+    (`UpdatedMDBC`/`DBCPlus`, via `stage_override` on `enqueue_boundary_correction!`
+    for stage 3) and `R >= 2 + GPUSphericalRowClip` (via `is_accepted_gather_overflow`
+    on `load_slab_overflow`), while excluding the single 3D
+    `ClonedPressureBoundary + R >= 2 + SphClip` combination that crosses the
+    64-register Ampere occupancy cliff.
+    On RTX A1000 (`sm_86`, paired warmed alternating A/B,
     `GPUBoundaryForces = false`), fused RK4 gains **+15.95%** (`548.9 → 473.4 ms`,
     7/7 wins) on `StillWedge` (`N = 3,027`, 8,503 steps, **+16.75%** loop /
     **+11.4%** wall with 401 frames + grid), **+21.79%** (`1132.9 → 930.2 ms`,
     7/7 wins, reaching the theoretical `2.006×` Symplectic ratio) on 2D
-    `StillWedge` (`N = 47,790`, 2,126 steps), and **+3.68%** (`210.9 → 203.4 ms`)
-    on a 3D `NoMDBC` tank (`N = 30,081`).
+    `StillWedge` (`N = 47,790`, 2,126 steps), **+4.22%** (`215.8 → 207.0 ms`,
+    6/7 wins) on 2D `UpdatedMDBC` `R = 1`, **+3.75%** (`106.7 → 102.9 ms`,
+    4/5 wins) on 3D `NoMDBC` `R = 2 + SphClip`, and **+3.68%** (`210.9 → 203.4 ms`)
+    on 3D `NoMDBC` `R = 1` (`N = 30,081`).
 
 ### Reusing GPU workspaces for parameter sweeps
 

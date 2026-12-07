@@ -106,6 +106,7 @@ end
         !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
         !(meta.TimeSteppingMode isa RK4TimeStepping) &&
         !meta.GPUSparseGrid
+    rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
     effective = (; sph_kernel = typeof(kernel.kernel), kernel_regularization = kernel.η²,
         variable_resolution = meta.VariableResolution === nothing ? nothing :
             (; method=:two_domain_mls,region=meta.VariableResolution.region,follow=meta.VariableResolution.follow,
@@ -184,18 +185,17 @@ end
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor = !use_symmetric && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
             meta.Periodicity === nothing && meta.VariableResolution === nothing &&
-            ((meta.TimeSteppingMode isa SymplecticTimeStepping &&
-                (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary)) ||
-             (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting &&
-                (B === NoMDBC || B === SimpleMDBC) &&
-                !(meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2))),
+            (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
+            (meta.TimeSteppingMode isa SymplecticTimeStepping ||
+             (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && !rk4_3d_cloned_sph)),
         fuse_corrector = !use_symmetric && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
             !meta.GPULegacyTimestep && S === NoShifting &&
+            (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
             meta.Periodicity === nothing && meta.VariableResolution === nothing &&
             meta.GPUTimestepDiagnosticsEvery == 0 &&
-            (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
-                (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary)) ||
-             (meta.TimeSteppingMode isa RK4TimeStepping && (B === NoMDBC || B === SimpleMDBC))),
+            (meta.TimeSteppingMode isa SymplecticTimeStepping ||
+             meta.TimeSteppingMode isa SingleNeighborTimeStepping ||
+             (meta.TimeSteppingMode isa RK4TimeStepping && !rk4_3d_cloned_sph)),
         boundary_forces = meta.GPUBoundaryForces, deterministic_sort = meta.GPUDeterministicSort,
         clip_timestep_to_output = meta.GPUClipTimeStepToOutput,
         interaction_threads = meta.GPUInteractionThreads, lanes_per_particle = lanes,

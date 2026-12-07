@@ -2062,11 +2062,11 @@ function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                                   external_forces, rotation, open_boundary,
                                   divergence_cleaning = nothing,
                                   symmetric_interactions::Bool = false) where {D,T,S,K,B}
-    scheme_ok = (meta.TimeSteppingMode isa SymplecticTimeStepping &&
-                    (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary)) ||
-                (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting &&
-                    (B === NoMDBC || B === SimpleMDBC) && divergence_cleaning === nothing &&
-                    !(meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2))
+    rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
+    scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
+                (meta.TimeSteppingMode isa SymplecticTimeStepping ||
+                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting &&
+                  divergence_cleaning === nothing && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
         scheme_ok && meta.Periodicity === nothing &&
         meta.VariableResolution === nothing && !motion.active &&
@@ -2080,10 +2080,11 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                                   density_observer = nothing, diagnostics = nothing,
                                   symmetric_interactions::Bool = false) where {D,T,S,K,B}
     ordinary_floating = floating === nothing || !floating.active || !hasproperty(floating, :mechanics)
-    scheme_ok = ((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
-                    (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) && ordinary_floating) ||
-                (meta.TimeSteppingMode isa RK4TimeStepping && (B === NoMDBC || B === SimpleMDBC) &&
-                    (floating === nothing || !floating.active))
+    rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
+    scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
+                (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
+                    ordinary_floating) ||
+                 (meta.TimeSteppingMode isa RK4TimeStepping && (floating === nothing || !floating.active) && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
         !meta.GPULegacyTimestep && S === NoShifting && scheme_ok &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
@@ -2259,24 +2260,37 @@ function refresh_ghost_query_cache!(@nospecialize(cache), @nospecialize(gpu), @n
     return nothing
 end
 
-function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), half::Bool; prepared::Bool = false)
+function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), half::Bool;
+                                      prepared::Bool = false, @nospecialize(stage_override = nothing))
     (; gpu, sup, cl, SimKernel, SimConstants) = ctx
     threads = get(ctx, :mdbc_threads, ctx.threads)
     lanes = get(ctx, :mdbc_lanes, ctx.lanes)
-    density = half ? predictor_density(sup, gpu) : gpu.Density
-    position, velocity = half ? predictor_arrays(sup, gpu) : (gpu.Position, gpu.Velocity)
-    pairs = half ? sup.PosCellsₙ⁺ : sup.PosCells
+    if stage_override !== nothing
+        density = stage_override.density
+        position = stage_override.position
+        velocity = stage_override.velocity
+        pairs = stage_override.pos_cells
+        vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu)) ? stage_override.vel_rho : nothing
+        inv_density = stage_override.inv_density
+        pressure_cache = stage_override.pressure
+    else
+        density = half ? predictor_density(sup, gpu) : gpu.Density
+        position, velocity = half ? predictor_arrays(sup, gpu) : (gpu.Position, gpu.Velocity)
+        pairs = half ? sup.PosCellsₙ⁺ : sup.PosCells
+        vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu)) ?
+            (half ? predictor_vel_rho(sup, gpu) : accepted_vel_rho(gpu)) : nothing
+        inv_density = half ? sup.InvDensityₙ⁺ : sup.InvDensity
+        pressure_cache = half ? sup.Pressureₙ⁺ : sup.Pressure
+    end
     prepare_periodic_bounds!(ctx, position, step)
     boundary_mode = get(ctx, :boundary_mode, SimpleMDBC())
     # Ghost interpolation reads only fluid neighbors, whose densities are unchanged
     # by correction. Each corrected wall refreshes its own cache entry in the kernel.
-    if !half
+    if !half && stage_override === nothing
         launch_prepare_interactions!(position, step; inverse_density = sup.InvDensity,
             pressure = sup.Pressure, Density = density, ParticleType = gpu.Type,
             SimConstants = SimConstants, boundary_mode = boundary_mode)
     end
-    vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu)) ?
-        (half ? predictor_vel_rho(sup, gpu) : accepted_vel_rho(gpu)) : nothing
     cell_overflow = get(ctx, :cell_overflow, nothing)
     spherical_row_clip = get(ctx, :spherical_row_clip, Val(false))
     ghost_cache = get(ctx, :ghost_cache, nothing)
@@ -2284,8 +2298,6 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
     fluid_only = Val(cl.partitioned && get(ctx, :open_boundary, nothing) === nothing)
     l2_policy = get(ctx, :l2_policy, nothing)
     wall_dispatch = get(ctx, :wall_dispatch, nothing)
-    inv_density = half ? sup.InvDensityₙ⁺ : sup.InvDensity
-    pressure_cache = half ? sup.Pressureₙ⁺ : sup.Pressure
     if boundary_mode isa ClonedPressureBoundary
         GPUKernels.launch_updated_mdbc!(density, position, velocity,
             gpu.GhostPoints, gpu.GhostNormals, gpu.GhostIndex, gpu.Type, cl.CellStart, kernel_grid(cl),
@@ -2511,10 +2523,16 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
     # Helper macro-free loop over interior stages 2 (t + 0.5 dt) and 3 (t + 0.5 dt).
     if fuse_predictor
         sb = rk4.stage_b
+        if boundary_mode isa ClonedPressureBoundary
+            @phase HourGlass "06a RK4 Stage 2 MDBC" timed enqueue_boundary_correction!(ctx, state, true; prepared = true)
+        end
         @phase HourGlass "06b RK4 Stage 2" timed launch_solver_interactions!(
             ctx, position_stage, density_stage, velocity_stage, sup.PosCellsₙ⁺, state;
             cleaning_half = true, collect_pair_signal = false,
             predictor_output = rk4_stage_outputs(ctx, rk4, Val(2)))
+        if boundary_mode isa ClonedPressureBoundary
+            @phase HourGlass "07a RK4 Stage 3 MDBC" timed enqueue_boundary_correction!(ctx, state, true; prepared = true, stage_override = sb)
+        end
         @phase HourGlass "07b RK4 Stage 3" timed launch_solver_interactions!(
             ctx, sb.position, sb.density, sb.velocity, sb.pos_cells, state;
             cleaning_half = true, collect_pair_signal = false,

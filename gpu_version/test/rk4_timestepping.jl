@@ -434,6 +434,45 @@ using StructArrays
             iu = sortperm(h_unfused.ID); if_ = sortperm(h_fused.ID)
             @test maximum(i -> maximum(abs, h_unfused.Position[iu[i]] - h_fused.Position[if_[i]]), eachindex(iu)) < 1e-4
             @test maximum(i -> abs(h_unfused.Density[iu[i]] - h_fused.Density[if_[i]]), eachindex(iu)) < 1e-1
+
+            # Stationary UpdatedMDBC + R = 2 + SphClip fused RK4 parity (2D)
+            wg = [2 * SVector(clamp(p[1], 0.0, 8 * 0.05), max(p[2], 0.0)) - p for p in walls]
+            TankMDBC = SPHGeometry{2, Float32}(Particles = StructArray((; Position = walls,
+                Density = fill(c.ρ₀, length(walls)), GhostPoints = wg,
+                GhostNormals = SVector{2, Float32}.(wg .- walls))), GroupMarker = 1, Type = Fixed)
+            geom_mdbc = [TankMDBC, geom[2]]
+            function run_rk4_mdbc_fusion(fp::Bool, fc::Bool; R::Int = 2, bf::Bool = false)
+                mktempdir() do save
+                    meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
+                        SimulationName = "RK4FuseMDBC", SaveLocation = save, SimulationTime = 0.05,
+                        OutputTimes = 0.05, OutputVariables = String[], GPUDoublePosition = false,
+                        GPURadialInteractions = true, GPUFusePredictor = fp, GPUFuseCorrector = fc,
+                        GPUBoundaryForces = bf, GPUCellSubdivision = R, GPUSphericalRowClip = true,
+                        ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+                    )
+                    host = AllocateDataStructures(geom_mdbc, meta); logger = SimulationLogger(save)
+                    try
+                        res = redirect_stdout(devnull) do
+                            RunSimulation(SimGeometry = geom_mdbc, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                                SimLogger = logger, SimParticles = host, SimViscosity = ArtificialViscosity(),
+                                SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = RK4TimeStepping())
+                        end
+                        return host, meta.Iteration, res.configuration.effective
+                    finally
+                        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                    end
+                end
+            end
+            for bf in (false, true)
+                hu, su, cu = run_rk4_mdbc_fusion(false, false; R = 2, bf)
+                hf, sf, cf = run_rk4_mdbc_fusion(true, true; R = 2, bf)
+                @test !cu.fuse_predictor && !cu.fuse_corrector
+                @test cf.fuse_predictor && cf.fuse_corrector && cf.spherical_row_clip
+                @test su == sf
+                i1 = sortperm(hu.ID); i2 = sortperm(hf.ID)
+                @test maximum(i -> maximum(abs, hu.Position[i1[i]] - hf.Position[i2[i]]), eachindex(i1)) < 1e-4
+                @test maximum(i -> abs(hu.Density[i1[i]] - hf.Density[i2[i]]), eachindex(i1)) < 2e-1
+            end
         end
 
         # 8. Unsupported VariableResolution fails explicitly.

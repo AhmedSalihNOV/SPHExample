@@ -1739,7 +1739,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                     r_z² = zero(T)
                     ok_dz = rel_ok
                     if use_clip && D == 3
-                        δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(predictor_output !== nothing))
+                        δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(is_accepted_gather_overflow(predictor_output)))
                         r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s, SimKernel.H, δ_dz, dz)
                         if ok_dz && r_z² > H²
                             continue
@@ -1904,7 +1904,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                         dx_lo = -x_reach(grid)
                         dx_hi = x_reach(grid)
                         if use_clip
-                            δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(predictor_output !== nothing)) : δ_ov
+                            δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(is_accepted_gather_overflow(predictor_output))) : δ_ov
                             dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                             dx_lo > dx_hi && continue
                         end
@@ -1995,7 +1995,7 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                     dx_lo = -x_reach(grid)
                     dx_hi = x_reach(grid)
                     if use_clip
-                        δ_row = (D == 3 && periodicity === nothing) ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(predictor_output !== nothing)) : δ_ov
+                        δ_row = (D == 3 && periodicity === nothing) ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(is_accepted_gather_overflow(predictor_output))) : δ_ov
                         dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                         dx_lo > dx_hi && continue
                     end
@@ -2671,7 +2671,7 @@ function unified_partitioned_interaction_kernel!(
                 r_z² = zero(T)
                 ok_dz = rel_ok
                 if use_clip && D == 3
-                    δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(predictor_output !== nothing))
+                    δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(is_accepted_gather_overflow(predictor_output)))
                     r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s, SimKernel.H, δ_dz, dz)
                     if ok_dz && r_z² > H²
                         continue
@@ -2768,7 +2768,7 @@ function unified_partitioned_interaction_kernel!(
                         dx_lo = -x_reach(grid)
                         dx_hi = x_reach(grid)
                         if use_clip
-                            δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(predictor_output !== nothing)) : δ_ov
+                            δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(is_accepted_gather_overflow(predictor_output))) : δ_ov
                             dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                             dx_lo > dx_hi && continue
                         end
@@ -2850,7 +2850,7 @@ function unified_partitioned_interaction_kernel!(
                     dx_lo = -x_reach(grid)
                     dx_hi = x_reach(grid)
                     if use_clip
-                        δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(predictor_output !== nothing)) : δ_ov
+                        δ_row = D == 3 ? load_slab_overflow(cell_overflow, lzᵢ + row.dz, T, Val(is_accepted_gather_overflow(predictor_output))) : δ_ov
                         dx_lo, dx_hi = spherical_row_xbounds(grid, row, relᵢ, s, SimKernel.H, H², SimKernel.H⁻¹, δ_row)
                         dx_lo > dx_hi && continue
                     end
@@ -3011,7 +3011,7 @@ function unified_partitioned_interaction_kernel!(
                 r_z² = zero(T)
                 ok_dz = rel_ok
                 if use_clip && D == 3
-                    δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(predictor_output !== nothing))
+                    δ_dz = load_slab_overflow(cell_overflow, lzᵢ + dz, T, Val(is_accepted_gather_overflow(predictor_output)))
                     r_z², ok_dz = sph_clip_dz_r2(relᵢ, rel_ok, s, SimKernel.H, δ_dz, dz)
                     if ok_dz && r_z² > H²
                         continue
@@ -4594,7 +4594,7 @@ end
             out.vel_sum[i] += w * acc
             out.rho_sum[i] += w * rate_in
         end
-        ρ_next = limit_density(ρ₀_i + α_dt * rate_in, ρ₀, ML)
+        ρ_next = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ₀_i : limit_density(ρ₀_i + α_dt * rate_in, ρ₀, ML)
         if !(out.reuse_predictors isa Val{true}) || type != Fixed
             x_next = x₀ + (α_dt * ML) * v_cur
             v_next = v₀ + (α_dt * ML) * acc
@@ -4766,7 +4766,7 @@ end
             v_avg = out.pos_sum[i] + w6 * vₙ⁺
             acc = out.vel_sum[i] + w6 * acc4
             r_avg = out.rho_sum[i] + w6 * rate_in
-            ρ = limit_density(ρ_old + dt * r_avg, ρ₀, ML)
+            ρ = boundary_mode isa ClonedPressureBoundary && is_pressure_boundary(type) ? ρ_half : limit_density(ρ_old + dt * r_avg, ρ₀, ML)
             store_inverse_density!(out.next_inverse_density, i, ρ)
             if out.next_pressure !== nothing
                 store_pressure!(out.next_pressure, i, particle_pressure(ρ, type, c₀, ρ₀, boundary_mode, ρ₀⁻¹, BackgroundPressure))

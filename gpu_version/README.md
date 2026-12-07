@@ -4428,6 +4428,27 @@ Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolut
     6/7 wins) on 2D `UpdatedMDBC` `R = 1`, **+3.75%** (`106.7 → 102.9 ms`,
     4/5 wins) on 3D `NoMDBC` `R = 2 + SphClip`, and **+3.68%** (`210.9 → 203.4 ms`)
     on 3D `NoMDBC` `R = 1` (`N = 30,081`).
+  - **Unified Fluid/Wall dispatch & fused predictor/corrector for `ConsistentShifting` ($\delta^+$-SPH) + `GPUTensileInstabilityControl` (TIC):**
+    Extended `unified_partitioned_interaction_kernel!` to support
+    `ConsistentShifting` and the exact Sun et al. (2018) Eq. 14 free-surface
+    TIC guard (while gating `hoist_alpha_grad` and `reuse_epilogue_state` off
+    when shifting/TIC is active so `NoShifting` PTX is untouched and
+    `_FreeSurfaceShiftAcc` stays compact). Added a race-free ping-pong
+    `ShiftVelocityₙ⁺` buffer in `GPUSupportArrays` (allocated only when
+    `ConsistentShifting` and predictor/corrector fusion are active) and wired
+    `ConsistentShifting` advection, `consistent_shifting_velocity` updates
+    directly from register-resident `∇C`, and predictor-excursion rebuild
+    bounds into `GPUFusePredictor` and `GPUFuseCorrector` for 2D `lanes == 1`
+    `SymplecticTimeStepping` and `SingleNeighborTimeStepping` runs (excluding
+    `lanes > 1` and `3D`, where `_FreeSurfaceShiftAcc` crosses the 64-register
+    Ampere occupancy cliff). On RTX A1000 (`sm_86`, paired warmed alternating
+    A/B on a 2D dam break with `ConsistentShifting` + `TIC`, `N = 12,908`,
+    `GPUBoundaryForces = false`, `lanes = 1`), fusion gains **+17.98%** on
+    `NoMDBC` Symplectic (`382.8 → 324.4 ms`, 7/7 wins), **+18.89%** on
+    `NoMDBC` SingleNeighbor (`216.8 → 182.4 ms`, 7/7 wins), **+17.30%** on
+    `SimpleMDBC` Symplectic (`452.9 → 386.1 ms`, 5/5 wins), and **+13.94%** on
+    `UpdatedMDBC` Symplectic (`524.2 → 460.1 ms`, 5/5 wins), with 7-step
+    position parity `max |Δx| = 3.0e-8–6.0e-8`.
 
 ### Reusing GPU workspaces for parameter sweeps
 

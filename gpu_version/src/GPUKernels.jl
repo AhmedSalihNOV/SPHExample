@@ -1154,10 +1154,11 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             # Gravity belongs to the particle, not to each neighbor-gather lane.
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, ParticleType[source_i]))
         end
-        acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants)
+        grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift)) : nothing
+        acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants, nothing, nothing, nothing, nothing, grad_c)
         if corrector_output !== nothing
             acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
-                corrector_output, i, acc, dρdt, step, SimKernel, SimConstants)
+                corrector_output, i, acc, dρdt, step, SimKernel, SimConstants, nothing, nothing, nothing, nothing, grad_c)
             store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, corrector_output.store_rate)
         elseif predictor_stores_acc(predictor_output)
             store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
@@ -1167,8 +1168,8 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
             Kernel[i]         = Wsum
             KernelGradient[i] = ∇Wsum
         end
-        if FlagShift !== false
-            ∇Cᵢ[i]  = _finalize_shift_grad(∇C, Val(FlagShift))
+        if FlagShift !== false && !(is_consistent_shifting(Val(FlagShift)) && (predictor_output !== nothing || corrector_output !== nothing))
+            ∇Cᵢ[i]  = grad_c
         end
         if FlagShift === true
             ∇◌rᵢ[i] = ∇r
@@ -2123,10 +2124,11 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
         if IncludeGravity
             acc += ConstructGravitySVector(acc, SimConstants.g * GravityFactorValue(T, type_out))
         end
-        acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants, FrozenParticles ? nothing : Val(Fluid))
+        grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift)) : nothing
+        acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants, FrozenParticles ? nothing : Val(Fluid), nothing, nothing, nothing, grad_c)
         if corrector_output !== nothing
             acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
-                corrector_output, i, acc, dρdt, step, SimKernel, SimConstants, FrozenParticles ? nothing : Val(Fluid))
+                corrector_output, i, acc, dρdt, step, SimKernel, SimConstants, FrozenParticles ? nothing : Val(Fluid), nothing, nothing, nothing, grad_c)
             store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, corrector_output.store_rate)
         elseif predictor_stores_acc(predictor_output)
             store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
@@ -2135,8 +2137,8 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             Kernel[i]         = Wsum
             KernelGradient[i] = ∇Wsum
         end
-        if FlagShift !== false
-            ∇Cᵢ[i] = _finalize_shift_grad(∇C, Val(FlagShift))
+        if FlagShift !== false && !(is_consistent_shifting(Val(FlagShift)) && (predictor_output !== nothing || corrector_output !== nothing))
+            ∇Cᵢ[i] = grad_c
         end
         if FlagShift === true
             ∇◌rᵢ[i] = ∇r
@@ -2574,12 +2576,12 @@ end
 # momentum ALU, zero wall block reduction). Eliminates dual-stream fork/join
 # overhead while keeping homogeneous Fluid and Wall warps.
 function unified_partitioned_interaction_kernel!(
-        dρdtI, Acceleration,
+        dρdtI, Acceleration, ∇Cᵢ,
         Pairs, Position, Density,
         Velocity::AbstractVector{SVector{D, T}}, ParticleType, SimParticles,
         FluidCellStart, WallCellStart, WallRowMask, n_fluid_dev, CellID, gridarg, step,
         SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-        ::Val{K}, InvDensity, Pressure, n::Int32, fluid_blocks::Int32,
+        ::Val{FlagShift}, ::Val{K}, InvDensity, Pressure, n::Int32, fluid_blocks::Int32,
         ::Val{Radial}, ::Val{ScalarSPS}, ::Val{FrozenParticles}, ::Val{IncludeGravity},
         interaction_mass, ρ₀⁻¹, predictor_output, ::Val{FuseReferenceForces},
         pair_signal, ::Val{ShortRowBitWalk},
@@ -2587,7 +2589,8 @@ function unified_partitioned_interaction_kernel!(
         ::Val{SphClip} = Val(false), ::Val{FastMath} = Val(false),
         boundary_visc_factor::T = SimViscosity isa ArtificialViscosityLike ? T(SimViscosity.boundary_factor) : one(T),
         corrector_output = nothing,
-        ::Val{TIC} = Val(false)) where {D, T, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
+        ::Val{TIC} = Val(false),
+        ShiftVelocity = nothing) where {D, T, FlagShift, K, Radial, ScalarSPS, FrozenParticles, IncludeGravity, FuseReferenceForces, ShortRowBitWalk, SphClip, FastMath, TIC}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     bid = blockIdx().x
@@ -2621,7 +2624,11 @@ function unified_partitioned_interaction_kernel!(
         acc_x = zero(T)
         acc_y = zero(T)
         acc = zero(SVector{D, T})
-        hoist_alpha_grad = (SimKernel isa SPHKernelInstance{<:WendlandC2}) &&
+        ∇C = _init_shift_acc(Val(D), T, Val(FlagShift), Val(TIC))
+        tic_active = false
+        tic_P = zero(T)
+        tic_inv_rho = zero(T)
+        hoist_alpha_grad = (FlagShift === false) && !TIC && (SimKernel isa SPHKernelInstance{<:WendlandC2}) &&
             (Radial || (FuseReferenceForces && !(SimViscosity isa ZeroViscosity))) &&
             (SimViscosity isa Union{ZeroViscosity, ArtificialViscosityLike, LaminarLike}) &&
             (SimDensityDiffusion isa Union{ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion})
@@ -2632,7 +2639,10 @@ function unified_partitioned_interaction_kernel!(
         # alive across `lanes_sum` avoids reloading (Position, Velocity, Density,
         # CellID, grid) in the fused predictor/corrector epilogue. In 3D, keep
         # live ranges tight so `R=2 + SphClip` stays below the 64-register cliff.
-        reuse_epilogue_state = (D == 2)
+        # Keep target state alive across `lanes_sum` only for lean 2D no-shift/no-TIC
+        # gathers; `_FreeSurfaceShiftAcc` (ConsistentShifting / TIC) already carries
+        # its own B-matrix and gradient accumulators and must keep live ranges tight.
+        reuse_epilogue_state = (D == 2) && (FlagShift === false) && !TIC
         pᵢ_pos = zero(SVector{D, T})
         vᵢ_saved = zero(SVector{D, T})
         ρᵢ_saved = zero(T)
@@ -2642,8 +2652,15 @@ function unified_partitioned_interaction_kernel!(
             pᵢ = load_pair_point(Pairs, i)
             vᵢ, ρᵢ, Pᵢ = load_neighbor_vel_rho_p(vel_rho, Velocity, Density, Pressure, i,
                 Fluid, c₀, ρ₀, nothing, ρ₀⁻¹, BackgroundPressure)
-            Pᵢ = TIC ? abs(Pᵢ) : Pᵢ
+            δvᵢ = ShiftVelocity !== nothing ? ShiftVelocity[i] : nothing
+            inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
+                inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, i, ρᵢ)
+            if TIC
+                tic_active = true
+                tic_P = Pᵢ
+                tic_inv_rho = ρᵢ⁻¹
+            end
             c = pair_cell(pᵢ, CellID, i)
             if reuse_epilogue_state
                 if Pairs === Position
@@ -2720,16 +2737,17 @@ function unified_partitioned_interaction_kernel!(
                                 xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)
                                 xᵢⱼ² = dot(xᵢⱼ, xᵢⱼ)
                                 if xᵢⱼ² <= H²
-                                    dρdt, Δacc, _, _, _, _, _, inner_diffusion, pair_rate =
+                                    dρdt, Δacc, _, _, ∇C, _, _, inner_diffusion, pair_rate =
                                         partitioned_fluid_fluid_pair(
-                                            dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), inner_diffusion, pair_rate,
+                                            dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), ∇C, zero(T), zero(T), inner_diffusion, pair_rate,
                                             i, j, xᵢⱼ, xᵢⱼ², ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, zero(T),
                                             Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
                                             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                                            Val(false), Val(false), Val(Radial), Val(ScalarSPS),
+                                            Val(false), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                             Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, nothing,
                                             pair_signal === nothing ? corrector_output : pair_signal,
-                                            vel_rho, i, c, nothing, Val(hoist_alpha_grad), Val(hoist_m0))
+                                            vel_rho, i, c, nothing, Val(hoist_alpha_grad), Val(hoist_m0),
+                                            δvᵢ, ShiftVelocity, inv_W_dx)
                                     if D == 2
                                         acc_x += Δacc[1]
                                         acc_y += Δacc[2]
@@ -2811,18 +2829,19 @@ function unified_partitioned_interaction_kernel!(
                                         if SimDensityDiffusion isa AbstractFourtakasDiffusion
                                             diffusion_blocked |= !SimDensityDiffusion.full
                                         end
-                                        dρdt, Δacc, _, _, _, _, _, diffusion_blocked, pair_rate =
+                                        dρdt, Δacc, _, _, ∇C, _, _, diffusion_blocked, pair_rate =
                                             partitioned_general_pair(
-                                                dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), diffusion_blocked, pair_rate,
+                                                dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), ∇C, zero(T), zero(T), diffusion_blocked, pair_rate,
                                                 i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, Int32(0), xᵢⱼ, xᵢⱼ²,
                                                 ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, vᵢ, zero(T), c, CellID, own_lo, own_hi, false,
                                                 Density, Velocity, ParticleType, SimParticles,
                                                 SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                                                Val(false), Val(false), Val(Radial), Val(ScalarSPS),
+                                                Val(false), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                                 Val(FuseReferenceForces), nothing, nothing, InvDensity, Pressure,
                                                 interaction_mass, ρ₀⁻¹, nothing,
                                                 pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                                i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad), Val(hoist_m0))
+                                                i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad), Val(hoist_m0),
+                                                δvᵢ, inv_W_dx)
                                         if D == 2
                                             acc_x += Δacc[1]
                                             acc_y += Δacc[2]
@@ -2892,18 +2911,19 @@ function unified_partitioned_interaction_kernel!(
                                     if SimDensityDiffusion isa AbstractFourtakasDiffusion
                                         diffusion_blocked |= !SimDensityDiffusion.full
                                     end
-                                    dρdt, Δacc, _, _, _, _, _, diffusion_blocked, pair_rate =
+                                    dρdt, Δacc, _, _, ∇C, _, _, diffusion_blocked, pair_rate =
                                         partitioned_general_pair(
-                                            dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), zero(SVector{D, T}), zero(T), zero(T), diffusion_blocked, pair_rate,
+                                            dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), ∇C, zero(T), zero(T), diffusion_blocked, pair_rate,
                                             i, j, Fluid, false, one(T), Int32(0), true, typeⱼ, wallⱼ, Int32(0), xᵢⱼ, xᵢⱼ²,
                                             ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, vᵢ, zero(T), c, CellID, own_lo, own_hi, false,
                                             Density, Velocity, ParticleType, SimParticles,
                                             SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                                            Val(false), Val(false), Val(Radial), Val(ScalarSPS),
+                                            Val(false), Val(FlagShift), Val(Radial), Val(ScalarSPS),
                                             Val(FuseReferenceForces), nothing, nothing, InvDensity, Pressure,
                                             interaction_mass, ρ₀⁻¹, nothing,
                                             pair_signal === nothing ? corrector_output : pair_signal, vel_rho,
-                                            i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad), Val(hoist_m0))
+                                            i, c, nothing, boundary_visc_factor, Val(true), Val(hoist_alpha_grad), Val(hoist_m0),
+                                            δvᵢ, inv_W_dx)
                                     if D == 2
                                         acc_x += Δacc[1]
                                         acc_y += Δacc[2]
@@ -2936,6 +2956,9 @@ function unified_partitioned_interaction_kernel!(
             end
             dρdt = lanes_sum(dρdt, Val(K))
             acc = lanes_sum(acc, Val(K))
+            if FlagShift !== false || TIC
+                ∇C = lanes_sum(∇C, Val(K))
+            end
             if corrector_output !== nothing
                 pair_rate = lanes_max(pair_rate, Val(K))
             end
@@ -2947,6 +2970,9 @@ function unified_partitioned_interaction_kernel!(
         corr_d2 = zero(T)
         corr_ov = zero(T)
         @inbounds if valid & (lane == Int32(0))
+            if TIC && tic_active && tic_P < zero(T) && _sym_min_eigenvalue(∇C.B) >= T(0.75)
+                acc += (T(2) * tic_P * tic_inv_rho) * ∇C.grad_plain
+            end
             type_out = FrozenParticles ? ParticleType[i] : Fluid
             if SimDensityDiffusion isa AbstractFourtakasDiffusion && !diffusion_blocked
                 dρdt += inner_diffusion
@@ -2962,15 +2988,19 @@ function unified_partitioned_interaction_kernel!(
             known_state = reuse_epilogue_state ? (Pairs === Position ? pᵢ_pos : nothing, vᵢ_saved, ρᵢ_saved) : nothing
             known_cell = reuse_epilogue_state ? c_saved : nothing
             known_grid = reuse_epilogue_state ? grid : nothing
+            grad_c = (FlagShift !== false) ? _finalize_shift_grad(∇C, Val(FlagShift)) : nothing
             acc, pred_ov = predict_after_gather_overflow!(predictor_output, i, acc, dρdt, step, SimConstants,
-                FrozenParticles ? nothing : Val(Fluid), known_state, known_cell, known_grid)
+                FrozenParticles ? nothing : Val(Fluid), known_state, known_cell, known_grid, grad_c)
             if corrector_output !== nothing
                 acc, corr_v2, corr_a2, corr_d2, corr_ov = correct_after_gather!(
                     corrector_output, i, acc, dρdt, step, SimKernel, SimConstants,
-                    FrozenParticles ? nothing : Val(Fluid), known_state, known_cell, known_grid)
+                    FrozenParticles ? nothing : Val(Fluid), known_state, known_cell, known_grid, grad_c)
                 store_corrector_acc_rate!(Acceleration, dρdtI, i, acc, dρdt, corrector_output.store_rate)
             elseif predictor_stores_acc(predictor_output)
                 store_acc_rate!(Acceleration, dρdtI, i, acc, dρdt)
+            end
+            if FlagShift !== false && !(is_consistent_shifting(Val(FlagShift)) && (predictor_output !== nothing || corrector_output !== nothing))
+                ∇Cᵢ[i] = grad_c
             end
         end
         block_update_cell_overflow!(predictor_cell_overflow(predictor_output), pred_ov, Int32(2), Val(K))
@@ -3268,10 +3298,11 @@ end
         if vr_out !== get(predictor_output, :vel_rho, nothing) || vr_src !== get(predictor_output, :source_vel_rho, nothing)
             predictor_output = merge(predictor_output, (; vel_rho = vr_out, source_vel_rho = vr_src))
         end
-        inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho)
+        inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho, shift_velocity)
         for output in (predictor_output.position, predictor_output.velocity, predictor_output.density,
                        predictor_output.pos_cells, predictor_output.inverse_density, predictor_output.pressure,
-                       get(predictor_output, :vel_rho, nothing))
+                       get(predictor_output, :vel_rho, nothing),
+                       get(predictor_output, :shift_velocity_out, nothing))
             output === nothing && continue
             length(output) == n || throw(DimensionMismatch("Fused predictor destinations must cover every target"))
             any(input -> input !== nothing && Base.mightalias(input, output), inputs) &&
@@ -3284,12 +3315,12 @@ end
     if corrector_output !== nothing
         predictor_output === nothing || throw(ArgumentError("Fused predictor and fused corrector are mutually exclusive"))
         target_indices === nothing && periodicity === nothing &&
-            include_gravity isa Val{false} && FlagShift isa Val{false} && cleaning === nothing ||
-            throw(ArgumentError("Fused corrector requires unmapped nonperiodic targets without shifting, cleaning, or included gravity"))
-        inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho)
+            include_gravity isa Val{false} && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cleaning === nothing ||
+            throw(ArgumentError("Fused corrector requires unmapped nonperiodic targets without classic/planar shifting, cleaning, or included gravity"))
+        inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho, shift_velocity)
         for output in (corrector_output.position, corrector_output.velocity, corrector_output.density,
                        corrector_output.pos_cells, corrector_output.next_inverse_density, corrector_output.next_pressure,
-                       corrector_output.vel_rho)
+                       corrector_output.vel_rho, get(corrector_output, :shift_velocity_out, nothing))
             output === nothing && continue
             length(output) == n || throw(DimensionMismatch("Fused corrector destinations must cover every target"))
             any(input -> input !== nothing && Base.mightalias(input, output), inputs) &&
@@ -3389,7 +3420,7 @@ end
             (corrector_output === nothing || fluid_blocks + wall_blocks <= length(corrector_output.partials))
         wall_pair_offset = disjoint_pair_signal ? DisjointPairOffset(Int32(fluid_blocks)) : Int32(fluid_blocks)
         use_unified_dispatch = skip_wall_wall && stationary_walls isa Val{true} &&
-            FlagShift isa Val{false} && tensile_instability_control isa Val{false} &&
+            (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) &&
             periodicity === nothing && target_indices === nothing &&
             pair_order === nothing && n_fluid !== nothing && fluid_blocks > 0 && run_walls &&
             disjoint_pair_signal
@@ -3398,16 +3429,16 @@ end
             l2_win === nothing || set_stream_access_policy!(s1, l2_win)
             try
                 @cuda always_inline=always_inline fastmath=fastmath threads=threads blocks=(fluid_blocks + wall_blocks) unified_partitioned_interaction_kernel!(
-                    dρdtI, Acceleration,
+                    dρdtI, Acceleration, ∇Cᵢ,
                     Pairs, Position, Density, Velocity, ParticleType, SimParticles,
                     CellStart, wall_cell_start, wall_row_mask, n_fluid_dev, CellID, grid, step,
                     SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
-                    lanes, inverse_density, pressure, Int32(n), Int32(fluid_blocks),
+                    FlagShift, lanes, inverse_density, pressure, Int32(n), Int32(fluid_blocks),
                     use_radial, use_scalar_sps, frozen_particles, include_gravity,
                     interaction_mass, inv(SimConstants.ρ₀), predictor_output, Val(fuse_reference_forces),
                     pair_signal, short_row_bit_walk,
                     vel_rho, cell_overflow, spherical_row_clip, Val(fast_math),
-                    boundary_visc_factor, corrector_output, tensile_instability_control)
+                    boundary_visc_factor, corrector_output, tensile_instability_control, shift_velocity)
             finally
                 l2_win === nothing || reset_stream_access_policy!(s1)
             end
@@ -4434,7 +4465,8 @@ end
                                    ov_slot::Int32 = Int32(1),
                                    known_source = nothing, known_cell = nothing, known_grid = nothing,
                                    shift_velocity = nothing, ∇Cᵢ = nothing, h = zero(eltype(Density)),
-                                   ::Val{FlagShift} = Val(false)) where {ReusePredictors, Carried, FlagShift}
+                                   ::Val{FlagShift} = Val(false), shift_velocity_out = nothing,
+                                   known_grad_c = nothing) where {ReusePredictors, Carried, FlagShift}
     dt₂       = step_dt(step) / 2
     (; g, ρ₀, c₀) = SimConstants
     T = eltype(Density)
@@ -4479,14 +4511,22 @@ end
             if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
                 δv = shift_velocity[i]
                 xₙ⁺ += (vₙ⁺ + δv) * dt₂ * ML
+                if Carried && shift_velocity_out !== nothing
+                    shift_velocity_out[i] = δv
+                end
             else
                 xₙ⁺ += vₙ⁺ * dt₂ * ML
             end
             vₙ⁺ = vₙ⁺ + acc * dt₂ * ML
-            if is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && !Carried && type == Fluid && ∇Cᵢ !== nothing
-                shift_velocity[i] = consistent_shifting_velocity(
-                    ∇Cᵢ[i], vₙ⁺, step_umax(step), c₀, step_dt(step), h, SimConstants.dx,
-                    shifting_fraction(FlagShift), shifting_strength(FlagShift))
+            if is_consistent_shifting(Val(FlagShift)) && !Carried && type == Fluid &&
+                    (known_grad_c !== nothing || ∇Cᵢ !== nothing)
+                dst_sv = shift_velocity_out !== nothing ? shift_velocity_out : shift_velocity
+                if dst_sv !== nothing
+                    grad_c = known_grad_c !== nothing ? known_grad_c : ∇Cᵢ[i]
+                    dst_sv[i] = consistent_shifting_velocity(
+                        grad_c, vₙ⁺, step_umax(step), c₀, step_dt(step), h, SimConstants.dx,
+                        shifting_fraction(FlagShift), shifting_strength(FlagShift))
+                end
             end
             store_vec!(Positionₙ⁺, i, xₙ⁺)
             if canonical_dst
@@ -4625,8 +4665,8 @@ end
     end
 end
 
-@inline predict_after_gather_overflow!(::Nothing, i, acc, rate, step, constants, known_type = nothing, known_source = nothing, known_cell = nothing, known_grid = nothing) = (acc, zero(eltype(acc)))
-@inline function predict_after_gather_overflow!(out, i, acc, rate, step, constants, known_type = nothing, known_source = nothing, known_cell = nothing, known_grid = nothing)
+@inline predict_after_gather_overflow!(::Nothing, i, acc, rate, step, constants, known_type = nothing, known_source = nothing, known_cell = nothing, known_grid = nothing, known_grad_c = nothing) = (acc, zero(eltype(acc)))
+@inline function predict_after_gather_overflow!(out, i, acc, rate, step, constants, known_type = nothing, known_source = nothing, known_cell = nothing, known_grid = nothing, known_grad_c = nothing)
     # Preserve the derivative storage conversion for custom models returning wider types.
     acc = convert(eltype(out.source_velocity), acc)
     rate = convert(eltype(out.source_density), rate)
@@ -4639,7 +4679,9 @@ end
         out.source_position, out.source_velocity, out.source_density, out.types, acc, rate, step, constants,
         out.pos_cells, out.cell_ids, out.grid, out.H, get(out, :boundary_mode, NoMDBC()), out.inverse_density, out.pressure,
         out.reuse_predictors, Val(false), get(out, :vel_rho, nothing), cell_overflow,
-        get(out, :source_vel_rho, nothing), known_type, Int32(2), known_source, known_cell, known_grid)
+        get(out, :source_vel_rho, nothing), known_type, Int32(2), known_source, known_cell, known_grid,
+        get(out, :shift_velocity, nothing), nothing, get(out, :h, zero(eltype(out.source_density))),
+        get(out, :flag_shift, Val(false)), get(out, :shift_velocity_out, nothing), known_grad_c)
 end
 
 # Lightweight wall predictor sync for stationary ClonedPressureBoundary when
@@ -4724,8 +4766,12 @@ end
     return nothing
 end
 
+@inline _shifting_fraction(::Val{FS}) where {FS} = shifting_fraction(FS)
+@inline _shifting_strength(::Val{FS}) where {FS} = shifting_strength(FS)
+
 @inline function correct_after_gather!(out, i, acc_in, rate_in, step, SimKernel, SimConstants, known_type = nothing,
-                                       known_half = nothing, known_cell = nothing, known_grid = nothing)
+                                       known_half = nothing, known_cell = nothing, known_grid = nothing,
+                                       known_grad_c = nothing)
     T = eltype(out.density)
     acc_in = convert(eltype(out.velocity), acc_in)
     rate_in = convert(T, rate_in)
@@ -4815,9 +4861,23 @@ end
         a2 = dot(acc, acc)
         if ML != zero(T)
             v = v_old + acc * dt
-            x = load_vec(out.position, i) + vₙ⁺ * dt
+            old_x = load_vec(out.position, i)
+            flag_shift = get(out, :flag_shift, Val(false))
+            sv_in = get(out, :shift_velocity, nothing)
+            if is_consistent_shifting(flag_shift) && sv_in !== nothing && type == Fluid
+                δv = sv_in[i]
+                x = old_x + (vₙ⁺ + δv) * dt
+            else
+                x = old_x + vₙ⁺ * dt
+            end
             store_vec!(out.position, i, x)
             v = damped_velocity(get(out, :damping, ()), x, v, type, dt, step_time(step) + dt)
+            sv_out = get(out, :shift_velocity_out, nothing)
+            if is_consistent_shifting(flag_shift) && sv_out !== nothing && type == Fluid && known_grad_c !== nothing
+                sv_out[i] = consistent_shifting_velocity(
+                    known_grad_c, v, step_umax(step), c₀, dt, SimKernel.h, SimConstants.dx,
+                    _shifting_fraction(flag_shift), _shifting_strength(flag_shift))
+            end
             if canonical_dst
                 store_vel_rho_state!(out.vel_rho, i, v, ρ, c₀, ρ₀, ρ₀⁻¹, BackgroundPressure)
             else
@@ -4828,6 +4888,10 @@ end
             x_half = (known_half !== nothing && known_half[1] !== nothing) ? known_half[1] : load_vec(out.position_half, i)
             diff_x = SVector{length(v), T}(x_half - x)
             d2 = dot(diff_x, diff_x)
+            if is_concentration_shifting(flag_shift) && type == Fluid
+                diff_half = SVector{length(v), T}(x_half - old_x)
+                d2 = max(d2, dot(diff_half, diff_half))
+            end
             ov = store_pos_cell_overflow!(out.pos_cells, out.cell_overflow, i, x, out.cell_ids, out.grid, SimKernel.H, Int32(1), known_cell, known_grid)
             return acc, v2, a2, d2, ov
         else
@@ -5033,7 +5097,7 @@ function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                            vel_rho_half = nothing, cell_overflow = nothing, vel_rho_src = nothing,
                            acc_source = nothing, ::Val{ClearRate} = Val(false),
                            shift_velocity = nothing, ∇Cᵢ = nothing, h = zero(eltype(Density)),
-                           flag_shift::Val = Val(false)) where {FirstMotion, ClearRate}
+                           flag_shift::Val = Val(false), shift_velocity_out = nothing) where {FirstMotion, ClearRate}
     step_active(step) || return nothing
     i = thread_index()
     T = eltype(Density)
@@ -5063,7 +5127,7 @@ function half_step_kernel!(Positionₙ⁺, Velocityₙ⁺, ρₙ⁺,
                 ParticleType, acc_in, rate_in, step, SimConstants,
                 PosCellsₙ⁺, CellID, gridarg, H, boundary_mode, InvDensity, Pressure, reuse_predictors, carried,
                 vel_rho_half, cell_overflow, FirstMotion ? nothing : vel_rho_src,
-                nothing, Int32(1), nothing, nothing, nothing, shift_velocity, ∇Cᵢ, h, flag_shift)
+                nothing, Int32(1), nothing, nothing, nothing, shift_velocity, ∇Cᵢ, h, flag_shift, shift_velocity_out)
             if type != Frozen
                 carried isa Val{false} && acc_source === nothing && store_acc!(Acceleration, dρdtI, i, acc, rate_in)
                 if motion !== nothing && type == Moving
@@ -5107,7 +5171,8 @@ The default expects interaction acceleration and adds gravity once.
                            @nospecialize(vel_rho_half = nothing), @nospecialize(cell_overflow = nothing),
                            @nospecialize(acc_source = nothing), clear_rate::Bool = false,
                            @nospecialize(shift_velocity = nothing), @nospecialize(∇Cᵢ = nothing),
-                           @nospecialize(flag_shift::Val = Val(false)))
+                           @nospecialize(flag_shift::Val = Val(false)),
+                           @nospecialize(shift_velocity_out = nothing))
     n = length(Position)
     n == 0 && return nothing
     canonical_dst = vel_rho_pair(Velocityₙ⁺, ρₙ⁺)
@@ -5125,7 +5190,7 @@ The default expects interaction acceleration and adds gravity once.
         ParticleType, GroupMarker, motion, step, SimConstants,
         pos_cells, CellID, grid, H, boundary_mode, inverse_density, pressure, Val(reuse_predictors), Val(first_motion), Val(carried), Int32(n), cleaning,
         vel_rho_half, cell_overflow, vel_rho_src, acc_source, Val(clear_rate),
-        shift_velocity, ∇Cᵢ, h, flag_shift)
+        shift_velocity, ∇Cᵢ, h, flag_shift, shift_velocity_out)
     return nothing
 end
 
@@ -5189,7 +5254,7 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
                             diagnostic_partial, particle_ids, damping, ::Val{CommitStep}, n::Int32, cleaning = nothing, pair_signal = nothing,
                             batch_end = nothing, vel_rho = nothing, cell_overflow = nothing,
                             vel_rho_half = nothing, acc_source = nothing, ::Val{ClearRate} = Val(false),
-                            shift_velocity = nothing) where {FlagShift, CommitStep, ClearRate}
+                            shift_velocity = nothing, shift_velocity_in = nothing) where {FlagShift, CommitStep, ClearRate}
     step_active(step) || return nothing
     dt = step_dt(step)
     (; g, ρ₀) = SimConstants
@@ -5277,8 +5342,9 @@ function final_step_kernel!(Position, Velocity, Acceleration, Density, dρdtI, �
             A_FSC = (∇◌rᵢ[i] - A_FST) / (A_FSM - A_FST)
             δxᵢ = A_FSC < 0 ? zero(v) : -A_FSC * A * SimKernel.h * norm(vₙ⁺) * dt * ∇Cᵢ[i]
             x += (vₙ⁺ * dt + δxᵢ) * ML
-        elseif is_consistent_shifting(Val(FlagShift)) && shift_velocity !== nothing && type == Fluid
-            δv = shift_velocity[i]
+        elseif is_consistent_shifting(Val(FlagShift)) && (shift_velocity_in !== nothing || shift_velocity !== nothing) && type == Fluid
+            sv_src = shift_velocity_in !== nothing ? shift_velocity_in : shift_velocity
+            δv = sv_src[i]
             x += (vₙ⁺ + δv) * dt * ML
         else
             x += (vₙ⁺ * dt) * ML
@@ -5402,7 +5468,7 @@ mutable struct _FinalStepLaunchCfg
     inverse_density::Any; next_inverse_density::Any; next_pressure::Any
     diagnostics::Any; particle_ids::Any; damping::Any; cleaning::Any; pair_signal::Any
     batch_end::Any; vel_rho::Any; cell_overflow::Any; vel_rho_half::Any
-    acc_source::Any; clear_rate::Bool; shift_velocity::Any
+    acc_source::Any; clear_rate::Bool; shift_velocity::Any; shift_velocity_in::Any
     _FinalStepLaunchCfg() = new()
 end
 
@@ -5414,7 +5480,8 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
                             inverse_density = nothing, next_inverse_density = nothing, next_pressure = nothing,
                             diagnostics = nothing, particle_ids = nothing, damping = (), cleaning = nothing, pair_signal = nothing,
                             batch_end = nothing, vel_rho = nothing, cell_overflow = nothing, vel_rho_half = nothing,
-                            acc_source = nothing, clear_rate::Bool = false, shift_velocity = nothing)
+                            acc_source = nothing, clear_rate::Bool = false, shift_velocity = nothing,
+                            shift_velocity_in = nothing)
     cfg = _FinalStepLaunchCfg()
     cfg.Position = Position; cfg.Velocity = Velocity; cfg.Acceleration = Acceleration; cfg.Density = Density
     cfg.dρdtI = dρdtI; cfg.ρₙ⁺ = ρₙ⁺; cfg.Positionₙ⁺ = Positionₙ⁺; cfg.Velocityₙ⁺ = Velocityₙ⁺
@@ -5428,6 +5495,7 @@ function launch_final_step!(Position, Velocity, Acceleration, Density, dρdtI, �
     cfg.cleaning = cleaning; cfg.pair_signal = pair_signal; cfg.batch_end = batch_end
     cfg.vel_rho = vel_rho; cfg.cell_overflow = cell_overflow; cfg.vel_rho_half = vel_rho_half
     cfg.acc_source = acc_source; cfg.clear_rate = clear_rate; cfg.shift_velocity = shift_velocity
+    cfg.shift_velocity_in = shift_velocity_in
     return _launch_final_step_impl!(cfg)
 end
 
@@ -5437,7 +5505,7 @@ end
        boundary_mode, ghost_points, ghost_normals, boundary_slots, pos_cells, CellID, grid,
        commit_step, inverse_density, next_inverse_density, next_pressure, diagnostics,
        particle_ids, damping, cleaning, pair_signal, batch_end, vel_rho, cell_overflow,
-       vel_rho_half, acc_source, clear_rate, shift_velocity) = cfg
+       vel_rho_half, acc_source, clear_rate, shift_velocity, shift_velocity_in) = cfg
     commit_step && red.nblocks != 1 && throw(ArgumentError("fused commit requires one reduction block"))
     commit_step && batch_end !== nothing && throw(ArgumentError("a single-block commit and a batch-end completion are exclusive"))
     batch_end === nothing || step isa StepState ||
@@ -5473,7 +5541,7 @@ end
         red.partial, FlagShift, boundary_mode, ghost_points, ghost_normals, boundary_slots,
         pos_cells, CellID, grid, inverse_density, next_inverse_density, next_pressure,
         diagnostic_partial, particle_ids, damping, Val(commit_step), Int32(n), cleaning, pair_signal, batch_end,
-        vel_rho, cell_overflow, vel_rho_half, acc_source, Val(clear_rate), shift_velocity)
+        vel_rho, cell_overflow, vel_rho_half, acc_source, Val(clear_rate), shift_velocity, shift_velocity_in)
     return nothing
 end
 

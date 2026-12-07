@@ -1123,7 +1123,7 @@ The driver instead uses the existing reorder scratch, which is idle between
 rebuilds. Fixed entries are initialized after sorting and left untouched during
 steps. Neighbor reads remain dense, without an index map or extra allocation.
 """
-struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS, NA, FSP, SV}
+struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS, NA, FSP, SV, SV2}
     dρdtI::DR
     Velocityₙ⁺::VV
     Positionₙ⁺::PV
@@ -1136,6 +1136,7 @@ struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{
     ∇Cᵢ::CuVector{SVector{D, T}}
     ∇◌rᵢ::CuVector{T}
     ShiftVelocity::SV
+    ShiftVelocityₙ⁺::SV2
     PosCells::PC
     PosCellsₙ⁺::PC
     VelRho::Nothing
@@ -1316,7 +1317,8 @@ end
     fused_partials = fuse_corrector ? CUDA.zeros(SVector{4, T}, max(1, Int(fused_corrector_blocks))) : nothing
     rate_buf = acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate)
     shift_vel = consistent_shifting ? CUDA.zeros(SVector{D, T}, n) : nothing
-    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials), typeof(shift_vel)}(
+    shift_vel_half = (consistent_shifting && (fuse_predictor || fuse_corrector)) ? CUDA.zeros(SVector{D, T}, n) : nothing
+    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials), typeof(shift_vel), typeof(shift_vel_half)}(
         rate_buf,
         velₙ⁺,
         posₙ⁺,
@@ -1329,6 +1331,7 @@ end
         CUDA.zeros(SVector{D, T}, (shifting || consistent_shifting) ? n : 0),
         CUDA.zeros(T, shifting_metric ? n : 0),
         shift_vel,
+        shift_vel_half,
         pc,
         pcₙ⁺,
         vr,
@@ -1901,7 +1904,11 @@ function predictor_outputs(@nospecialize(ctx))
         cell_overflow = get(ctx, :cell_overflow, nothing),
         boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
         reuse_predictors = Val(sup.ReusePredictors),
-        store_acc = Val(get(ctx, :density_observer, nothing) !== nothing))
+        store_acc = Val(get(ctx, :density_observer, nothing) !== nothing),
+        shift_velocity = sup.ShiftVelocity,
+        shift_velocity_out = sup.ShiftVelocityₙ⁺,
+        flag_shift = ctx.FlagShift,
+        h = SimKernel.h)
 end
 
 function allocate_rk4_state(gpu::GPUParticles{D, T}, sup::GPUSupportArrays, divergence_cleaning, floating;
@@ -2025,7 +2032,10 @@ function corrector_outputs(@nospecialize(ctx); zero_wall_partials::Bool = true)
         damping = get(ctx, :damping, ()),
         has_floating = Val(has_floating),
         store_rate = Val(SingleNeighbor),
-        zero_wall_partials = Val(zero_wall_partials))
+        zero_wall_partials = Val(zero_wall_partials),
+        shift_velocity = sup.ShiftVelocityₙ⁺ !== nothing ? sup.ShiftVelocityₙ⁺ : sup.ShiftVelocity,
+        shift_velocity_out = sup.ShiftVelocity,
+        flag_shift = ctx.FlagShift)
 end
 
 simulation_pair_signal(::Nothing, particle_count, configuration, integration_blocks; dynamic_partition::Bool = false) = nothing
@@ -2061,10 +2071,12 @@ end
 function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, floating,
                                   external_forces, rotation, open_boundary,
                                   divergence_cleaning = nothing,
-                                  symmetric_interactions::Bool = false) where {D,T,S,K,B}
+                                  symmetric_interactions::Bool = false,
+                                  lanes::Int = 1) where {D,T,S,K,B}
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
+    shift_ok = (S === NoShifting) || (S <: ConsistentShifting && D == 2 && lanes == 1)
     scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
-                (meta.TimeSteppingMode isa SymplecticTimeStepping ||
+                ((meta.TimeSteppingMode isa SymplecticTimeStepping && shift_ok) ||
                  (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting &&
                   divergence_cleaning === nothing && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
@@ -2078,15 +2090,17 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                                   external_forces, rotation, open_boundary,
                                   damping = (), divergence_cleaning = nothing,
                                   density_observer = nothing, diagnostics = nothing,
-                                  symmetric_interactions::Bool = false) where {D,T,S,K,B}
+                                  symmetric_interactions::Bool = false,
+                                  lanes::Int = 1) where {D,T,S,K,B}
     ordinary_floating = floating === nothing || !floating.active || !hasproperty(floating, :mechanics)
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
+    shift_ok = (S === NoShifting) || (S <: ConsistentShifting && D == 2 && lanes == 1)
     scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
                 (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
-                    ordinary_floating) ||
-                 (meta.TimeSteppingMode isa RK4TimeStepping && (floating === nothing || !floating.active) && !rk4_3d_cloned_sph))
+                    shift_ok && ordinary_floating) ||
+                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && (floating === nothing || !floating.active) && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
-        !meta.GPULegacyTimestep && S === NoShifting && scheme_ok &&
+        !meta.GPULegacyTimestep && scheme_ok &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
         !motion.active && isempty(external_forces) &&
         rotation === nothing && open_boundary === nothing &&
@@ -2094,7 +2108,7 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
         diagnostics === nothing && meta.GPUTimestepDiagnosticsEvery == 0
 end
 
-function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position), @nospecialize(density), @nospecialize(velocity), @nospecialize(pairs), @nospecialize(step); @nospecialize(include_gravity = Val(false)), @nospecialize(predictor_output = nothing), @nospecialize(corrector_output = nothing), cleaning_half::Bool = false, collect_pair_signal::Bool = true, pair_signal_precleared::Bool = false, @nospecialize(flag_shift = ctx.FlagShift))
+function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position), @nospecialize(density), @nospecialize(velocity), @nospecialize(pairs), @nospecialize(step); @nospecialize(include_gravity = Val(false)), @nospecialize(predictor_output = nothing), @nospecialize(corrector_output = nothing), cleaning_half::Bool = false, collect_pair_signal::Bool = true, pair_signal_precleared::Bool = false, @nospecialize(flag_shift = ctx.FlagShift), @nospecialize(shift_velocity = nothing))
     (;gpu,cl,sup,SimKernel,SimConstants,SimDensityDiffusion,SimViscosity,FlagKernel,threads,lanes,bforces)=ctx
     floating = get(ctx, :floating, nothing)
     native_rigid = floating !== nothing && hasproperty(floating, :mechanics)
@@ -2223,7 +2237,7 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     icfg.vel_rho = vel_rho; icfg.cell_overflow = cell_overflow; icfg.spherical_row_clip = spherical_row_clip
     icfg.l2_policy = get(ctx, :l2_policy, nothing)
     icfg.tensile_instability_control = get(ctx, :tensile_instability_control, Val(false))
-    icfg.shift_velocity = images === nothing ? sup.ShiftVelocity : images.sorted.ShiftVelocity
+    icfg.shift_velocity = images === nothing ? (shift_velocity === nothing ? sup.ShiftVelocity : shift_velocity) : images.sorted.ShiftVelocity
     GPUKernels._launch_interactions_impl!(icfg)
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
@@ -2695,7 +2709,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     squared_partials = fuse_corrector ? sup.FusedStepPartials : nothing
     use_unified_fluid_partials = fuse_corrector && cl.partitioned &&
         get(ctx, :stationary_walls, false) && bforces isa Val{false} &&
-        !floats && FlagShift isa Val{false} && cl.periodicity === nothing &&
+        !floats && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cl.periodicity === nothing &&
         get(ctx, :open_boundary, nothing) === nothing &&
         cl.n_fluid > 0 && cl.n_fluid < length(gpu) &&
         SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion} &&
@@ -2790,7 +2804,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             vel_rho_half, cell_overflow,
             acc_source = use_symmetric ? sup.N3LAcc : nothing,
             clear_rate = use_symmetric,
-            shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift)
+            shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift,
+            shift_velocity_out = sup.ShiftVelocityₙ⁺)
     end
     observe_density_stage!(get(ctx, :density_observer, nothing), :predictor_stored, ctx, state)
 
@@ -2827,6 +2842,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     @phase HourGlass "08 Second NeighborLoop" timed launch_solver_interactions!(
         ctx,position_half,density_half,velocity_half,sup.PosCellsₙ⁺,state; cleaning_half=true,
         pair_signal_precleared=fuse_predictor || fuse_corrector,
+        shift_velocity = sup.ShiftVelocityₙ⁺ !== nothing ? sup.ShiftVelocityₙ⁺ : sup.ShiftVelocity,
         corrector_output = fuse_corrector ? corrector_outputs(ctx; zero_wall_partials = !use_unified_fluid_partials) : nothing)
 
     @phase HourGlass "09 External Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
@@ -2879,7 +2895,8 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
             batch_end, vel_rho, cell_overflow, vel_rho_half,
             acc_source = use_symmetric_final ? sup.N3LAcc : nothing,
             clear_rate = use_symmetric_final && !SingleNeighbor,
-            shift_velocity = sup.ShiftVelocity)
+            shift_velocity = sup.ShiftVelocity,
+            shift_velocity_in = sup.ShiftVelocityₙ⁺)
     end
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
 
@@ -3652,11 +3669,13 @@ end
     use_symmetric = sup.N3LAcc !== nothing && symmetric_interactions_enabled(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
         floating, external_forces, rotation, open_boundary, divergence_cleaning, density_observer)
     fuse_predictor = !use_symmetric && sup.FusePredictor && predictor_fusion_enabled(SimMetaData;
-        motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, symmetric_interactions = use_symmetric)
+        motion, floating, external_forces, rotation, open_boundary, divergence_cleaning,
+        symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle)
     fuse_corrector = !use_symmetric && sup.FuseCorrector && sup.FusedStepPartials !== nothing &&
         corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping,
-            divergence_cleaning, density_observer, diagnostics, symmetric_interactions = use_symmetric)
+            divergence_cleaning, density_observer, diagnostics,
+            symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle)
     use_vel_rho = (gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}) &&
         (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
     use_vel_rho_p = has_canonical_vel_rho_p(gpu)
@@ -4648,17 +4667,19 @@ end
         end
         symmetric_interactions = symmetric_interactions_enabled(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
             floating, external_forces, rotation, open_boundary, divergence_cleaning, density_observer = SimDensityObserver)
+        fc_lanes = SimMetaData.GPULanesPerParticle <= 0 ? choose_lanes(NumberOfPoints, Val(Dimensions)) : SimMetaData.GPULanesPerParticle
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
-            motion, floating, external_forces, rotation, open_boundary, divergence_cleaning, symmetric_interactions)
+            motion, floating, external_forces, rotation, open_boundary, divergence_cleaning,
+            symmetric_interactions, lanes = fc_lanes)
         fuse_corrector = corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping = device_damping,
-            divergence_cleaning, density_observer = SimDensityObserver, diagnostics, symmetric_interactions)
+            divergence_cleaning, density_observer = SimDensityObserver, diagnostics,
+            symmetric_interactions, lanes = fc_lanes)
         pack_vel_rho = gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}
         pack_vel_rho_p = has_canonical_vel_rho_p(gpu)
         pack_position = has_canonical_pos4(gpu)
         if !workspace_reused
             fc_blocks = if fuse_corrector
-                fc_lanes = SimMetaData.GPULanesPerParticle <= 0 ? choose_lanes(NumberOfPoints, Val(Dimensions)) : SimMetaData.GPULanesPerParticle
                 cld(NumberOfPoints * fc_lanes, SimMetaData.GPUInteractionThreads) + (cl.partitioned ? 1 : 0)
             else
                 0

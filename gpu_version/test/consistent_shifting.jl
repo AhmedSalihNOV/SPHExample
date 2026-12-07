@@ -6,6 +6,7 @@ using CUDA
 using StaticArrays
 using LinearAlgebra
 using Statistics
+using StructArrays: StructArray
 
 @testset "ConsistentShifting type parameters and validation" begin
     @test ConsistentShifting <: ShiftingMode
@@ -41,6 +42,7 @@ using Statistics
         GPUTensileInstabilityControl = true,
         GPURadialInteractions = true,
         GPUSymmetricInteractions = true,
+        GPULanesPerParticle = 1,
         GPUFusePredictor = true,
         GPUFuseCorrector = true,
     )
@@ -49,8 +51,32 @@ using Statistics
     cfg = effective_configuration(meta, k, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 64)
     @test !cfg.effective.symmetric_interactions
     @test !cfg.effective.fuse_predictor
-    @test !cfg.effective.fuse_corrector
+    @test cfg.effective.fuse_corrector
     @test cfg.effective.tensile_instability_control
+    meta_sym = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+        SimulationName = "ConsistentMetaSym",
+        SaveLocation = tempdir(),
+        TimeSteppingMode = SymplecticTimeStepping(),
+        GPUTensileInstabilityControl = true,
+        GPURadialInteractions = true,
+        GPULanesPerParticle = 1,
+        GPUFusePredictor = true,
+        GPUFuseCorrector = true,
+    )
+    cfg_sym = effective_configuration(meta_sym, k, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 64)
+    @test cfg_sym.effective.fuse_predictor
+    @test cfg_sym.effective.fuse_corrector
+    meta_k4 = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+        SimulationName = "ConsistentMetaK4",
+        SaveLocation = tempdir(),
+        TimeSteppingMode = SymplecticTimeStepping(),
+        GPULanesPerParticle = 4,
+        GPUFusePredictor = true,
+        GPUFuseCorrector = true,
+    )
+    cfg_k4 = effective_configuration(meta_k4, k, LinearDensityDiffusion(), ArtificialViscosity(); particle_count = 64)
+    @test !cfg_k4.effective.fuse_predictor
+    @test !cfg_k4.effective.fuse_corrector
 end
 
 if CUDA.functional()
@@ -390,6 +416,64 @@ if CUDA.functional()
         @test abs(gc3_fs[i3_prt][1]) > 0.5 * abs(gc3_raw[i3_prt][1])
         @test abs(gc3_fs[i3_prt][3]) < 0.05 * abs(gc3_raw[i3_prt][3])
         @test gc3_fs[i3_spl] == zero(SVector{3, Float32})
+    end
+
+    @testset "ConsistentShifting + TIC unified dispatch and fused predictor/corrector parity" begin
+        c = SimulationConstants{Float32}(2; dx = 0.02, ρ₀ = 1000.0, g = 9.81, c₀ = 35.0, δᵩ = 0.1, CFL = 0.3)
+        k = SPHKernelInstance{2, Float32}(WendlandC2(); dx = c.dx)
+        walls = SVector{2, Float64}[]; fluid = SVector{2, Float64}[]
+        for j in -2:14, i in -2:22
+            p = SVector((i + 0.5) * 0.02, (j + 0.5) * 0.02)
+            if i < 0 || i >= 20 || j < 0
+                push!(walls, p)
+            elseif i < 12 && j < 10
+                push!(fluid, p)
+            end
+        end
+        wg = [2 * SVector(clamp(p[1], 0.0, 20 * 0.02), max(p[2], 0.0)) - p for p in walls]
+        Tank = SPHGeometry{2, Float32}(Particles = StructArray((; Position = walls,
+            Density = fill(c.ρ₀, length(walls)), GhostPoints = wg,
+            GhostNormals = SVector{2, Float32}.(wg .- walls))), GroupMarker = 1, Type = Fixed)
+        Water = SPHGeometry{2, Float32}(fluid; Density = hydrostatic_density(fluid, c), GroupMarker = 2, Type = Fluid)
+        geom = [Tank, Water]
+
+        function run_cs_case(bmode, scheme; fp::Bool, fc::Bool)
+            mktempdir() do save
+                meta = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, bmode, NoLog}(
+                    SimulationName = "CSOptB", SaveLocation = save, SimulationTime = 0.015,
+                    OutputTimes = 0.015, OutputVariables = String[], GPUDoublePosition = false,
+                    GPURadialInteractions = true, GPUTensileInstabilityControl = true,
+                    GPULanesPerParticle = 1, GPUFusePredictor = fp, GPUFuseCorrector = fc,
+                    GPUBoundaryForces = false, ExportSingleVTKHDF = true,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                )
+                host = AllocateDataStructures(geom, meta); logger = SimulationLogger(save)
+                try
+                    res = redirect_stdout(devnull) do
+                        RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                            SimLogger = logger, SimParticles = host, SimViscosity = ArtificialViscosity(),
+                            SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = scheme)
+                    end
+                    return host, meta.Iteration, res.configuration.effective
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+            end
+        end
+
+        for (bmode, scheme) in ((NoMDBC, SymplecticTimeStepping()),
+                                (NoMDBC, SingleNeighborTimeStepping()),
+                                (UpdatedMDBC, SymplecticTimeStepping()))
+            hu, su, cu = run_cs_case(bmode, scheme; fp = false, fc = false)
+            hf, sf, cf = run_cs_case(bmode, scheme; fp = true,  fc = true)
+            @test !cu.fuse_predictor && !cu.fuse_corrector
+            @test cf.fuse_corrector && cf.tensile_instability_control
+            @test (scheme isa SymplecticTimeStepping) == cf.fuse_predictor
+            @test su == sf
+            i1 = sortperm(hu.ID); i2 = sortperm(hf.ID)
+            @test maximum(i -> norm(hu.Position[i1[i]] - hf.Position[i2[i]]), eachindex(i1)) < 1e-4
+            @test maximum(i -> abs(hu.Density[i1[i]] - hf.Density[i2[i]]), eachindex(i1)) < 2e-1
+        end
     end
 end
 

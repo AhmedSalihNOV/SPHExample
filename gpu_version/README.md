@@ -4449,6 +4449,22 @@ Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolut
     `SimpleMDBC` Symplectic (`452.9 → 386.1 ms`, 5/5 wins), and **+13.94%** on
     `UpdatedMDBC` Symplectic (`524.2 → 460.1 ms`, 5/5 wins), with 7-step
     position parity `max |Δx| = 3.0e-8–6.0e-8`.
+  - **Moving-wall (`MotionDetails`, `PrescribedMotion`, `RotationMotion`) `GPUFuseCorrector`:**
+    Extended `GPUFuseCorrector` to nonperiodic `SymplecticTimeStepping` and
+    `SingleNeighborTimeStepping` runs with moving/rotating walls by placing
+    accepted `launch_rotation!(..., fraction = 1.0)` poses right before the
+    corrector gather (which reads disjoint predictor arrays), preserving moving-wall
+    `GhostPoints`, `PosCells`, and `(v², d²)` reduction bounds inside
+    `correct_after_gather!`, and enabling `skip_cloned_fixed` in
+    `partitioned_wall_interaction_kernel!` for `ConsistentShifting` /
+    `PlanarShifting` (`GPUBoundaryForces = false`). On RTX A1000 (`sm_86`,
+    5-round paired warmed alternating A/B with `ConsistentShifting` + `TIC`,
+    `lanes = 1`), `GPUFuseCorrector = true` gains **+34.07%** on 83.6k
+    `MovingSquare` `UpdatedMDBC` SingleNeighbor (`389.5 → 290.5 ms`, 5/5 wins,
+    `max |Δx| = 2.07e-6`), **+33.12%** on 83.6k `MovingSquare` `NoMDBC`
+    (`339.5 → 255.0 ms`, 5/5 wins, `max |Δx| = 1.02e-6`), and **+7.26% / +10.56%**
+    on 11.2k `LidDrivenCavity` `SimpleMDBC` (Symplectic `173.7 → 161.9 ms` /
+    SingleNeighbor `120.2 → 108.7 ms`, 5/5 wins).
 
 ### Reusing GPU workspaces for parameter sweeps
 

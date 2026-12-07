@@ -2210,7 +2210,8 @@ function partitioned_wall_interaction_kernel!(dρdtI, Acceleration, Kernel, Kern
         # every gather, Fixed walls do not move, and Fixed–Fluid pair signals
         # are already accumulated symmetrically by the fluid kernel.
         skip_cloned_fixed = boundary_data !== nothing && !BoundaryForces &&
-            !FlagKernel && FlagShift === false && cleaning === nothing && typeᵢ == Fixed
+            !FlagKernel && (FlagShift === false || is_concentration_shifting(Val(FlagShift))) &&
+            cleaning === nothing && typeᵢ == Fixed
         if (!FrozenParticles || typeᵢ != Frozen) && !skip_cloned_fixed && boundary_enabled(boundary_data, slotᵢ)
             pᵢ = load_pair_point(Pairs, source_i)
             Pᵢ_packed = zero(T)
@@ -4900,7 +4901,23 @@ end
             else
                 out.density[i] = ρ
             end
-            if get(out, :has_floating, Val(false)) isa Val{true} && type == Floating
+            if get(out, :has_moving, Val(false)) isa Val{true} && type == Moving
+                x_acc = load_vec(out.position, i)
+                if (boundary_mode isa SimpleMDBC || boundary_mode isa ClonedPressureBoundary)
+                    gp = get(out, :ghost_points, nothing)
+                    gn = get(out, :ghost_normals, nothing)
+                    if gp !== nothing && gn !== nothing && !isempty(gp)
+                        bs = get(out, :boundary_slots, nothing)
+                        slot = bs === nothing ? i : bs[i]
+                        slot == 0 || (gp[slot] = x_acc + gn[slot])
+                    end
+                end
+                v2 = dot(v_old, v_old)
+                diff_x = SVector{length(v_old), T}(load_vec(out.position_half, i) - x_acc)
+                d2 = dot(diff_x, diff_x)
+                ov = store_pos_cell_overflow!(out.pos_cells, out.cell_overflow, i, x_acc, out.cell_ids, out.grid, SimKernel.H, Int32(1), known_cell, known_grid)
+                return acc, v2, a2, d2, ov
+            elseif get(out, :has_floating, Val(false)) isa Val{true} && type == Floating
                 v2 = dot(v_old, v_old)
                 diff_x = SVector{length(v_old), T}(load_vec(out.position_half, i) - load_vec(out.position, i))
                 d2 = dot(diff_x, diff_x)

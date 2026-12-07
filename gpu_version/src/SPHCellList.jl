@@ -2018,6 +2018,7 @@ function corrector_outputs(@nospecialize(ctx); zero_wall_partials::Bool = true)
     cache_final = get(ctx, :cache_final_state, false)
     floating = get(ctx, :floating, nothing)
     has_floating = floating !== nothing && floating.active
+    has_moving = ctx.motion.active || get(ctx, :rotation, nothing) !== nothing
     return (; position = gpu.Position, velocity = gpu.Velocity, density = gpu.Density,
         position_half, velocity_half, density_half,
         vel_rho = use_vel_rho ? accepted_vel_rho(gpu) : nothing,
@@ -2031,6 +2032,10 @@ function corrector_outputs(@nospecialize(ctx); zero_wall_partials::Bool = true)
         boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
         damping = get(ctx, :damping, ()),
         has_floating = Val(has_floating),
+        has_moving = Val(has_moving),
+        ghost_points = has_moving ? gpu.GhostPoints : nothing,
+        ghost_normals = has_moving ? gpu.GhostNormals : nothing,
+        boundary_slots = has_moving ? gpu.BoundarySlot : nothing,
         store_rate = Val(SingleNeighbor),
         zero_wall_partials = Val(zero_wall_partials),
         shift_velocity = sup.ShiftVelocityₙ⁺ !== nothing ? sup.ShiftVelocityₙ⁺ : sup.ShiftVelocity,
@@ -2098,12 +2103,13 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
     scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
                 (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
                     shift_ok && ordinary_floating) ||
-                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && (floating === nothing || !floating.active) && !rk4_3d_cloned_sph))
+                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && !motion.active && rotation === nothing &&
+                    (floating === nothing || !floating.active) && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
         !meta.GPULegacyTimestep && scheme_ok &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
-        !motion.active && isempty(external_forces) &&
-        rotation === nothing && open_boundary === nothing &&
+        isempty(external_forces) &&
+        open_boundary === nothing &&
         divergence_cleaning === nothing && density_observer === nothing &&
         diagnostics === nothing && meta.GPUTimestepDiagnosticsEvery == 0
 end
@@ -2837,6 +2843,17 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
         prepare_periodic_bounds!(ctx, position_half, state)
     end
 
+    # With fused corrector, place the accepted moving/rotating wall at t + dt
+    # before the corrector gather (which reads only disjoint predictor arrays)
+    # so `correct_after_gather!` observes the accepted pose for displacement,
+    # velocity, and ghost-point updates identically to `final_step_kernel!`.
+    if fuse_corrector
+        launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
+            fraction = 1.0, pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H,
+            prepared = true, coefficient_slot = 3,
+            vel_rho, density = gpu.Density, cell_overflow)
+    end
+
     # Corrector: every term, including the viscosity and density diffusion
     # models, is evaluated at the predictor state.
     @phase HourGlass "08 Second NeighborLoop" timed launch_solver_interactions!(
@@ -2862,10 +2879,12 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     # Place the accepted wall before final integration/reduction, so its motion
     # contributes to the next displacement bound and timestep. The step can
     # commit inside final integration, after this absolute placement has run.
-    launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
-        fraction = 1.0, pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H,
-        prepared = true, coefficient_slot = 3,
-        vel_rho, density = gpu.Density, cell_overflow)
+    if !fuse_corrector
+        launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
+            fraction = 1.0, pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H,
+            prepared = true, coefficient_slot = 3,
+            vel_rho, density = gpu.Density, cell_overflow)
+    end
 
     # The last final-integration block can commit the step and select the next
     # timestep when nothing else of the step follows it.

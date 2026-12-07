@@ -3283,8 +3283,8 @@ end
     n == 0 && return nothing
     K = typeof(lanes).parameters[1]
     if predictor_output !== nothing
-        target_indices === nothing && periodicity === nothing &&
-            include_gravity isa Val{false} || throw(ArgumentError("Fused prediction requires unmapped nonperiodic targets without included gravity"))
+        periodicity === nothing &&
+            include_gravity isa Val{false} || throw(ArgumentError("Fused prediction requires nonperiodic or periodic-image targets without included gravity"))
         vr_out = get(predictor_output, :vel_rho, nothing)
         canonical_out = vel_rho_pair(predictor_output.velocity, predictor_output.density)
         if vr_out === nothing
@@ -3315,9 +3315,9 @@ end
     end
     if corrector_output !== nothing
         predictor_output === nothing || throw(ArgumentError("Fused predictor and fused corrector are mutually exclusive"))
-        target_indices === nothing && periodicity === nothing &&
+        periodicity === nothing &&
             include_gravity isa Val{false} && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cleaning === nothing ||
-            throw(ArgumentError("Fused corrector requires unmapped nonperiodic targets without classic/planar shifting, cleaning, or included gravity"))
+            throw(ArgumentError("Fused corrector requires nonperiodic or periodic-image targets without classic/planar shifting, cleaning, or included gravity"))
         inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho, shift_velocity)
         for output in (corrector_output.position, corrector_output.velocity, corrector_output.density,
                        corrector_output.pos_cells, corrector_output.next_inverse_density, corrector_output.next_pressure,

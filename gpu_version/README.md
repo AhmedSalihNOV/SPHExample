@@ -4465,6 +4465,20 @@ Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolut
     (`339.5 → 255.0 ms`, 5/5 wins, `max |Δx| = 1.02e-6`), and **+7.26% / +10.56%**
     on 11.2k `LidDrivenCavity` `SimpleMDBC` (Symplectic `173.7 → 161.9 ms` /
     SingleNeighbor `120.2 → 108.7 ms`, 5/5 wins).
+  - **Periodic-image (`GPUPeriodicImages = true`) `GPUFusePredictor` & `GPUFuseCorrector`:**
+    Extended `GPUFusePredictor` and `GPUFuseCorrector` to `lanes == 1`
+    `SymplecticTimeStepping` and `SingleNeighborTimeStepping` runs using dense
+    periodic images (`GPUPeriodicImages = true`, `NoMDBC`), where gathers read
+    from the disjoint `images.sorted` buffer via `target_indices` while writing
+    directly to `1:n` accepted/predictor arrays (forwarding predictor
+    `ShiftVelocityₙ⁺` into `build_periodic_images!`). On RTX A1000 (`sm_86`,
+    5-round paired warmed alternating A/B on 2D `PeriodicBox` Taylor-Green
+    vortex with `ConsistentShifting` + `TIC`, `lanes = 1`), fusion gains
+    **+19.09%** (`294.6 → 247.4 ms`, 5/5 wins, `max |Δx| = 1.14e-5`) on 40k
+    Symplectic, **+15.25%** (`165.5 → 143.6 ms`, 5/5 wins, `max |Δx| = 1.31e-5`)
+    on 40k SingleNeighbor, and **+13.21% / +8.56%** on 10k Symplectic /
+    SingleNeighbor (all 5/5 wins). Multi-lane (`lanes > 1`) periodic runs stay
+    unfused to avoid 3D register-occupancy regressions.
 
 ### Reusing GPU workspaces for parameter sweeps
 

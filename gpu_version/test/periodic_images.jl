@@ -1,5 +1,6 @@
 module PeriodicImageTests
 using Test, SPHExampleGPU, CUDA, StaticArrays, LinearAlgebra
+using StructArrays: StructArray
 const CL = SPHExampleGPU.SPHCellList
 const GRID = SPHExampleGPU.GPUCellGrid
 const GK = SPHExampleGPU.GPUKernels
@@ -177,6 +178,56 @@ if CUDA.functional()
         SPHExampleGPU.GPUStepState.readback!(state)
         @test state.ih[SPHExampleGPU.GPUStepState.I_STOP] == SPHExampleGPU.GPUStepState.STOP_PERIODIC_IMAGES
         @test only(Array(sup.PeriodicImages.builds)) == 1
+    end
+    @testset "periodic image fused predictor and corrector parity (PeriodicBox + ConsistentShifting + TIC)" begin
+        n_side = 16; L = 1.0; dx = L / n_side
+        c = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 20.0, δᵩ = 0.1, CFL = 0.25)
+        k = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(1.5 * dx))
+        pts = SVector{2, Float64}[]; vels = SVector{2, Float32}[]; rhos = Float32[]
+        for j in 0:(n_side - 1), i in 0:(n_side - 1)
+            x = (i + 0.5) * dx; y = (j + 0.5) * dx
+            push!(pts, SVector(x, y))
+            push!(vels, SVector{2, Float32}(-cos(2pi * x) * sin(2pi * y), sin(2pi * x) * cos(2pi * y)))
+            p = -0.25 * c.ρ₀ * (cos(4pi * x) + cos(4pi * y))
+            push!(rhos, Float32(c.ρ₀ * (1.0 + p / c.Cb)^(1.0 / c.γ)))
+        end
+        geom = [SPHGeometry{2, Float32}(Particles = StructArray((; Position = pts, Velocity = vels, Density = rhos)),
+            GroupMarker = 1, Type = Fluid)]
+        pbox = PeriodicBox{2}((0.0, 0.0), (L, L))
+        function run_tgv_fuse(scheme; fp::Bool, fc::Bool)
+            mktempdir() do save
+                meta = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "TGVFuse", SaveLocation = save, SimulationTime = 0.02,
+                    OutputTimes = 0.02, OutputVariables = String[], GPUDoublePosition = false,
+                    Periodicity = pbox, GPUPeriodicImages = true, GPULanesPerParticle = 1,
+                    GPUTensileInstabilityControl = true, GPUFusePredictor = fp, GPUFuseCorrector = fc,
+                    GPUBoundaryForces = false, ExportSingleVTKHDF = true,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                )
+                host = AllocateDataStructures(geom, meta); logger = SimulationLogger(save)
+                try
+                    res = redirect_stdout(devnull) do
+                        RunSimulation(SimGeometry = geom, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                            SimLogger = logger, SimParticles = host, SimViscosity = Laminar(ν₀ = 0.01),
+                            SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(), SimTimeStepping = scheme)
+                    end
+                    return host, meta.Iteration, res.configuration.effective
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+            end
+        end
+        for scheme in (SymplecticTimeStepping(), SingleNeighborTimeStepping())
+            hu, su, cu = run_tgv_fuse(scheme; fp = false, fc = false)
+            hf, sf, cf = run_tgv_fuse(scheme; fp = true,  fc = true)
+            @test !cu.fuse_predictor && !cu.fuse_corrector && cu.periodic_images
+            @test cf.fuse_corrector && cf.periodic_images && cf.tensile_instability_control
+            @test (scheme isa SymplecticTimeStepping) == cf.fuse_predictor
+            @test su == sf
+            i1 = sortperm(hu.ID); i2 = sortperm(hf.ID)
+            @test maximum(i -> norm(hu.Position[i1[i]] - hf.Position[i2[i]]), eachindex(i1)) < 1e-4
+            @test maximum(i -> abs(hu.Density[i1[i]] - hf.Density[i2[i]]), eachindex(i1)) < 5e-2
+        end
     end
 end
 end

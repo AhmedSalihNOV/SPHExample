@@ -1258,10 +1258,10 @@ end
         throw(ArgumentError("Cached periodic queries require periodic DualSPHysicsSymplectic support"))
     !periodic_images || (periodic && !cache_periodic_queries && !updated_mdbc) ||
         throw(ArgumentError("Periodic images require periodic DBC support without query caching"))
-    !fuse_predictor || (!periodic && !dual_time_stepping) ||
-        throw(ArgumentError("Fused predictors require nonperiodic ordinary stepping support"))
-    !fuse_corrector || (!periodic && !dual_time_stepping && !symmetric_interactions) ||
-        throw(ArgumentError("Fused correctors require nonperiodic ordinary gather support"))
+    !fuse_predictor || ((!periodic || periodic_images) && !dual_time_stepping) ||
+        throw(ArgumentError("Fused predictors require nonperiodic or periodic-image ordinary stepping support"))
+    !fuse_corrector || ((!periodic || periodic_images) && !dual_time_stepping && !symmetric_interactions) ||
+        throw(ArgumentError("Fused correctors require nonperiodic or periodic-image ordinary gather support"))
     pc = TP === T ? nothing : CuVector{PosCell{D, T}}(undef, n)
     pcₙ⁺ = TP === T ? nothing : (share_pos_cells && !fuse_predictor && !fuse_corrector ? pc : CuVector{PosCell{D, T}}(undef, n))
     use_vr = pack_vel_rho && D == 3 && T === Float32 && !dual_time_stepping
@@ -2077,15 +2077,16 @@ function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                                   external_forces, rotation, open_boundary,
                                   divergence_cleaning = nothing,
                                   symmetric_interactions::Bool = false,
-                                  lanes::Int = 1) where {D,T,S,K,B}
+                                  lanes::Int = 1, kernel = nothing) where {D,T,S,K,B}
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
     shift_ok = (S === NoShifting) || (S <: ConsistentShifting && D == 2 && lanes == 1)
+    periodic_ok = meta.Periodicity === nothing || (periodic_images_enabled(meta, kernel) && lanes == 1)
     scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
-                ((meta.TimeSteppingMode isa SymplecticTimeStepping && shift_ok) ||
-                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting &&
+                ((meta.TimeSteppingMode isa SymplecticTimeStepping && shift_ok && periodic_ok) ||
+                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && meta.Periodicity === nothing &&
                   divergence_cleaning === nothing && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
-        scheme_ok && meta.Periodicity === nothing &&
+        scheme_ok &&
         meta.VariableResolution === nothing && !motion.active &&
         (floating === nothing || !floating.active) && isempty(external_forces) &&
         rotation === nothing && open_boundary === nothing
@@ -2096,18 +2097,20 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                                   damping = (), divergence_cleaning = nothing,
                                   density_observer = nothing, diagnostics = nothing,
                                   symmetric_interactions::Bool = false,
-                                  lanes::Int = 1) where {D,T,S,K,B}
+                                  lanes::Int = 1, kernel = nothing) where {D,T,S,K,B}
     ordinary_floating = floating === nothing || !floating.active || !hasproperty(floating, :mechanics)
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
     shift_ok = (S === NoShifting) || (S <: ConsistentShifting && D == 2 && lanes == 1)
+    periodic_ok = meta.Periodicity === nothing || (periodic_images_enabled(meta, kernel) && lanes == 1)
     scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
                 (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
-                    shift_ok && ordinary_floating) ||
-                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && !motion.active && rotation === nothing &&
+                    shift_ok && periodic_ok && ordinary_floating) ||
+                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && meta.Periodicity === nothing &&
+                    !motion.active && rotation === nothing &&
                     (floating === nothing || !floating.active) && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
         !meta.GPULegacyTimestep && scheme_ok &&
-        meta.Periodicity === nothing && meta.VariableResolution === nothing &&
+        meta.VariableResolution === nothing &&
         isempty(external_forces) &&
         open_boundary === nothing &&
         divergence_cleaning === nothing && density_observer === nothing &&
@@ -2145,7 +2148,8 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     else
         step isa HostStep && !images.initialized && throw(ArgumentError("Configure the periodic source grid before a standalone force evaluation"))
         build_periodic_images!(images,position,velocity,density,gpu.Type,cl.periodicity,nothing,SimKernel;
-            original_cells=gpu.CellID,constants=SimConstants,step,shift_velocity=sup.ShiftVelocity)
+            original_cells=gpu.CellID,constants=SimConstants,step,
+            shift_velocity=(shift_velocity === nothing ? sup.ShiftVelocity : shift_velocity))
         if step isa HostStep
             only(Array(images.invalid)) == 0 || throw(ArgumentError("Invalid periodic force source; rebuild the source grid before evaluating this state"))
         end
@@ -3689,12 +3693,12 @@ end
         floating, external_forces, rotation, open_boundary, divergence_cleaning, density_observer)
     fuse_predictor = !use_symmetric && sup.FusePredictor && predictor_fusion_enabled(SimMetaData;
         motion, floating, external_forces, rotation, open_boundary, divergence_cleaning,
-        symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle)
+        symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle, kernel = SimKernel)
     fuse_corrector = !use_symmetric && sup.FuseCorrector && sup.FusedStepPartials !== nothing &&
         corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping,
             divergence_cleaning, density_observer, diagnostics,
-            symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle)
+            symmetric_interactions = use_symmetric, lanes = configuration.effective.lanes_per_particle, kernel = SimKernel)
     use_vel_rho = (gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}) &&
         (sup.PeriodicImages === nothing || sup.PeriodicImages.sorted.VelRho !== nothing)
     use_vel_rho_p = has_canonical_vel_rho_p(gpu)
@@ -4689,11 +4693,11 @@ end
         fc_lanes = SimMetaData.GPULanesPerParticle <= 0 ? choose_lanes(NumberOfPoints, Val(Dimensions)) : SimMetaData.GPULanesPerParticle
         fuse_predictor = predictor_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, divergence_cleaning,
-            symmetric_interactions, lanes = fc_lanes)
+            symmetric_interactions, lanes = fc_lanes, kernel = SimKernel)
         fuse_corrector = corrector_fusion_enabled(SimMetaData;
             motion, floating, external_forces, rotation, open_boundary, damping = device_damping,
             divergence_cleaning, density_observer = SimDensityObserver, diagnostics,
-            symmetric_interactions, lanes = fc_lanes)
+            symmetric_interactions, lanes = fc_lanes, kernel = SimKernel)
         pack_vel_rho = gpu.VelRho isa CuVector{VelRho{Dimensions, FloatType}}
         pack_vel_rho_p = has_canonical_vel_rho_p(gpu)
         pack_position = has_canonical_pos4(gpu)

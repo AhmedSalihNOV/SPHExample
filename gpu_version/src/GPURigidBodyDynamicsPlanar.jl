@@ -260,7 +260,7 @@ function initialize_planar_rigid_velocities!(f,time)
     return nothing
 end
 
-function planar_particles_kernel!(positions,velocities,ids,types,groups,indices,body,references,center,angle,velocity,omega,step,pos_cells,cells,grid,support,vel_rho = nothing,Density = nothing,cell_overflow = nothing)
+function planar_particles_kernel!(positions,velocities,ids,types,groups,indices,body,references,center,angle,velocity,omega,step,pos_cells,cells,grid,support,vel_rho = nothing,Density = nothing,cell_overflow = nothing,overflow_slot::Int32 = Int32(1))
     step_active(step) || return nothing
     t = thread_index()
     T = eltype(omega)
@@ -277,18 +277,19 @@ function planar_particles_kernel!(positions,velocities,ids,types,groups,indices,
             if vel_rho !== nothing && !(velocities isa VelRhoVelView)
                 store_vel_rho!(vel_rho,i,v,Density[i])
             end
-            ov = store_pos_cell_overflow!(pos_cells,cell_overflow,i,x,cells,grid,support)
+            ov = store_pos_cell_overflow!(pos_cells,cell_overflow,i,x,cells,grid,support,overflow_slot)
         end
     end
-    block_update_cell_overflow!(cell_overflow,ov)
+    block_update_cell_overflow!(cell_overflow,ov,overflow_slot)
     return nothing
 end
 
 function place_planar_rigid_particles!(f,positions,velocities,ids,types,groups,step,final;pos_cells,cells,grid,support,vel_rho = nothing,Density = nothing,cell_overflow = nothing)
     ids === nothing && throw(ArgumentError("native rigid particle placement requires stable particle IDs"))
     center,velocity,omega = final ? (f.center,f.velocity,f.omega) : (f.center_half,f.velocity_half,f.omega_half)
+    ov_slot = final ? Int32(1) : Int32(2)
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(length(f.indices),ELEMENTWISE_THREADS) planar_particles_kernel!(positions,velocities,ids,types,groups,
-        f.indices,f.body,f.mechanics.references,center,f.mechanics.angle,velocity,omega,step,pos_cells,cells,grid,support,vel_rho,Density,cell_overflow)
+        f.indices,f.body,f.mechanics.references,center,f.mechanics.angle,velocity,omega,step,pos_cells,cells,grid,support,vel_rho,Density,cell_overflow,ov_slot)
     return nothing
 end
 

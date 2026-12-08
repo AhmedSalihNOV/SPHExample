@@ -250,7 +250,7 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = RK4TimeStepping(),
             SimMeasurements = SimMeasurements,
         )
     finally

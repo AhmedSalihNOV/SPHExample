@@ -473,6 +473,86 @@ using StructArrays
                 @test maximum(i -> maximum(abs, hu.Position[i1[i]] - hf.Position[i2[i]]), eachindex(i1)) < 1e-4
                 @test maximum(i -> abs(hu.Density[i1[i]] - hf.Density[i2[i]]), eachindex(i1)) < 2e-1
             end
+
+            # Fused RK4 corrector parity for MotionDetails + ConsistentShifting + TIC + SimpleMDBC + AntuonoDensityDiffusion
+            lid_pts = [SVector((i + 0.5) * 0.05, 0.275) for i in -2:9]
+            lid_g = [2 * SVector(clamp(p[1], 0.0, 0.4), 0.25) - p for p in lid_pts]
+            lm = MotionDetails{2, Float32}(Velocity = 0.5f0, StartTime = 0.0f0, Duration = 1.0f0,
+                Direction = SVector{2, Float32}(1.0f0, 0.0f0), MoveParticles = false)
+            geom_lid = [
+                TankMDBC,
+                SPHGeometry{2, Float32}(Particles = StructArray((; Position = lid_pts, Density = fill(c.ρ₀, length(lid_pts)),
+                    GhostPoints = lid_g, GhostNormals = SVector{2, Float32}.(lid_g .- lid_pts))),
+                    GroupMarker = 3, Type = Moving, Motion = lm),
+                SPHGeometry{2, Float32}(fluid; Density = fill(c.ρ₀, length(fluid)), GroupMarker = 2, Type = Fluid),
+            ]
+            c_lid = SimulationConstants{Float32}(2; dx = 0.05, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0, δᵩ = 0.1, CFL = 0.2)
+            function run_rk4_lid_fc(fc::Bool)
+                mktempdir() do save
+                    meta = SimulationMetaData{2, Float32, ConsistentShifting, NoKernelOutput, SimpleMDBC, NoLog}(
+                        SimulationName = "RK4LidFC", SaveLocation = save, SimulationTime = 0.03,
+                        OutputTimes = 0.03, OutputVariables = String[], GPUDoublePosition = true,
+                        GPUBoundaryForces = false, GPUTensileInstabilityControl = true, GPULanesPerParticle = 1,
+                        GPUFuseCorrector = fc, ExportSingleVTKHDF = false,
+                        VisualizeInParaview = false, OpenLogFile = false,
+                    )
+                    host = AllocateDataStructures(geom_lid, meta); logger = SimulationLogger(save)
+                    try
+                        res = redirect_stdout(devnull) do
+                            RunSimulation(SimGeometry = geom_lid, SimMetaData = meta, SimConstants = c_lid, SimKernel = k,
+                                SimLogger = logger, SimParticles = host, SimViscosity = Laminar(ν₀ = 0.01),
+                                SimDensityDiffusion = AntuonoDensityDiffusion(), SimTimeStepping = RK4TimeStepping())
+                        end
+                        return host, meta.Iteration, res.configuration.effective
+                    finally
+                        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                    end
+                end
+            end
+            hp_u, sp_u, cp_u = run_rk4_lid_fc(false)
+            hp_f, sp_f, cp_f = run_rk4_lid_fc(true)
+            @test !cp_u.fuse_corrector && cp_f.fuse_corrector
+            @test sp_u == sp_f
+            ip1 = sortperm(hp_u.ID); ip2 = sortperm(hp_f.ID)
+            @test maximum(i -> maximum(abs, hp_u.Position[ip1[i]] - hp_f.Position[ip2[i]]), eachindex(ip1)) < 1e-4
+            @test maximum(i -> abs(hp_u.Density[ip1[i]] - hp_f.Density[ip2[i]]), eachindex(ip1)) < 1e-1
+
+            # Fused RK4 corrector parity for Floating + NoMDBC + AntuonoDensityDiffusion
+            box_fl = [SVector((i + 0.5) * 0.05, (j + 0.5) * 0.05) for j in 3:4, i in 3:4][:]
+            fl_pts = filter(p -> !(0.15 <= p[1] <= 0.25 && 0.15 <= p[2] <= 0.25), fluid)
+            geom_fl = [
+                SPHGeometry{2, Float32}(walls; Density = c.ρ₀, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, Float32}(box_fl; Density = c.ρ₀, GroupMarker = 2, Type = Floating, Floating = FloatingDetails{Float32}(RelativeWeight = 0.6f0)),
+                SPHGeometry{2, Float32}(fl_pts; Density = hydrostatic_density(fl_pts, c), GroupMarker = 3, Type = Fluid),
+            ]
+            function run_rk4_float_fc(fc::Bool)
+                mktempdir() do save
+                    meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                        SimulationName = "RK4FlFC", SaveLocation = save, SimulationTime = 0.04,
+                        OutputTimes = 0.04, OutputVariables = String[], GPUDoublePosition = true,
+                        GPULanesPerParticle = 1, GPUFuseCorrector = fc, ExportSingleVTKHDF = false,
+                        VisualizeInParaview = false, OpenLogFile = false,
+                    )
+                    host = AllocateDataStructures(geom_fl, meta); logger = SimulationLogger(save)
+                    try
+                        res = redirect_stdout(devnull) do
+                            RunSimulation(SimGeometry = geom_fl, SimMetaData = meta, SimConstants = c, SimKernel = k,
+                                SimLogger = logger, SimParticles = host, SimViscosity = ArtificialViscosity(α = 0.02),
+                                SimDensityDiffusion = AntuonoDensityDiffusion(), SimTimeStepping = RK4TimeStepping())
+                        end
+                        return host, meta.Iteration, res.configuration.effective
+                    finally
+                        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                    end
+                end
+            end
+            hfl_u, sfl_u, cfl_u = run_rk4_float_fc(false)
+            hfl_f, sfl_f, cfl_f = run_rk4_float_fc(true)
+            @test !cfl_u.fuse_corrector && cfl_f.fuse_corrector
+            @test sfl_u == sfl_f
+            ifl1 = sortperm(hfl_u.ID); ifl2 = sortperm(hfl_f.ID)
+            @test maximum(i -> maximum(abs, hfl_u.Position[ifl1[i]] - hfl_f.Position[ifl2[i]]), eachindex(ifl1)) < 1e-4
+            @test maximum(i -> abs(hfl_u.Density[ifl1[i]] - hfl_f.Density[ifl2[i]]), eachindex(ifl1)) < 1e-1
         end
 
         # 8. Unsupported VariableResolution fails explicitly.

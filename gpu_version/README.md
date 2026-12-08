@@ -4490,6 +4490,45 @@ Focused tests live in [test/variable_resolution_solver.jl](test/variable_resolut
     on 40k SingleNeighbor, and **+13.21% / +8.56%** on 10k Symplectic /
     SingleNeighbor (all 5/5 wins). Multi-lane (`lanes > 1`) periodic runs stay
     unfused to avoid 3D register-occupancy regressions.
+  - **Antuono pre-pass, radial shift tensor, periodic scan/owner, overflow block-reduction, and RK4 correctness/fusion improvements:**
+    - Optimized `renormalized_density_gradient_kernel!` (`GPUKernels.jl`,
+      `SPHCellList.jl`) with radial symmetric tensor accumulation
+      (`_accum_renorm_radial`, hoisting `m₀` and `WendlandC2` `αD_grad` out of
+      the neighbor loop — compiling to `33` regs on `sm_86`), `FluidOnly` +
+      `n_fluid` dispatch on partitioned grids, `GPUSphericalRowClip` + 3D
+      `dz`-plane pruning (`0.6746 → 0.4991 ms/launch`, **1.352× / +35.2%** on
+      3D `N = 53,632`, `R = 2, Rx = 4`), `K`-lane warp reductions, and
+      `short_row_bit_walk = Val(false)` (avoiding `-14%` to `-19%` bit-walk
+      overhead). Also enabled `hoist_alpha_grad`/`hoist_m0` for
+      `AntuonoDensityDiffusion` in `unified_partitioned_interaction_kernel!`
+      and radial symmetric tensor accumulation (`_accum_sym_tensor_radial`) for
+      `ConsistentShifting` and `GPUTensileInstabilityControl`.
+    - Fused 3 per-stage `fill!` memsets into `GPUCellGrid.scan_int32!`
+      (`clear_input`, `zero_head`, `zero_count`) inside
+      `build_periodic_images!` (`GPUPeriodicImages.jl`) and replaced `div.s32`
+      `mod1` owner decoding with subtraction-loop `_periodic_owner_index`.
+    - Replaced per-thread global `update_cell_overflow!` atomics with
+      block-reduced `block_update_cell_overflow!` and corrected predictor/stage
+      overflow slot targeting (`slot = Int32(2)`) across `motion_kernel!`,
+      `prepare_interactions_kernel!`, `rotation_kernel!`,
+      `prescribed_motion_kernel!`, `floating_particles_kernel!`,
+      `native_rigid_particles_kernel!`, and `planar_particles_kernel!`.
+    - Fixed correctness across RK4 & fused correctors: passed Stage 4
+      `fraction = 1.0, coefficient_slot = 3` into
+      `enqueue_boundary_correction!` (`UpdatedMDBC` moving/rotating/floating
+      walls at `t + dt`), fixed `skip_wall_wall` in `_launch_interactions_impl!`
+      to check `pair_signal === nothing && corrector_output === nothing` so
+      moving–fixed wall pair signals are preserved under `GPUFuseCorrector`,
+      updated `ConsistentShifting` stage shift velocities across RK4 stages via
+      `ShiftVelocityₙ⁺`, preserved rotated `ClonedPressureBoundary`
+      `GhostPoints` and `Moving`/`Floating` rebuild displacements in
+      `rk4_final_kernel!`, synced `VelRhoP` pressure via `store_vel_rho_state!`,
+      and extended nonperiodic `RK4TimeStepping` `GPUFuseCorrector` to
+      `ConsistentShifting`, `MotionDetails`/`PrescribedMotion`/`RotationMotion`,
+      and `NoMDBC`/`SimpleMDBC` `Floating` bodies (**+2.01%**, `5/5` wins,
+      bit-exact on 2D `Floating + NoMDBC + Antuono + RK4`; gating out
+      periodic/3D-cloned/`UpdatedMDBC`-floating RK4 fusion where register
+      pressure regresses).
 
 ### Reusing GPU workspaces for parameter sweeps
 

@@ -423,6 +423,14 @@ function periodic_sort_kernel!(perm,starts,tags,grid,step)
     return nothing
 end
 
+@inline function _periodic_owner_index(tag::Int32, n::Int32)
+    owner = tag
+    while owner > n
+        owner -= n
+    end
+    return owner
+end
+
 function periodic_gather_kernel!(sorted,pairs,cells,targets,raw,tags,perm,ids,count,grid,s,n,capacity,
         order,original_cells,inverse_density,pressure,constants,step)
     step_active(step) || return nothing
@@ -445,7 +453,7 @@ function periodic_gather_kernel!(sorted,pairs,cells,targets,raw,tags,perm,ids,co
         tag = tags[old]
         tag <= n && (targets[tag] = i)
         if order !== nothing
-            owner = tag > n ? mod1(tag, n) : tag
+            owner = _periodic_owner_index(tag, n)
             order.owners[i] = owner
             order.cells[i] = original_cells[owner]
         end
@@ -482,12 +490,10 @@ function build_periodic_images!(images,x,v,rho,types,periodicity,scheme,kernel;
         fill!(counts, Int32(0))
         @cuda threads=threads blocks=cld(capacity,threads) periodic_partitioned_hist_kernel!(cl.CellIDScratch,cl.Counts,
             images.raw,images.count,scale,grid,Int32(capacity),step)
-        fill!(view(cl.CellStart, 1:1), Int32(0))
-        GPUCellGrid.scan_int32!(cl.scan_ws, view(cl.CellStart, 2:(total_cells + 1)), counts; inclusive=true)
-        fill!(counts, Int32(0))
         multi_cells = cl.deterministic ? cl.MultiCells : nothing
         multi_count = cl.deterministic ? cl.MultiCellCount : nothing
-        cl.deterministic && fill!(cl.MultiCellCount, Int32(0))
+        GPUCellGrid.scan_int32!(cl.scan_ws, view(cl.CellStart, 2:(total_cells + 1)), counts;
+            inclusive=true, clear_input=true, zero_head=cl.CellStart, zero_count=multi_count)
         @cuda threads=threads blocks=cld(capacity,threads) periodic_partitioned_scatter_kernel!(cl.Perm,cl.Counts,
             cl.CellStart,cl.CellIDScratch,images.raw.Type,cl.n_fluid_dev,images.count,grid,
             multi_cells,multi_count,Int32(capacity),step)
@@ -501,9 +507,8 @@ function build_periodic_images!(images,x,v,rho,types,periodicity,scheme,kernel;
         fill!(counts,Int32(0))
         @cuda threads=threads blocks=cld(capacity,threads) periodic_hist_kernel!(cl.CellIDScratch,cl.Counts,
             images.raw,images.count,scale,grid,Int32(capacity),step)
-        fill!(view(cl.CellStart,1:1),Int32(0))
-        GPUCellGrid.scan_int32!(cl.scan_ws,view(cl.CellStart,2:grid.ncells+1),counts;inclusive=true)
-        fill!(counts,Int32(0))
+        GPUCellGrid.scan_int32!(cl.scan_ws,view(cl.CellStart,2:grid.ncells+1),counts;
+            inclusive=true, clear_input=true, zero_head=cl.CellStart)
         @cuda threads=threads blocks=cld(capacity,threads) periodic_scatter_kernel!(cl.Perm,cl.Counts,
             cl.CellStart,cl.CellIDScratch,images.count,Int32(capacity),step)
         if cl.deterministic
@@ -521,8 +526,7 @@ function periodic_density_gradient_kernel!(dst, src, tags, perm, count, n::Int32
     step_active(step) || return nothing
     i = thread_index()
     @inbounds if i <= capacity && i <= count[1]
-        tag = tags[perm[i]]
-        owner = tag > n ? mod1(tag, n) : tag
+        owner = _periodic_owner_index(tags[perm[i]], n)
         dst[i] = src[owner]
     end
     return nothing

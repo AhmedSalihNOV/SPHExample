@@ -1194,6 +1194,7 @@ metadata constructor to resolve the short-period query fallback before allocatio
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
     updated_mdbc::Bool; no_penetration::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; antuono_diffusion::Bool
+    rk4::Bool
     reuse_predictors::Bool; share_pos_cells::Bool
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
     acc_rate::Any; cache_interaction_fields::Bool
@@ -1210,6 +1211,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
                               no_penetration::Bool = false,
                               shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
                               antuono_diffusion::Bool = false,
+                              rk4::Bool = false,
                               reuse_predictors::Bool = false,
                               share_pos_cells::Bool = reuse_predictors,
                               pack_vel_rho::Bool = false,
@@ -1233,7 +1235,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
     cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration
     cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting
-    cfg.antuono_diffusion = antuono_diffusion
+    cfg.antuono_diffusion = antuono_diffusion; cfg.rk4 = rk4
     cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells
     cfg.pack_vel_rho = pack_vel_rho; cfg.pack_vel_rho_p = pack_vel_rho_p; cfg.pack_position = pack_position
     cfg.acc_rate = acc_rate; cfg.cache_interaction_fields = cache_interaction_fields
@@ -1251,7 +1253,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric, consistent_shifting, antuono_diffusion,
+    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric, consistent_shifting, antuono_diffusion, rk4,
        reuse_predictors, share_pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
@@ -1320,7 +1322,7 @@ end
     fused_partials = fuse_corrector ? CUDA.zeros(SVector{4, T}, max(1, Int(fused_corrector_blocks))) : nothing
     rate_buf = acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate)
     shift_vel = consistent_shifting ? CUDA.zeros(SVector{D, T}, n) : nothing
-    shift_vel_half = (consistent_shifting && (fuse_predictor || fuse_corrector)) ? CUDA.zeros(SVector{D, T}, n) : nothing
+    shift_vel_half = (consistent_shifting && (fuse_predictor || fuse_corrector || rk4)) ? CUDA.zeros(SVector{D, T}, n) : nothing
     density_grad = antuono_diffusion ? CUDA.zeros(SVector{D, T}, n) : nothing
     return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials), typeof(shift_vel), typeof(shift_vel_half), typeof(density_grad)}(
         rate_buf,
@@ -1385,6 +1387,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         shifting_metric = !meta.GPUCompactBuffers,
         consistent_shifting = S <: ConsistentShifting,
         antuono_diffusion,
+        rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor,
         fuse_corrector,
@@ -1460,6 +1463,7 @@ function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaDa
         shifting_metric = !meta.GPUCompactBuffers,
         consistent_shifting = S <: ConsistentShifting,
         antuono_diffusion,
+        rk4 = meta.TimeSteppingMode isa RK4TimeStepping,
         share_pos_cells = meta.GPUCompactBuffers,
         pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
         pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing && meta.VariableResolution === nothing,
@@ -1945,8 +1949,9 @@ function allocate_rk4_state(gpu::GPUParticles{D, T}, sup::GPUSupportArrays, dive
         pc_b = sup.PosCellsₙ⁺ === nothing ? nothing : similar(sup.PosCellsₙ⁺)
         inv_b = sup.InvDensityₙ⁺ === nothing ? nothing : similar(sup.InvDensityₙ⁺)
         prs_b = sup.Pressureₙ⁺ === nothing ? nothing : similar(sup.Pressureₙ⁺)
+        sv_b = sup.ShiftVelocity === nothing ? nothing : CUDA.zeros(SVector{D, T}, n)
         (; position = pos_b, pos4 = pos4_b, velocity = vel_b, density = rho_b, vel_rho = vr_b,
-           pos_cells = pc_b, inv_density = inv_b, pressure = prs_b)
+           pos_cells = pc_b, inv_density = inv_b, pressure = prs_b, shift_velocity = sv_b)
     else
         nothing
     end
@@ -1977,6 +1982,15 @@ function rk4_stage_outputs(@nospecialize(ctx), rk4, ::Val{Stage}; reset_signal =
     else
         sb.velocity, sb.vel_rho
     end
+    sv_in, sv_out = if sup.ShiftVelocity === nothing
+        nothing, nothing
+    elseif Stage == 1
+        sup.ShiftVelocity, sup.ShiftVelocityₙ⁺
+    elseif Stage == 2
+        sup.ShiftVelocityₙ⁺, sb.shift_velocity
+    else
+        sb.shift_velocity, sup.ShiftVelocityₙ⁺
+    end
     return (; position = dst_pos, velocity = dst_vel, density = dst_rho,
         source_position = gpu.Position, source_velocity = gpu.Velocity, source_density = gpu.Density,
         source_vel_rho = use_vel_rho ? accepted_vel_rho(gpu) : nothing,
@@ -1990,6 +2004,10 @@ function rk4_stage_outputs(@nospecialize(ctx), rk4, ::Val{Stage}; reset_signal =
         boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
         reuse_predictors = reuse_pred,
         store_acc = Val(false),
+        shift_velocity = sv_in,
+        shift_velocity_out = sv_out,
+        flag_shift = ctx.FlagShift,
+        h = SimKernel.h,
         reset_signal)
 end
 
@@ -1999,6 +2017,9 @@ function rk4_final_outputs(@nospecialize(ctx), rk4; zero_wall_partials::Bool = t
     density_half = predictor_density(sup, gpu)
     use_vel_rho = get(ctx, :use_vel_rho, has_canonical_vel_rho(gpu))
     cache_final = get(ctx, :cache_final_state, false)
+    floating = get(ctx, :floating, nothing)
+    has_floating = floating !== nothing && floating.active
+    has_moving = ctx.motion.active || get(ctx, :rotation, nothing) !== nothing
     return (; position = gpu.Position, velocity = gpu.Velocity, density = gpu.Density,
         position_half, velocity_half, density_half,
         pos_sum = rk4.pos_sum, vel_sum = rk4.vel_sum, rho_sum = rk4.rho_sum,
@@ -2013,9 +2034,18 @@ function rk4_final_outputs(@nospecialize(ctx), rk4; zero_wall_partials::Bool = t
         partials = sup.FusedStepPartials,
         boundary_mode = get(ctx, :boundary_mode, NoMDBC()),
         damping = get(ctx, :damping, ()),
-        has_floating = Val(false),
+        motion = ctx.motion,
+        groups = gpu.GroupMarker,
+        has_floating = Val(has_floating),
+        has_moving = Val(has_moving),
+        ghost_points = has_moving ? gpu.GhostPoints : nothing,
+        ghost_normals = has_moving ? gpu.GhostNormals : nothing,
+        boundary_slots = has_moving ? gpu.BoundarySlot : nothing,
         store_rate = Val(false),
-        zero_wall_partials = Val(zero_wall_partials))
+        zero_wall_partials = Val(zero_wall_partials),
+        shift_velocity = sup.ShiftVelocityₙ⁺ !== nothing ? sup.ShiftVelocityₙ⁺ : sup.ShiftVelocity,
+        shift_velocity_out = sup.ShiftVelocity,
+        flag_shift = ctx.FlagShift)
 end
 
 function corrector_outputs(@nospecialize(ctx); zero_wall_partials::Bool = true)
@@ -2110,12 +2140,12 @@ function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
     rk4_3d_cloned_sph = D == 3 && B <: ClonedPressureBoundary && meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2
     shift_ok = (S === NoShifting) || (S <: ConsistentShifting && D == 2 && lanes == 1)
     periodic_ok = meta.Periodicity === nothing || (periodic_images_enabled(meta, kernel) && lanes == 1)
+    rk4_floating_ok = ordinary_floating && !(B <: ClonedPressureBoundary && floating !== nothing && floating.active)
     scheme_ok = (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) &&
                 (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
                     shift_ok && periodic_ok && ordinary_floating) ||
-                 (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && meta.Periodicity === nothing &&
-                    !motion.active && rotation === nothing &&
-                    (floating === nothing || !floating.active) && !rk4_3d_cloned_sph))
+                 (meta.TimeSteppingMode isa RK4TimeStepping && shift_ok && meta.Periodicity === nothing &&
+                    rk4_floating_ok && !rk4_3d_cloned_sph))
     return !symmetric_interactions && meta.GPUFuseCorrector && meta.GPUInteractionFastMath &&
         !meta.GPULegacyTimestep && scheme_ok &&
         meta.VariableResolution === nothing &&
@@ -2262,10 +2292,17 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         launch_renormalized_density_gradient!(
             sup.DensityGradient, source.Position, source.Density, source.Type,
             starts, cells, grid, step, SimKernel, SimConstants;
-            threads = Int(threads), pos_cells = pairs, inverse_density,
+            threads = Int(threads), lanes, pos_cells = pairs, inverse_density,
             frozen_particles = get(ctx, :frozen_particles, Val(true)),
             periodicity, periodic_bounds = bounds, periodic_cell_coordinates = periodic_coordinates,
             target_indices = targets, target_count = Int(length(gpu)), vel_rho,
+            fluid_only = Val(use_partitioned && open_boundary === nothing && images === nothing),
+            n_fluid_dev = images === nothing ? n_fluid_dev : nothing,
+            n_fluid = images === nothing ? n_fluid : nothing,
+            cell_overflow,
+            spherical_row_clip,
+            short_row_bit_walk = Val(false),
+            accepted_overflow = Val(GPUKernels.is_accepted_gather_overflow(predictor_output)),
             always_inline = get(ctx, :interaction_always_inline, true),
             fastmath = get(ctx, :interaction_fastmath, true))
         if images !== nothing
@@ -2294,12 +2331,12 @@ function floating_mdbc_pose(@nospecialize(ctx), half::Bool)
     return (; groups = ctx.gpu.GroupMarker, body = f.body, orientation = half ? f.orientation_half : f.orientation)
 end
 
-function floating_mdbc_state(@nospecialize(ctx), half::Bool)
+function floating_mdbc_state(@nospecialize(ctx), half::Bool; fraction::Float64 = half ? 0.5 : 0.0)
     f = get(ctx, :floating, nothing)
     (f === nothing || !f.active) && return nothing
     return (; pose = floating_mdbc_pose(ctx, half), center = half ? f.center_half : f.center,
         omega = half ? f.omega_half : f.omega, f.acceleration, f.angular_acceleration,
-        f.pause, fraction = half ? 0.5 : 0.0)
+        f.pause, fraction)
 end
 
 refresh_ghost_query_cache!(::Nothing, gpu, cl, sup, SimKernel) = nothing
@@ -2314,7 +2351,9 @@ function refresh_ghost_query_cache!(@nospecialize(cache), @nospecialize(gpu), @n
 end
 
 function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), half::Bool;
-                                      prepared::Bool = false, @nospecialize(stage_override = nothing))
+                                      prepared::Bool = false, @nospecialize(stage_override = nothing),
+                                      fraction::Float64 = half ? 0.5 : 0.0,
+                                      coefficient_slot::Int = half ? 2 : 1)
     (; gpu, sup, cl, SimKernel, SimConstants) = ctx
     threads = get(ctx, :mdbc_threads, ctx.threads)
     lanes = get(ctx, :mdbc_lanes, ctx.lanes)
@@ -2357,11 +2396,11 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             step, SimKernel, SimConstants, sup.boundary_data; threads, lanes, pos_cells = pairs,
             motion = get(ctx, :motion, nothing), groups = gpu.GroupMarker,
             prescribed_motion = get(ctx, :rotation, nothing), prepared,
-            coefficient_slot = half ? 2 : 1, fraction = half ? 0.5 : 0.0,
+            coefficient_slot, fraction,
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = inv_density,
             pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
-            normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half),
+            normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half; fraction),
             fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch)
     else
         launch_mdbc!(density, position, gpu.GhostPoints, gpu.GhostIndex, gpu.Type,
@@ -2503,7 +2542,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
     squared_partials = fuse_corrector ? sup.FusedStepPartials : nothing
     use_unified_fluid_partials = fuse_corrector && cl.partitioned &&
         get(ctx, :stationary_walls, false) && ctx.bforces isa Val{false} &&
-        !floats && FlagShift isa Val{false} && cl.periodicity === nothing &&
+        !floats && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cl.periodicity === nothing &&
         open_boundary === nothing &&
         cl.n_fluid > 0 && cl.n_fluid < length(gpu) &&
         ctx.SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion, AntuonoDensityDiffusion} &&
@@ -2560,7 +2599,8 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
             pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid, SimKernel,
             boundary_mode, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
             cleaning, psi_sum, vel_rho_stage, cell_overflow,
-            shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift)
+            shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift,
+            shift_velocity_out = sup.ShiftVelocityₙ⁺)
     end
     if floats
         @phase HourGlass "05c RK4 Stage 1 Floating Particles" timed launch_floating_particles!(
@@ -2571,9 +2611,10 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
     launch_rotation!(rotation, position_stage, velocity_stage, gpu.Type, gpu.GroupMarker, gpu.ID, state;
         fraction = 0.5, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid, H = SimKernel.H,
         prepared = true, coefficient_slot = 2,
-        vel_rho = vel_rho_stage, density = density_stage, cell_overflow)
+        vel_rho = vel_rho_stage, density = density_stage, cell_overflow, overflow_slot = Int32(2))
 
     # Helper macro-free loop over interior stages 2 (t + 0.5 dt) and 3 (t + 0.5 dt).
+    sv_stage = sup.ShiftVelocityₙ⁺ !== nothing ? sup.ShiftVelocityₙ⁺ : sup.ShiftVelocity
     if fuse_predictor
         sb = rk4.stage_b
         if boundary_mode isa ClonedPressureBoundary
@@ -2582,6 +2623,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
         @phase HourGlass "06b RK4 Stage 2" timed launch_solver_interactions!(
             ctx, position_stage, density_stage, velocity_stage, sup.PosCellsₙ⁺, state;
             cleaning_half = true, collect_pair_signal = false,
+            shift_velocity = sv_stage,
             predictor_output = rk4_stage_outputs(ctx, rk4, Val(2)))
         if boundary_mode isa ClonedPressureBoundary
             @phase HourGlass "07a RK4 Stage 3 MDBC" timed enqueue_boundary_correction!(ctx, state, true; prepared = true, stage_override = sb)
@@ -2589,6 +2631,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
         @phase HourGlass "07b RK4 Stage 3" timed launch_solver_interactions!(
             ctx, sb.position, sb.density, sb.velocity, sb.pos_cells, state;
             cleaning_half = true, collect_pair_signal = false,
+            shift_velocity = sb.shift_velocity !== nothing ? sb.shift_velocity : sv_stage,
             predictor_output = rk4_stage_outputs(ctx, rk4, Val(3)))
     else
         for (stage_val, next_frac, next_slot, mdbc_lbl, loop_lbl, frc_lbl, fl_lbl, upd_lbl, fp_lbl) in (
@@ -2610,7 +2653,8 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
             end
             @phase HourGlass loop_lbl timed launch_solver_interactions!(
                 ctx, position_stage, density_stage, velocity_stage, sup.PosCellsₙ⁺, state;
-                cleaning_half = true, collect_pair_signal = false)
+                cleaning_half = true, collect_pair_signal = false,
+                shift_velocity = sv_stage)
             @phase HourGlass frc_lbl timed launch_external_forces!(get(ctx, :external_forces, ()),
                 gpu.Acceleration, position_stage, velocity_stage, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
                 time_fraction = 0.5, prepared = true)
@@ -2632,7 +2676,8 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
                 pos_cells = sup.PosCellsₙ⁺, CellID = gpu.CellID, grid, SimKernel,
                 boundary_mode, inverse_density = sup.InvDensityₙ⁺, pressure = sup.Pressureₙ⁺,
                 cleaning, psi_sum, vel_rho_stage, cell_overflow,
-                shift_velocity = sup.ShiftVelocity, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift)
+                shift_velocity = sv_stage, ∇Cᵢ = sup.∇Cᵢ, flag_shift = FlagShift,
+                shift_velocity_out = sv_stage)
             if floats
                 @phase HourGlass fp_lbl timed launch_floating_particles!(
                     floating, position_stage, velocity_stage, gpu.Position, gpu.Type, gpu.GroupMarker, state, false;
@@ -2642,7 +2687,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
             launch_rotation!(rotation, position_stage, velocity_stage, gpu.Type, gpu.GroupMarker, gpu.ID, state;
                 fraction = next_frac, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid, H = SimKernel.H,
                 prepared = true, coefficient_slot = next_slot,
-                vel_rho = vel_rho_stage, density = density_stage, cell_overflow)
+                vel_rho = vel_rho_stage, density = density_stage, cell_overflow, overflow_slot = Int32(2))
         end
     end
 
@@ -2654,14 +2699,22 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
             Density = density_stage, SimConstants, ParticleType = gpu.Type, boundary_mode)
     end
     if boundary_mode isa ClonedPressureBoundary
-        @phase HourGlass "08a RK4 Stage 4 MDBC" timed enqueue_boundary_correction!(ctx, state, true; prepared = true)
+        @phase HourGlass "08a RK4 Stage 4 MDBC" timed enqueue_boundary_correction!(ctx, state, true;
+            prepared = true, fraction = 1.0, coefficient_slot = 3)
     else
         prepare_periodic_bounds!(ctx, position_stage, state)
+    end
+    if fuse_corrector
+        launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
+            fraction = 1.0, pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H,
+            prepared = true, coefficient_slot = 3,
+            vel_rho, density = gpu.Density, cell_overflow)
     end
     @phase HourGlass "08b RK4 Stage 4" timed launch_solver_interactions!(
         ctx, position_stage, density_stage, velocity_stage, sup.PosCellsₙ⁺, state;
         cleaning_half = true, collect_pair_signal = true,
         pair_signal_precleared = fuse_predictor || fuse_corrector,
+        shift_velocity = sv_stage,
         corrector_output = fuse_corrector ? rk4_final_outputs(ctx, rk4; zero_wall_partials = !use_unified_fluid_partials) : nothing)
     @phase HourGlass "08c RK4 Stage 4 Forces" timed launch_external_forces!(get(ctx, :external_forces, ()),
         gpu.Acceleration, position_stage, velocity_stage, gpu.Type, gpu.GroupMarker, state, SimConstants.g;
@@ -2676,10 +2729,12 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
         end
     end
 
-    launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
-        fraction = 1.0, pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H,
-        prepared = true, coefficient_slot = 3,
-        vel_rho, density = gpu.Density, cell_overflow)
+    if !fuse_corrector
+        launch_rotation!(rotation, gpu.Position, gpu.Velocity, gpu.Type, gpu.GroupMarker, gpu.ID, state;
+            fraction = 1.0, pos_cells = sup.PosCells, cell_ids = gpu.CellID, grid, H = SimKernel.H,
+            prepared = true, coefficient_slot = 3,
+            vel_rho, density = gpu.Density, cell_overflow)
+    end
 
     density_observer = get(ctx, :density_observer, nothing)
     fused_end = !fuse_corrector && red.nblocks != 1 && !floats && open_boundary === nothing && density_observer === nothing && !timed
@@ -2702,7 +2757,8 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
             next_pressure = get(ctx, :cache_final_state, false) ? sup.Pressure : nothing,
             diagnostics = get(ctx, :diagnostics, nothing), particle_ids = gpu.ID,
             damping = get(ctx, :damping, ()), cleaning, psi_sum, pair_signal, batch_end,
-            vel_rho, cell_overflow, vel_rho_stage, shift_velocity = sup.ShiftVelocity)
+            vel_rho, cell_overflow, vel_rho_stage, shift_velocity = sup.ShiftVelocity,
+            shift_velocity_in = sv_stage)
     end
     observe_density_stage!(density_observer, :corrector_stored, ctx, state)
 
@@ -2858,7 +2914,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
     launch_rotation!(rotation, position_half, velocity_half, gpu.Type, gpu.GroupMarker, gpu.ID, state;
         fraction = 0.5, pos_cells = sup.PosCellsₙ⁺, cell_ids = gpu.CellID, grid, H = SimKernel.H,
         prepared = true, coefficient_slot = 2,
-        vel_rho = vel_rho_half, density = density_half, cell_overflow)
+        vel_rho = vel_rho_half, density = density_half, cell_overflow, overflow_slot = Int32(2))
 
     launch_open_boundary_values!(get(ctx,:open_boundary,nothing),position_half,velocity_half,density_half,
         gpu.Type,gpu.GroupMarker,CellStart,grid,SimKernel,SimConstants,state)

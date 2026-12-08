@@ -572,7 +572,7 @@ end
 
 function native_rigid_particles_kernel!(positions, velocities, ids, types, groups, indices, body,
         references, center, q, velocity, omega, step, pos_cells, cells, grid, support,
-        vel_rho = nothing, Density = nothing, cell_overflow = nothing)
+        vel_rho = nothing, Density = nothing, cell_overflow = nothing, overflow_slot::Int32 = Int32(1))
     step_active(step) || return nothing
     t = thread_index()
     T = eltype(eltype(velocity))
@@ -589,10 +589,10 @@ function native_rigid_particles_kernel!(positions, velocities, ids, types, group
             if vel_rho !== nothing && !(velocities isa VelRhoVelView)
                 store_vel_rho!(vel_rho, i, v, Density[i])
             end
-            ov = store_pos_cell_overflow!(pos_cells, cell_overflow, i, x, cells, grid, support)
+            ov = store_pos_cell_overflow!(pos_cells, cell_overflow, i, x, cells, grid, support, overflow_slot)
         end
     end
-    block_update_cell_overflow!(cell_overflow, ov)
+    block_update_cell_overflow!(cell_overflow, ov, overflow_slot)
     return nothing
 end
 
@@ -604,9 +604,10 @@ function place_native_rigid_particles!(floating, positions, velocities, ids, typ
     f = floating
     center, q, velocity, omega = final ? (f.center, f.orientation, f.velocity, f.omega) :
         (f.center_half, f.orientation_half, f.velocity_half, f.omega_half)
+    ov_slot = final ? Int32(1) : Int32(2)
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(length(f.indices), ELEMENTWISE_THREADS) native_rigid_particles_kernel!(
         positions, velocities, ids, types, groups, f.indices, f.body, f.mechanics.references,
-        center, q, velocity, omega, step, pos_cells, cells, grid, support, vel_rho, Density, cell_overflow)
+        center, q, velocity, omega, step, pos_cells, cells, grid, support, vel_rho, Density, cell_overflow, ov_slot)
     return nothing
 end
 

@@ -8,7 +8,7 @@ using ..MotionTrajectories: AbstractTrajectory, ConstantTrajectory, motion_value
     checked_axis, rotation_matrix, cross_matrix
 using ..SimulationGeometry: Moving
 using ..GPUStepState: step_active, step_time, step_dt
-using ..GPUCellGrid: store_vel_rho!, update_cell_overflow!, VelRhoVelView
+using ..GPUCellGrid: store_vel_rho!, update_cell_overflow!, block_update_cell_overflow!, VelRhoVelView
 using ..GPUKernels: store_pos_cell!, store_pos_cell_overflow!
 import ..GPUKernels: prescribed_wall_acceleration, prescribed_ghost_offset, prescribed_surface_velocity, prepare_prescribed_mdbc!
 import ..PrescribedRotation: sample_rotation!, launch_rotation!, update_rotation_indices!

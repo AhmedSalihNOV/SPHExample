@@ -217,6 +217,69 @@ if CUDA.functional()
         end
         @test abs(mean(dens_by_scheme[SymplecticTimeStepping]) - mean(dens_by_scheme[RK4TimeStepping])) < 0.01
     end
+
+    @testset "renormalized_density_gradient_kernel! FluidOnly, SphClip, and multi-lane parity" begin
+        for D in (2, 3)
+            dx = 0.05
+            n_side = D == 2 ? 10 : 6
+            walls = SVector{D, Float64}[]
+            fluid = SVector{D, Float64}[]
+            if D == 2
+                for j in -2:n_side+1, i in -2:n_side+1
+                    p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                    (i < 0 || i >= n_side || j < 0) ? push!(walls, p) : push!(fluid, p)
+                end
+            else
+                for kz in -2:n_side+1, jy in -2:n_side+1, ix in -2:n_side+1
+                    p = SVector((ix + 0.5) * dx, (jy + 0.5) * dx, (kz + 0.5) * dx)
+                    (ix < 0 || ix >= n_side || jy < 0 || jy >= n_side || kz < 0) ? push!(walls, p) : push!(fluid, p)
+                end
+            end
+            c = SimulationConstants{Float32}(D; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 25.0, δᵩ = 0.1, CFL = 0.2)
+            k = SPHKernelInstance{D, Float32}(WendlandC2(); h = Float32(1.5 * dx))
+            grad_lin = D == 2 ? SVector{2, Float32}(4.0f0, -9.0f0) : SVector{3, Float32}(4.0f0, -6.0f0, 8.0f0)
+            rho_f = [Float32(1000.0 + dot(grad_lin, SVector{D, Float32}(p))) for p in fluid]
+            geom = [
+                SPHGeometry{D, Float32}(walls; Density = 1000.0f0, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{D, Float32}(fluid; Density = rho_f, GroupMarker = 2, Type = Fluid),
+            ]
+            meta = SimulationMetaData{D, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "RenormParity", SaveLocation = mktempdir(), SimulationTime = 0.01,
+                OutputTimes = 0.01, OutputVariables = String[], GPUCellSubdivision = 2,
+                GPUXCellSubdivision = 4, GPUSphericalRowClip = true,
+                ExportSingleVTKHDF = false, VisualizeInParaview = false, OpenLogFile = false)
+            parts = AllocateDataStructures(geom, meta)
+            gpu = SPHExampleGPU.SPHCellList.upload_particles(parts, meta)
+            cl = SPHExampleGPU.GPUCellGrid.CellListWorkspace{D, Float32}(length(gpu); reach = 2, x_reach = 4, partitioned = true)
+            sup = SPHExampleGPU.SPHCellList.GPUSupportArrays{D, Float32}(gpu, meta; kernel = k, antuono_diffusion = true)
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, k.H⁻¹; support = sup, constants = c, kernel = k)
+            step = SPHExampleGPU.GPUStepState.HostStep(0.001f0, 0.0)
+            grid = SPHExampleGPU.GPUCellGrid.kernel_grid(cl)
+            nf = cl.n_fluid
+
+            fill!(sup.DensityGradient, zero(SVector{D, Float32}))
+            SPHExampleGPU.GPUKernels.launch_renormalized_density_gradient!(
+                sup.DensityGradient, gpu.Position, gpu.Density, gpu.Type,
+                cl.CellStart, gpu.CellID, grid, step, k, c;
+                threads = 128, lanes = Val(1), pos_cells = sup.PosCells,
+                fluid_only = Val(false), cell_overflow = nothing,
+                spherical_row_clip = Val(false), short_row_bit_walk = Val(false), fastmath = false)
+            ref = Array(sup.DensityGradient)[1:nf]
+
+            for lanes in (Val(1), Val(4))
+                fill!(sup.DensityGradient, zero(SVector{D, Float32}))
+                SPHExampleGPU.GPUKernels.launch_renormalized_density_gradient!(
+                    sup.DensityGradient, gpu.Position, gpu.Density, gpu.Type,
+                    cl.CellStart, gpu.CellID, grid, step, k, c;
+                    threads = 128, lanes = lanes, pos_cells = sup.PosCells,
+                    fluid_only = Val(true), n_fluid_dev = cl.n_fluid_dev, n_fluid = nf,
+                    cell_overflow = cl.cell_overflow, spherical_row_clip = Val(true),
+                    short_row_bit_walk = Val(false), vel_rho = gpu.VelRho, fastmath = true)
+                got = Array(sup.DensityGradient)[1:nf]
+                @test maximum(i -> maximum(abs, got[i] - ref[i]), 1:nf) < 1e-3
+            end
+        end
+    end
 end
 
 end

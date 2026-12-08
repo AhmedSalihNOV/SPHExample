@@ -125,7 +125,7 @@ let
     )
 
     SimViscosity = Laminar(ν₀ = 1.0 / reynolds)
-    SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
+    SimDensityDiffusion = AntuonoDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -143,7 +143,7 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = RK4TimeStepping(),
             SimMotion = SquareMotion,
         )
     finally

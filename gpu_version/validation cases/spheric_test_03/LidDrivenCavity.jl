@@ -113,7 +113,7 @@ let
     )
 
     SimViscosity = Laminar(ν₀ = U_lid * L / Re)
-    SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
+    SimDensityDiffusion = AntuonoDensityDiffusion()
     SimMeasurements = MeasurementConfig(velocity_probes = vel_probes)
 
     mkpath(SimMetaData.SaveLocation)
@@ -132,7 +132,7 @@ let
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
             SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = SymplecticTimeStepping(),
+            SimTimeStepping = RK4TimeStepping(),
             SimMeasurements = SimMeasurements,
         )
     finally

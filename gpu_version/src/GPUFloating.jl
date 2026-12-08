@@ -1038,28 +1038,31 @@ end
 
 function floating_particles_kernel!(PosOut, VelOut, PosIn, indices, ParticleType, GroupMarker, body, origin,
                                     center, velocity, omega, rotation, step, PosCellsOut, CellID, gridarg, H,
-                                    ::Val{2}, n::Int32, vel_rho = nothing, Density = nothing, cell_overflow = nothing)
+                                    ::Val{2}, n::Int32, vel_rho = nothing, Density = nothing, cell_overflow = nothing,
+                                    overflow_slot::Int32 = Int32(1))
     step_active(step) || return nothing
     j = thread_index()
-    j > n && return nothing
-    @inbounds begin
+    T = eltype(eltype(VelOut))
+    ov = zero(T)
+    @inbounds if j <= n
         i = indices[j]
-        ParticleType[i] == Frozen && return nothing
-        b = body[GroupMarker[i]]
-        r = PosIn[i] - origin[b]
-        s, c = rotation[b]
-        r = typeof(r)(c * r[1] - s * r[2], s * r[1] + c * r[2])
-        x = center[b] + r
-        PosOut[i] = x
-        V = velocity[b]
-        v = V + omega[b] * typeof(V)(-r[2], r[1])
-        VelOut[i] = v
-        if vel_rho !== nothing && !(VelOut isa VelRhoVelView)
-            store_vel_rho!(vel_rho, i, v, Density[i])
+        if ParticleType[i] != Frozen
+            b = body[GroupMarker[i]]
+            r = PosIn[i] - origin[b]
+            s, c = rotation[b]
+            r = typeof(r)(c * r[1] - s * r[2], s * r[1] + c * r[2])
+            x = center[b] + r
+            PosOut[i] = x
+            V = velocity[b]
+            v = V + omega[b] * typeof(V)(-r[2], r[1])
+            VelOut[i] = v
+            if vel_rho !== nothing && !(VelOut isa VelRhoVelView)
+                store_vel_rho!(vel_rho, i, v, Density[i])
+            end
+            ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H, overflow_slot)
         end
-        ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H)
-        update_cell_overflow!(cell_overflow, ov)
     end
+    block_update_cell_overflow!(cell_overflow, ov, overflow_slot)
     return nothing
 end
 
@@ -1072,26 +1075,28 @@ function floating_particles_kernel!(PosOut::AbstractVector{SVector{3, TP}},
                                     omega::AbstractVector{SVector{3, T}},
                                     rotation::AbstractVector{SVector{5, U}},
                                     step, PosCellsOut, CellID, gridarg, H,
-                                    ::Val{3}, n::Int32, vel_rho = nothing, Density = nothing, cell_overflow = nothing) where {T, TP, U}
+                                    ::Val{3}, n::Int32, vel_rho = nothing, Density = nothing, cell_overflow = nothing,
+                                    overflow_slot::Int32 = Int32(1)) where {T, TP, U}
     step_active(step) || return nothing
     j = thread_index()
-    j > n && return nothing
-    @inbounds begin
+    ov = zero(T)
+    @inbounds if j <= n
         i = indices[j]
-        ParticleType[i] == Frozen && return nothing
-        b = body[GroupMarker[i]]
-        r = SVector{3, TP}(PosIn[i] - origin[b])
-        rotated_r = rotate_offset(r, rotation[b])
-        x = center[b] + rotated_r
-        PosOut[i] = x
-        v = velocity[b] + cross(omega[b], SVector{3, T}(rotated_r))
-        VelOut[i] = v
-        if vel_rho !== nothing && !(VelOut isa VelRhoVelView)
-            store_vel_rho!(vel_rho, i, v, Density[i])
+        if ParticleType[i] != Frozen
+            b = body[GroupMarker[i]]
+            r = SVector{3, TP}(PosIn[i] - origin[b])
+            rotated_r = rotate_offset(r, rotation[b])
+            x = center[b] + rotated_r
+            PosOut[i] = x
+            v = velocity[b] + cross(omega[b], SVector{3, T}(rotated_r))
+            VelOut[i] = v
+            if vel_rho !== nothing && !(VelOut isa VelRhoVelView)
+                store_vel_rho!(vel_rho, i, v, Density[i])
+            end
+            ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H, overflow_slot)
         end
-        ov = store_pos_cell_overflow!(PosCellsOut, cell_overflow, i, x, CellID, gridarg, H)
-        update_cell_overflow!(cell_overflow, ov)
     end
+    block_update_cell_overflow!(cell_overflow, ov, overflow_slot)
     return nothing
 end
 
@@ -1117,10 +1122,11 @@ function launch_floating_particles!(floating, PosOut, VelOut, PosIn, ParticleTyp
     end
     center, velocity, omega = final ? (floating.center, floating.velocity, floating.omega) :
                                       (floating.center_half, floating.velocity_half, floating.omega_half)
+    ov_slot = final ? Int32(1) : Int32(2)
     @cuda threads=ELEMENTWISE_THREADS blocks=cld(n, ELEMENTWISE_THREADS) floating_particles_kernel!(
         PosOut, VelOut, PosIn, floating.indices, ParticleType, GroupMarker, floating.body, floating.center_n,
         center, velocity, omega, floating.rotation, step, pos_cells, CellID, grid, H,
-        Val(floating_dimension(floating.center)), Int32(n), vel_rho, Density, cell_overflow)
+        Val(floating_dimension(floating.center)), Int32(n), vel_rho, Density, cell_overflow, ov_slot)
     return nothing
 end
 

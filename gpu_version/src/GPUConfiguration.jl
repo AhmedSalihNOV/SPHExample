@@ -198,7 +198,7 @@ end
             meta.GPUTimestepDiagnosticsEvery == 0 &&
             (((meta.TimeSteppingMode isa SymplecticTimeStepping || meta.TimeSteppingMode isa SingleNeighborTimeStepping) &&
                 consistent_shift_fusion_ok && periodic_fusion_ok) ||
-             (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && meta.Periodicity === nothing && !rk4_3d_cloned_sph)),
+             (meta.TimeSteppingMode isa RK4TimeStepping && consistent_shift_fusion_ok && meta.Periodicity === nothing && !rk4_3d_cloned_sph)),
         boundary_forces = meta.GPUBoundaryForces, deterministic_sort = meta.GPUDeterministicSort,
         clip_timestep_to_output = meta.GPUClipTimeStepToOutput,
         interaction_threads = meta.GPUInteractionThreads, lanes_per_particle = lanes,

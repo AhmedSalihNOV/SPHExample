@@ -1123,7 +1123,7 @@ The driver instead uses the existing reorder scratch, which is idle between
 rebuilds. Fixed entries are initialized after sorting and left untouched during
 steps. Neighbor reads remain dense, without an index map or extra allocation.
 """
-struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS, NA, FSP, SV, SV2}
+struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{SVector{D, TP}}, P4, VV <: AbstractVector{SVector{D, T}}, DV <: AbstractVector{T}, PC, VR, BD, IC, DS, PI, PS, NA, FSP, SV, SV2, DG}
     dρdtI::DR
     Velocityₙ⁺::VV
     Positionₙ⁺::PV
@@ -1137,6 +1137,7 @@ struct GPUSupportArrays{D, T, TP, DR <: AbstractVector{T}, PV <: AbstractVector{
     ∇◌rᵢ::CuVector{T}
     ShiftVelocity::SV
     ShiftVelocityₙ⁺::SV2
+    DensityGradient::DG
     PosCells::PC
     PosCellsₙ⁺::PC
     VelRho::Nothing
@@ -1192,7 +1193,7 @@ metadata constructor to resolve the short-period query fallback before allocatio
 """
 mutable struct _SupportArraysCfg
     D::Int; T::DataType; TP::DataType; n::Int
-    updated_mdbc::Bool; no_penetration::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool
+    updated_mdbc::Bool; no_penetration::Bool; shifting::Bool; shifting_metric::Bool; consistent_shifting::Bool; antuono_diffusion::Bool
     reuse_predictors::Bool; share_pos_cells::Bool
     pack_vel_rho::Bool; pack_vel_rho_p::Bool; pack_position::Bool
     acc_rate::Any; cache_interaction_fields::Bool
@@ -1208,6 +1209,7 @@ end
 function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated_mdbc::Bool = false,
                               no_penetration::Bool = false,
                               shifting::Bool = true, shifting_metric::Bool = shifting, consistent_shifting::Bool = false,
+                              antuono_diffusion::Bool = false,
                               reuse_predictors::Bool = false,
                               share_pos_cells::Bool = reuse_predictors,
                               pack_vel_rho::Bool = false,
@@ -1231,6 +1233,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
     cfg.D = D; cfg.T = T; cfg.TP = TP; cfg.n = Int(n)
     cfg.updated_mdbc = updated_mdbc; cfg.no_penetration = no_penetration
     cfg.shifting = shifting; cfg.shifting_metric = shifting_metric; cfg.consistent_shifting = consistent_shifting
+    cfg.antuono_diffusion = antuono_diffusion
     cfg.reuse_predictors = reuse_predictors; cfg.share_pos_cells = share_pos_cells
     cfg.pack_vel_rho = pack_vel_rho; cfg.pack_vel_rho_p = pack_vel_rho_p; cfg.pack_position = pack_position
     cfg.acc_rate = acc_rate; cfg.cache_interaction_fields = cache_interaction_fields
@@ -1248,7 +1251,7 @@ function GPUSupportArrays{D, T}(n::Integer; position_type::Type{TP} = T, updated
 end
 
 @noinline function _build_gpu_support_arrays(cfg::_SupportArraysCfg)
-    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric, consistent_shifting,
+    (; D, T, TP, n, updated_mdbc, no_penetration, shifting, shifting_metric, consistent_shifting, antuono_diffusion,
        reuse_predictors, share_pos_cells, pack_vel_rho, pack_vel_rho_p, pack_position,
        acc_rate, cache_interaction_fields, fuse_predictor, fuse_corrector, fused_corrector_blocks,
        symmetric_interactions, pairwise_timestep, periodic, dual_time_stepping,
@@ -1310,7 +1313,7 @@ end
         max_cells=image_max_cells, deterministic=image_deterministic, cache_fields=cache_interaction_fields,
         preserve_pair_order=!dual_time_stepping, partitioned=partitioned_images && !dual_time_stepping,
         pack_vel_rho=use_vr, pack_position=use_p4, image_factor=image_factor,
-        shift_velocity=consistent_shifting) : nothing
+        shift_velocity=consistent_shifting, density_gradient=antuono_diffusion) : nothing
     dual_state = dual_time_stepping ? GPUKernels.DualStepSupport{T}(n; dimensions=D, cache_periodic_queries, images) : nothing
     signal = pairwise_timestep ? CUDA.zeros(T,1) : nothing
     n3l_acc = symmetric_interactions ? (D == 3 && T === Float32 ? CUDA.zeros(AccRate{3, Float32}, n) : CUDA.zeros(SVector{D, T}, n)) : nothing
@@ -1318,7 +1321,8 @@ end
     rate_buf = acc_rate === nothing ? CUDA.zeros(T, n) : AccRateRateView(acc_rate)
     shift_vel = consistent_shifting ? CUDA.zeros(SVector{D, T}, n) : nothing
     shift_vel_half = (consistent_shifting && (fuse_predictor || fuse_corrector)) ? CUDA.zeros(SVector{D, T}, n) : nothing
-    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials), typeof(shift_vel), typeof(shift_vel_half)}(
+    density_grad = antuono_diffusion ? CUDA.zeros(SVector{D, T}, n) : nothing
+    return GPUSupportArrays{D, T, TP, typeof(rate_buf), typeof(posₙ⁺), typeof(pos4ₙ⁺), typeof(velₙ⁺), typeof(rhoₙ⁺), typeof(pc), typeof(vrₙ⁺), typeof(boundary_data), typeof(inverse_density), typeof(dual_state), typeof(images), typeof(signal), typeof(n3l_acc), typeof(fused_partials), typeof(shift_vel), typeof(shift_vel_half), typeof(density_grad)}(
         rate_buf,
         velₙ⁺,
         posₙ⁺,
@@ -1332,6 +1336,7 @@ end
         CUDA.zeros(T, shifting_metric ? n : 0),
         shift_vel,
         shift_vel_half,
+        density_grad,
         pc,
         pcₙ⁺,
         vr,
@@ -1357,7 +1362,8 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
                               pack_vel_rho::Bool = (gpu.VelRho isa CuVector{VelRho{D, T}}) && meta.GPUPackVelRho,
                               pack_vel_rho_p::Bool = has_canonical_vel_rho_p(gpu) && meta.GPUPackVelRhoP,
                               pack_position::Bool = has_canonical_pos4(gpu) && meta.GPUPackPosition,
-                              partitioned_images::Bool = false) where {D, T}
+                              partitioned_images::Bool = false,
+                              antuono_diffusion::Bool = false) where {D, T}
     S, K, B = typeof(meta).parameters[3:5]
     !fuse_predictor || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused predictors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
     !fuse_corrector || (B === NoMDBC || B === SimpleMDBC || B <: ClonedPressureBoundary) || throw(ArgumentError("Fused correctors require NoMDBC, SimpleMDBC, or ClonedPressureBoundary support"))
@@ -1378,6 +1384,7 @@ function GPUSupportArrays{D, T}(@nospecialize(gpu::GPUParticles), @nospecialize(
         shifting = !meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting,
         shifting_metric = !meta.GPUCompactBuffers,
         consistent_shifting = S <: ConsistentShifting,
+        antuono_diffusion,
         cache_interaction_fields = meta.GPUCacheInteractionFields,
         fuse_predictor,
         fuse_corrector,
@@ -1445,13 +1452,14 @@ function initialize_fixed_predictors!(sup::GPUSupportArrays, gpu::GPUParticles)
     return nothing
 end
 
-function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaData); @nospecialize(kernel = nothing)) where {D, T}
+function GPUSupportArrays{D, T}(n::Integer, @nospecialize(meta::SimulationMetaData); @nospecialize(kernel = nothing), antuono_diffusion::Bool = false) where {D, T}
     S, K, B = typeof(meta).parameters[3:5]
     return GPUSupportArrays{D, T}(n; position_type = position_float_type(meta),
         updated_mdbc = B <: ClonedPressureBoundary, no_penetration = B === UpdatedMDBCNoPenetration,
         shifting = !meta.GPUCompactBuffers || S <: PlanarShifting || S <: ConsistentShifting,
         shifting_metric = !meta.GPUCompactBuffers,
         consistent_shifting = S <: ConsistentShifting,
+        antuono_diffusion,
         share_pos_cells = meta.GPUCompactBuffers,
         pack_vel_rho = meta.GPUPackVelRho && meta.VariableResolution === nothing,
         pack_vel_rho_p = meta.GPUPackVelRhoP && (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing && meta.VariableResolution === nothing,
@@ -2248,6 +2256,27 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
     icfg.l2_policy = get(ctx, :l2_policy, nothing)
     icfg.tensile_instability_control = get(ctx, :tensile_instability_control, Val(false))
     icfg.shift_velocity = images === nothing ? (shift_velocity === nothing ? sup.ShiftVelocity : shift_velocity) : images.sorted.ShiftVelocity
+    if SimDensityDiffusion isa AntuonoDensityDiffusion
+        sup.DensityGradient !== nothing ||
+            throw(ArgumentError("AntuonoDensityDiffusion requires DensityGradient support arrays; allocate support with antuono_diffusion = true."))
+        launch_renormalized_density_gradient!(
+            sup.DensityGradient, source.Position, source.Density, source.Type,
+            starts, cells, grid, step, SimKernel, SimConstants;
+            threads = Int(threads), pos_cells = pairs, inverse_density,
+            frozen_particles = get(ctx, :frozen_particles, Val(true)),
+            periodicity, periodic_bounds = bounds, periodic_cell_coordinates = periodic_coordinates,
+            target_indices = targets, target_count = Int(length(gpu)), vel_rho,
+            always_inline = get(ctx, :interaction_always_inline, true),
+            fastmath = get(ctx, :interaction_fastmath, true))
+        if images !== nothing
+            gather_periodic_density_gradient!(images, sup.DensityGradient, length(gpu), step)
+            icfg.density_gradient = images.density_gradient
+        else
+            icfg.density_gradient = sup.DensityGradient
+        end
+    else
+        icfg.density_gradient = nothing
+    end
     GPUKernels._launch_interactions_impl!(icfg)
     observe_density_stage!(get(ctx, :density_observer, nothing), cleaning_half ? :corrector_rate : :predictor_rate, ctx, step)
     return nothing
@@ -2477,7 +2506,7 @@ function enqueue_rk4_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool
         !floats && FlagShift isa Val{false} && cl.periodicity === nothing &&
         open_boundary === nothing &&
         cl.n_fluid > 0 && cl.n_fluid < length(gpu) &&
-        ctx.SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion} &&
+        ctx.SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion, AntuonoDensityDiffusion} &&
         divergence_cleaning === nothing &&
         boundary_mode isa Union{NoMDBC, SimpleMDBC}
     fluid_blocks_u = use_unified_fluid_partials ? cld(cl.n_fluid * typeof(ctx.lanes).parameters[1], ctx.threads) : 0
@@ -2722,7 +2751,7 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
         !floats && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cl.periodicity === nothing &&
         get(ctx, :open_boundary, nothing) === nothing &&
         cl.n_fluid > 0 && cl.n_fluid < length(gpu) &&
-        SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion} &&
+        SimDensityDiffusion isa Union{ZeroDensityDiffusion, LinearDensityDiffusion, AbstractFourtakasDiffusion, AbstractComplexDiffusion, AntuonoDensityDiffusion} &&
         get(ctx, :divergence_cleaning, nothing) === nothing &&
         get(ctx, :boundary_mode, NoMDBC()) isa Union{NoMDBC, SimpleMDBC}
     fluid_blocks_u = use_unified_fluid_partials ? cld(cl.n_fluid * typeof(lanes).parameters[1], threads) : 0
@@ -3683,6 +3712,12 @@ end
                 throw(ArgumentError("ConsistentShifting requires ShiftVelocity support arrays; allocate support with consistent_shifting = true."))
         end
     end
+    if SimDensityDiffusion isa AntuonoDensityDiffusion
+        (sup.DensityGradient !== nothing && length(sup.DensityGradient) == length(gpu)) ||
+            throw(ArgumentError("AntuonoDensityDiffusion requires DensityGradient support arrays; allocate support with antuono_diffusion = true."))
+        (sup.PeriodicImages === nothing || sup.PeriodicImages.density_gradient !== nothing) ||
+            throw(ArgumentError("AntuonoDensityDiffusion with GPUPeriodicImages requires PeriodicImageWorkspace allocated with density_gradient = true."))
+    end
     boundary_mode = BMode()
     SingleNeighbor = SimMetaData.TimeSteppingMode isa SingleNeighborTimeStepping
     configuration = effective_configuration(SimMetaData, SimKernel, SimDensityDiffusion, SimViscosity;
@@ -4612,7 +4647,7 @@ end
     # Device side data
     @timeit HourGlass "00a Upload To GPU" begin
         workspace_signature_value = SimWorkspace === nothing ? nothing :
-            workspace_signature(SimParticles, SimMetaData, SimKernel, SimTimeStepping)
+            workspace_signature(SimParticles, SimMetaData, SimKernel, SimTimeStepping, SimDensityDiffusion)
         workspace_reused = SimWorkspace !== nothing && SimWorkspace.buffers !== nothing
         if workspace_reused
             SimWorkspace.signature == workspace_signature_value ||
@@ -4709,7 +4744,8 @@ end
             end
             sup = GPUSupportArrays{Dimensions, FloatType}(gpu, SimMetaData; kernel=SimKernel, fuse_predictor,
                 fuse_corrector, fused_corrector_blocks = fc_blocks,
-                symmetric_interactions, pack_vel_rho, pack_vel_rho_p, pack_position, partitioned_images = cl.partitioned)
+                symmetric_interactions, pack_vel_rho, pack_vel_rho_p, pack_position, partitioned_images = cl.partitioned,
+                antuono_diffusion = SimDensityDiffusion isa AntuonoDensityDiffusion)
         end
         launch_refresh_vel_rho_p!(gpu.VelRho, SimConstants)
         if sup.dual_state !== nothing && sup.dual_state.images !== nothing &&

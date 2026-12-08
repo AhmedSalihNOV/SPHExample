@@ -3050,6 +3050,17 @@ the standard *gather* formulation:
   `TaylorComplexDensityDiffusion()` provide fast degree-3 Horner Taylor 7th-root
   polynomial variants (see below). `ComplexDensityDiffusion()` retains its
   existing CPU pair orientation and fluid-fluid diffusion near walls.
+  `AntuonoDensityDiffusion()` implements Antuono et al. (2010, 2012)
+  MLS-renormalized $\delta$-SPH density diffusion: a fluid-only pre-pass
+  (`launch_renormalized_density_gradient!`) computes
+  $\langle\nabla\rho\rangle_i^L = \mathbf{B}_i^{-1} \sum_j (\rho_j - \rho_i) \nabla_i W_{ij} V_j$
+  (falling back to zero for ill-conditioned/isolated particles with
+  $\lambda_{\min}(\mathbf{B}_i) < 0.1$) and subtracts
+  $\frac{1}{2}(\langle\nabla\rho\rangle_i^L + \langle\nabla\rho\rangle_j^L) \cdot (\mathbf{x}_j - \mathbf{x}_i)$
+  from $(\rho_j - \rho_i)$ in $\boldsymbol{\psi}_{ij}$ on fluid-fluid pairs,
+  annihilating constant, linear, and smooth quadratic density profiles while
+  retaining full fourth-order damping of high-frequency acoustic noise (see
+  [test/antuono_diffusion.jl](test/antuono_diffusion.jl)).
 * **Fluid gating of density diffusion by select, not early exit.** The
   `LinearDensityDiffusion` and `ComplexDensityDiffusion` terms act only between
   two fluid particles. The CPU code returns early when either particle is not

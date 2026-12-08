@@ -20,8 +20,9 @@ let
     N = 100                        # Particles per side on [0, 1]² (dx = 1 / N)
     duration = 1.5                 # Physical simulation time [s] (t* = t U₀ / L)
     weakly_compressible_ic = true  # true: Antuono & Marrone O(ε) WC IC; false: classic incompressible TG IC
-    lattice_jitter = 0.05          # Deterministic O(0.05 dx) perturbation breaks Cartesian stagnation-line symmetry lock-in
-    open_paraview = true           # Open animated vortex + analytical KE & center-pressure charts in ParaView
+    lattice_jitter = 0.25          # Initial deterministic perturbation before isotropic packing relaxation
+    relax_iterations = 15          # Colagrossi et al. (2012) periodic packing passes (breaks Cartesian lock-in with near-zero initial ∇C)
+    open_paraview = get(ENV, "TGV_OPEN_PARAVIEW", "true") == "true" # Open animated vortex + analytical KE & center-pressure charts in ParaView
 
     L = 1.0
     U0 = 1.0
@@ -77,25 +78,119 @@ let
         h = FloatType(2.0 * sqrt(2.0) * dx),
     )
 
-    # Slightly perturbed Cartesian lattice on the bi-periodic torus [0, L)².
-    # A small deterministic jitter breaks exact hyperbolic stagnation-line
-    # symmetry so rows rearrange smoothly from t = 0 instead of buckling abruptly.
+    # Packed, isotropic particle distribution on the bi-periodic torus [0, L)²:
+    # start from a deterministically jittered lattice and run lightweight O(N)
+    # kernel-gradient relaxation (Colagrossi et al. 2012) so Cartesian stagnation-line
+    # rows are broken while initial ∑ Vⱼ ∇Wᵢⱼ ≈ 0 (preventing t = 0⁺ acoustic shocks).
     @inline function jitter_unit(i::Int, j::Int, salt::UInt64)
         z = hash((UInt64(i), UInt64(j), salt))
         return 2.0 * (Float64(z & 0x001f_ffff_ffff_ffff) / Float64(0x0020_0000_0000_0000)) - 1.0
     end
+    function relax_periodic_particles!(pts::Vector{SVector{2, Float64}}, L::Float64, dx::Float64, h::Float64, iters::Int)
+        iters <= 0 && return pts
+        n = length(pts)
+        H = 2.0 * h
+        H2 = H * H
+        inv_h = 1.0 / h
+        inv_h2 = inv_h * inv_h
+        half_L = 0.5 * L
+        αD = 7.0 / (4.0 * π * h * h)
+        q_dx = dx * inv_h
+        t_dx = 1.0 - 0.5 * q_dx
+        inv_W_dx = inv(αD * (t_dx * t_dx * t_dx * t_dx) * (1.0 + 2.0 * q_dx))
+        vol = dx * dx
+        step_coeff = -0.25 * h * h
+        max_disp = 0.2 * dx
+        nc = max(3, floor(Int, L / H))
+        cs = L / nc
+        inv_cs = 1.0 / cs
+        head = Vector{Int}(undef, nc * nc)
+        next = Vector{Int}(undef, n)
+        disps = Vector{SVector{2, Float64}}(undef, n)
+        @inbounds for _ in 1:iters
+            fill!(head, 0)
+            for i in 1:n
+                cx = clamp(floor(Int, pts[i][1] * inv_cs), 0, nc - 1)
+                cy = clamp(floor(Int, pts[i][2] * inv_cs), 0, nc - 1)
+                c = cy * nc + cx + 1
+                next[i] = head[c]
+                head[c] = i
+            end
+            for i in 1:n
+                xi = pts[i][1]
+                yi = pts[i][2]
+                cx = clamp(floor(Int, xi * inv_cs), 0, nc - 1)
+                cy = clamp(floor(Int, yi * inv_cs), 0, nc - 1)
+                gx = 0.0
+                gy = 0.0
+                for dy_c in -1:1
+                    ny = cy + dy_c
+                    ny = ny < 0 ? ny + nc : (ny >= nc ? ny - nc : ny)
+                    row_off = ny * nc + 1
+                    for dx_c in -1:1
+                        nx = cx + dx_c
+                        nx = nx < 0 ? nx + nc : (nx >= nc ? nx - nc : nx)
+                        j = head[row_off + nx]
+                        while j != 0
+                            if j != i
+                                rx = xi - pts[j][1]
+                                ry = yi - pts[j][2]
+                                rx = rx > half_L ? rx - L : (rx < -half_L ? rx + L : rx)
+                                ry = ry > half_L ? ry - L : (ry < -half_L ? ry + L : ry)
+                                r2 = rx * rx + ry * ry
+                                if r2 < H2 && r2 > 0.0
+                                    r = sqrt(r2)
+                                    q = r * inv_h
+                                    t = 1.0 - 0.5 * q
+                                    t2 = t * t
+                                    w = αD * (t2 * t2) * (1.0 + 2.0 * q)
+                                    wr = w * inv_W_dx
+                                    wr2 = wr * wr
+                                    w_rep = 1.0 + 0.2 * (wr2 * wr2)
+                                    rf = (-5.0 * αD * inv_h2) * (t2 * t) * vol * w_rep
+                                    gx += rf * rx
+                                    gy += rf * ry
+                                end
+                            end
+                            j = next[j]
+                        end
+                    end
+                end
+                ux = step_coeff * gx
+                uy = step_coeff * gy
+                u2 = ux * ux + uy * uy
+                if u2 > max_disp * max_disp
+                    sc = max_disp / sqrt(u2)
+                    ux *= sc
+                    uy *= sc
+                end
+                disps[i] = SVector(ux, uy)
+            end
+            for i in 1:n
+                nx = pts[i][1] + disps[i][1]
+                ny = pts[i][2] + disps[i][2]
+                nx = nx >= L ? nx - L : (nx < 0.0 ? nx + L : nx)
+                ny = ny >= L ? ny - L : (ny < 0.0 ? ny + L : ny)
+                pts[i] = SVector(nx, ny)
+            end
+        end
+        return pts
+    end
+
     positions = SVector{2, Float64}[]
-    velocities = SVector{2, FloatType}[]
-    densities = FloatType[]
     for j in 0:N-1, i in 0:N-1
         jx = lattice_jitter > 0.0 ? lattice_jitter * dx * jitter_unit(i, j, 0x1a2b3c4d5e6f7081) : 0.0
         jy = lattice_jitter > 0.0 ? lattice_jitter * dx * jitter_unit(i, j, 0x9182736455463728) : 0.0
-        x = mod((i + 0.5) * dx + jx, L)
-        y = mod((j + 0.5) * dx + jy, L)
-        vel, p_init = tg_state(x / L, y / L, 0.0)
+        push!(positions, SVector(mod((i + 0.5) * dx + jx, L), mod((j + 0.5) * dx + jy, L)))
+    end
+    relax_periodic_particles!(positions, L, dx, Float64(SimKernel.h), relax_iterations)
+
+    velocities = SVector{2, FloatType}[]
+    densities = FloatType[]
+    for pos in positions
+        vel, p_init = tg_state(pos[1] / L, pos[2] / L, 0.0)
         # Invert gamma-7 Tait EOS so initial GPU pressure matches p_init exactly.
         rho_init = ρ0 * (1.0 + 7.0 * p_init / (ρ0 * c0^2))^(1.0 / 7.0)
-        push!(positions, SVector(x, y))
         push!(velocities, SVector{2, FloatType}(vel[1], vel[2]))
         push!(densities, FloatType(rho_init))
     end
@@ -109,10 +204,13 @@ let
 
     re_tag = isfinite(Re) ? "Re$(round(Int, Re))" : "inviscid"
     ic_tag = weakly_compressible_ic ? "WC" : "incomp"
+    # Stronger Sun et al. (2019) consistent ALE shifting keeps nearest-neighbor
+    # spacing isotropic across the hyperbolic stagnation points (no free surfaces).
+    ShiftingMode = typeof(ConsistentShifting(0.5; strength = 8.0, repulsion = 0.2, free_surface = false))
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        ConsistentShifting,
+        ShiftingMode,
         NoKernelOutput,
         NoMDBC,
         StoreLog,
@@ -120,7 +218,7 @@ let
         SimulationName = "TaylorGreenVortex",
         SaveLocation = joinpath(@__DIR__, "runs", "$(re_tag)_Ma$(Ma)_N$(N)_$(ic_tag)"),
         SimulationTime = duration,
-        OutputTimes = 0.02,
+        OutputTimes = 0.005,
         OutputVariables = ["Velocity", "Pressure", "Density"],
         Periodicity = PeriodicBox{Dimensions}((0.0, 0.0), (L, L)),
         GPUDoublePosition = true,
@@ -131,7 +229,7 @@ let
     )
 
     SimViscosity = isfinite(Re) ? Laminar(ν₀ = ν) : ZeroViscosity()
-    SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
+    SimDensityDiffusion = AntuonoDensityDiffusion()
     SimMeasurements = MeasurementConfig(
         pressure_probes = [MeasurementProbe("center", (0.5 * L, 0.5 * L))],
     )
@@ -186,7 +284,7 @@ let
     p_rel_err = Float64[]
     for (f, t) in enumerate(times)
         F = isfinite(Re) ? exp(-8 * π^2 * (ν / (U0 * L)) * (U0 * t / L)) : 1.0
-        push!(ke_exact, 0.25 * U0^2 * F^2 * (1.0 - (weakly_compressible_ic ? 5.0 * ε * F^2 / 8.0 : 0.0)))
+        push!(ke_exact, 0.25 * U0^2 * F^2 * (1.0 - (weakly_compressible_ic ? ε * F^2 / 4.0 : 0.0)))
         _, p_ex = tg_state(0.5, 0.5, t)
         p_nd_ex = p_ex / (ρ0 * U0^2)
         p_nd_sim = p_center_sim[f] / (ρ0 * U0^2)

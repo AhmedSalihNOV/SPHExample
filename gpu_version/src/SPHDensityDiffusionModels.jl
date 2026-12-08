@@ -15,6 +15,7 @@ export  SPHDensityDiffusion,
         TaylorComplexDensityDiffusion,
         FourtakasDensityDiffusion,
         TaylorFourtakasDensityDiffusion,
+        AntuonoDensityDiffusion,
         AbstractFourtakasDiffusion,
         AbstractComplexDiffusion,
         compute_density_diffusion
@@ -422,6 +423,74 @@ end
     contraction = -(T(2) * ((ρb - ρa) - ρᵢⱼᴴ) * inverse_distance) * (radial_factor * d²)
     value = δᵩ * kernel.h * c₀ * (m₀ * ρb⁻¹) * contraction
     Dᵢ = both_fluid ? value : zero(T)
+    return Dᵢ, -Dᵢ
+end
+
+#---------------------------------------------------------------
+# Antuono et al. (2010, 2012) renormalized-gradient δ-SPH diffusion
+#---------------------------------------------------------------
+"""
+    AntuonoDensityDiffusion()
+
+Antuono et al. (2010, 2012) renormalized-gradient δ-SPH density diffusion.
+Uses the MLS-renormalized density gradient `⟨∇ρ⟩ᵢᴸ = Bᵢ⁻¹ ∑ⱼ (ρⱼ - ρᵢ) ∇ᵢWᵢⱼ Vⱼ`
+(computed in a fluid-only pre-pass before each interaction evaluation) in the
+diffusive flux
+
+    ψᵢⱼ = 2 [(ρⱼ - ρᵢ) - ½ (⟨∇ρ⟩ᵢᴸ + ⟨∇ρ⟩ⱼᴸ) · (xⱼ - xᵢ)] (xⱼ - xᵢ) / (|xⱼ - xᵢ|² + η²)
+
+Because linear and smooth quadratic density profiles cancel identically in the
+bracketed term, `AntuonoDensityDiffusion()` damps high-frequency acoustic noise
+at fourth order (`O(h² ∇⁴ρ)`) without diffusing smooth physical pressure fields
+or hydrostatic stratification. Acts on fluid–fluid pairs and falls back to
+`⟨∇ρ⟩ᵢᴸ = 0` for isolated/under-resolved particles where `Bᵢ` is ill-conditioned
+(`λ_min(Bᵢ) < 0.1`).
+
+References:
+- Antuono, Colagrossi, Marrone & Molteni (2010), *Comput. Phys. Commun.* 181(3): 532–549.
+- Antuono, Colagrossi & Marrone (2012), *Comput. Phys. Commun.* 183(12): 2570–2580.
+"""
+struct AntuonoDensityDiffusion <: SPHDensityDiffusion end
+
+@inline function antuono_density_diffusion(
+        ::AntuonoDensityDiffusion, kernel, constants, xᵢⱼ, ∇ᵢWᵢⱼ, d²,
+        ρᵢ, ρⱼ, ρⱼ⁻¹, grad_ρᵢ, grad_ρⱼ,
+        inverse_distance = one(eltype(ρᵢ)) / (d² + kernel.η²),
+        ::Val{UnitMass} = Val(false)) where {UnitMass}
+    T = typeof(ρᵢ)
+    # xᵢⱼ = xᵢ - xⱼ = -(xⱼ - xᵢ), so -(1/2)(⟨∇ρ⟩ᵢᴸ + ⟨∇ρ⟩ⱼᴸ)·(xⱼ - xᵢ) = +(1/2)(⟨∇ρ⟩ᵢᴸ + ⟨∇ρ⟩ⱼᴸ)·xᵢⱼ.
+    corr_diff = (ρⱼ - ρᵢ) + T(0.5) * dot(grad_ρᵢ + grad_ρⱼ, xᵢⱼ)
+    ψᵢⱼ = (T(-2) * corr_diff) * xᵢⱼ * inverse_distance
+    vol_j = UnitMass ? ρⱼ⁻¹ : (constants.m₀ * ρⱼ⁻¹)
+    return (constants.δᵩ * (kernel.h * constants.c₀)) * vol_j * dot(ψᵢⱼ, ∇ᵢWᵢⱼ)
+end
+
+@inline function antuono_radial_density_diffusion(
+        ::AntuonoDensityDiffusion, kernel, constants, xᵢⱼ, d²,
+        ρᵢ, ρⱼ, ρⱼ⁻¹, grad_ρᵢ, grad_ρⱼ, radial_factor,
+        inverse_distance = one(eltype(ρᵢ)) / (d² + kernel.η²),
+        ::Val{UnitMass} = Val(false)) where {UnitMass}
+    T = typeof(ρᵢ)
+    neg_corr_diff = (ρᵢ - ρⱼ) - T(0.5) * dot(grad_ρᵢ + grad_ρⱼ, xᵢⱼ)
+    coeff = UnitMass ? ((T(2) * constants.δᵩ) * (kernel.h * constants.c₀)) :
+                       (((T(2) * constants.δᵩ) * (kernel.h * constants.c₀)) * constants.m₀)
+    return coeff * ((neg_corr_diff * inverse_distance) * (radial_factor * d²) * ρⱼ⁻¹)
+end
+
+Base.@propagate_inbounds function compute_density_diffusion(
+        model::AntuonoDensityDiffusion, SimKernel, SimConstants, SimParticles,
+        xᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j, ParticleType,
+        invdᵢⱼ²η² = one(eltype(ρᵢ)) / (d² + SimKernel.η²))
+    both_fluid = linear_diffusion_fluid_pair(ParticleType, i, j)
+    both_fluid || return zero(d²), zero(d²)
+    if hasproperty(SimParticles, :DensityGradient) && SimParticles.DensityGradient !== nothing
+        gᵢ = SimParticles.DensityGradient[i]
+        gⱼ = SimParticles.DensityGradient[j]
+    else
+        gᵢ = zero(xᵢⱼ)
+        gⱼ = zero(xᵢⱼ)
+    end
+    Dᵢ = antuono_density_diffusion(model, SimKernel, SimConstants, xᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρⱼ⁻¹, gᵢ, gⱼ, invdᵢⱼ²η²)
     return Dᵢ, -Dᵢ
 end
 

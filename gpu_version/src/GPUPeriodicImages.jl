@@ -1,5 +1,5 @@
 # Dense, cell-sorted periodic sources. Only the original targets are integrated.
-mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV}
+mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV,DG}
     raw::A
     sorted::A
     tags::CuVector{Int32}
@@ -12,6 +12,7 @@ mutable struct PeriodicImageWorkspace{A,C,P,O,IC,OV}
     order::O
     inverse_density::IC
     pressure::IC
+    density_gradient::DG
     zero_overflow::OV
     cl::C
     initialized::Bool
@@ -19,7 +20,7 @@ end
 
 function PeriodicImageWorkspace{D,T,TP}(n; reach=1, x_reach=reach, max_cells=50_000_000, deterministic=true,
         preserve_pair_order=false, cache_fields=false, partitioned=false, pack_vel_rho=false, pack_position=false,
-        image_factor=2, shift_velocity=false) where {D,T,TP}
+        image_factor=2, shift_velocity=false, density_gradient=false) where {D,T,TP}
     cap = image_factor * n
     0 < cap <= GPUCellGrid.CELL_INDEX_LIMIT || throw(ArgumentError("Periodic source capacity exceeds Int32 indexing"))
     use_vr = pack_vel_rho && D == 3 && T === Float32
@@ -41,12 +42,14 @@ function PeriodicImageWorkspace{D,T,TP}(n; reach=1, x_reach=reach, max_cells=50_
     raw, sorted = arrays(), arrays()
     cl = CellListWorkspace{D,TP}(cap; reach, x_reach, max_cells, deterministic, partitioned)
     pairs = TP === T ? nothing : CuVector{PosCell{D,T}}(undef, cap)
+    dg = density_gradient ? CUDA.zeros(SVector{D,T}, cap) : nothing
     return PeriodicImageWorkspace(raw,sorted,CuVector{Int32}(undef,cap),CuVector{Int32}(undef,n),
         CuVector{Int32}(undef,cap),pairs,
         CuArray(Int32[n]),CUDA.zeros(Int32,1),CUDA.zeros(Int32,1),
         preserve_pair_order ? (; owners=CuVector{Int32}(undef,cap), cells=CuVector{Int32}(undef,cap)) : nothing,
         cache_fields ? CuVector{T}(undef,cap) : nothing,
         cache_fields ? CuVector{T}(undef,cap) : nothing,
+        dg,
         CUDA.zeros(UInt32,2),cl,false)
 end
 
@@ -511,5 +514,26 @@ function build_periodic_images!(images,x,v,rho,types,periodicity,scheme,kernel;
         images.cells,images.targets,images.raw,images.tags,cl.Perm,cl.CellIDScratch,images.count,
         grid,cell_size(grid,kernel.H),Int32(n),Int32(capacity),images.order,original_cells,
         images.inverse_density,images.pressure,constants,step)
+    return nothing
+end
+
+function periodic_density_gradient_kernel!(dst, src, tags, perm, count, n::Int32, capacity::Int32, step)
+    step_active(step) || return nothing
+    i = thread_index()
+    @inbounds if i <= capacity && i <= count[1]
+        tag = tags[perm[i]]
+        owner = tag > n ? mod1(tag, n) : tag
+        dst[i] = src[owner]
+    end
+    return nothing
+end
+
+function gather_periodic_density_gradient!(images, src, n::Integer, step)
+    dst = images.density_gradient
+    dst === nothing && throw(ArgumentError("PeriodicImageWorkspace density_gradient buffer was not allocated; allocate with density_gradient = true"))
+    capacity = length(images.tags)
+    threads = 256
+    @cuda threads=threads blocks=cld(capacity, threads) periodic_density_gradient_kernel!(
+        dst, src, images.tags, images.cl.Perm, images.count, Int32(n), Int32(capacity), step)
     return nothing
 end

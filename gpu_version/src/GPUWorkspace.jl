@@ -78,16 +78,18 @@ end
 workspace_modes(::SimulationMetaData{D,T,S,K,B}) where {D,T,S,K,B} =
     S === NoShifting && B in (NoMDBC, SimpleMDBC)
 
-function workspace_signature(host, meta::SimulationMetaData{D,T,S,K,B}, kernel, scheme) where {D,T,S,K,B}
+function workspace_signature(host, meta::SimulationMetaData{D,T,S,K,B}, kernel, scheme,
+                             diffusion = ZeroDensityDiffusion()) where {D,T,S,K,B}
     compact = meta.GPUCompactBuffers
     ghosts = !compact || B !== NoMDBC
     owners = ghosts && hasproperty(host, :GhostPoints) ? findall(!iszero, host.GhostPoints) : Int[]
-    config = effective_configuration(meta, kernel, ZeroDensityDiffusion(), ArtificialViscosity(); particle_count = length(host))
+    config = effective_configuration(meta, kernel, diffusion, ArtificialViscosity(); particle_count = length(host))
     return (; device = CUDA.device(), context = CUDA.context(), host_type = typeof(host), metadata_type = typeof(meta),
         count = length(host), position_type = position_float_type(meta), origin_shift = meta.GPUOriginShift, kernel_type = typeof(kernel),
         id_type = compact ? metadata_storage_type(Int32, Int, host.ID) : Int,
         group_type = compact ? group_marker_storage_type(host.GroupMarker, UInt) : UInt,
         ghost_count = length(owners), compact, cache = meta.GPUCacheInteractionFields,
+        antuono_diffusion = diffusion isa AntuonoDensityDiffusion,
         fuse_predictor = config.effective.fuse_predictor && B === NoMDBC &&
             (scheme isa SymplecticTimeStepping || scheme isa RK4TimeStepping),
         fuse_corrector = config.effective.fuse_corrector,

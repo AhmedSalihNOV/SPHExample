@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPHExampleGPU · Live WebGPU Viewer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Header Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot" id="connDot"></span>
+          <span class="brand-name">SPHExampleGPU</span>
+          <span class="brand-tag">WebGPU Live</span>
+        </div>
+        <div class="sim-title-wrap">
+          <span id="simName" class="sim-name">Waiting for simulation…</span>
+          <span id="dimBadge" class="pill pill-dim">--</span>
+          <span id="statusBadge" class="pill pill-idle">Idle</span>
+        </div>
+      </div>
+
+      <div class="topbar-center">
+        <div class="progress-wrap">
+          <div class="progress-meta">
+            <span id="timeLabel" class="mono">t = 0.0000 / 0.0000 s</span>
+            <span id="progressPct" class="mono muted">0.0%</span>
+            <span id="etaLabel" class="mono muted">ETA --</span>
+          </div>
+          <div class="progress-track">
+            <div id="progressBar" class="progress-fill" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div class="adapter-badge" id="adapterBadge" title="Active WebGPU graphics adapter">
+          <span class="adapter-label">WebGPU</span>
+          <span id="adapterName" class="mono">Initializing…</span>
+        </div>
+        <button id="btnScreenshot" class="btn btn-ghost" title="Save PNG screenshot (P)">Snapshot</button>
+        <button id="btnToggleLeft" class="btn btn-ghost active" title="Toggle Controls Panel">Controls</button>
+        <button id="btnToggleRight" class="btn btn-ghost active" title="Toggle Telemetry & Metadata">Telemetry</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Panel: Rendering, Colormap, Slice & Zero-Slowdown GPU Budget -->
+      <aside id="leftPanel" class="sidebar sidebar-left">
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Color &amp; Field</h3>
+            <button id="btnAutoRange" class="btn-mini" title="Auto-fit color range to current fluid particles">Auto</button>
+          </div>
+          <div class="field-grid">
+            <label class="ctrl-row">
+              <span>Field</span>
+              <select id="selColorField">
+                <option value="0" selected>Speed ‖v‖ (m/s)</option>
+                <option value="1">Pressure P (Pa)</option>
+                <option value="2">Density ρ (kg/m³)</option>
+                <option value="3">Velocity X (m/s)</option>
+                <option value="4">Velocity Y (m/s)</option>
+                <option value="5">Velocity Z (m/s)</option>
+                <option value="6">Elevation (m)</option>
+                <option value="7">Particle Type</option>
+                <option value="8">Group Marker</option>
+              </select>
+            </label>
+            <label class="ctrl-row">
+              <span>Colormap</span>
+              <select id="selColormap">
+                <option value="0" selected>Turbo</option>
+                <option value="1">Ocean</option>
+                <option value="2">Viridis</option>
+                <option value="3">Plasma</option>
+                <option value="4">Cool-Warm</option>
+                <option value="5">Inferno</option>
+              </select>
+            </label>
+            <div class="range-pair">
+              <label>
+                <span class="mini-label">Min</span>
+                <input id="inpMinVal" type="number" step="any" value="0" />
+              </label>
+              <label>
+                <span class="mini-label">Max</span>
+                <input id="inpMaxVal" type="number" step="any" value="3" />
+              </label>
+            </div>
+            <label class="check-row">
+              <input id="chkAutoScale" type="checkbox" checked />
+              <span>Continuous auto-range (fluid)</span>
+            </label>
+            <label class="check-row">
+              <input id="chkNeutralWalls" type="checkbox" checked />
+              <span>Keep Fixed walls neutral slate</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Particles &amp; Walls</h3>
+          </div>
+          <div class="field-grid">
+            <label class="slider-row">
+              <div class="slider-top"><span>Particle radius</span><span id="lblRadius" class="mono">0.62×dx</span></div>
+              <input id="sldRadius" type="range" min="0.2" max="1.6" step="0.02" value="0.62" />
+            </label>
+            <label class="ctrl-row">
+              <span>Fixed walls</span>
+              <select id="selWallMode">
+                <option value="solid" selected>Solid</option>
+                <option value="ghost">Ghost (Cutaway)</option>
+                <option value="hidden">Hidden</option>
+              </select>
+            </label>
+            <div class="type-toggles">
+              <label class="type-chip"><input id="chkType1" type="checkbox" checked /><i class="swatch sw-fluid"></i>Fluid</label>
+              <label class="type-chip"><input id="chkType2" type="checkbox" checked /><i class="swatch sw-fixed"></i>Fixed</label>
+              <label class="type-chip"><input id="chkType3" type="checkbox" checked /><i class="swatch sw-moving"></i>Moving</label>
+              <label class="type-chip"><input id="chkType4" type="checkbox" checked /><i class="swatch sw-floating"></i>Floating</label>
+              <label class="type-chip"><input id="chkType5" type="checkbox" checked /><i class="swatch sw-frozen"></i>Frozen</label>
+            </div>
+            <label class="check-row">
+              <input id="chkShaded2D" type="checkbox" checked />
+              <span>2D subtle 2.5D disc shading</span>
+            </label>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Overlays &amp; Slice Box</h3>
+            <button id="btnResetSlice" class="btn-mini">Reset</button>
+          </div>
+          <div class="field-grid">
+            <div class="overlay-checks">
+              <label class="check-row"><input id="chkShowBbox" type="checkbox" checked /><span>Domain box &amp; axes</span></label>
+              <label class="check-row"><input id="chkShowFloor" type="checkbox" checked /><span>Reference grid</span></label>
+              <label class="check-row"><input id="chkShowDamping" type="checkbox" checked /><span>Damping / Flow zones</span></label>
+              <label class="check-row"><input id="chkShowFloating" type="checkbox" checked /><span>Floating centers &amp; forces</span></label>
+              <label class="check-row"><input id="chkShowCells" type="checkbox" /><span>Live SPH occupied cells</span></label>
+            </div>
+            <label class="check-row">
+              <input id="chkSliceEnable" type="checkbox" />
+              <span>Enable axis slice / cutaway</span>
+            </label>
+            <div id="sliceControls" class="slice-controls disabled">
+              <div class="slice-axis">
+                <span class="mono">X</span>
+                <input id="sldClipXMin" type="range" min="0" max="1" step="0.01" value="0" />
+                <input id="sldClipXMax" type="range" min="0" max="1" step="0.01" value="1" />
+              </div>
+              <div class="slice-axis">
+                <span class="mono">Y</span>
+                <input id="sldClipYMin" type="range" min="0" max="1" step="0.01" value="0" />
+                <input id="sldClipYMax" type="range" min="0" max="1" step="0.01" value="1" />
+              </div>
+              <div class="slice-axis" id="sliceAxisZ">
+                <span class="mono">Z</span>
+                <input id="sldClipZMin" type="range" min="0" max="1" step="0.01" value="0" />
+                <input id="sldClipZMax" type="range" min="0" max="1" step="0.01" value="1" />
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Zero-Slowdown Budget</h3>
+          </div>
+          <div class="field-grid">
+            <label class="ctrl-row" title="Prefer low-power iGPU so discrete NVIDIA GPU stays 100% free for CUDA">
+              <span>WebGPU GPU</span>
+              <select id="selPowerPref">
+                <option value="low-power" selected>Low-Power (iGPU first)</option>
+                <option value="high-performance">High-Perf (dGPU)</option>
+              </select>
+            </label>
+            <label class="ctrl-row" title="Controls how often WebGPU submits draw calls during live streaming">
+              <span>Render mode</span>
+              <select id="selRenderMode">
+                <option value="on-frame" selected>On New Frame (0% idle)</option>
+                <option value="10">Eco 10 Hz cap</option>
+                <option value="20">Balanced 20 Hz cap</option>
+                <option value="60">Smooth 60 Hz cap</option>
+                <option value="telemetry-only">Telemetry Only (Pause GPU)</option>
+              </select>
+            </label>
+            <label class="ctrl-row" title="Maximum frames/sec pushed by Julia background task">
+              <span>Server push</span>
+              <select id="selMaxFps">
+                <option value="5">5 Hz</option>
+                <option value="10">10 Hz</option>
+                <option value="15">15 Hz</option>
+                <option value="20" selected>20 Hz</option>
+                <option value="30">30 Hz</option>
+                <option value="60">60 Hz</option>
+              </select>
+            </label>
+            <label class="ctrl-row" title="Deterministic uniform stride for previewing million-particle runs">
+              <span>Preview cap</span>
+              <select id="selMaxParticles">
+                <option value="0" selected>All particles</option>
+                <option value="100000">100k preview</option>
+                <option value="250000">250k preview</option>
+                <option value="500000">500k preview</option>
+              </select>
+            </label>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Viewport: WebGPU Canvas + Floating Camera HUD + Colorbar + Timeline -->
+      <section class="viewport-wrap">
+        <canvas id="gpuCanvas"></canvas>
+
+        <!-- WebGPU Error / Empty Overlay -->
+        <div id="viewportBanner" class="viewport-banner hidden">
+          <div class="banner-card">
+            <h2 id="bannerTitle">Initializing WebGPU…</h2>
+            <p id="bannerText">Connecting to SPHExampleGPU live server.</p>
+          </div>
+        </div>
+
+        <!-- Floating Top HUD Row (never overlaps on narrow viewports) -->
+        <div class="hud-top-row">
+          <div class="hud-toolbar">
+            <button id="btnCamFit" class="hud-btn" title="Fit domain (F)">Fit</button>
+            <button id="btnCamFront" class="hud-btn" title="Front view (X-Z)">Front</button>
+            <button id="btnCamSide" class="hud-btn" title="Side view (Y-Z)">Side</button>
+            <button id="btnCamTop" class="hud-btn" title="Top view (X-Y)">Top</button>
+            <button id="btnCamIso" class="hud-btn" title="Isometric 3D view">Iso</button>
+          </div>
+
+          <div class="hud-stats mono">
+            <span id="hudParticles">0 pts</span>
+            <span class="sep">·</span>
+            <span id="hudRenderMs">0.0 ms GPU</span>
+            <span class="sep">·</span>
+            <span id="hudLatency">-- ms WS</span>
+            <span class="sep">·</span>
+            <span id="hudDropped">0 skipped</span>
+          </div>
+        </div>
+
+        <!-- Colorbar Legend (Bottom-Right of Viewport) -->
+        <div id="colorbarWrap" class="colorbar-card">
+          <div class="colorbar-title" id="cbTitle">Speed ‖v‖ (m/s)</div>
+          <div class="colorbar-body">
+            <canvas id="cbCanvas" width="16" height="148"></canvas>
+            <div class="colorbar-ticks mono">
+              <span id="cbMax">3.00</span>
+              <span id="cbMid">1.50</span>
+              <span id="cbMin">0.00</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Hint Pill (Bottom-Left above timeline) -->
+        <div class="hud-hint" id="hudHint">
+          LMB: Orbit (3D) / Pan (2D) · RMB / Shift+Drag: Pan · Wheel: Zoom · Space: Live/Pause · F: Fit
+        </div>
+
+        <!-- Bottom Live / Scrub Ring-Buffer Timeline -->
+        <div class="timeline-bar">
+          <button id="btnLiveFollow" class="btn btn-live active" title="Follow incoming live frames (Space)">● LIVE</button>
+          <button id="btnStepPrev" class="btn-icon" title="Previous buffered frame">◀</button>
+          <button id="btnStepNext" class="btn-icon" title="Next buffered frame">▶</button>
+          <input id="sldTimeline" type="range" min="0" max="0" value="0" />
+          <span id="lblTimeline" class="mono timeline-label">Frame 0 / 0</span>
+        </div>
+      </section>
+
+      <!-- Right Panel: Live KPIs, Sparklines, Floating Bodies & Metadata Inspector -->
+      <aside id="rightPanel" class="sidebar sidebar-right">
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Live Solver Telemetry</h3>
+            <span id="execPathBadge" class="pill pill-exec">--</span>
+          </div>
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Iteration</div>
+              <div class="kpi-val mono" id="kpiIter">0</div>
+              <div class="kpi-sub mono" id="kpiStepsSec">-- steps/s</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Timestep Δt</div>
+              <div class="kpi-val mono" id="kpiDt">--</div>
+              <div class="kpi-sub mono" id="kpiMeanDt">mean --</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Throughput</div>
+              <div class="kpi-val mono" id="kpiMps">--</div>
+              <div class="kpi-sub mono" id="kpiMsStep">-- ms/step</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Cell Grid</div>
+              <div class="kpi-val mono" id="kpiRebuilds">0 rebuilds</div>
+              <div class="kpi-sub mono" id="kpiGridDims">dims --</div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Real-Time Trends</h3>
+            <button id="btnClearCharts" class="btn-mini">Clear</button>
+          </div>
+          <div class="charts-grid">
+            <div class="chart-card">
+              <div class="chart-head"><span>Timestep Δt (s)</span><span id="chDtVal" class="mono">--</span></div>
+              <canvas id="chDt" width="260" height="58"></canvas>
+            </div>
+            <div class="chart-card">
+              <div class="chart-head"><span>Throughput (M p-step/s)</span><span id="chMpsVal" class="mono">--</span></div>
+              <canvas id="chMps" width="260" height="58"></canvas>
+            </div>
+            <div class="chart-card">
+              <div class="chart-head"><span>Max Fluid Speed (m/s)</span><span id="chSpdVal" class="mono">--</span></div>
+              <canvas id="chSpd" width="260" height="58"></canvas>
+            </div>
+            <div class="chart-card">
+              <div class="chart-head"><span>Fluid Pressure Range (kPa)</span><span id="chPrsVal" class="mono">--</span></div>
+              <canvas id="chPrs" width="260" height="58"></canvas>
+            </div>
+          </div>
+        </section>
+
+        <section id="floatingSection" class="panel-section hidden">
+          <div class="section-header">
+            <h3>Floating Bodies</h3>
+          </div>
+          <div id="floatingList" class="floating-list mono"></div>
+        </section>
+
+        <section class="panel-section meta-section">
+          <div class="section-header">
+            <h3>Simulation Metadata</h3>
+          </div>
+          <div class="tabs">
+            <button class="tab active" data-tab="physics">Physics</button>
+            <button class="tab" data-tab="gpu">GPU Config</button>
+            <button class="tab" data-tab="geom">Geometry</button>
+            <button class="tab" data-tab="mem">Memory</button>
+          </div>
+          <div id="tab-physics" class="tab-body active">
+            <dl id="metaPhysics" class="kv-list mono"></dl>
+          </div>
+          <div id="tab-gpu" class="tab-body">
+            <dl id="metaGpu" class="kv-list mono"></dl>
+          </div>
+          <div id="tab-geom" class="tab-body">
+            <div id="metaGeom" class="geom-list mono"></div>
+          </div>
+          <div id="tab-mem" class="tab-body">
+            <dl id="metaMem" class="kv-list mono"></dl>
+          </div>
+        </section>
+      </aside>
+    </main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

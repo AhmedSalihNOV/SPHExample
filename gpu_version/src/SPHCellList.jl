@@ -53,6 +53,7 @@ using ..GPUPairwiseTimesteps: PairSignalPartials, predictor_reset_signal
 using ..GPUConfiguration: effective_configuration, configuration_snapshot, log_effective_configuration
 using ..GPUFloating
 using ..OpenBoundaries
+using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_download_frame!, publish_telemetry!, end_simulation!
 using ..Constraints: RigidBodyDynamics
 using ..SimulationResults: SimulationResult
 
@@ -1068,7 +1069,13 @@ struct OutputFrameJob{D}
     counter::Int
     time::Float64
     grid::CellGrid{D}
+    dt::Float64
+    wall_time::Float64
+    iteration::Int
 end
+
+OutputFrameJob{D}(download::OutputDownload{D}, counter::Int, time::Float64, grid::CellGrid{D}) where {D} =
+    OutputFrameJob{D}(download, counter, time, grid, 0.0, 0.0, 0)
 
 struct _TaskRunner
     f::Any
@@ -4165,6 +4172,7 @@ mutable struct _RunOutputState
     output_workers_stopped::Bool
     output_streams_closed::Bool
     output_finalized::Bool
+    live_viewer::Union{Nothing, LiveViewer}
     _RunOutputState() = new()
 end
 
@@ -4203,6 +4211,33 @@ function _run_enqueue_frame!(os::_RunOutputState, @nospecialize(dl))
         async_output = os.SimMetaData.GPUAsyncOutput)
 end
 
+@inline function _live_publish_collector!(os::_RunOutputState, @nospecialize(dl), @nospecialize(job::OutputFrameJob))
+    lv = os.live_viewer
+    lv === nothing && return nothing
+    publish_download_frame!(lv, dl, job.counter, job.time, job.dt, job.wall_time, job.iteration;
+        export_scale = os.export_scale)
+    st = os.state
+    cl = os.cl
+    exec_path = st.graph_batches > 0 ? (st.direct_batches > 0 ? :mixed : :cuda_graph) :
+        (st.direct_batches > 0 ? :direct : :not_run)
+    publish_telemetry!(lv;
+        frame = job.counter,
+        iteration = job.iteration,
+        sim_time = job.time,
+        dt = job.dt,
+        wall_time = job.wall_time,
+        cell_list_rebuilds = cl.nrebuilds,
+        grid_dims = cl.grid.dims,
+        frozen_particles = cl.frozen_total,
+        readbacks = st.readbacks,
+        captured_graphs = length(st.graphs),
+        execution_path = exec_path,
+        floating_state = dl.floating,
+        floating_markers = os.floating_markers,
+        origin = dl.origin)
+    return nothing
+end
+
 function _run_write_frame!(os::_RunOutputState, @nospecialize(job::OutputFrameJob))
     t0 = time()
     dl = job.download
@@ -4211,6 +4246,7 @@ function _run_write_frame!(os::_RunOutputState, @nospecialize(job::OutputFrameJo
     Dimensions = os.Dimensions
     if !SimMetaData.GPUAsyncOutput
         CUDA.synchronize(dl.event)
+        _live_publish_collector!(os, dl, job)
     end
     UniqueCells = if os.measurement_fields === nothing && isempty(dl.cid)
         CartesianIndex{Dimensions}[]
@@ -4257,9 +4293,10 @@ function _run_collector_task!(os::_RunOutputState)
         for job in os.jobs
             frame = acquire_output_frame!(os.host_frames)
             collect_download!(frame, job.download; export_scale = os.export_scale)
+            _live_publish_collector!(os, job.download, job)
             os.direct_writer_slabs && os.output.stage_particles(job.download)
             put!(os.free, job.download)
-            put!(os.ready, OutputFrameJob{D}(frame, job.counter, job.time, job.grid))
+            put!(os.ready, OutputFrameJob{D}(frame, job.counter, job.time, job.grid, job.dt, job.wall_time, job.iteration))
         end
     finally
         close(os.ready)
@@ -4396,6 +4433,7 @@ mutable struct _RunSimArgs
     SimRotation::Union{Nothing, RotationMotion}
     SimMotion::Union{Nothing, PrescribedMotion, MotionSystem}
     ParaviewPressureRange::Any; SimL2Policy::Union{Nothing, L2AccessPolicy}
+    SimLiveViewer::Union{Nothing, LiveViewer}
     _RunSimArgs() = new()
 end
 
@@ -4423,6 +4461,7 @@ function run_simulation!(; SimWorkspace = nothing, SimGeometry::AbstractVector,
     SimMotion::Union{Nothing,PrescribedMotion,MotionSystem} = nothing,
     ParaviewPressureRange = nothing,
     SimL2Policy::Union{Nothing, L2AccessPolicy} = nothing,
+    SimLiveViewer::Union{Nothing, LiveViewer} = nothing,
     )
     a = _RunSimArgs()
     a.SimWorkspace = SimWorkspace; a.SimGeometry = SimGeometry; a.SimMetaData = SimMetaData
@@ -4436,6 +4475,7 @@ function run_simulation!(; SimWorkspace = nothing, SimGeometry::AbstractVector,
     a.SimStateSampling = SimStateSampling; a.SimOutputClipTimes = SimOutputClipTimes
     a.SimRotation = SimRotation; a.SimMotion = SimMotion
     a.ParaviewPressureRange = ParaviewPressureRange; a.SimL2Policy = SimL2Policy
+    a.SimLiveViewer = SimLiveViewer
     return _run_simulation_body!(a)
 end
 
@@ -4444,7 +4484,7 @@ end
        SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath, SimMeasurements,
        SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping, SimDivergenceCleaning,
        SimDensityObserver, SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion,
-       ParaviewPressureRange, SimL2Policy) = a
+       ParaviewPressureRange, SimL2Policy, SimLiveViewer) = a
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     SimGeometry isa Vector{SPHGeometry{Dimensions, FloatType}} ||
         throw(MethodError(run_simulation!, (SimGeometry, SimMetaData)))
@@ -4962,6 +5002,7 @@ end
     os.output_workers_stopped = false
     os.output_streams_closed = false
     os.output_finalized = false
+    os.live_viewer = SimLiveViewer
     has_floating && _run_log_floating!(os, SimMetaData.TotalTime, initial_floating)
 
     # Two pinned download buffers feed a collector, which copies completed
@@ -5030,6 +5071,13 @@ end
     SimMetaData.OutputIterationCounter = 1
     output.save_particles(SimMetaData.OutputIterationCounter; body_state = initial_floating)
     output.save_grid(SimMetaData.OutputIterationCounter, CartesianIndex{Dimensions}[], SimParticles)
+    if SimLiveViewer !== nothing
+        begin_simulation!(SimLiveViewer, SimGeometry, SimMetaData, SimConstants, SimKernel,
+            SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping;
+            configuration = state.configuration, gpu_buffers, output_memory,
+            damping, paraview_pressure_range, initial_floating, floating_markers,
+            output_vars = output.variable_names)
+    end
 
     free    = Channel{OutputDownload{Dimensions}}(length(staging))
     jobs    = Channel{OutputFrameJob{Dimensions}}(length(staging))
@@ -5177,7 +5225,10 @@ end
                     _run_enqueue_frame!(os, staged)
                 end
                 grid_due_now && advance_grid_export!(grid_schedule, Float64(t_out))
-                job = OutputFrameJob{Dimensions}(dl, counter, Float64(t_out), grid)
+                job = OutputFrameJob{Dimensions}(dl, counter, Float64(t_out), grid,
+                    Float64(SimMetaData.CurrentTimeStep),
+                    SimulationLoggerConfiguration.elapsed_wall_time(SimLogger),
+                    Int(SimMetaData.Iteration))
                 if SimMetaData.GPUAsyncOutput
                     put!(jobs, job)
                 else
@@ -5267,6 +5318,14 @@ end
     SimWorkspace === nothing || (run_diagnostics = merge(run_diagnostics, (; workspace_reused)))
     termination_reason = run_status == "finished" ? :completed : :interrupted
     result = SimulationResult(final_state, performance, run_diagnostics, termination_reason, configuration_snapshot(state))
+    if SimLiveViewer !== nothing
+        end_simulation!(SimLiveViewer, run_status == "finished" ? "completed" : run_status,
+            SimParticles, performance, run_diagnostics, result.configuration, gpu_buffers, output_memory;
+            final_time = Float64(SimMetaData.TotalTime),
+            final_iteration = Int(SimMetaData.Iteration),
+            final_dt = Float64(SimMetaData.CurrentTimeStep),
+            final_frame = Int(os.output_frames))
+    end
     if SimWorkspace !== nothing
         # Captures also contain per-run auxiliary arguments. Retain only core
         # storage between runs, after reporting this run's observed graph count.

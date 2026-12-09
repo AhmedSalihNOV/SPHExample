@@ -47,6 +47,7 @@ module SPHExampleGPU
         "GPUFloating.jl",
         "SimulationResults.jl",
         "SimulationReports.jl",
+        "LiveViewer.jl",
         "SPHCellList.jl",
         "ParticleGenerator.jl",
         "VariableResolution.jl",
@@ -172,6 +173,9 @@ module SPHExampleGPU
 
     using .SimulationReports
     export write_simulation_report
+
+    using .LiveViewerModule
+    export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_viewer_stats
 
     using .PolygonDrawing
     export polygon, triangle, rectangle, square, regular_polygon, circle, arc,

@@ -5269,6 +5269,102 @@ Pair-level algebra, graph/fallback behavior and boundary tests run with:
 julia --project=. -t 4,0 test/radial_interactions.jl
 ```
 
+## Live WebGPU Visualization
+
+`SPHExampleGPU` includes an opt-in, browser-based **WebGPU** live visualization
+application ([LiveViewer.jl](src/LiveViewer.jl) and [web/](web/)) for inspecting
+2D and 3D particle fields, occupied SPH search cells, damping/flow zones,
+floating-body telemetry, real-time solver trends, and full simulation metadata
+while a CUDA simulation runs — without adding external Julia or Node.js
+dependencies.
+
+### Usage
+
+Create a `LiveViewer` server and pass it to `RunSimulation` via `SimLiveViewer`:
+
+```julia
+using SPHExampleGPU
+
+viewer = LiveViewer(; port = 8088, open_browser = true, max_fps = 20.0)
+result = RunSimulation(
+    SimGeometry = SimulationGeometry,
+    SimMetaData = SimMetaData,
+    SimConstants = SimConstants,
+    SimKernel = SimKernel,
+    SimLogger = SimLogger,
+    SimParticles = SimParticles,
+    SimViscosity = SimViscosity,
+    SimDensityDiffusion = SimDensityDiffusion,
+    SimTimeStepping = SymplecticTimeStepping(),
+    SimLiveViewer = viewer,
+)
+# `keep_alive = true` (default) leaves the viewer open for post-run inspection
+# or sequential runs in the same browser tab. Call `close(viewer)` when done.
+close(viewer)
+```
+
+Or run the bundled interactive 3D / 2D demo from the repository root:
+
+```bash
+julia --project=gpu_version -t 1,1 gpu_version/example/LiveViewerDemo.jl
+# 2D mDBC dam break:
+SPH_LIVE_CASE=2d julia --project=gpu_version -t 1,1 gpu_version/example/LiveViewerDemo.jl
+```
+
+### Zero-slowdown design
+
+- **No extra CUDA work:** `LiveViewer` taps frames already copied to host memory
+  by the solver's asynchronous `OutputDownload` collector — adding zero extra
+  CUDA kernels, zero extra device synchronizations, and zero extra PCIe transfers.
+- **Wait-free triple-buffered binary mailbox:** Particle records are packed once
+  into pre-allocated 32-byte little-endian `SPHV` structs matching WGSL
+  `struct Particle` (zero per-frame heap allocations, zero JS parsing, direct
+  `device.queue.writeBuffer` upload). If the browser or network falls behind,
+  intermediate frames are dropped in the mailbox rather than stalling the solver
+  or HDF5 writer. When no browser tab is connected, the per-frame check is a
+  single atomic integer load.
+- **Zero idle WebGPU usage & iGPU offload:** The browser renders strictly on
+  demand (only when a new frame arrives or you interact with the camera/UI) and
+  defaults to `powerPreference = "low-power"` so dual-GPU laptops render WebGPU
+  on the integrated GPU while leaving the discrete NVIDIA GPU dedicated to CUDA.
+  Controls in the **Zero-Slowdown Budget** panel let you adjust render cadence
+  (`On New Frame`, `10/20/60 Hz`, or `Telemetry Only`), server push rate
+  (`5–60 Hz`), and preview particle striding live.
+
+### Visualization & telemetry features
+
+- **WebGPU 3D sphere impostors & 2D shaded discs** (4× MSAA, analytical sphere
+  normals with `@builtin(frag_depth)` depth sorting in 3D, Z-up 3D orbit/pan/zoom
+  and Y-up 2D orthographic pan/zoom).
+- **GPU-evaluated fields & colormaps:** Speed `‖v‖`, exact Tait/mDBC Pressure
+  `P`, Density `ρ`, velocity components, elevation, `ParticleType`, and
+  `GroupMarker` across 6 colormaps (`Turbo`, `Ocean`, `Viridis`, `Plasma`,
+  `Cool-Warm`, `Inferno`) with continuous or manual color ranging.
+- **Cutaway & overlays:** Solid / Bayer-dithered Ghost / Hidden walls, per-type
+  visibility toggles, 3D/2D axis slice box, domain bounds & reference grid,
+  damping/uniform-flow boxes, floating-body centers & velocity vectors, and
+  opt-in live instanced occupied SPH cell-grid wireframes (`ExportGridCells = true`).
+- **Live dashboard & scrubbing:** Progress/ETA bar, solver KPIs (`Iteration`,
+  `Δt`, `M particle-steps/s`, `ms/step`, cell-list rebuilds, grid dimensions,
+  CUDA graph execution path), 4 live sparklines (`Δt`, throughput, max fluid
+  speed, pressure), tabbed metadata inspector (`Physics`, `GPU Config`,
+  `Geometry`, `Memory`), PNG snapshots, and an in-browser frame ring buffer for
+  pausing and scrubbing recent frames without affecting the running solver.
+
+### Measured overhead
+
+Paired, warmed, alternating A/B runs (`benchmark/live_viewer.jl`, 5 rounds on an
+NVIDIA RTX A1000 Laptop GPU with a live WebGPU browser tab connected and
+rendering on the Intel iGPU at 20 Hz, `julia --project=gpu_version -t 1,1`):
+
+- **DamBreak3D** (`N = 171,496`, 3,518 steps, 75 rebuilds, 31 output frames):
+  median solver time **14,456 ms** baseline vs **14,556 ms** live (**+0.69%**,
+  within normal run-to-run variance) with identical step/rebuild/readback counts
+  and bitwise-identical particle positions.
+- **StillWedge2D** (`N = 3,027`, 8,503 steps, 2 rebuilds, 401 output frames):
+  median solver time **317.5 ms** baseline vs **328.6 ms** live (**+3.49%** on a
+  ~0.3 s run, range `-8.79%` to `+10.58%`) with bitwise-identical final states.
+
 ## Layout
 
 ```
@@ -5280,11 +5376,13 @@ gpu_version/
 │   ├── GPUCellGrid.jl                # dense grid, counting sort, reorder kernel, cell relative positions
 │   ├── GPUKernels.jl                 # interaction, mDBC, half/final step kernels
 │   ├── GPUFloating.jl                # floating rigid bodies: force sums, body update, rigid placement
+│   ├── LiveViewer.jl                 # zero-dependency HTTP/WebSocket live WebGPU streaming server
 │   ├── SPHCellList.jl                # device containers, time loop, RunSimulation
 │   ├── SPHMeasurements.jl            # output-time pressure, velocity and surface samples
 │   ├── PrecompileWorkload.jl         # tiny example runs cached at precompile time
 │   └── ...                           # unchanged host side files from src/
-├── example/              # GPU versions of the example scripts
+├── web/                  # browser-based WebGPU live viewer (HTML, CSS, WGSL, JS)
+├── example/              # GPU versions of the example scripts (including LiveViewerDemo.jl)
 ├── benchmark/            # CPU/GPU benchmark harness (shared case list)
 └── test/                 # unit tests and CPU vs GPU comparison
 ```
@@ -5327,6 +5425,14 @@ infinities, all-thread broadcast, shared-storage reuse, and generic fallback:
 
 ```bash
 julia --project=gpu_version gpu_version/test/reductions.jl
+```
+
+Run the focused checks for the WebGPU live viewer (HTTP asset serving, RFC 6455
+WebSocket handshake/control messages, 2D & 3D GPU streaming, origin-shift
+unshifting, grid-cell packets, late-join hydration, and exact solver parity):
+
+```bash
+julia --project=gpu_version -t 1,1 gpu_version/test/live_viewer.jl
 ```
 
 Compare warmed, alternating **complete solver runs** (including particle/grid

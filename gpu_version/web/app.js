@@ -1,0 +1,2022 @@
+// SPHExampleGPU Live WebGPU Application
+// Zero-parse binary frame upload, on-demand WebGPU rendering, 3D sphere impostors,
+// 2D anti-aliased discs, wireframe overlays, live sparklines & metadata inspector.
+
+const SPHV_MAGIC = 0x53504856;
+const SPHV_HEADER_BYTES = 96;
+const PARTICLE_STRIDE = 32;
+const GRID_CELL_STRIDE = 16;
+const UNIFORM_BYTES = 304;
+const MAX_RING_BYTES = 160 * 1024 * 1024; // Cap browser frame ring buffer to 160 MiB
+const MAX_RING_FRAMES = 90;
+
+const FIELD_META = [
+  { name: "Speed ‖v‖", unit: "m/s", short: "Speed ‖v‖ (m/s)" },
+  { name: "Pressure P", unit: "Pa", short: "Pressure P (Pa)" },
+  { name: "Density ρ", unit: "kg/m³", short: "Density ρ (kg/m³)" },
+  { name: "Velocity X", unit: "m/s", short: "Vel X (m/s)" },
+  { name: "Velocity Y", unit: "m/s", short: "Vel Y (m/s)" },
+  { name: "Velocity Z", unit: "m/s", short: "Vel Z (m/s)" },
+  { name: "Elevation", unit: "m", short: "Elevation (m)" },
+  { name: "Particle Type", unit: "", short: "Particle Type", categorical: true },
+  { name: "Group Marker", unit: "", short: "Group Marker", categorical: true },
+];
+
+// -----------------------------------------------------------------------------
+// Column-major 4x4 matrix math (WebGPU NDC Z in [0, 1])
+// -----------------------------------------------------------------------------
+function mat4Multiply(a, b) {
+  const out = new Float32Array(16);
+  for (let col = 0; col < 4; col++) {
+    const b0 = b[col * 4 + 0];
+    const b1 = b[col * 4 + 1];
+    const b2 = b[col * 4 + 2];
+    const b3 = b[col * 4 + 3];
+    out[col * 4 + 0] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+  }
+  return out;
+}
+
+function mat4LookAt(eye, target, up) {
+  let zx = eye[0] - target[0];
+  let zy = eye[1] - target[1];
+  let zz = eye[2] - target[2];
+  let len = Math.hypot(zx, zy, zz) || 1;
+  zx /= len; zy /= len; zz /= len;
+
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  len = Math.hypot(xx, xy, xz);
+  if (len < 1e-6) {
+    // Fallback up vector when looking straight down/up
+    xx = 1; xy = 0; xz = 0;
+  } else {
+    xx /= len; xy /= len; xz /= len;
+  }
+
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+
+  const out = new Float32Array(16);
+  out[0] = xx; out[4] = xy; out[8]  = xz; out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  out[1] = yx; out[5] = yy; out[9]  = yz; out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  out[2] = zx; out[6] = zy; out[10] = zz; out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  out[3] = 0;  out[7] = 0;  out[11] = 0;  out[15] = 1;
+  return out;
+}
+
+function mat4PerspectiveZO(fovRad, aspect, near, far) {
+  const f = 1.0 / Math.tan(fovRad * 0.5);
+  const nf = 1.0 / (near - far);
+  const out = new Float32Array(16);
+  out[0] = f / Math.max(aspect, 1e-4);
+  out[5] = f;
+  out[10] = far * nf;
+  out[11] = -1.0;
+  out[14] = far * near * nf;
+  return out;
+}
+
+function mat4OrthoZO(left, right, bottom, top, near, far) {
+  const lr = 1.0 / (left - right);
+  const bt = 1.0 / (bottom - top);
+  const nf = 1.0 / (near - far);
+  const out = new Float32Array(16);
+  out[0] = -2.0 * lr;
+  out[5] = -2.0 * bt;
+  out[10] = nf;
+  out[12] = (left + right) * lr;
+  out[13] = (top + bottom) * bt;
+  out[14] = near * nf;
+  out[15] = 1.0;
+  return out;
+}
+
+// -----------------------------------------------------------------------------
+// Colormap sampler in JS (matches shaders.wgsl for exact colorbar legend)
+// -----------------------------------------------------------------------------
+function mix3(a, b, t) {
+  return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+}
+
+function sampleColormapJS(id, tIn) {
+  const t = Math.max(0, Math.min(1, tIn));
+  if (id === 0) {
+    const r = Math.max(0, Math.min(1, 0.13572138 + t * (4.61539260 + t * (-42.66032258 + t * (132.13108234 + t * (-152.94239396 + t * 59.28637943))))));
+    const g = Math.max(0, Math.min(1, 0.09140261 + t * (2.19418839 + t * (4.84296658 + t * (-14.18503333 + t * (4.27729857 + t * 2.82956604))))));
+    const b = Math.max(0, Math.min(1, 0.10667330 + t * (12.64194608 + t * (-60.58204836 + t * (110.36276771 + t * (-89.90310912 + t * 27.34824973))))));
+    return [r, g, b];
+  }
+  const stops = {
+    1: [[0.03, 0.12, 0.30], [0.04, 0.34, 0.58], [0.08, 0.64, 0.78], [0.55, 0.89, 0.96], [0.96, 0.99, 1.00]],
+    2: [[0.267, 0.005, 0.329], [0.254, 0.265, 0.530], [0.164, 0.471, 0.558], [0.135, 0.659, 0.518], [0.478, 0.821, 0.318], [0.993, 0.906, 0.144]],
+    3: [[0.050, 0.030, 0.528], [0.417, 0.001, 0.658], [0.693, 0.165, 0.565], [0.881, 0.392, 0.383], [0.988, 0.653, 0.211], [0.940, 0.975, 0.131]],
+    4: [[0.230, 0.299, 0.754], [0.553, 0.690, 0.996], [0.865, 0.865, 0.865], [0.957, 0.604, 0.482], [0.706, 0.016, 0.150]],
+    5: [[0.001, 0.000, 0.014], [0.258, 0.039, 0.406], [0.578, 0.148, 0.404], [0.865, 0.317, 0.226], [0.988, 0.645, 0.040], [0.988, 0.998, 0.645]],
+  }[id] || [[0, 0, 0], [1, 1, 1]];
+  if (id === 1) {
+    if (t < 0.25) return mix3(stops[0], stops[1], t * 4);
+    if (t < 0.55) return mix3(stops[1], stops[2], (t - 0.25) / 0.30);
+    if (t < 0.85) return mix3(stops[2], stops[3], (t - 0.55) / 0.30);
+    return mix3(stops[3], stops[4], (t - 0.85) / 0.15);
+  }
+  const n = stops.length - 1;
+  const x = t * n;
+  const i = Math.min(n - 1, Math.floor(x));
+  return mix3(stops[i], stops[i + 1], x - i);
+}
+
+// -----------------------------------------------------------------------------
+// Crisp Canvas 2D Sparkline Chart
+// -----------------------------------------------------------------------------
+class SparklineChart {
+  constructor(canvas, color, fillColor, maxPoints = 180, clampZero = false) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.color = color;
+    this.fillColor = fillColor;
+    this.maxPoints = maxPoints;
+    this.clampZero = clampZero;
+    this.values = [];
+  }
+  push(val) {
+    if (!Number.isFinite(val)) return;
+    this.values.push(val);
+    if (this.values.length > this.maxPoints) {
+      this.values.shift();
+    }
+    this.draw();
+  }
+  clear() {
+    this.values.length = 0;
+    this.draw();
+  }
+  draw() {
+    const c = this.canvas;
+    const ctx = this.ctx;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = c.clientWidth || 260;
+    const h = c.clientHeight || 54;
+    if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+      c.width = Math.round(w * dpr);
+      c.height = Math.round(h * dpr);
+    }
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, w, h);
+
+    // Subtle baseline grid
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.10)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(0, h * 0.25); ctx.lineTo(w, h * 0.25);
+    ctx.moveTo(0, h * 0.75); ctx.lineTo(w, h * 0.75);
+    ctx.stroke();
+
+    const vals = this.values;
+    if (vals.length < 2) {
+      ctx.restore();
+      return;
+    }
+
+    let vmin = Infinity, vmax = -Infinity;
+    for (let i = 0; i < vals.length; i++) {
+      if (vals[i] < vmin) vmin = vals[i];
+      if (vals[i] > vmax) vmax = vals[i];
+    }
+    if (vmax - vmin < 1e-12) {
+      vmin = this.clampZero ? Math.max(0, vmin - 0.5) : vmin - 0.5;
+      vmax += 0.5;
+    } else {
+      const pad = (vmax - vmin) * 0.1;
+      vmin = this.clampZero ? Math.max(0, vmin - pad) : vmin - pad;
+      vmax += pad;
+    }
+
+    const dx = w / (vals.length - 1);
+    const mapY = (v) => h - 12 - ((v - vmin) / (vmax - vmin)) * (h - 24);
+
+    ctx.beginPath();
+    ctx.moveTo(0, mapY(vals[0]));
+    for (let i = 1; i < vals.length; i++) {
+      ctx.lineTo(i * dx, mapY(vals[i]));
+    }
+    ctx.strokeStyle = this.color;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    ctx.lineTo((vals.length - 1) * dx, h);
+    ctx.lineTo(0, h);
+    ctx.closePath();
+    ctx.fillStyle = this.fillColor;
+    ctx.fill();
+
+    // Min/max subtle annotations
+    ctx.fillStyle = "rgba(148, 163, 184, 0.7)";
+    ctx.font = "9.5px Consolas, monospace";
+    ctx.fillText(formatCompact(vmax), 3, 10);
+    ctx.fillText(formatCompact(vmin), 3, h - 3);
+    ctx.restore();
+  }
+}
+
+function formatCompact(v) {
+  if (!Number.isFinite(v)) return "--";
+  const a = Math.abs(v);
+  if (a === 0) return "0";
+  if (a >= 1e5 || (a > 0 && a < 1e-3)) return v.toExponential(2);
+  if (a >= 100) return v.toFixed(1);
+  if (a >= 10) return v.toFixed(2);
+  return v.toFixed(3);
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "--";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(2)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${bytes} B`;
+}
+
+function formatDuration(sec) {
+  if (!Number.isFinite(sec) || sec < 0) return "--";
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+// -----------------------------------------------------------------------------
+// Camera (supports both Z-up 3D orbit/pan/zoom and Y-up 2D ortho pan/zoom)
+// -----------------------------------------------------------------------------
+class Camera {
+  constructor() {
+    this.is3D = true;
+    this.target = [0.5, 0.5, 0.5];
+    this.distance = 2.0;
+    this.yaw = -0.82;   // azimuth around Z axis
+    this.pitch = 0.42;  // elevation above XY plane
+    this.orthoHalfHeight = 1.0;
+    this.fov = (42 * Math.PI) / 180;
+    this.domainMin = [0, 0, 0];
+    this.domainMax = [1, 1, 1];
+  }
+
+  fitBounds(bmin, bmax, is3D, aspect = 1.4) {
+    this.is3D = is3D;
+    this.domainMin = [bmin[0], bmin[1], is3D ? bmin[2] : 0];
+    this.domainMax = [bmax[0], bmax[1], is3D ? bmax[2] : 0];
+    const cx = 0.5 * (this.domainMin[0] + this.domainMax[0]);
+    const cy = 0.5 * (this.domainMin[1] + this.domainMax[1]);
+    const cz = is3D ? 0.5 * (this.domainMin[2] + this.domainMax[2]) : 0;
+    const sx = Math.max(this.domainMax[0] - this.domainMin[0], 1e-3);
+    const sy = Math.max(this.domainMax[1] - this.domainMin[1], 1e-3);
+    const sz = is3D ? Math.max(this.domainMax[2] - this.domainMin[2], 1e-3) : 0;
+    this.target = [cx, cy, cz];
+    if (is3D) {
+      const radius = 0.5 * Math.hypot(sx, sy, sz);
+      this.distance = Math.max(radius / Math.sin(this.fov * 0.5) * 1.15, 0.1);
+      this.yaw = -0.78;
+      this.pitch = 0.38;
+    } else {
+      this.orthoHalfHeight = Math.max(sy * 0.62, (sx * 0.58) / Math.max(aspect, 0.4), 0.05);
+      this.distance = Math.max(sx, sy) * 2.5 + 1.0;
+    }
+  }
+
+  setPreset(preset, aspect) {
+    const cx = 0.5 * (this.domainMin[0] + this.domainMax[0]);
+    const cy = 0.5 * (this.domainMin[1] + this.domainMax[1]);
+    const cz = this.is3D ? 0.5 * (this.domainMin[2] + this.domainMax[2]) : 0;
+    this.target = [cx, cy, cz];
+    const sx = Math.max(this.domainMax[0] - this.domainMin[0], 1e-3);
+    const sy = Math.max(this.domainMax[1] - this.domainMin[1], 1e-3);
+    const sz = this.is3D ? Math.max(this.domainMax[2] - this.domainMin[2], 1e-3) : 0;
+    if (!this.is3D) {
+      this.orthoHalfHeight = Math.max(sy * 0.62, (sx * 0.58) / Math.max(aspect, 0.4), 0.05);
+      return;
+    }
+    const radius = 0.5 * Math.hypot(sx, sy, sz);
+    this.distance = Math.max(radius / Math.sin(this.fov * 0.5) * 1.15, 0.1);
+    if (preset === "front") {
+      this.yaw = -Math.PI * 0.5;
+      this.pitch = 0.05;
+    } else if (preset === "side") {
+      this.yaw = 0.0;
+      this.pitch = 0.05;
+    } else if (preset === "top") {
+      this.yaw = -Math.PI * 0.5;
+      this.pitch = Math.PI * 0.495;
+    } else {
+      this.yaw = -0.78;
+      this.pitch = 0.38;
+    }
+  }
+
+  getMatrices(aspect) {
+    if (this.is3D) {
+      const cp = Math.cos(this.pitch);
+      const sp = Math.sin(this.pitch);
+      const cy = Math.cos(this.yaw);
+      const sy = Math.sin(this.yaw);
+      const eye = [
+        this.target[0] + this.distance * cp * cy,
+        this.target[1] + this.distance * cp * sy,
+        this.target[2] + this.distance * sp,
+      ];
+      const viewMat = mat4LookAt(eye, this.target, [0, 0, 1]);
+      const near = Math.max(this.distance * 0.004, 1e-4);
+      const far = Math.max(this.distance * 40.0, 20.0);
+      const projMat = mat4PerspectiveZO(this.fov, aspect, near, far);
+      const viewProj = mat4Multiply(projMat, viewMat);
+      return { viewMat, projMat, viewProj, eye };
+    } else {
+      const hh = Math.max(this.orthoHalfHeight, 1e-4);
+      const hw = hh * Math.max(aspect, 0.1);
+      const eye = [this.target[0], this.target[1], 10.0];
+      const viewMat = mat4LookAt(eye, [this.target[0], this.target[1], 0.0], [0, 1, 0]);
+      const projMat = mat4OrthoZO(-hw, hw, -hh, hh, 0.1, 100.0);
+      const viewProj = mat4Multiply(projMat, viewMat);
+      return { viewMat, projMat, viewProj, eye };
+    }
+  }
+
+  orbit(dxPx, dyPx) {
+    if (!this.is3D) return;
+    this.yaw -= dxPx * 0.0065;
+    this.pitch = Math.max(-Math.PI * 0.49, Math.min(Math.PI * 0.49, this.pitch + dyPx * 0.0065));
+  }
+
+  pan(dxPx, dyPx, width, height) {
+    const aspect = width / Math.max(height, 1);
+    if (!this.is3D) {
+      const worldPerPx = (2 * this.orthoHalfHeight) / Math.max(height, 1);
+      this.target[0] -= dxPx * worldPerPx;
+      this.target[1] += dyPx * worldPerPx;
+      return;
+    }
+    const { viewMat } = this.getMatrices(aspect);
+    const scale = (2 * this.distance * Math.tan(this.fov * 0.5)) / Math.max(height, 1);
+    // Right and Up basis vectors from viewMat rows 0 and 1
+    const rx = viewMat[0], ry = viewMat[4], rz = viewMat[8];
+    const ux = viewMat[1], uy = viewMat[5], uz = viewMat[9];
+    this.target[0] += (-dxPx * rx + dyPx * ux) * scale;
+    this.target[1] += (-dxPx * ry + dyPx * uy) * scale;
+    this.target[2] += (-dxPx * rz + dyPx * uz) * scale;
+  }
+
+  zoom(deltaY) {
+    const factor = Math.exp(deltaY * 0.0012);
+    if (this.is3D) {
+      this.distance = Math.max(0.01, Math.min(5000, this.distance * factor));
+    } else {
+      this.orthoHalfHeight = Math.max(0.005, Math.min(2000, this.orthoHalfHeight * factor));
+    }
+  }
+}
+
+// -----------------------------------------------------------------------------
+// WebGPU Renderer Engine
+// -----------------------------------------------------------------------------
+class WebGPURenderer {
+  constructor(canvas, onAdapterReady, onError) {
+    this.canvas = canvas;
+    this.onAdapterReady = onAdapterReady;
+    this.onError = onError;
+    this.device = null;
+    this.context = null;
+    this.format = null;
+    this.shaderCode = null;
+    this.msaaTexture = null;
+    this.depthTexture = null;
+    this.msaaWidth = 0;
+    this.msaaHeight = 0;
+
+    this.uniformBuffer = null;
+    this.uniformData = new ArrayBuffer(UNIFORM_BYTES);
+    this.uniformF32 = new Float32Array(this.uniformData);
+    this.uniformU32 = new Uint32Array(this.uniformData);
+
+    this.particleBuffer = null;
+    this.particleCapacity = 0;
+    this.particleCount = 0;
+
+    this.gridCellBuffer = null;
+    this.gridCellCapacity = 0;
+    this.gridCellCount = 0;
+
+    this.lineBuffer = null;
+    this.lineCapacity = 0;
+    this.lineVertexCount = 0;
+
+    this.particlePipeline = null;
+    this.linePipeline = null;
+    this.gridCellPipeline = null;
+
+    this.particleBindGroup = null;
+    this.lineBindGroup = null;
+    this.gridBindGroup = null;
+    this.particleBGL = null;
+    this.lineBGL = null;
+    this.gridBGL = null;
+
+    this.lastRenderMs = 0;
+    this.ready = false;
+  }
+
+  async init(powerPreference = "low-power") {
+    this.ready = false;
+    if (!navigator.gpu) {
+      this.onError(
+        "WebGPU Unavailable",
+        "This browser does not expose navigator.gpu. Open this URL in Chrome, Edge, or a WebGPU-enabled browser."
+      );
+      return false;
+    }
+
+    let adapter = await navigator.gpu.requestAdapter({ powerPreference });
+    if (!adapter) {
+      adapter = await navigator.gpu.requestAdapter();
+    }
+    if (!adapter) {
+      this.onError(
+        "No WebGPU Adapter Found",
+        "navigator.gpu returned no usable graphics adapter. Check GPU drivers or browser hardware acceleration settings."
+      );
+      return false;
+    }
+
+    let info = adapter.info;
+    if (!info && typeof adapter.requestAdapterInfo === "function") {
+      try { info = await adapter.requestAdapterInfo(); } catch {}
+    }
+    const label = info
+      ? [info.description || info.device, info.vendor].filter(Boolean).join(" · ") || info.architecture || "WebGPU Adapter"
+      : "WebGPU Adapter";
+    this.onAdapterReady(label, info);
+
+    const maxBuf = Math.min(adapter.limits.maxStorageBufferBindingSize || 134217728, 268435456);
+    const device = await adapter.requestDevice({
+      requiredLimits: {
+        maxStorageBufferBindingSize: maxBuf,
+      },
+    });
+    device.lost.then((loss) => {
+      if (loss.reason !== "destroyed") {
+        this.ready = false;
+        this.onError("WebGPU Device Lost", loss.message || "Graphics device reset.");
+      }
+    });
+
+    if (this.device) {
+      try { this.device.destroy(); } catch {}
+    }
+    this.device = device;
+    this.context = this.canvas.getContext("webgpu");
+    this.format = navigator.gpu.getPreferredCanvasFormat();
+    this.context.configure({
+      device,
+      format: this.format,
+      alphaMode: "opaque",
+    });
+
+    if (!this.shaderCode) {
+      const resp = await fetch("/shaders.wgsl", { cache: "no-store" });
+      if (!resp.ok) throw new Error(`Failed to fetch shaders.wgsl (${resp.status})`);
+      this.shaderCode = await resp.text();
+    }
+
+    const module = device.createShaderModule({ label: "SPHShaders", code: this.shaderCode });
+    const comp = await module.getCompilationInfo();
+    const errs = comp.messages.filter((m) => m.type === "error");
+    if (errs.length > 0) {
+      const txt = errs.map((e) => `L${e.lineNum}: ${e.message}`).join("\n");
+      this.onError("WGSL Shader Error", txt);
+      return false;
+    }
+
+    this.uniformBuffer = device.createBuffer({
+      size: UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this.particleBGL = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    this.lineBGL = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
+      ],
+    });
+    this.gridBGL = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      ],
+    });
+
+    this.particlePipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.particleBGL] }),
+      vertex: { module, entryPoint: "vs_particle" },
+      fragment: {
+        module,
+        entryPoint: "fs_particle",
+        targets: [{ format: this.format }],
+      },
+      primitive: { topology: "triangle-list" },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: true,
+        depthCompare: "less",
+      },
+      multisample: { count: 4 },
+    });
+
+    this.linePipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.lineBGL] }),
+      vertex: {
+        module,
+        entryPoint: "vs_line",
+        buffers: [{
+          arrayStride: 28, // vec3<f32> + vec4<f32>
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: "float32x3" },
+            { shaderLocation: 1, offset: 12, format: "float32x4" },
+          ],
+        }],
+      },
+      fragment: {
+        module,
+        entryPoint: "fs_line",
+        targets: [{
+          format: this.format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "line-list" },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: false,
+        depthCompare: "less-equal",
+      },
+      multisample: { count: 4 },
+    });
+
+    this.gridCellPipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.gridBGL] }),
+      vertex: { module, entryPoint: "vs_grid_cell" },
+      fragment: {
+        module,
+        entryPoint: "fs_grid_cell",
+        targets: [{
+          format: this.format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "line-list" },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: false,
+        depthCompare: "less-equal",
+      },
+      multisample: { count: 4 },
+    });
+
+    this.lineBindGroup = device.createBindGroup({
+      layout: this.lineBGL,
+      entries: [{ binding: 0, resource: { buffer: this.uniformBuffer } }],
+    });
+
+    // Allocate initial dummy buffers so bind groups are valid immediately
+    this.particleCapacity = 0;
+    this.gridCellCapacity = 0;
+    this.lineCapacity = 0;
+    this._ensureParticleCapacity(1024);
+    this._ensureGridCellCapacity(256);
+    this._ensureLineCapacity(512);
+
+    this.msaaWidth = 0;
+    this.msaaHeight = 0;
+    this.ready = true;
+    return true;
+  }
+
+  _ensureParticleCapacity(count) {
+    const needed = Math.max(count, 64);
+    if (this.particleBuffer && this.particleCapacity >= needed) return;
+    const cap = Math.max(needed, Math.ceil(this.particleCapacity * 1.5));
+    if (this.particleBuffer) this.particleBuffer.destroy();
+    this.particleBuffer = this.device.createBuffer({
+      size: cap * PARTICLE_STRIDE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.particleCapacity = cap;
+    this.particleBindGroup = this.device.createBindGroup({
+      layout: this.particleBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 1, resource: { buffer: this.particleBuffer } },
+      ],
+    });
+  }
+
+  _ensureGridCellCapacity(count) {
+    const needed = Math.max(count, 64);
+    if (this.gridCellBuffer && this.gridCellCapacity >= needed) return;
+    const cap = Math.max(needed, Math.ceil(this.gridCellCapacity * 1.5));
+    if (this.gridCellBuffer) this.gridCellBuffer.destroy();
+    this.gridCellBuffer = this.device.createBuffer({
+      size: cap * GRID_CELL_STRIDE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.gridCellCapacity = cap;
+    this.gridBindGroup = this.device.createBindGroup({
+      layout: this.gridBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBuffer } },
+        { binding: 2, resource: { buffer: this.gridCellBuffer } },
+      ],
+    });
+  }
+
+  _ensureLineCapacity(vertexCount) {
+    const needed = Math.max(vertexCount, 64);
+    if (this.lineBuffer && this.lineCapacity >= needed) return;
+    const cap = Math.max(needed, Math.ceil(this.lineCapacity * 1.5));
+    if (this.lineBuffer) this.lineBuffer.destroy();
+    this.lineBuffer = this.device.createBuffer({
+      size: cap * 28,
+      usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    });
+    this.lineCapacity = cap;
+  }
+
+  uploadFrame(frame) {
+    if (!this.ready || !frame) return;
+    this._ensureParticleCapacity(frame.particleCount);
+    this.particleCount = frame.particleCount;
+    if (frame.particleCount > 0) {
+      this.device.queue.writeBuffer(
+        this.particleBuffer,
+        0,
+        frame.buffer,
+        SPHV_HEADER_BYTES,
+        frame.particleCount * PARTICLE_STRIDE
+      );
+    }
+    this.gridCellCount = frame.gridCellCount || 0;
+    if (this.gridCellCount > 0) {
+      this._ensureGridCellCapacity(this.gridCellCount);
+      const gridOffset = SPHV_HEADER_BYTES + frame.particleCount * PARTICLE_STRIDE;
+      this.device.queue.writeBuffer(
+        this.gridCellBuffer,
+        0,
+        frame.buffer,
+        gridOffset,
+        this.gridCellCount * GRID_CELL_STRIDE
+      );
+    }
+  }
+
+  uploadLines(float32Verts) {
+    if (!this.ready) return;
+    const vcount = Math.floor(float32Verts.length / 7);
+    this.lineVertexCount = vcount;
+    if (vcount === 0) return;
+    this._ensureLineCapacity(vcount);
+    this.device.queue.writeBuffer(this.lineBuffer, 0, float32Verts, 0, vcount * 7);
+  }
+
+  _ensureAttachments() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
+    const h = Math.max(1, Math.floor(this.canvas.clientHeight * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    if (this.msaaWidth !== w || this.msaaHeight !== h) {
+      if (this.msaaTexture) this.msaaTexture.destroy();
+      if (this.depthTexture) this.depthTexture.destroy();
+      this.msaaTexture = this.device.createTexture({
+        size: [w, h],
+        sampleCount: 4,
+        format: this.format,
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      this.depthTexture = this.device.createTexture({
+        size: [w, h],
+        sampleCount: 4,
+        format: "depth24plus",
+        usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      });
+      this.msaaWidth = w;
+      this.msaaHeight = h;
+    }
+    return { w, h, aspect: w / Math.max(h, 1) };
+  }
+
+  render(camera, params, showGridCells, captureCallback = null) {
+    if (!this.ready) return;
+    const t0 = performance.now();
+    const { aspect } = this._ensureAttachments();
+    const { viewMat, projMat, viewProj } = camera.getMatrices(aspect);
+
+    const f32 = this.uniformF32;
+    const u32 = this.uniformU32;
+    f32.set(viewMat, 0);
+    f32.set(projMat, 16);
+    f32.set(viewProj, 32);
+
+    // renderParams (offset 192 -> f32[48..51])
+    f32[48] = params.radius;
+    f32[49] = params.wallRadiusScale;
+    f32[50] = params.cellEdge;
+    f32[51] = params.wallDitherLevel;
+
+    // colorParams (offset 208 -> f32[52..55])
+    f32[52] = params.minVal;
+    f32[53] = params.maxVal;
+    f32[54] = 1.0;
+    f32[55] = 1.0;
+
+    // eosParams (offset 224 -> f32[56..59])
+    f32[56] = params.rho0;
+    f32[57] = params.c0;
+    f32[58] = params.gamma;
+    f32[59] = params.pBg;
+
+    // clipMin (offset 240 -> f32[60..63])
+    f32[60] = params.clipMin[0];
+    f32[61] = params.clipMin[1];
+    f32[62] = params.clipMin[2];
+    f32[63] = 0;
+
+    // clipMax (offset 256 -> f32[64..67])
+    f32[64] = params.clipMax[0];
+    f32[65] = params.clipMax[1];
+    f32[66] = params.clipMax[2];
+    f32[67] = 0;
+
+    // flags (offset 272 -> u32[68..71])
+    u32[68] = params.typeMask >>> 0;
+    u32[69] = params.colorField >>> 0;
+    u32[70] = params.colormapId >>> 0;
+    u32[71] = params.optionBits >>> 0;
+
+    // lightParams (offset 288 -> f32[72..75])
+    f32[72] = 0.42;
+    f32[73] = 0.62;
+    f32[74] = 0.66;
+    f32[75] = 1.0;
+
+    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
+
+    const swapView = this.context.getCurrentTexture().createView();
+    const encoder = this.device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: this.msaaTexture.createView(),
+        resolveTarget: swapView,
+        clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
+        loadOp: "clear",
+        storeOp: "discard",
+      }],
+      depthStencilAttachment: {
+        view: this.depthTexture.createView(),
+        depthClearValue: 1.0,
+        depthLoadOp: "clear",
+        depthStoreOp: "discard",
+      },
+    });
+
+    // 1. Particles
+    if (this.particleCount > 0) {
+      pass.setPipeline(this.particlePipeline);
+      pass.setBindGroup(0, this.particleBindGroup);
+      pass.draw(6, this.particleCount, 0, 0);
+    }
+
+    // 2. Wireframe overlays (domain bbox, floor grid, axes, damping, floating)
+    if (this.lineVertexCount > 0) {
+      pass.setPipeline(this.linePipeline);
+      pass.setBindGroup(0, this.lineBindGroup);
+      pass.setVertexBuffer(0, this.lineBuffer);
+      pass.draw(this.lineVertexCount, 1, 0, 0);
+    }
+
+    // 3. Instanced live SPH occupied cell grid
+    if (showGridCells && this.gridCellCount > 0 && params.cellEdge > 0) {
+      pass.setPipeline(this.gridCellPipeline);
+      pass.setBindGroup(0, this.gridBindGroup);
+      const vertsPerCell = camera.is3D ? 24 : 8;
+      pass.draw(vertsPerCell, this.gridCellCount, 0, 0);
+    }
+
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+
+    if (captureCallback) {
+      try {
+        captureCallback(this.canvas.toDataURL("image/png"));
+      } catch {}
+    }
+    this.lastRenderMs = performance.now() - t0;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Overlay line geometry builder (domain box, reference floor grid, axes, damping, floating)
+// -----------------------------------------------------------------------------
+function pushLine(arr, ax, ay, az, bx, by, bz, r, g, b, a) {
+  arr.push(ax, ay, az, r, g, b, a, bx, by, bz, r, g, b, a);
+}
+
+function pushBox(arr, mn, mx, r, g, b, a, is3D) {
+  const [x0, y0, z0] = mn;
+  const [x1, y1, z1] = mx;
+  if (!is3D) {
+    pushLine(arr, x0, y0, 0, x1, y0, 0, r, g, b, a);
+    pushLine(arr, x1, y0, 0, x1, y1, 0, r, g, b, a);
+    pushLine(arr, x1, y1, 0, x0, y1, 0, r, g, b, a);
+    pushLine(arr, x0, y1, 0, x0, y0, 0, r, g, b, a);
+    return;
+  }
+  pushLine(arr, x0, y0, z0, x1, y0, z0, r, g, b, a);
+  pushLine(arr, x1, y0, z0, x1, y1, z0, r, g, b, a);
+  pushLine(arr, x1, y1, z0, x0, y1, z0, r, g, b, a);
+  pushLine(arr, x0, y1, z0, x0, y0, z0, r, g, b, a);
+
+  pushLine(arr, x0, y0, z1, x1, y0, z1, r, g, b, a);
+  pushLine(arr, x1, y0, z1, x1, y1, z1, r, g, b, a);
+  pushLine(arr, x1, y1, z1, x0, y1, z1, r, g, b, a);
+  pushLine(arr, x0, y1, z1, x0, y0, z1, r, g, b, a);
+
+  pushLine(arr, x0, y0, z0, x0, y0, z1, r, g, b, a);
+  pushLine(arr, x1, y0, z0, x1, y0, z1, r, g, b, a);
+  pushLine(arr, x1, y1, z0, x1, y1, z1, r, g, b, a);
+  pushLine(arr, x0, y1, z0, x0, y1, z1, r, g, b, a);
+}
+
+function niceStep(span) {
+  const raw = Math.max(span, 1e-4) / 10;
+  const exp = Math.pow(10, Math.floor(Math.log10(raw)));
+  const frac = raw / exp;
+  if (frac < 1.5) return exp;
+  if (frac < 3.5) return 2 * exp;
+  if (frac < 7.5) return 5 * exp;
+  return 10 * exp;
+}
+
+function buildOverlayLines(state) {
+  const arr = [];
+  const is3D = state.dimensions === 3;
+  const mn = state.domainMin;
+  const mx = state.domainMax;
+  const spanX = Math.max(mx[0] - mn[0], 1e-3);
+  const spanY = Math.max(mx[1] - mn[1], 1e-3);
+  const spanZ = is3D ? Math.max(mx[2] - mn[2], 1e-3) : 0;
+  const maxSpan = Math.max(spanX, spanY, spanZ);
+
+  // 1. Reference grid (XY floor at z = mn[2] in 3D, or XY backdrop in 2D)
+  if (state.showFloor) {
+    const step = niceStep(maxSpan);
+    const pad = step * 1.0;
+    const gx0 = Math.floor((mn[0] - pad) / step) * step;
+    const gx1 = Math.ceil((mx[0] + pad) / step) * step;
+    const gy0 = Math.floor((mn[1] - pad) / step) * step;
+    const gy1 = Math.ceil((mx[1] + pad) / step) * step;
+    const zPlane = is3D ? mn[2] - 0.002 * maxSpan : -0.05;
+    let count = 0;
+    for (let x = gx0; x <= gx1 + 1e-6 && count < 120; x += step, count++) {
+      const major = Math.abs(Math.round(x / step)) % 5 === 0;
+      const a = major ? 0.16 : 0.08;
+      pushLine(arr, x, gy0, zPlane, x, gy1, zPlane, 0.58, 0.72, 0.90, a);
+    }
+    count = 0;
+    for (let y = gy0; y <= gy1 + 1e-6 && count < 120; y += step, count++) {
+      const major = Math.abs(Math.round(y / step)) % 5 === 0;
+      const a = major ? 0.16 : 0.08;
+      pushLine(arr, gx0, y, zPlane, gx1, y, zPlane, 0.58, 0.72, 0.90, a);
+    }
+  }
+
+  // 2. Domain bounding box & world coordinate axes triad
+  if (state.showBbox) {
+    pushBox(arr, mn, mx, 0.35, 0.55, 0.78, 0.42, is3D);
+    const axisLen = Math.max(maxSpan * 0.16, 0.04);
+    const ox = mn[0], oy = mn[1], oz = is3D ? mn[2] : 0;
+    pushLine(arr, ox, oy, oz, ox + axisLen, oy, oz, 0.95, 0.32, 0.32, 0.92); // X red
+    pushLine(arr, ox, oy, oz, ox, oy + axisLen, oz, 0.28, 0.88, 0.48, 0.92); // Y green
+    if (is3D) {
+      pushLine(arr, ox, oy, oz, ox, oy, oz + axisLen, 0.25, 0.62, 0.98, 0.92); // Z blue
+    }
+  }
+
+  // 3. Slice box indicator when slicing is enabled
+  if (state.sliceEnabled) {
+    const cmin = [
+      mn[0] + state.clipFracMin[0] * spanX,
+      mn[1] + state.clipFracMin[1] * spanY,
+      is3D ? mn[2] + state.clipFracMin[2] * spanZ : 0,
+    ];
+    const cmax = [
+      mn[0] + state.clipFracMax[0] * spanX,
+      mn[1] + state.clipFracMax[1] * spanY,
+      is3D ? mn[2] + state.clipFracMax[2] * spanZ : 0,
+    ];
+    pushBox(arr, cmin, cmax, 0.98, 0.75, 0.20, 0.75, is3D);
+  }
+
+  // 4. Damping / Uniform Flow Zones
+  if (state.showDamping && state.simInit && Array.isArray(state.simInit.dampingZones)) {
+    for (const z of state.simInit.dampingZones) {
+      if (z.kind === "box" || z.kind === "uniform_flow") {
+        const zmn = [z.minPoint[0], z.minPoint[1], is3D ? (z.minPoint[2] || 0) : 0];
+        const zmx = [z.maxPoint[0], z.maxPoint[1], is3D ? (z.maxPoint[2] || 0) : 0];
+        const col = z.kind === "uniform_flow" ? [0.16, 0.84, 0.84, 0.72] : [0.96, 0.60, 0.16, 0.68];
+        pushBox(arr, zmn, zmx, col[0], col[1], col[2], col[3], is3D);
+      } else if (z.kind === "plane") {
+        const o = [z.origin[0], z.origin[1], is3D ? (z.origin[2] || 0) : 0];
+        const d = [z.direction[0], z.direction[1], is3D ? (z.direction[2] || 0) : 0];
+        const e = [o[0] + d[0] * z.length, o[1] + d[1] * z.length, o[2] + d[2] * z.length];
+        pushLine(arr, o[0], o[1], o[2], e[0], e[1], e[2], 0.96, 0.60, 0.16, 0.85);
+      }
+    }
+  }
+
+  // 5. Floating bodies (center crosshair + velocity vector)
+  if (state.showFloating && Array.isArray(state.floatingBodies)) {
+    const r = Math.max(maxSpan * 0.035, 0.02);
+    for (const b of state.floatingBodies) {
+      const [cx, cy, cz] = b.center;
+      const zc = is3D ? cz : 0.01;
+      pushLine(arr, cx - r, cy, zc, cx + r, cy, zc, 0.98, 0.45, 0.35, 0.95);
+      pushLine(arr, cx, cy - r, zc, cx, cy + r, zc, 0.98, 0.45, 0.35, 0.95);
+      if (is3D) {
+        pushLine(arr, cx, cy, zc - r, cx, cy, zc + r, 0.98, 0.45, 0.35, 0.95);
+      }
+      const [vx, vy, vz] = b.velocity;
+      const vmag = Math.hypot(vx, vy, is3D ? vz : 0);
+      if (vmag > 1e-4) {
+        const s = Math.min(maxSpan * 0.12, vmag * 0.15) / vmag;
+        pushLine(arr, cx, cy, zc, cx + vx * s, cy + vy * s, zc + (is3D ? vz * s : 0), 0.25, 0.95, 0.62, 0.95);
+      }
+    }
+  }
+
+  return new Float32Array(arr);
+}
+
+// -----------------------------------------------------------------------------
+// Fast sampled fluid statistics directly on binary ArrayBuffer (zero copies)
+// -----------------------------------------------------------------------------
+function computeFluidSampleStats(frame, simInit, colorField) {
+  const n = frame.particleCount;
+  if (n === 0) return null;
+  const f32 = new Float32Array(frame.buffer, SPHV_HEADER_BYTES, n * 8);
+  const u32 = new Uint32Array(frame.buffer, SPHV_HEADER_BYTES, n * 8);
+  const step = Math.max(1, Math.floor(n / 2048));
+  const c = simInit ? simInit.constants : null;
+  const rho0 = c ? c.rho0 : 1000.0;
+  const c0 = c ? c.c0 : 40.0;
+  const gamma = c ? c.gamma : 7.0;
+  const pBg = c ? c.backgroundPressure : 0.0;
+  const is3D = frame.dimensions === 3;
+  const clonedWall = (frame.fieldMask & 32) !== 0;
+
+  let fieldMin = Infinity, fieldMax = -Infinity;
+  let maxSpeed = 0;
+  let maxPressure = -Infinity, minPressure = Infinity;
+  let fluidSamples = 0;
+
+  for (let i = 0; i < n; i += step) {
+    const base = i * 8;
+    const ptype = u32[base + 7] & 0xff;
+    // Focus statistics & auto-range primarily on Fluid particles (fall back to all if no fluid)
+    if (ptype !== 1) continue;
+    fluidSamples++;
+    const px = f32[base + 0], py = f32[base + 1], pz = f32[base + 2];
+    const rho = f32[base + 3];
+    const vx = f32[base + 4], vy = f32[base + 5], vz = f32[base + 6];
+    const spd = Math.hypot(vx, vy, vz);
+    if (spd > maxSpeed) maxSpeed = spd;
+    const ratio = Math.max(rho / Math.max(rho0, 1e-6), 0.01);
+    const prs = (c0 * c0 * rho0 / gamma) * (Math.pow(ratio, gamma) - 1.0) + pBg;
+    if (prs > maxPressure) maxPressure = prs;
+    if (prs < minPressure) minPressure = prs;
+
+    let v = spd;
+    if (colorField === 1) v = prs;
+    else if (colorField === 2) v = rho;
+    else if (colorField === 3) v = vx;
+    else if (colorField === 4) v = vy;
+    else if (colorField === 5) v = vz;
+    else if (colorField === 6) v = is3D ? pz : py;
+    if (v < fieldMin) fieldMin = v;
+    if (v > fieldMax) fieldMax = v;
+  }
+
+  if (fluidSamples === 0) {
+    // Fallback if scene has only non-fluid particles
+    for (let i = 0; i < n; i += step) {
+      const base = i * 8;
+      const ptype = u32[base + 7] & 0xff;
+      const rho = f32[base + 3];
+      const vx = f32[base + 4], vy = f32[base + 5], vz = f32[base + 6];
+      const spd = Math.hypot(vx, vy, vz);
+      const isPb = ptype === 2 || ptype === 3 || ptype === 4;
+      const prs = clonedWall && isPb
+        ? c0 * c0 * (rho - rho0) + pBg
+        : (c0 * c0 * rho0 / gamma) * (Math.pow(Math.max(rho / Math.max(rho0, 1e-6), 0.01), gamma) - 1.0) + pBg;
+      let v = spd;
+      if (colorField === 1) v = prs;
+      else if (colorField === 2) v = rho;
+      else if (colorField === 6) v = is3D ? f32[base + 2] : f32[base + 1];
+      if (v < fieldMin) fieldMin = v;
+      if (v > fieldMax) fieldMax = v;
+      if (spd > maxSpeed) maxSpeed = spd;
+      if (prs > maxPressure) maxPressure = prs;
+      if (prs < minPressure) minPressure = prs;
+    }
+  }
+
+  return {
+    fieldMin: Number.isFinite(fieldMin) ? fieldMin : 0,
+    fieldMax: Number.isFinite(fieldMax) ? fieldMax : 1,
+    maxSpeed: Math.max(maxSpeed, frame.maxSpeed || 0),
+    minPressure: Number.isFinite(minPressure) ? minPressure : 0,
+    maxPressure: Number.isFinite(maxPressure) ? maxPressure : 0,
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Main Application Controller
+// -----------------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+
+const appState = {
+  simInit: null,
+  status: "idle",
+  dimensions: 3,
+  domainMin: [0, 0, 0],
+  domainMax: [1, 1, 1],
+  floatingBodies: null,
+
+  // Render parameters
+  colorField: 0,
+  colormapId: 0,
+  minVal: 0.0,
+  maxVal: 3.0,
+  autoScale: true,
+  neutralWalls: true,
+  radiusScale: 0.62,
+  wallMode: "solid", // solid | ghost | hidden
+  typeVisible: [false, true, true, true, true, true],
+  shaded2D: true,
+  showBbox: true,
+  showFloor: true,
+  showDamping: true,
+  showFloating: true,
+  showCells: false,
+  sliceEnabled: false,
+  clipFracMin: [0, 0, 0],
+  clipFracMax: [1, 1, 1],
+
+  // Zero-slowdown budget settings
+  powerPreference: "low-power",
+  renderMode: "on-frame", // "on-frame" | "10" | "20" | "60" | "telemetry-only"
+  maxFps: 20,
+  maxParticles: 0,
+
+  // Frame ring buffer & live follow
+  liveFollow: true,
+  frames: [],
+  ringBytes: 0,
+  currentFrameIdx: -1,
+  droppedFrames: 0,
+  wsLatencyMs: null,
+
+  // Dirty-flag on-demand rendering
+  dirty: true,
+  linesDirty: true,
+  lastRenderTimestamp: 0,
+  rafScheduled: false,
+  pendingScreenshot: false,
+};
+
+const camera = new Camera();
+const charts = {
+  dt: new SparklineChart($("chDt"), "#38bdf8", "rgba(56, 189, 248, 0.14)", 180, true),
+  mps: new SparklineChart($("chMps"), "#4ade80", "rgba(74, 222, 128, 0.14)", 180, true),
+  spd: new SparklineChart($("chSpd"), "#fbbf24", "rgba(251, 191, 36, 0.14)", 180, true),
+  prs: new SparklineChart($("chPrs"), "#f472b6", "rgba(244, 114, 182, 0.14)", 180, false),
+};
+
+function showBanner(title, text) {
+  $("bannerTitle").textContent = title;
+  $("bannerText").textContent = text;
+  $("viewportBanner").classList.remove("hidden");
+}
+function hideBanner() {
+  $("viewportBanner").classList.add("hidden");
+}
+
+const renderer = new WebGPURenderer(
+  $("gpuCanvas"),
+  (label) => {
+    $("adapterName").textContent = label;
+    $("adapterBadge").title = `WebGPU Adapter (${appState.powerPreference}): ${label}`;
+    hideBanner();
+  },
+  (title, text) => {
+    $("adapterName").textContent = "Unavailable";
+    showBanner(title, text);
+  }
+);
+
+function requestRender(markLines = false) {
+  if (markLines) appState.linesDirty = true;
+  appState.dirty = true;
+  if (appState.renderMode === "telemetry-only") return;
+  if (!appState.rafScheduled) {
+    appState.rafScheduled = true;
+    requestAnimationFrame(renderTick);
+  }
+}
+
+function renderTick(ts) {
+  appState.rafScheduled = false;
+  if (!renderer.ready || appState.renderMode === "telemetry-only") return;
+  if (!appState.dirty && !appState.pendingScreenshot) return;
+
+  // Respect FPS cap when in Eco/Balanced/Smooth capped mode (user drag bypasses via dirty flag)
+  if (appState.renderMode !== "on-frame" && !appState.pendingScreenshot) {
+    const cap = Number(appState.renderMode);
+    if (Number.isFinite(cap) && cap > 0) {
+      const minMs = 1000 / cap;
+      if (ts - appState.lastRenderTimestamp < minMs) {
+        appState.rafScheduled = true;
+        requestAnimationFrame(renderTick);
+        return;
+      }
+    }
+  }
+
+  if (appState.linesDirty) {
+    renderer.uploadLines(buildOverlayLines(appState));
+    appState.linesDirty = false;
+  }
+
+  const dx = appState.simInit ? appState.simInit.constants.dx : 0.02;
+  const c = appState.simInit ? appState.simInit.constants : null;
+  const is3D = appState.dimensions === 3;
+  const mn = appState.domainMin;
+  const mx = appState.domainMax;
+  const spanX = Math.max(mx[0] - mn[0], 1e-4);
+  const spanY = Math.max(mx[1] - mn[1], 1e-4);
+  const spanZ = is3D ? Math.max(mx[2] - mn[2], 1e-4) : 1.0;
+
+  let typeMask = 0;
+  for (let t = 1; t <= 5; t++) {
+    if (appState.typeVisible[t]) typeMask |= (1 << t);
+  }
+  if (appState.wallMode === "hidden") {
+    typeMask &= ~(1 << 2);
+  }
+
+  let optionBits = 0;
+  if (is3D) optionBits |= 1;
+  if (appState.simInit && appState.simInit.models && appState.simInit.models.clonedPressureBoundary) optionBits |= 2;
+  if (appState.shaded2D) optionBits |= 4;
+  if (appState.wallMode === "ghost") optionBits |= 8;
+  if (appState.sliceEnabled) optionBits |= 16;
+  if (appState.neutralWalls) optionBits |= 32;
+
+  const curFrame = appState.currentFrameIdx >= 0 ? appState.frames[appState.currentFrameIdx] : null;
+  const cellEdge = curFrame && curFrame.cellEdge > 0
+    ? curFrame.cellEdge
+    : (appState.simInit ? appState.simInit.cellEdge : 0);
+
+  let captureCb = null;
+  if (appState.pendingScreenshot) {
+    appState.pendingScreenshot = false;
+    captureCb = (dataUrl) => {
+      const a = document.createElement("a");
+      const name = (appState.simInit && appState.simInit.simulationName) || "sph_live";
+      a.download = `${name}_frame_${curFrame ? curFrame.frameIndex : 0}.png`;
+      a.href = dataUrl;
+      a.click();
+    };
+  }
+
+  renderer.render(
+    camera,
+    {
+      radius: dx * appState.radiusScale,
+      wallRadiusScale: 0.94,
+      cellEdge,
+      wallDitherLevel: 0.16,
+      minVal: appState.minVal,
+      maxVal: appState.maxVal > appState.minVal ? appState.maxVal : appState.minVal + 1e-5,
+      rho0: c ? c.rho0 : 1000.0,
+      c0: c ? c.c0 : 40.0,
+      gamma: c ? c.gamma : 7.0,
+      pBg: c ? c.backgroundPressure : 0.0,
+      clipMin: [
+        mn[0] + appState.clipFracMin[0] * spanX,
+        mn[1] + appState.clipFracMin[1] * spanY,
+        is3D ? mn[2] + appState.clipFracMin[2] * spanZ : -1e6,
+      ],
+      clipMax: [
+        mn[0] + appState.clipFracMax[0] * spanX,
+        mn[1] + appState.clipFracMax[1] * spanY,
+        is3D ? mn[2] + appState.clipFracMax[2] * spanZ : 1e6,
+      ],
+      typeMask,
+      colorField: appState.colorField,
+      colormapId: appState.colormapId,
+      optionBits,
+    },
+    appState.showCells,
+    captureCb
+  );
+
+  appState.dirty = false;
+  appState.lastRenderTimestamp = ts;
+  $("hudRenderMs").textContent = `${renderer.lastRenderMs.toFixed(2)} ms GPU`;
+}
+
+// -----------------------------------------------------------------------------
+// Colorbar Legend Rendering
+// -----------------------------------------------------------------------------
+function drawColorbar() {
+  const meta = FIELD_META[appState.colorField] || FIELD_META[0];
+  $("cbTitle").textContent = meta.short;
+  if (meta.categorical) {
+    $("colorbarWrap").classList.add("hidden");
+    return;
+  }
+  $("colorbarWrap").classList.remove("hidden");
+
+  const canvas = $("cbCanvas");
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  const img = ctx.createImageData(w, h);
+  for (let y = 0; y < h; y++) {
+    const t = 1.0 - y / Math.max(h - 1, 1);
+    const [r, g, b] = sampleColormapJS(appState.colormapId, t);
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      img.data[idx + 0] = Math.round(r * 255);
+      img.data[idx + 1] = Math.round(g * 255);
+      img.data[idx + 2] = Math.round(b * 255);
+      img.data[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const mid = 0.5 * (appState.minVal + appState.maxVal);
+  $("cbMax").textContent = formatCompact(appState.maxVal);
+  $("cbMid").textContent = formatCompact(mid);
+  $("cbMin").textContent = formatCompact(appState.minVal);
+}
+
+// -----------------------------------------------------------------------------
+// Metadata & Telemetry UI Rendering
+// -----------------------------------------------------------------------------
+function setStatusBadge(status) {
+  appState.status = status;
+  const el = $("statusBadge");
+  el.textContent = status;
+  el.className = "pill pill-" + (["running", "completed", "interrupted", "failed"].includes(status) ? status : "idle");
+}
+
+function renderKV(containerId, pairs) {
+  const el = $(containerId);
+  el.innerHTML = "";
+  for (const [k, v] of pairs) {
+    const dt = document.createElement("dt");
+    dt.textContent = k;
+    const dd = document.createElement("dd");
+    dd.textContent = v;
+    el.appendChild(dt);
+    el.appendChild(dd);
+  }
+}
+
+function populateMetadata(init) {
+  appState.simInit = init;
+  appState.dimensions = init.dimensions || 3;
+  $("simName").textContent = init.simulationName || "SPH Simulation";
+  $("dimBadge").textContent = `${appState.dimensions}D · ${init.floatType}`;
+  $("sliceAxisZ").style.display = appState.dimensions === 3 ? "" : "none";
+
+  if (init.initialBounds) {
+    const mn = init.initialBounds.min;
+    const mx = init.initialBounds.max;
+    appState.domainMin = [mn[0] || 0, mn[1] || 0, appState.dimensions === 3 ? (mn[2] || 0) : 0];
+    appState.domainMax = [mx[0] || 1, mx[1] || 1, appState.dimensions === 3 ? (mx[2] || 1) : 0];
+    const canvasEl = $("gpuCanvas");
+    const asp = canvasEl ? canvasEl.clientWidth / Math.max(canvasEl.clientHeight, 1) : 1.4;
+    camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, asp);
+  }
+
+  // Use hydrostatic pressure range preset when switching to Pressure field
+  if (init.pressureRange && appState.colorField === 1) {
+    appState.minVal = init.pressureRange[0];
+    appState.maxVal = init.pressureRange[1];
+    $("inpMinVal").value = appState.minVal.toPrecision(4);
+    $("inpMaxVal").value = appState.maxVal.toPrecision(4);
+  }
+
+  const c = init.constants || {};
+  const m = init.models || {};
+  renderKV("metaPhysics", [
+    ["Kernel", m.kernel || "--"],
+    ["dx / h / H", `${formatCompact(c.dx)} / ${formatCompact(c.h)} / ${formatCompact(c.H)} m`],
+    ["ρ₀ / c₀ / γ", `${formatCompact(c.rho0)} / ${formatCompact(c.c0)} / ${formatCompact(c.gamma)}`],
+    ["Gravity g", `${formatCompact(c.g)} m/s²`],
+    ["CFL / δᵩ", `${formatCompact(c.CFL)} / ${formatCompact(c.deltaPhi)}`],
+    ["Particle mass m₀", `${formatCompact(c.m0)} kg`],
+    ["Time stepping", m.timeStepping || "--"],
+    ["Boundary mode", m.boundaryMode || "--"],
+    ["Viscosity", m.viscosity || "--"],
+    ["Density diffusion", m.densityDiffusion || "--"],
+    ["Shifting", m.shiftingMode || "--"],
+    ["Output schedule", init.outputSchedule || "--"],
+    ["Precision", `${init.floatType} (pos: ${init.positionFloatType})`],
+    ["Periodicity", init.periodicity ? `${init.periodicity.kind}` : "None"],
+  ]);
+
+  const g = init.gpuConfig || {};
+  renderKV("metaGpu", [
+    ["CUDA Graphs", g.useGraph ? "Enabled" : "Disabled"],
+    ["Async Output", g.asyncOutput ? "Enabled" : "Sync"],
+    ["Cell Subdivision", `R=${g.cellSubdivision}, Rx=${g.xCellSubdivision}`],
+    ["Partitioned Grid", g.partitionedCellList ? "Yes (Fluid/Wall)" : "No"],
+    ["Sparse Brick Grid", g.sparseGrid ? "Enabled" : "Dense"],
+    ["Spherical Row Clip", g.sphericalRowClip ? "Yes" : "No"],
+    ["Origin Shift", g.originShift ? "Float32 shifted" : (g.doublePosition ? "Float64" : "Off")],
+    ["Packed Buffers", [g.packVelRho && "VelRho", g.packVelRhoP && "VelRhoP", g.packPosition && "Pos4"].filter(Boolean).join(", ") || "Standard"],
+    ["Kernel Fusion", [g.fusePredictor && "Predictor", g.fuseCorrector && "Corrector"].filter(Boolean).join(", ") || "Separate"],
+    ["Interactions", g.symmetricInteractions ? "N3L Symmetric" : (g.radialInteractions ? "Radial Gather" : "Reference Gather")],
+    ["Fast Math", g.fastMath ? "On" : "Strict"],
+    ["Compact Buffers", g.compactBuffers ? "On" : "Full"],
+    ["Threads / Lanes", `${g.interactionThreads} thr / ${g.lanesPerParticle || "auto"} lane`],
+    ["Max Steps/Sync", `${g.maxStepsPerSync}`],
+  ]);
+
+  const geomEl = $("metaGeom");
+  geomEl.innerHTML = "";
+  const tc = init.typeCounts || {};
+  const summaryRow = document.createElement("div");
+  summaryRow.className = "geom-row";
+  summaryRow.innerHTML = `<div><strong>Total: ${(init.particleCount || 0).toLocaleString()}</strong><small>Fluid ${tc.Fluid || 0} · Fixed ${tc.Fixed || 0} · Moving ${tc.Moving || 0} · Float ${tc.Floating || 0}</small></div>`;
+  geomEl.appendChild(summaryRow);
+  for (const gm of init.geometries || []) {
+    const row = document.createElement("div");
+    row.className = "geom-row";
+    const tags = [gm.typeName, gm.hasMotion ? "Motion" : "", gm.isFloating ? "Floating" : ""].filter(Boolean).join(" · ");
+    row.innerHTML = `<div><strong>Group ${gm.groupMarker}</strong> (${tags})<small>${gm.source}</small></div><div>${(gm.count || 0).toLocaleString()}</div>`;
+    geomEl.appendChild(row);
+  }
+
+  populateMemory(init.gpuInfo);
+  drawColorbar();
+  requestRender(true);
+}
+
+function populateMemory(info) {
+  if (!info) return;
+  const vramText = info.freeVramBytes > 0
+    ? `${formatBytes(info.totalVramBytes)} (${formatBytes(info.freeVramBytes)} free)`
+    : formatBytes(info.totalVramBytes);
+  const rows = [
+    ["CUDA Device", info.deviceName || "--"],
+    ["Device VRAM", vramText],
+    ["CUDA Pool Used", formatBytes(info.cudaPoolUsedBytes)],
+  ];
+  if (info.buffers) {
+    const b = info.buffers;
+    rows.push(["Particle Buffers", formatBytes(b.particlesBytes)]);
+    rows.push(["Support Buffers", formatBytes(b.supportBytes)]);
+    rows.push(["Cell-List Workspace", formatBytes(b.cellsBytes)]);
+    rows.push(["Auxiliary Buffers", formatBytes(b.auxiliaryBytes)]);
+    rows.push(["Total Live GPU", formatBytes(b.totalBytes)]);
+    rows.push(["Output Pinned/Queue", `${formatBytes(b.outputPinnedBytes)} / ${formatBytes(b.outputQueueBytes)}`]);
+    rows.push(["HDF5 Writer Buffer", formatBytes(b.outputWriterBytes)]);
+  }
+  renderKV("metaMem", rows);
+}
+
+function updateTelemetryUI(t) {
+  const simEnd = appState.simInit ? appState.simInit.simulationTime : 0;
+  $("timeLabel").textContent = `${(t.time || 0).toFixed(3)} / ${simEnd.toFixed(3)} s`;
+  const pct = Math.max(0, Math.min(100, (t.progress || 0) * 100));
+  $("progressPct").textContent = `${pct.toFixed(0)}%`;
+  $("progressBar").style.width = `${pct.toFixed(2)}%`;
+  $("etaLabel").textContent = appState.status === "running"
+    ? (t.etaSeconds > 0 ? `ETA ${formatDuration(t.etaSeconds)}` : formatDuration(t.wallTime))
+    : formatDuration(t.wallTime);
+
+  $("execPathBadge").textContent = t.executionPath || "--";
+  $("kpiIter").textContent = (t.iteration || 0).toLocaleString();
+  $("kpiStepsSec").textContent = Number.isFinite(t.stepsPerSec) ? `${Math.round(t.stepsPerSec).toLocaleString()} steps/s` : "--";
+  $("kpiDt").textContent = Number.isFinite(t.dt) ? `${t.dt.toExponential(2)} s` : "--";
+  $("kpiMeanDt").textContent = Number.isFinite(t.meanDt) ? `mean ${t.meanDt.toExponential(2)}` : "mean --";
+
+  const mps = Number.isFinite(t.mparticleStepsPerSec) ? t.mparticleStepsPerSec : t.avgMparticleStepsPerSec;
+  $("kpiMps").textContent = Number.isFinite(mps) ? `${mps.toFixed(1)} M/s` : "--";
+  $("kpiMsStep").textContent = Number.isFinite(t.msPerStep) ? `${t.msPerStep.toFixed(3)} ms/step` : "--";
+  $("kpiRebuilds").textContent = `${t.cellListRebuilds || 0} rebuilds`;
+  const dims = Array.isArray(t.gridDims) && t.gridDims.length ? t.gridDims.join("×") : "--";
+  $("kpiGridDims").textContent = t.frozenParticles > 0 ? `${dims} (${t.frozenParticles} frz)` : `dims ${dims}`;
+
+  appState.droppedFrames = t.droppedFrames || 0;
+  $("hudDropped").textContent = `${appState.droppedFrames} skipped`;
+
+  if (Number.isFinite(t.dt) && t.dt > 0) {
+    $("chDtVal").textContent = t.dt.toExponential(2);
+    charts.dt.push(t.dt);
+  }
+  if (Number.isFinite(mps) && mps > 0) {
+    $("chMpsVal").textContent = mps.toFixed(1);
+    charts.mps.push(mps);
+  }
+
+  // Floating body telemetry
+  if (Array.isArray(t.floating) && t.floating.length > 0) {
+    appState.floatingBodies = t.floating;
+    $("floatingSection").classList.remove("hidden");
+    const list = $("floatingList");
+    list.innerHTML = "";
+    for (const b of t.floating) {
+      const div = document.createElement("div");
+      div.className = "floating-item";
+      const fmag = Math.hypot(b.force[0], b.force[1], b.force[2]);
+      const vmag = Math.hypot(b.velocity[0], b.velocity[1], b.velocity[2]);
+      div.innerHTML =
+        `<strong>Body ${b.body} (Grp ${b.groupMarker})</strong><br>` +
+        `Pos: (${b.center.map((v) => v.toFixed(3)).join(", ")})<br>` +
+        `|v|: ${vmag.toFixed(3)} m/s · |F|: ${fmag.toFixed(2)} N`;
+      list.appendChild(div);
+    }
+    if (appState.showFloating) appState.linesDirty = true;
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Binary Frame Parser & Ring Buffer
+// -----------------------------------------------------------------------------
+function parseBinaryFrame(arrayBuffer) {
+  if (arrayBuffer.byteLength < SPHV_HEADER_BYTES) return null;
+  const dv = new DataView(arrayBuffer);
+  const magic = dv.getUint32(0, true);
+  if (magic !== SPHV_MAGIC) return null;
+  const version = dv.getUint16(4, true);
+  if (version !== 1) return null;
+  const dimensions = dv.getUint16(6, true);
+  const frameIndex = dv.getUint32(8, true);
+  const iteration = dv.getUint32(12, true);
+  const particleCount = dv.getUint32(16, true);
+  const totalParticles = dv.getUint32(20, true);
+  const stride = dv.getUint32(24, true);
+  const fieldMask = dv.getUint32(28, true);
+  const simTime = dv.getFloat64(32, true);
+  const dt = dv.getFloat64(40, true);
+  const wallTime = dv.getFloat64(48, true);
+  const gridCellCount = dv.getUint32(56, true);
+  const cellEdge = dv.getFloat32(60, true);
+  const bboxMin = [dv.getFloat32(64, true), dv.getFloat32(68, true), dv.getFloat32(72, true)];
+  const bboxMax = [dv.getFloat32(76, true), dv.getFloat32(80, true), dv.getFloat32(84, true)];
+  const maxSpeed = dv.getFloat32(88, true);
+  const flags = dv.getUint32(92, true);
+
+  return {
+    buffer: arrayBuffer,
+    dimensions,
+    frameIndex,
+    iteration,
+    particleCount,
+    totalParticles,
+    stride,
+    fieldMask,
+    simTime,
+    dt,
+    wallTime,
+    gridCellCount,
+    cellEdge,
+    bboxMin,
+    bboxMax,
+    maxSpeed,
+    flags,
+  };
+}
+
+function displayFrame(idx) {
+  if (idx < 0 || idx >= appState.frames.length) return;
+  appState.currentFrameIdx = idx;
+  const frame = appState.frames[idx];
+  renderer.uploadFrame(frame);
+
+  // Update bounding box subtly if simulation expands
+  if (frame.particleCount > 0) {
+    for (let k = 0; k < 3; k++) {
+      if (Number.isFinite(frame.bboxMin[k])) appState.domainMin[k] = Math.min(appState.domainMin[k], frame.bboxMin[k]);
+      if (Number.isFinite(frame.bboxMax[k])) appState.domainMax[k] = Math.max(appState.domainMax[k], frame.bboxMax[k]);
+    }
+  }
+
+  const stats = computeFluidSampleStats(frame, appState.simInit, appState.colorField);
+  if (stats) {
+    if (appState.autoScale && !FIELD_META[appState.colorField]?.categorical) {
+      let lo = stats.fieldMin;
+      let hi = stats.fieldMax;
+      if (appState.colorField === 0) lo = 0; // Speed always starts at 0
+      if (hi - lo < 1e-5) hi = lo + 1.0;
+      appState.minVal = lo;
+      appState.maxVal = hi;
+      $("inpMinVal").value = Number(lo.toPrecision(4));
+      $("inpMaxVal").value = Number(hi.toPrecision(4));
+      drawColorbar();
+    }
+    if (appState.liveFollow) {
+      $("chSpdVal").textContent = stats.maxSpeed.toFixed(2);
+      charts.spd.push(stats.maxSpeed);
+      const pKpa = stats.maxPressure / 1000.0;
+      $("chPrsVal").textContent = pKpa.toFixed(2);
+      charts.prs.push(pKpa);
+    }
+  }
+
+  const strideNote = frame.stride > 1 ? ` (1/${frame.stride} of ${frame.totalParticles.toLocaleString()})` : "";
+  const cellNote = frame.gridCellCount > 0 ? ` · ${frame.gridCellCount.toLocaleString()} cells` : "";
+  $("hudParticles").textContent = `${frame.particleCount.toLocaleString()} pts${strideNote}${cellNote}`;
+  $("sldTimeline").max = Math.max(0, appState.frames.length - 1);
+  $("sldTimeline").value = idx;
+  $("lblTimeline").textContent = `Frame #${frame.frameIndex} · t=${frame.simTime.toFixed(3)}s`;
+
+  // Also update header time bar even if telemetry hasn't fired yet
+  if (appState.simInit) {
+    const simEnd = appState.simInit.simulationTime || 0;
+    const initT = appState.simInit.initialTime || 0;
+    $("timeLabel").textContent = `${frame.simTime.toFixed(3)} / ${simEnd.toFixed(3)} s`;
+    if (simEnd > initT) {
+      const pct = Math.max(0, Math.min(100, ((frame.simTime - initT) / (simEnd - initT)) * 100));
+      $("progressPct").textContent = `${pct.toFixed(0)}%`;
+      $("progressBar").style.width = `${pct.toFixed(2)}%`;
+    }
+  }
+
+  requestRender(false);
+}
+
+function pushIncomingFrame(frame) {
+  // Reset ring buffer on a fresh simulation initial frame
+  if ((frame.flags & 2) !== 0) {
+    appState.frames = [];
+    appState.ringBytes = 0;
+    appState.currentFrameIdx = -1;
+  }
+  appState.frames.push(frame);
+  appState.ringBytes += frame.buffer.byteLength;
+  while (appState.frames.length > 1 && (appState.frames.length > MAX_RING_FRAMES || appState.ringBytes > MAX_RING_BYTES)) {
+    const old = appState.frames.shift();
+    appState.ringBytes -= old.buffer.byteLength;
+    if (appState.currentFrameIdx > 0) appState.currentFrameIdx--;
+  }
+
+  if (appState.liveFollow) {
+    displayFrame(appState.frames.length - 1);
+  } else {
+    $("sldTimeline").max = Math.max(0, appState.frames.length - 1);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// WebSocket Client (auto-reconnect + control config + ping latency)
+// -----------------------------------------------------------------------------
+let ws = null;
+let reconnectTimer = null;
+let pingTimer = null;
+
+function sendServerConfig() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  ws.send(JSON.stringify({
+    type: "config",
+    paused: !appState.liveFollow,
+    sendGrid: appState.showCells,
+    maxFps: appState.maxFps,
+    maxParticles: appState.maxParticles,
+  }));
+}
+
+function connectWebSocket() {
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${location.host}/ws`;
+  try {
+    ws = new WebSocket(url);
+  } catch {
+    scheduleReconnect();
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+
+  ws.onopen = () => {
+    $("connDot").className = "brand-dot connected";
+    sendServerConfig();
+    if (pingTimer) clearInterval(pingTimer);
+    pingTimer = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping", t: performance.now() }));
+      }
+    }, 3000);
+  };
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type === "hello") {
+        setStatusBadge(msg.status || "idle");
+        if (msg.title) document.title = `${msg.title} · SPHExampleGPU WebGPU`;
+      } else if (msg.type === "sim_init") {
+        setStatusBadge("running");
+        Object.values(charts).forEach((ch) => ch.clear());
+        appState.floatingBodies = null;
+        $("floatingSection").classList.add("hidden");
+        populateMetadata(msg);
+      } else if (msg.type === "telemetry") {
+        updateTelemetryUI(msg);
+      } else if (msg.type === "sim_end") {
+        setStatusBadge(msg.status || "completed");
+        if (msg.gpuInfo) populateMemory(msg.gpuInfo);
+        if (msg.performance) {
+          const p = msg.performance;
+          $("kpiIter").textContent = (p.steps || 0).toLocaleString();
+          if (Number.isFinite(p.mparticleStepsPerSecond)) $("kpiMps").textContent = `${p.mparticleStepsPerSecond.toFixed(1)} M/s`;
+          if (Number.isFinite(p.millisecondsPerStep)) $("kpiMsStep").textContent = `${p.millisecondsPerStep.toFixed(3)} ms/step`;
+          if (Number.isFinite(p.meanTimestep)) $("kpiMeanDt").textContent = `mean ${p.meanTimestep.toExponential(2)}`;
+          $("etaLabel").textContent = formatDuration(p.wallTimeSeconds);
+          if (msg.status === "completed") {
+            $("progressPct").textContent = "100%";
+            $("progressBar").style.width = "100%";
+          }
+        }
+        if (msg.diagnostics) {
+          $("kpiRebuilds").textContent = `${msg.diagnostics.cellListRebuilds || 0} rebuilds`;
+        }
+        if (msg.execution) {
+          $("execPathBadge").textContent = msg.execution.path || "--";
+        }
+      } else if (msg.type === "pong") {
+        const rtt = performance.now() - (msg.t || 0);
+        appState.wsLatencyMs = rtt;
+        $("hudLatency").textContent = `${rtt.toFixed(1)} ms WS`;
+      }
+    } else if (ev.data instanceof ArrayBuffer) {
+      const frame = parseBinaryFrame(ev.data);
+      if (frame) pushIncomingFrame(frame);
+    }
+  };
+
+  ws.onclose = () => {
+    $("connDot").className = "brand-dot disconnected";
+    if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
+    scheduleReconnect();
+  };
+
+  ws.onerror = () => {
+    try { ws.close(); } catch {}
+  };
+}
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectWebSocket();
+  }, 1200);
+}
+
+// -----------------------------------------------------------------------------
+// UI Event Bindings & Camera Interaction
+// -----------------------------------------------------------------------------
+function bindUI() {
+  // Color & field
+  $("selColorField").addEventListener("change", (e) => {
+    appState.colorField = Number(e.target.value);
+    if (appState.colorField === 1 && appState.simInit && appState.simInit.pressureRange && !appState.autoScale) {
+      appState.minVal = appState.simInit.pressureRange[0];
+      appState.maxVal = appState.simInit.pressureRange[1];
+      $("inpMinVal").value = appState.minVal;
+      $("inpMaxVal").value = appState.maxVal;
+    } else if (appState.autoScale && appState.currentFrameIdx >= 0) {
+      const stats = computeFluidSampleStats(appState.frames[appState.currentFrameIdx], appState.simInit, appState.colorField);
+      if (stats) {
+        appState.minVal = appState.colorField === 0 ? 0 : stats.fieldMin;
+        appState.maxVal = stats.fieldMax > appState.minVal ? stats.fieldMax : appState.minVal + 1;
+        $("inpMinVal").value = Number(appState.minVal.toPrecision(4));
+        $("inpMaxVal").value = Number(appState.maxVal.toPrecision(4));
+      }
+    }
+    drawColorbar();
+    requestRender();
+  });
+
+  $("selColormap").addEventListener("change", (e) => {
+    appState.colormapId = Number(e.target.value);
+    drawColorbar();
+    requestRender();
+  });
+
+  const onRangeManual = () => {
+    const lo = parseFloat($("inpMinVal").value);
+    const hi = parseFloat($("inpMaxVal").value);
+    if (Number.isFinite(lo)) appState.minVal = lo;
+    if (Number.isFinite(hi)) appState.maxVal = hi;
+    appState.autoScale = false;
+    $("chkAutoScale").checked = false;
+    drawColorbar();
+    requestRender();
+  };
+  $("inpMinVal").addEventListener("change", onRangeManual);
+  $("inpMaxVal").addEventListener("change", onRangeManual);
+
+  $("chkAutoScale").addEventListener("change", (e) => {
+    appState.autoScale = e.target.checked;
+    if (appState.autoScale && appState.currentFrameIdx >= 0) {
+      displayFrame(appState.currentFrameIdx);
+    }
+  });
+
+  $("btnAutoRange").addEventListener("click", () => {
+    if (appState.currentFrameIdx < 0) return;
+    const stats = computeFluidSampleStats(appState.frames[appState.currentFrameIdx], appState.simInit, appState.colorField);
+    if (!stats) return;
+    appState.minVal = appState.colorField === 0 ? 0 : stats.fieldMin;
+    appState.maxVal = stats.fieldMax > appState.minVal ? stats.fieldMax : appState.minVal + 1;
+    $("inpMinVal").value = Number(appState.minVal.toPrecision(4));
+    $("inpMaxVal").value = Number(appState.maxVal.toPrecision(4));
+    drawColorbar();
+    requestRender();
+  });
+
+  $("chkNeutralWalls").addEventListener("change", (e) => {
+    appState.neutralWalls = e.target.checked;
+    requestRender();
+  });
+
+  // Particles & walls
+  $("sldRadius").addEventListener("input", (e) => {
+    appState.radiusScale = parseFloat(e.target.value);
+    $("lblRadius").textContent = `${appState.radiusScale.toFixed(2)}×dx`;
+    requestRender();
+  });
+
+  $("selWallMode").addEventListener("change", (e) => {
+    appState.wallMode = e.target.value;
+    requestRender();
+  });
+
+  for (let t = 1; t <= 5; t++) {
+    $(`chkType${t}`).addEventListener("change", (e) => {
+      appState.typeVisible[t] = e.target.checked;
+      requestRender();
+    });
+  }
+
+  $("chkShaded2D").addEventListener("change", (e) => {
+    appState.shaded2D = e.target.checked;
+    requestRender();
+  });
+
+  // Overlays & slicing
+  $("chkShowBbox").addEventListener("change", (e) => { appState.showBbox = e.target.checked; requestRender(true); });
+  $("chkShowFloor").addEventListener("change", (e) => { appState.showFloor = e.target.checked; requestRender(true); });
+  $("chkShowDamping").addEventListener("change", (e) => { appState.showDamping = e.target.checked; requestRender(true); });
+  $("chkShowFloating").addEventListener("change", (e) => { appState.showFloating = e.target.checked; requestRender(true); });
+  $("chkShowCells").addEventListener("change", (e) => {
+    appState.showCells = e.target.checked;
+    sendServerConfig();
+    requestRender();
+  });
+
+  $("chkSliceEnable").addEventListener("change", (e) => {
+    appState.sliceEnabled = e.target.checked;
+    $("sliceControls").classList.toggle("disabled", !appState.sliceEnabled);
+    requestRender(true);
+  });
+
+  const bindSlice = (axis, minId, maxId) => {
+    $(minId).addEventListener("input", (e) => {
+      const v = parseFloat(e.target.value);
+      appState.clipFracMin[axis] = Math.min(v, appState.clipFracMax[axis] - 0.01);
+      requestRender(true);
+    });
+    $(maxId).addEventListener("input", (e) => {
+      const v = parseFloat(e.target.value);
+      appState.clipFracMax[axis] = Math.max(v, appState.clipFracMin[axis] + 0.01);
+      requestRender(true);
+    });
+  };
+  bindSlice(0, "sldClipXMin", "sldClipXMax");
+  bindSlice(1, "sldClipYMin", "sldClipYMax");
+  bindSlice(2, "sldClipZMin", "sldClipZMax");
+
+  $("btnResetSlice").addEventListener("click", () => {
+    appState.clipFracMin = [0, 0, 0];
+    appState.clipFracMax = [1, 1, 1];
+    ["X", "Y", "Z"].forEach((ax) => {
+      $(`sldClip${ax}Min`).value = "0";
+      $(`sldClip${ax}Max`).value = "1";
+    });
+    requestRender(true);
+  });
+
+  // Zero-slowdown budget controls
+  $("selPowerPref").addEventListener("change", async (e) => {
+    appState.powerPreference = e.target.value;
+    $("adapterName").textContent = "Switching…";
+    const ok = await renderer.init(appState.powerPreference);
+    if (ok && appState.currentFrameIdx >= 0) {
+      renderer.uploadFrame(appState.frames[appState.currentFrameIdx]);
+      requestRender(true);
+    }
+  });
+
+  $("selRenderMode").addEventListener("change", (e) => {
+    appState.renderMode = e.target.value;
+    if (appState.renderMode !== "telemetry-only") requestRender();
+  });
+
+  $("selMaxFps").addEventListener("change", (e) => {
+    appState.maxFps = Number(e.target.value);
+    sendServerConfig();
+  });
+
+  $("selMaxParticles").addEventListener("change", (e) => {
+    appState.maxParticles = Number(e.target.value);
+    sendServerConfig();
+  });
+
+  // Header & Panel toggles
+  $("btnToggleLeft").addEventListener("click", (e) => {
+    const collapsed = $("leftPanel").classList.toggle("collapsed");
+    e.currentTarget.classList.toggle("active", !collapsed);
+    requestRender();
+  });
+  $("btnToggleRight").addEventListener("click", (e) => {
+    const collapsed = $("rightPanel").classList.toggle("collapsed");
+    e.currentTarget.classList.toggle("active", !collapsed);
+    requestRender();
+  });
+  $("btnScreenshot").addEventListener("click", () => {
+    appState.pendingScreenshot = true;
+    requestRender();
+  });
+  $("btnClearCharts").addEventListener("click", () => {
+    Object.values(charts).forEach((c) => c.clear());
+  });
+
+  // Metadata tabs
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-body").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $(`tab-${btn.dataset.tab}`).classList.add("active");
+    });
+  });
+
+  // Camera preset buttons
+  const aspect = () => $("gpuCanvas").clientWidth / Math.max($("gpuCanvas").clientHeight, 1);
+  $("btnCamFit").addEventListener("click", () => {
+    camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, aspect());
+    requestRender();
+  });
+  $("btnCamFront").addEventListener("click", () => { camera.setPreset("front", aspect()); requestRender(); });
+  $("btnCamSide").addEventListener("click", () => { camera.setPreset("side", aspect()); requestRender(); });
+  $("btnCamTop").addEventListener("click", () => { camera.setPreset("top", aspect()); requestRender(); });
+  $("btnCamIso").addEventListener("click", () => { camera.setPreset("iso", aspect()); requestRender(); });
+
+  // Live / Scrub timeline
+  const setLiveFollow = (live) => {
+    appState.liveFollow = live;
+    $("btnLiveFollow").classList.toggle("active", live);
+    $("btnLiveFollow").textContent = live ? "● LIVE" : "❚❚ PAUSED";
+    sendServerConfig();
+    if (live && appState.frames.length > 0) {
+      displayFrame(appState.frames.length - 1);
+    }
+  };
+  $("btnLiveFollow").addEventListener("click", () => setLiveFollow(!appState.liveFollow));
+  $("sldTimeline").addEventListener("input", (e) => {
+    setLiveFollow(false);
+    displayFrame(Number(e.target.value));
+  });
+  $("btnStepPrev").addEventListener("click", () => {
+    setLiveFollow(false);
+    if (appState.currentFrameIdx > 0) displayFrame(appState.currentFrameIdx - 1);
+  });
+  $("btnStepNext").addEventListener("click", () => {
+    setLiveFollow(false);
+    if (appState.currentFrameIdx < appState.frames.length - 1) displayFrame(appState.currentFrameIdx + 1);
+  });
+
+  // Mouse camera controls
+  const canvas = $("gpuCanvas");
+  let dragMode = null; // "orbit" | "pan"
+  let lastX = 0, lastY = 0;
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+  canvas.addEventListener("mousedown", (e) => {
+    lastX = e.clientX;
+    lastY = e.clientY;
+    if (!camera.is3D || e.button === 2 || e.button === 1 || e.shiftKey) {
+      dragMode = "pan";
+    } else if (e.button === 0) {
+      dragMode = "orbit";
+    }
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragMode) return;
+    const dx = e.clientX - lastX;
+    const dy = e.clientY - lastY;
+    lastX = e.clientX;
+    lastY = e.clientY;
+    if (dragMode === "orbit") {
+      camera.orbit(dx, dy);
+    } else {
+      camera.pan(dx, dy, canvas.clientWidth, canvas.clientHeight);
+    }
+    requestRender();
+  });
+  window.addEventListener("mouseup", () => { dragMode = null; });
+  canvas.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    camera.zoom(e.deltaY);
+    requestRender();
+  }, { passive: false });
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.code === "Space") {
+      e.preventDefault();
+      setLiveFollow(!appState.liveFollow);
+    } else if (e.key === "f" || e.key === "F" || e.key === "r" || e.key === "R") {
+      camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3);
+      requestRender();
+    } else if (e.key === "w" || e.key === "W") {
+      const modes = ["solid", "ghost", "hidden"];
+      const next = modes[(modes.indexOf(appState.wallMode) + 1) % modes.length];
+      appState.wallMode = next;
+      $("selWallMode").value = next;
+      requestRender();
+    } else if (e.key === "g" || e.key === "G") {
+      appState.showCells = !appState.showCells;
+      $("chkShowCells").checked = appState.showCells;
+      sendServerConfig();
+      requestRender();
+    } else if (e.key === "p" || e.key === "P") {
+      appState.pendingScreenshot = true;
+      requestRender();
+    }
+  });
+
+  // Resize observer so WebGPU viewport stays crisp on window or panel resize
+  const ro = new ResizeObserver(() => requestRender());
+  ro.observe(canvas);
+}
+
+// -----------------------------------------------------------------------------
+// Bootstrap
+// -----------------------------------------------------------------------------
+async function main() {
+  bindUI();
+  drawColorbar();
+  showBanner("Initializing WebGPU…", "Requesting graphics adapter and connecting to SPHExampleGPU live server.");
+  await renderer.init(appState.powerPreference);
+  connectWebSocket();
+  // Expose lightweight debug hook for automated browser checks
+  window.__sphLiveApp = { appState, renderer, camera, requestRender };
+}
+
+main();

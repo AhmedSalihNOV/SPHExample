@@ -16,6 +16,8 @@ module SimulationLoggerConfiguration
 
     export SimulationLogger, generate_format_string, InitializeLogger, LogSimulationDetails, LogStep, step_log_line, log_line, LogFinal, emit_log_lines
 
+    const _LOG_DATE_FORMAT = dateformat"dd-mm-yyyy HH:MM:SS"
+
     function emit_log_lines(logger::AbstractLogger, lines::Vector{String})
         with_logger(logger) do
             for line in lines
@@ -82,7 +84,7 @@ module SimulationLoggerConfiguration
 
             # This should not be hardcoded here.
             CurrentDate    = now()
-            CurrentDataStr = Dates.format(CurrentDate, "dd-mm-yyyy HH:MM:SS")
+            CurrentDataStr = Dates.format(CurrentDate, _LOG_DATE_FORMAT)
 
             new(io_logger, file_logger, format_string, fmt, ValuesToPrint, ValuesToPrintC,
                 CurrentDate, CurrentDataStr, RuntimeClock(time_ns(), 0.0))
@@ -273,16 +275,47 @@ module SimulationLoggerConfiguration
     Host-only callers may omit these buffers; GPU memory is then explicitly
     marked as unreported.
     """
+    const _CACHED_JULIA_VERSIONINFO = Ref{String}("")
+    const _CACHED_CUDA_VERSIONINFO = Ref{String}("")
+    const _CACHED_CUDA_PKGVERSION = Ref{String}("")
+
+    function _julia_versioninfo_string()
+        s = _CACHED_JULIA_VERSIONINFO[]
+        if isempty(s)
+            s = sprint(InteractiveUtils.versioninfo)
+            _CACHED_JULIA_VERSIONINFO[] = s
+        end
+        return s
+    end
+
+    function _cuda_versioninfo_string()
+        s = _CACHED_CUDA_VERSIONINFO[]
+        if isempty(s)
+            s = "CUDA information:\n$(sprint(CUDA.versioninfo))"
+            _CACHED_CUDA_VERSIONINFO[] = s
+        end
+        return s
+    end
+
+    function _cuda_pkgversion_string()
+        s = _CACHED_CUDA_PKGVERSION[]
+        if isempty(s)
+            s = string(pkgversion(CUDA))
+            _CACHED_CUDA_PKGVERSION[] = s
+        end
+        return s
+    end
+
     function InitializeLogger(SimLogger::SimulationLogger, @nospecialize(SimConstants), @nospecialize(SimMetaData), @nospecialize(SimKernel), @nospecialize(SimViscosity), @nospecialize(SimDensityDiffusion), @nospecialize(SimGeometry), @nospecialize(SimParticles); @nospecialize(gpu_buffers = nothing), @nospecialize(output_memory = nothing))
         lines = String[
-            sprint(InteractiveUtils.versioninfo),
+            _julia_versioninfo_string(),
             "Julia threads: $(Threads.nthreads())",
         ]
         if CUDA.functional()
-            push!(lines, "CUDA information:\n$(sprint(CUDA.versioninfo))")
+            push!(lines, _cuda_versioninfo_string())
             dev = CUDA.device()
             push!(lines, "GPU: $(CUDA.name(dev)), compute capability $(CUDA.capability(dev)), " *
-                  "$(CUDA.totalmem(dev)) bytes total VRAM, CUDA.jl $(pkgversion(CUDA))")
+                  "$(CUDA.totalmem(dev)) bytes total VRAM, CUDA.jl $(_cuda_pkgversion_string())")
             push!(lines, "GPU float type: $(eltype(SimParticles.Density))")
             push!(lines, "GPU position type: $(position_float_type(SimMetaData))")
         else
@@ -342,7 +375,7 @@ module SimulationLoggerConfiguration
             ExpectedFinishTimeString = missing
         else
             ExpectedFinishTime       = now() + Second(ceil(Int, SecondsToFinish))
-            ExpectedFinishTimeString = Dates.format(ExpectedFinishTime, "dd-mm-yyyy HH:MM:SS")
+            ExpectedFinishTimeString = Dates.format(ExpectedFinishTime, _LOG_DATE_FORMAT)
         end
 
         return Printf.format(

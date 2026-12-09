@@ -2841,6 +2841,49 @@ function unified_partitioned_interaction_kernel!(
                             rowcell = rc1
                             rem_hi = Int32(0)
                         end
+                        prefetch2 = (D == 2) && !ShortRowBitWalk && !FrozenParticles &&
+                            (max_row_piece(grid) == Int32(0)) && (FlagShift === false) && !TIC
+                        if prefetch2
+                            while j + Int32(K) <= jhi
+                                j1 = j
+                                j2 = j + Int32(K)
+                                x1 = pair_vector(Pairs, pᵢ, j1, rowcell, row, s)
+                                x2 = pair_vector(Pairs, pᵢ, j2, rowcell, row, s)
+                                r2_1 = dot(x1, x1)
+                                r2_2 = dot(x2, x2)
+                                if j1 != i && r2_1 <= H²
+                                    dρdt, Δacc, _, _, ∇C, _, _, inner_diffusion, pair_rate =
+                                        partitioned_fluid_fluid_pair(
+                                            dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), ∇C, zero(T), zero(T), inner_diffusion, pair_rate,
+                                            i, j1, x1, r2_1, ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, zero(T),
+                                            Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
+                                            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                            Val(false), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                            Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, nothing,
+                                            pair_signal === nothing ? corrector_output : pair_signal,
+                                            vel_rho, i, c, nothing, Val(hoist_alpha_grad), Val(hoist_m0),
+                                            δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient)
+                                    acc_x += Δacc[1]
+                                    acc_y += Δacc[2]
+                                end
+                                if j2 != i && r2_2 <= H²
+                                    dρdt, Δacc, _, _, ∇C, _, _, inner_diffusion, pair_rate =
+                                        partitioned_fluid_fluid_pair(
+                                            dρdt, zero(SVector{D, T}), zero(T), zero(SVector{D, T}), ∇C, zero(T), zero(T), inner_diffusion, pair_rate,
+                                            i, j2, x2, r2_2, ρᵢ, ρᵢ⁻¹, Pᵢ, vᵢ, zero(T),
+                                            Density, Velocity, ParticleType, SimParticles, own_lo, own_hi,
+                                            SimDensityDiffusion, SimViscosity, SimKernel, SimConstants,
+                                            Val(false), Val(FlagShift), Val(Radial), Val(ScalarSPS),
+                                            Val(FuseReferenceForces), Val(FastMath), InvDensity, Pressure, ρ₀⁻¹, nothing,
+                                            pair_signal === nothing ? corrector_output : pair_signal,
+                                            vel_rho, i, c, nothing, Val(hoist_alpha_grad), Val(hoist_m0),
+                                            δvᵢ, ShiftVelocity, inv_W_dx, grad_ρᵢ, DensityGradient)
+                                    acc_x += Δacc[1]
+                                    acc_y += Δacc[2]
+                                end
+                                j += Int32(2 * K)
+                            end
+                        end
                         while j <= jhi
                             if j != i && (!FrozenParticles || ParticleType[j] != Frozen)
                                 xᵢⱼ = pair_vector(Pairs, pᵢ, j, rowcell, row, s)

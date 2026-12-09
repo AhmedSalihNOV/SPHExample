@@ -3287,18 +3287,39 @@ end
     return nothing
 end
 
+const MAX_EXACT_STEP_GRAPHS = 8
+
+@inline function _launch_graph_batch!(@nospecialize(ctx), state::StepState, pos_ptr::UInt, generation::Int, K::Int)
+    if K <= 64
+        _launch_cached_graph!(state, pos_ptr, generation, K) && return nothing
+        if K > 1 && !ispow2(K) && state.exact_graphs_cached < MAX_EXACT_STEP_GRAPHS
+            seen = get(state.exact_graph_counts, K, 0) + 1
+            state.exact_graph_counts[K] = seen
+            if seen >= 2
+                _capture_step_graph!(ctx, K, CUDA.capture)
+                if haskey(state.graphs, (pos_ptr, generation, K))
+                    state.exact_graphs_cached += 1
+                end
+                return nothing
+            end
+        end
+    end
+    remaining = K
+    while remaining > 0
+        steps = prevpow(2, min(remaining, 64))
+        _launch_cached_graph!(state, pos_ptr, generation, steps) ||
+            _capture_step_graph!(ctx, steps, CUDA.capture)
+        remaining -= steps
+    end
+    return nothing
+end
+
 function _launch_step_batch_fast!(ctx::StepContext, state::StepState{T}, pos_ptr::UInt, generation::Int,
                                   K::Int, use_graph::Bool, timed::Bool, prepare_grid::Bool,
                                   HourGlass::TimerOutput) where {T}
     @timeit HourGlass "03 Launch Steps" begin
         if use_graph
-            remaining = K
-            while remaining > 0
-                steps = prevpow(2, min(remaining, 64))
-                _launch_cached_graph!(state, pos_ptr, generation, steps) ||
-                    _capture_step_graph!(ctx, steps, CUDA.capture)
-                remaining -= steps
-            end
+            _launch_graph_batch!(ctx, state, pos_ptr, generation, K)
         else
             _launch_direct_batch!(ctx, state, K, timed)
         end
@@ -3316,13 +3337,7 @@ function launch_step_batch!(@nospecialize(ctx), K::Int, use_graph::Bool, timed::
     generation = Int(ctx.cl.generation)
     @timeit HourGlass "03 Launch Steps" begin
         if use_graph
-            remaining = K
-            while remaining > 0
-                steps = prevpow(2, min(remaining, 64))
-                _launch_cached_graph!(state, pos_ptr, generation, steps) ||
-                    _capture_step_graph!(ctx, steps, CUDA.capture)
-                remaining -= steps
-            end
+            _launch_graph_batch!(ctx, state, pos_ptr, generation, K)
         else
             _launch_direct_batch!(ctx, state, K, timed)
         end

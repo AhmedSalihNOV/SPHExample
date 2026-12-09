@@ -320,6 +320,48 @@ if CUDA.functional()
         @test CONFIG.configuration_snapshot(state).execution.path === :mixed
         @test last(CONFIG.configuration_snapshot(state).fallbacks).detail == "synthetic kernel linkage failure"
     end
+
+    @testset "exact-K step graph caching for repeated non-power-of-two batches" begin
+        state = StepState{Float32}()
+        meta = metadata(2, Float32)
+        kernel = SPHKernelInstance{2,Float32}(WendlandC2(); dx = 0.02f0)
+        state.configuration = effective_configuration(meta, kernel, LinearDensityDiffusion(), LaminarSPS(); particle_count = 1)
+        pos = CUDA.zeros(Int32, 1)
+        ctx = CaptureContext(state, (; Position = pos), (; generation = 0))
+        pos_ptr = UInt(pointer(pos))
+        # First request of K=6 decomposes as 4 + 2 without capturing an exact-6 graph.
+        DRIVER._launch_graph_batch!(ctx, state, pos_ptr, 0, 6)
+        @test only(Array(pos)) == 6
+        @test state.graph_batches == 2
+        @test state.exact_graphs_cached == 0
+        @test !haskey(state.graphs, (pos_ptr, 0, 6))
+        # Second request of K=6 captures and launches one exact-6 graph.
+        DRIVER._launch_graph_batch!(ctx, state, pos_ptr, 0, 6)
+        @test only(Array(pos)) == 12
+        @test state.graph_batches == 3
+        @test state.exact_graphs_cached == 1
+        @test haskey(state.graphs, (pos_ptr, 0, 6))
+        # Third request reuses the cached exact-6 graph in a single launch.
+        DRIVER._launch_graph_batch!(ctx, state, pos_ptr, 0, 6)
+        @test only(Array(pos)) == 18
+        @test state.graph_batches == 4
+        # Invalidation clears cached exact graphs and counters.
+        SPHExampleGPU.GPUStepState.invalidate_graphs!(state)
+        @test isempty(state.graphs)
+        @test isempty(state.exact_graph_counts)
+        @test state.exact_graphs_cached == 0
+        # Exact graph caching respects MAX_EXACT_STEP_GRAPHS and falls back cleanly.
+        expected = 18
+        ks = [k for k in 3:30 if !ispow2(k)][1:(DRIVER.MAX_EXACT_STEP_GRAPHS + 2)]
+        for k in ks
+            DRIVER._launch_graph_batch!(ctx, state, pos_ptr, 0, k)
+            DRIVER._launch_graph_batch!(ctx, state, pos_ptr, 0, k)
+            expected += 2 * k
+        end
+        @test only(Array(pos)) == expected
+        @test state.exact_graphs_cached == DRIVER.MAX_EXACT_STEP_GRAPHS
+        @test !haskey(state.graphs, (pos_ptr, 0, last(ks)))
+    end
 end
 
 end # module

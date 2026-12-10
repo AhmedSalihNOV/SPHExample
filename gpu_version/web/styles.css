@@ -1149,6 +1149,36 @@ input[type="range"] {
   border-radius: 50%;
   display: inline-block;
 }
+
+/* Shift+LMB Line Profile Toolbar */
+.line-probe-toolbar {
+  position: absolute;
+  left: 14px;
+  bottom: 14px;
+  z-index: 9;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  background: #0e1522;
+  border: 1px solid #2b3b57;
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+.line-probe-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+.line-probe-toolbar select {
+  background: var(--bg-input);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+}
 .meas-chart-wrap {
   flex: 1 1 auto;
   position: relative;

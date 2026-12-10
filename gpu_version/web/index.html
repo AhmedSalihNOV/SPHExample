@@ -203,7 +203,7 @@
             </label>
             <div class="probe-sidebar-meta mono muted">
               <span id="lblPinCount">0 pinned</span>
-              <span>Click / Shift+Click to pin</span>
+              <span>Shift+Click: pin · Shift+Drag: line</span>
             </div>
           </div>
         </section>
@@ -295,6 +295,23 @@
           <div id="probeCard" class="probe-card hidden">
             <div id="probeHoverBody"></div>
             <div id="probePinsBody" class="probe-pins hidden"></div>
+          </div>
+
+          <!-- Shift+LMB Line Profile Toolbar (Bottom-Left of Viewport) -->
+          <div id="lineProbeToolbar" class="line-probe-toolbar hidden">
+            <span class="line-probe-badge">Line Profile</span>
+            <select id="selLineProbeProp" title="Measured property along line">
+              <option value="speed" selected>Speed ‖v‖ (m/s)</option>
+              <option value="pressure">Pressure P (Pa)</option>
+              <option value="density">Density ρ (kg/m³)</option>
+              <option value="vx">Velocity X (m/s)</option>
+              <option value="vy">Velocity Y (m/s)</option>
+              <option value="vz">Velocity Z (m/s)</option>
+              <option value="vorticity">Vorticity ω (1/s)</option>
+              <option value="divergence">Divergence ∇·v (1/s)</option>
+              <option value="shepardSum">Completeness ΣWV</option>
+            </select>
+            <button id="btnClearLineProbe" class="btn-mini" title="Clear measurement line (Esc)">Clear</button>
           </div>
 
           <!-- Colorbar Legend (Bottom-Right of Viewport) -->

@@ -4,6 +4,7 @@
 // interactive measurement graphs, .vtkhdf VCR playback, live sparklines & metadata inspector.
 
 import { KernelProbeController, screenToWorldRay, pickWorldPoint3D } from "./kernel_probe.js";
+import { LineProbeController } from "./line_probe.js";
 import { MeasurementsPanel } from "./measurements_panel.js";
 import { VtkhdfPlayer } from "./vtkhdf_player.js";
 
@@ -1362,6 +1363,13 @@ const kernelProbe = new KernelProbeController({
   onChange: (markLines) => requestRender(markLines),
 });
 
+const lineProbe = new LineProbeController({
+  onChange: () => requestRender(false),
+  toolbarEl: $("lineProbeToolbar"),
+  propSelectEl: $("selLineProbeProp"),
+  clearBtnEl: $("btnClearLineProbe"),
+});
+
 const measurementsPanel = new MeasurementsPanel({
   onOverlayChange: (markLines) => requestRender(markLines),
   onSeekTime: (targetTime) => seekToSimulationTime(targetTime),
@@ -1541,7 +1549,8 @@ function renderOverlay2D() {
 
   const hasMeasLabels = appState.showMeasurements && measurementsPanel.getTotalProbeCount() > 0;
   const hasProbeLabels = kernelProbe.enabled || kernelProbe.pinnedProbes.length > 0;
-  if (hasMeasLabels || hasProbeLabels) {
+  const hasLineProbe = lineProbe.hasLine();
+  if (hasMeasLabels || hasProbeLabels || hasLineProbe) {
     const aspect = cssW / Math.max(cssH, 1);
     const { viewProj } = camera.getMatrices(aspect);
     if (hasMeasLabels) {
@@ -1549,6 +1558,9 @@ function renderOverlay2D() {
     }
     if (hasProbeLabels) {
       kernelProbe.drawCanvas2DLabels(ctx, viewProj, cssW, cssH);
+    }
+    if (hasLineProbe) {
+      lineProbe.drawCanvas2D(ctx, viewProj, cssW, cssH);
     }
   }
   ctx.restore();
@@ -1947,6 +1959,9 @@ function applyFrameToViewport(frame, pushSparklines = false) {
   measurementsPanel.setCurrentTime(frame.simTime);
   if (kernelProbe.enabled || kernelProbe.pinnedProbes.length > 0) {
     kernelProbe.reevaluateAll(frame, appState.simInit);
+  }
+  if (lineProbe.hasLine()) {
+    lineProbe.reevaluate(frame, appState.simInit);
   }
   const needLines = appState.showMeasurements && measurementsPanel.getTotalProbeCount() > 0;
   requestRender(needLines);
@@ -2396,7 +2411,10 @@ function bindUI() {
   };
   $("chkProbeEnable").addEventListener("change", (e) => setProbeMode(e.target.checked));
   $("btnProbeToggle").addEventListener("click", () => setProbeMode(!kernelProbe.enabled));
-  $("chkProbeFluidOnly").addEventListener("change", (e) => kernelProbe.setFluidOnly(e.target.checked));
+  $("chkProbeFluidOnly").addEventListener("change", (e) => {
+    kernelProbe.setFluidOnly(e.target.checked);
+    lineProbe.setFluidOnly(e.target.checked);
+  });
   $("selProbeDepth3D").addEventListener("change", (e) => kernelProbe.setDepthMode3D(e.target.value));
   $("btnClearPins").addEventListener("click", () => kernelProbe.clearPins());
 
@@ -2531,6 +2549,48 @@ function bindUI() {
   let downX = 0, downY = 0;
   let downButton = -1;
   let movedPx = 0;
+  let lineStartWorld = null;
+  let linePlaneNormal = [0, 0, 1];
+
+  function pickWorldFromEvent(clientX, clientY, frame) {
+    const rect = canvas.getBoundingClientRect();
+    const cx = clientX - rect.left;
+    const cy = clientY - rect.top;
+    const asp = rect.width / Math.max(rect.height, 1);
+    const { viewProj } = camera.getMatrices(asp);
+    const ray = screenToWorldRay(cx, cy, rect.width, rect.height, viewProj);
+    if (!ray) return null;
+    if (camera.is3D) {
+      return pickWorldPoint3D(ray, frame, appState.simInit, camera, appState, kernelProbe.depthMode3D, kernelProbe.fluidOnly);
+    }
+    if (Math.abs(ray.dir[2]) > 1e-12) {
+      const t = -ray.origin[2] / ray.dir[2];
+      return [ray.origin[0] + t * ray.dir[0], ray.origin[1] + t * ray.dir[1], 0];
+    }
+    return null;
+  }
+
+  function intersectEventWithPlane(clientX, clientY, planePoint, planeNormal) {
+    const rect = canvas.getBoundingClientRect();
+    const cx = clientX - rect.left;
+    const cy = clientY - rect.top;
+    const asp = rect.width / Math.max(rect.height, 1);
+    const { viewProj } = camera.getMatrices(asp);
+    const ray = screenToWorldRay(cx, cy, rect.width, rect.height, viewProj);
+    if (!ray) return null;
+    const denom = ray.dir[0] * planeNormal[0] + ray.dir[1] * planeNormal[1] + ray.dir[2] * planeNormal[2];
+    if (Math.abs(denom) < 1e-12) return null;
+    const t =
+      ((planePoint[0] - ray.origin[0]) * planeNormal[0] +
+       (planePoint[1] - ray.origin[1]) * planeNormal[1] +
+       (planePoint[2] - ray.origin[2]) * planeNormal[2]) / denom;
+    if (!Number.isFinite(t)) return null;
+    return [
+      ray.origin[0] + t * ray.dir[0],
+      ray.origin[1] + t * ray.dir[1],
+      camera.is3D ? ray.origin[2] + t * ray.dir[2] : 0,
+    ];
+  }
 
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("mousedown", (e) => {
@@ -2538,7 +2598,24 @@ function bindUI() {
     lastY = downY = e.clientY;
     downButton = e.button;
     movedPx = 0;
-    if (!camera.is3D || e.button === 2 || e.button === 1 || e.shiftKey) {
+    lineStartWorld = null;
+    if (e.button === 0 && e.shiftKey) {
+      dragMode = "line-probe";
+      const frame = getActiveFrame();
+      if (frame) {
+        lineStartWorld = pickWorldFromEvent(e.clientX, e.clientY, frame);
+        if (camera.is3D && lineStartWorld) {
+          const { eye } = camera.getMatrices(canvas.clientWidth / Math.max(canvas.clientHeight, 1));
+          const nx = eye[0] - lineStartWorld[0];
+          const ny = eye[1] - lineStartWorld[1];
+          const nz = eye[2] - lineStartWorld[2];
+          const nlen = Math.hypot(nx, ny, nz);
+          linePlaneNormal = nlen > 1e-9 ? [nx / nlen, ny / nlen, nz / nlen] : [0, 0, 1];
+        } else {
+          linePlaneNormal = [0, 0, 1];
+        }
+      }
+    } else if (!camera.is3D || e.button === 2 || e.button === 1) {
       dragMode = "pan";
     } else if (e.button === 0) {
       dragMode = "orbit";
@@ -2570,6 +2647,21 @@ function bindUI() {
     movedPx += Math.hypot(dx, dy);
     lastX = e.clientX;
     lastY = e.clientY;
+    if (dragMode === "line-probe") {
+      if (movedPx >= 5 && lineStartWorld) {
+        const frame = getActiveFrame();
+        if (frame) {
+          if (!lineProbe.dragging) {
+            lineProbe.startDrag(lineStartWorld, frame, appState.simInit);
+          }
+          const endWorld = intersectEventWithPlane(e.clientX, e.clientY, lineStartWorld, linePlaneNormal);
+          if (endWorld) {
+            lineProbe.updateDrag(endWorld, frame, appState.simInit);
+          }
+        }
+      }
+      return;
+    }
     if (dragMode === "orbit") {
       camera.orbit(dx, dy);
     } else {
@@ -2578,8 +2670,15 @@ function bindUI() {
     requestRender();
   });
   window.addEventListener("mouseup", (e) => {
+    const prevMode = dragMode;
     const wasClick = dragMode !== null && downButton === 0 && movedPx < 5;
     dragMode = null;
+    if (prevMode === "line-probe" && lineProbe.dragging) {
+      lineProbe.endDrag(getActiveFrame(), appState.simInit);
+      lineStartWorld = null;
+      return;
+    }
+    lineStartWorld = null;
     if (wasClick && (kernelProbe.enabled || e.shiftKey)) {
       const rect = canvas.getBoundingClientRect();
       const cx = e.clientX - rect.left;
@@ -2589,17 +2688,7 @@ function bindUI() {
         if (frame) {
           let worldPos = kernelProbe.enabled ? kernelProbe.hoverPos : null;
           if (!worldPos) {
-            const asp = rect.width / Math.max(rect.height, 1);
-            const { viewProj } = camera.getMatrices(asp);
-            const ray = screenToWorldRay(cx, cy, rect.width, rect.height, viewProj);
-            if (ray) {
-              if (camera.is3D) {
-                worldPos = pickWorldPoint3D(ray, frame, appState.simInit, camera, appState, kernelProbe.depthMode3D, kernelProbe.fluidOnly);
-              } else if (Math.abs(ray.dir[2]) > 1e-12) {
-                const t = -ray.origin[2] / ray.dir[2];
-                worldPos = [ray.origin[0] + t * ray.dir[0], ray.origin[1] + t * ray.dir[1], 0];
-              }
-            }
+            worldPos = pickWorldFromEvent(e.clientX, e.clientY, frame);
           }
           if (worldPos) kernelProbe.pinAt(worldPos, frame, appState.simInit);
         }
@@ -2615,9 +2704,15 @@ function bindUI() {
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
-    if (e.key === "Escape" && vtkhdfPlayer.modalOpen) {
-      vtkhdfPlayer.closeModal();
-      return;
+    if (e.key === "Escape") {
+      if (vtkhdfPlayer.modalOpen) {
+        vtkhdfPlayer.closeModal();
+        return;
+      }
+      if (lineProbe.hasLine()) {
+        lineProbe.clear();
+        return;
+      }
     }
     if (e.code === "Space") {
       e.preventDefault();
@@ -2679,7 +2774,7 @@ async function main() {
     vtkhdfPlayer.attachSessionById(initialVtkSession);
   }
   // Expose lightweight debug hook for automated browser checks
-  window.__sphLiveApp = { appState, renderer, camera, requestRender, kernelProbe, measurementsPanel, vtkhdfPlayer };
+  window.__sphLiveApp = { appState, renderer, camera, requestRender, kernelProbe, lineProbe, measurementsPanel, vtkhdfPlayer };
 }
 
 main();

@@ -2501,6 +2501,83 @@ function builder_templates()
                 "probes" => Any[],
             ),
         ),
+
+        # 8. 3D Still Tank (Open Box)
+        Dict{String, Any}(
+            "id" => "still_tank_3d",
+            "title" => "3D Still Tank (Open Box)",
+            "description" => "3D open rectangular tank with floor, walls, hydrostatic water box, and a floor pressure sensor.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "StillTank3D",
+                "dimensions" => 3,
+                "floatType" => "Float32",
+                "dx" => 0.04,
+                "simulationTime" => 1.5,
+                "outputTimes" => 0.02,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 25.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.2, "h" => nothing),
+                "boundaryMode" => "NoMDBC",
+                "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SymplecticTimeStepping",
+                "gpu" => _base_gpu_cfg(),
+                "shapes" => Any[
+                    Dict{String, Any}(
+                        "id" => "floor3d", "name" => "TankFloor", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "rectangle", "x" => -0.08, "y" => -0.08, "width" => 1.36, "height" => 0.96,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => -0.08, "zMax" => 0.0, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "walls3d", "name" => "TankWalls", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polyline",
+                        "points" => Any[[0.0, 0.0], [1.2, 0.0], [1.2, 0.8], [0.0, 0.8]],
+                        "thickness" => 0.08, "side" => "outward", "closed" => true,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.6, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "water3d", "name" => "WaterBox", "type" => "Fluid", "groupMarker" => 2,
+                        "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 1.2, "height" => 0.8,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.36, "hydrostatic" => true, "waterLevel" => 0.36,
+                    ),
+                ],
+                "probes" => Any[
+                    Dict{String, Any}("id" => "p3d_floor", "name" => "P_Floor", "probeType" => "pressure", "x" => 0.6, "y" => 0.4, "z" => 0.04, "radius" => nothing),
+                ],
+            ),
+        ),
+
+        # 9. Blank 3D Canvas
+        Dict{String, Any}(
+            "id" => "blank_3d",
+            "title" => "Blank 3D Canvas (2m × 1m × 0.8m)",
+            "description" => "Clean empty 3D workspace ready to build custom 3D SPH cases with Plan/Front/Side/3D views and Quick 3D Builders.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "CustomCase3D",
+                "dimensions" => 3,
+                "floatType" => "Float32",
+                "dx" => 0.04,
+                "simulationTime" => 2.0,
+                "outputTimes" => 0.02,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 30.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.2, "h" => nothing),
+                "boundaryMode" => "NoMDBC",
+                "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SymplecticTimeStepping",
+                "gpu" => _base_gpu_cfg(),
+                "shapes" => Any[],
+                "probes" => Any[],
+            ),
+        ),
     ]
 end
 

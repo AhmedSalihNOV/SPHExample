@@ -986,3 +986,71 @@ input[type="range"] {
   font-size: 11px;
   color: var(--text-muted);
 }
+
+/* ---------------- 3D Mode Controls & View Switcher ---------------- */
+.view-mode-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 6px;
+  margin-left: 2px;
+  border-left: 1px solid var(--border);
+}
+
+.view-btn,
+.orbit-btn {
+  background: transparent;
+  color: #94a3b8;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 100ms, color 100ms, border-color 100ms;
+}
+.view-btn:hover,
+.orbit-btn:hover {
+  background: rgba(56, 189, 248, 0.12);
+  color: #e2e8f0;
+}
+.view-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.panel-3d-tools {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.quick-3d-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+  margin-top: 4px;
+}
+
+.btn-accent-mini {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
+.btn-accent-mini:hover {
+  background: rgba(56, 189, 248, 0.28);
+  color: #e0f2fe;
+}
+
+.modal-dialog-sm {
+  width: min(440px, 94vw);
+  height: auto;
+}
+
+.modal-body-pad {
+  padding: 14px 16px;
+  background: var(--bg-panel);
+}
+

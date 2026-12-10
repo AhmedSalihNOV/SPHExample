@@ -105,6 +105,22 @@
             </label>
           </div>
 
+          <!-- 3D Working Z-Range & Quick 3D Builders (visible in 3D mode) -->
+          <div id="panel3DTools" class="panel-3d-tools hidden">
+            <div class="sub-card-title" style="margin-top:8px;">3D New-Shape Z Range</div>
+            <div class="grid-3">
+              <label class="mini-field"><span>zMin (m)</span><input id="inpDefZMin" type="number" step="0.02" value="0.0" /></label>
+              <label class="mini-field"><span>zMax (m)</span><input id="inpDefZMax" type="number" step="0.02" value="0.4" /></label>
+              <label class="mini-field"><span>Probe Z</span><input id="inpDefProbeZ" type="number" step="0.02" value="0.1" /></label>
+            </div>
+            <div class="sub-card-title" style="margin-top:8px;">Quick 3D Builders</div>
+            <div class="quick-3d-grid">
+              <button id="btnQuickTank3D" class="btn-mini btn-accent-mini" title="Create 3D open tank (Floor + 4 Walls)">+ 3D Tank</button>
+              <button id="btnQuickWater3D" class="btn-mini" title="Create 3D hydrostatic water box">+ Water Box</button>
+              <button id="btnQuickCyl3D" class="btn-mini" title="Create 3D vertical cylinder">+ Cylinder</button>
+            </div>
+          </div>
+
           <div id="toolHint" class="tool-hint">
             Click shape to select, drag body to move, drag handles to resize. Middle/Right-drag or Space+Drag to pan; Wheel to zoom.
           </div>
@@ -183,6 +199,19 @@
               <button id="btnZoomOut" class="hud-btn" title="Zoom out (-)">−</button>
               <button id="btnFitHud" class="hud-btn" title="Fit domain (F)">Fit</button>
               <button id="btnResetOrigin" class="hud-btn" title="Center origin (0, 0)">Origin</button>
+              <div id="viewModeBar" class="view-mode-bar hidden" title="3D Viewport Mode (Keys 1-5)">
+                <button class="view-btn active" data-view="xy" title="Plan View X-Y (1)">X-Y</button>
+                <button class="view-btn" data-view="xz" title="Front Elevation X-Z — drag Z handles (2)">X-Z</button>
+                <button class="view-btn" data-view="yz" title="Side Elevation Y-Z — drag Z handles (3)">Y-Z</button>
+                <button class="view-btn" data-view="3d" title="3D Interactive Orbit View (4)">3D</button>
+                <button class="view-btn" data-view="split" title="Split View: X-Y Plan + 3D Orbit + X-Z Front (5)">Split</button>
+              </div>
+              <div id="orbitPresetBar" class="view-mode-bar hidden" title="3D Camera Angle">
+                <button class="orbit-btn" data-orbit="iso">Iso</button>
+                <button class="orbit-btn" data-orbit="top">Top</button>
+                <button class="orbit-btn" data-orbit="front">Front</button>
+                <button class="orbit-btn" data-orbit="side">Side</button>
+              </div>
               <span id="dimModePill" class="dim-mode-pill">2D · X horizontal, Y vertical</span>
             </div>
             <div class="canvas-hud-group mono" style="font-size:10.5px;">
@@ -492,6 +521,43 @@
       <div class="modal-footer">
         <span class="mono" id="modalRunCmd">julia --project=gpu_version CustomCase.jl</span>
         <span>Press Esc to close</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quick 3D Tank Builder Modal -->
+  <div id="tank3dModal" class="modal-backdrop hidden">
+    <div class="modal-dialog modal-dialog-sm">
+      <div class="modal-header">
+        <div>
+          <h2>Quick 3D Open Tank Builder</h2>
+          <span class="mono muted" style="font-size:10.5px;">Creates Floor + 4 Outer Walls (and optional Water Box)</span>
+        </div>
+        <div class="modal-actions">
+          <button id="btnCloseTank3d" class="btn">✕</button>
+        </div>
+      </div>
+      <div class="modal-body-pad">
+        <div class="grid-2" style="margin-bottom:8px;">
+          <label class="mini-field"><span>Origin X (m)</span><input id="t3dX" type="number" step="0.1" value="0.0" /></label>
+          <label class="mini-field"><span>Origin Y (m)</span><input id="t3dY" type="number" step="0.1" value="0.0" /></label>
+          <label class="mini-field"><span>Inner Width X (m)</span><input id="t3dW" type="number" step="0.1" min="0.05" value="1.6" /></label>
+          <label class="mini-field"><span>Inner Depth Y (m)</span><input id="t3dL" type="number" step="0.1" min="0.05" value="0.8" /></label>
+          <label class="mini-field"><span>Wall Height Z (m)</span><input id="t3dH" type="number" step="0.1" min="0.05" value="0.6" /></label>
+          <label class="mini-field"><span>Wall / Floor Thick (m)</span><input id="t3dThick" type="number" step="0.02" min="0.01" value="0.08" /></label>
+        </div>
+        <label class="check-row" style="margin-bottom:8px;">
+          <input id="t3dAddWater" type="checkbox" checked />
+          <span>Also add hydrostatic Water Box inside tank</span>
+        </label>
+        <div id="t3dWaterFields" class="grid-2" style="margin-bottom:10px;">
+          <label class="mini-field"><span>Water Width X (m)</span><input id="t3dWaterW" type="number" step="0.1" min="0.02" value="0.6" /></label>
+          <label class="mini-field"><span>Water Height Z (m)</span><input id="t3dWaterH" type="number" step="0.05" min="0.02" value="0.32" /></label>
+        </div>
+        <div style="display:flex; justify-content:flex-end; gap:8px;">
+          <button id="btnCancelTank3d" class="btn">Cancel</button>
+          <button id="btnCreateTank3d" class="btn btn-accent">Create 3D Tank</button>
+        </div>
       </div>
     </div>
   </div>

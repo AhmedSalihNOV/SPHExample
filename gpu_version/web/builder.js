@@ -75,6 +75,22 @@
       cy: 0.5,
       scale: 320, // pixels per meter
     },
+    // 3D Multi-View & Elevation / Orbit Cameras
+    viewMode: "xy", // "xy" | "xz" | "yz" | "3d" | "split"
+    camXZ: { cx: 0.8, cy: 0.25, scale: 320 },
+    camYZ: { cx: 0.4, cy: 0.25, scale: 320 },
+    orbit: {
+      target: [0.8, 0.4, 0.2],
+      yaw: -0.68,
+      pitch: 0.48,
+      dist: 2.6,
+      fov: 42,
+    },
+    orbitDrag: null,
+    elevDrag: null,
+    defaultZMin: 0.0,
+    defaultZMax: 0.4,
+    defaultProbeZ: 0.1,
 
     // Display & grid options
     snapEnabled: true,
@@ -277,10 +293,42 @@
     renderCanvas();
   }
 
+  function activeViewMode() {
+    return Number(state.spec.dimensions) === 3 ? state.viewMode : "xy";
+  }
+
+  function getPaneRects() {
+    const mode = activeViewMode();
+    if (mode === "split") {
+      const splitX = Math.floor(viewWidth * 0.52);
+      const splitY = Math.floor(viewHeight * 0.54);
+      return [
+        { kind: "xy", x: 0, y: 0, w: splitX, h: viewHeight },
+        { kind: "3d", x: splitX, y: 0, w: viewWidth - splitX, h: splitY },
+        { kind: "xz", x: splitX, y: splitY, w: viewWidth - splitX, h: viewHeight - splitY },
+      ];
+    }
+    return [{ kind: mode, x: 0, y: 0, w: viewWidth, h: viewHeight }];
+  }
+
+  function getXYPaneRect() {
+    const panes = getPaneRects();
+    return panes.find((p) => p.kind === "xy") || { kind: "xy", x: 0, y: 0, w: viewWidth, h: viewHeight };
+  }
+
+  function paneAt(sx, sy) {
+    const panes = getPaneRects();
+    for (const p of panes) {
+      if (sx >= p.x && sx <= p.x + p.w && sy >= p.y && sy <= p.y + p.h) return p;
+    }
+    return panes[0];
+  }
+
   function plotCenter() {
+    const p = getXYPaneRect();
     return {
-      ox: RULER_LEFT + (viewWidth - RULER_LEFT) * 0.5,
-      oy: (viewHeight - RULER_BOTTOM) * 0.5,
+      ox: p.x + RULER_LEFT + (p.w - RULER_LEFT) * 0.5,
+      oy: p.y + (p.h - RULER_BOTTOM) * 0.5,
     };
   }
 
@@ -324,7 +372,8 @@
   }
 
   function fitToGeometry() {
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     const expand = (x, y) => {
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
       if (x < minX) minX = x;
@@ -332,27 +381,62 @@
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
     };
+    const expandZ = (z) => {
+      if (!Number.isFinite(z)) return;
+      if (z < minZ) minZ = z;
+      if (z > maxZ) maxZ = z;
+    };
 
     for (const s of state.spec.shapes) {
       const rings = shapePreviewRings(s);
       for (const ring of rings) {
         for (const pt of ring) expand(pt[0], pt[1]);
       }
+      expandZ(Number(s.zMin ?? 0));
+      expandZ(Number(s.zMax ?? 0.4));
     }
     for (const p of state.spec.probes) {
       expand(p.x, p.y);
+      expandZ(Number(p.z ?? 0));
     }
 
     if (!Number.isFinite(minX)) {
-      minX = 0; minY = 0; maxX = 4.0; maxY = 3.0;
+      minX = 0; minY = 0; maxX = Number(state.spec.dimensions) === 3 ? 2.0 : 4.0; maxY = Number(state.spec.dimensions) === 3 ? 1.0 : 3.0;
+    }
+    if (!Number.isFinite(minZ)) {
+      minZ = 0; maxZ = 0.8;
     }
     const spanX = Math.max(maxX - minX, 0.25);
     const spanY = Math.max(maxY - minY, 0.25);
-    const padW = Math.max(80, viewWidth - RULER_LEFT - 40);
-    const padH = Math.max(80, viewHeight - RULER_BOTTOM - 50);
+    const spanZ = Math.max(maxZ - minZ, 0.25);
+
+    const xyPane = getXYPaneRect();
+    const padW = Math.max(80, xyPane.w - RULER_LEFT - 40);
+    const padH = Math.max(80, xyPane.h - RULER_BOTTOM - 50);
     state.cam.cx = 0.5 * (minX + maxX);
     state.cam.cy = 0.5 * (minY + maxY);
     state.cam.scale = Math.max(12, Math.min(4000, Math.min(padW / (spanX * 1.28), padH / (spanY * 1.28))));
+
+    // Fit X-Z and Y-Z elevation cameras
+    const panes = getPaneRects();
+    const xzPane = panes.find((p) => p.kind === "xz") || { w: viewWidth, h: viewHeight };
+    const xzW = Math.max(80, xzPane.w - RULER_LEFT - 36);
+    const xzH = Math.max(80, xzPane.h - RULER_BOTTOM - 40);
+    state.camXZ.cx = 0.5 * (minX + maxX);
+    state.camXZ.cy = 0.5 * (minZ + maxZ);
+    state.camXZ.scale = Math.max(12, Math.min(4000, Math.min(xzW / (spanX * 1.3), xzH / (spanZ * 1.35))));
+
+    const yzW = Math.max(80, viewWidth - RULER_LEFT - 36);
+    const yzH = Math.max(80, viewHeight - RULER_BOTTOM - 40);
+    state.camYZ.cx = 0.5 * (minY + maxY);
+    state.camYZ.cy = 0.5 * (minZ + maxZ);
+    state.camYZ.scale = Math.max(12, Math.min(4000, Math.min(yzW / (spanY * 1.3), yzH / (spanZ * 1.35))));
+
+    // Fit 3D orbit camera
+    state.orbit.target = [0.5 * (minX + maxX), 0.5 * (minY + maxY), 0.5 * (minZ + maxZ)];
+    const diag = Math.hypot(spanX, spanY, spanZ);
+    state.orbit.dist = Math.max(0.4, diag * 1.45);
+
     renderCanvas();
   }
 
@@ -638,23 +722,56 @@
 
   function renderCanvas() {
     ctx.clearRect(0, 0, viewWidth, viewHeight);
-    const plotW = viewWidth - RULER_LEFT;
-    const plotH = viewHeight - RULER_BOTTOM;
-
-    // Background
     ctx.fillStyle = "#090e17";
     ctx.fillRect(0, 0, viewWidth, viewHeight);
 
+    const panes = getPaneRects();
+    for (const pane of panes) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(pane.x, pane.y, pane.w, pane.h);
+      ctx.clip();
+      if (pane.kind === "xy") {
+        renderXYPane(pane);
+      } else if (pane.kind === "xz") {
+        renderElevationPane(pane, "x");
+      } else if (pane.kind === "yz") {
+        renderElevationPane(pane, "y");
+      } else if (pane.kind === "3d") {
+        renderOrbit3DPane(pane);
+      }
+      ctx.restore();
+    }
+
+    // Split-pane dividers
+    if (panes.length > 1) {
+      const splitX = panes[0].w;
+      const splitY = panes[1].h;
+      ctx.strokeStyle = "#334155";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(splitX + 0.5, 0);
+      ctx.lineTo(splitX + 0.5, viewHeight);
+      ctx.moveTo(splitX, splitY + 0.5);
+      ctx.lineTo(viewWidth, splitY + 0.5);
+      ctx.stroke();
+    }
+  }
+
+  function renderXYPane(pane) {
+    const plotW = pane.w - RULER_LEFT;
+    const plotH = pane.h - RULER_BOTTOM;
+
     ctx.save();
     ctx.beginPath();
-    ctx.rect(RULER_LEFT, 0, plotW, plotH);
+    ctx.rect(pane.x + RULER_LEFT, pane.y, plotW, plotH);
     ctx.clip();
 
     // 1. Adaptive Gridlines
     const major = niceGridStep(state.cam.scale);
     const minor = major / 5;
-    const tl = screenToWorld(RULER_LEFT, 0);
-    const br = screenToWorld(viewWidth, plotH);
+    const tl = screenToWorld(pane.x + RULER_LEFT, pane.y);
+    const br = screenToWorld(pane.x + pane.w, pane.y + plotH);
 
     // Minor grid
     if (minor * state.cam.scale >= 8) {
@@ -664,12 +781,12 @@
       const xStart = Math.floor(tl.x / minor) * minor;
       for (let x = xStart; x <= br.x + minor; x += minor) {
         const sx = Math.round(worldToScreen(x, 0).x) + 0.5;
-        ctx.moveTo(sx, 0); ctx.lineTo(sx, plotH);
+        ctx.moveTo(sx, pane.y); ctx.lineTo(sx, pane.y + plotH);
       }
       const yStart = Math.floor(br.y / minor) * minor;
       for (let y = yStart; y <= tl.y + minor; y += minor) {
         const sy = Math.round(worldToScreen(0, y).y) + 0.5;
-        ctx.moveTo(RULER_LEFT, sy); ctx.lineTo(viewWidth, sy);
+        ctx.moveTo(pane.x + RULER_LEFT, sy); ctx.lineTo(pane.x + pane.w, sy);
       }
       ctx.stroke();
     }
@@ -1166,6 +1283,548 @@
   }
 
   // ---------------------------------------------------------------------------
+  // 3D Elevation Views (X-Z Front & Y-Z Side) and 3D Perspective Orbit View
+  // ---------------------------------------------------------------------------
+  function elevCamFor(axisH) {
+    return axisH === "x" ? state.camXZ : state.camYZ;
+  }
+
+  function elevWorldToScreen(pane, axisH, wh, wz) {
+    const cam = elevCamFor(axisH);
+    const ox = pane.x + RULER_LEFT + (pane.w - RULER_LEFT) * 0.5;
+    const oy = pane.y + (pane.h - RULER_BOTTOM) * 0.5;
+    return {
+      x: ox + (wh - cam.cx) * cam.scale,
+      y: oy - (wz - cam.cy) * cam.scale,
+    };
+  }
+
+  function elevScreenToWorld(pane, axisH, sx, sy) {
+    const cam = elevCamFor(axisH);
+    const ox = pane.x + RULER_LEFT + (pane.w - RULER_LEFT) * 0.5;
+    const oy = pane.y + (pane.h - RULER_BOTTOM) * 0.5;
+    return {
+      h: cam.cx + (sx - ox) / cam.scale,
+      z: cam.cy - (sy - oy) / cam.scale,
+    };
+  }
+
+  function shapeAxisBounds(s) {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    const rings = shapePreviewRings(s);
+    for (const ring of rings) {
+      for (const pt of ring) {
+        if (pt[0] < minX) minX = pt[0];
+        if (pt[0] > maxX) maxX = pt[0];
+        if (pt[1] < minY) minY = pt[1];
+        if (pt[1] > maxY) maxY = pt[1];
+      }
+    }
+    if (!Number.isFinite(minX)) { minX = 0; maxX = 0.2; minY = 0; maxY = 0.2; }
+    const zMin = Number(s.zMin ?? 0);
+    const zMax = Number(s.zMax ?? 0.4);
+    return { minX, maxX, minY, maxY, zMin, zMax };
+  }
+
+  function elevShapeRect(pane, axisH, s) {
+    const b = shapeAxisBounds(s);
+    const h0 = axisH === "x" ? b.minX : b.minY;
+    const h1 = axisH === "x" ? b.maxX : b.maxY;
+    const p0 = elevWorldToScreen(pane, axisH, h0, b.zMax);
+    const p1 = elevWorldToScreen(pane, axisH, h1, b.zMin);
+    return { x: p0.x, y: p0.y, w: p1.x - p0.x, h: p1.y - p0.y, h0, h1, zMin: b.zMin, zMax: b.zMax };
+  }
+
+  function hitTestElevHandle(pane, axisH, sx, sy) {
+    if (!state.selection || state.selection.kind !== "shape") return null;
+    const s = state.spec.shapes.find((sh) => sh.id === state.selection.id);
+    if (!s) return null;
+    const r = elevShapeRect(pane, axisH, s);
+    const midX = r.x + r.w * 0.5;
+    const handles = [
+      { id: "zMax", x: midX, y: r.y },
+      { id: "zMin", x: midX, y: r.y + r.h },
+    ];
+    for (const hd of handles) {
+      if (Math.hypot(sx - hd.x, sy - hd.y) <= 9) return { shape: s, handle: hd.id };
+    }
+    return null;
+  }
+
+  function hitTestElevProbe(pane, axisH, sx, sy) {
+    if (!state.showProbes) return null;
+    for (let i = state.spec.probes.length - 1; i >= 0; i--) {
+      const pr = state.spec.probes[i];
+      const hv = axisH === "x" ? (Number(pr.x) || 0) : (Number(pr.y) || 0);
+      const zv = Number(pr.z ?? 0);
+      const pt = elevWorldToScreen(pane, axisH, hv, zv);
+      if (Math.hypot(sx - pt.x, sy - pt.y) <= 10) return pr;
+    }
+    return null;
+  }
+
+  function hitTestElevShape(pane, axisH, sx, sy) {
+    for (let i = state.spec.shapes.length - 1; i >= 0; i--) {
+      const s = state.spec.shapes[i];
+      const r = elevShapeRect(pane, axisH, s);
+      if (sx >= r.x - 4 && sx <= r.x + r.w + 4 && sy >= r.y - 4 && sy <= r.y + r.h + 4) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+  function renderElevationPane(pane, axisH) {
+    const cam = elevCamFor(axisH);
+    const plotW = pane.w - RULER_LEFT;
+    const plotH = pane.h - RULER_BOTTOM;
+    const hLabel = axisH === "x" ? "X" : "Y";
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(pane.x + RULER_LEFT, pane.y, plotW, plotH);
+    ctx.clip();
+
+    const major = niceGridStep(cam.scale);
+    const minor = major / 5;
+    const tl = elevScreenToWorld(pane, axisH, pane.x + RULER_LEFT, pane.y);
+    const br = elevScreenToWorld(pane, axisH, pane.x + pane.w, pane.y + plotH);
+
+    if (minor * cam.scale >= 8) {
+      ctx.strokeStyle = "rgba(35, 48, 71, 0.32)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let h = Math.floor(tl.h / minor) * minor; h <= br.h + minor; h += minor) {
+        const sx = Math.round(elevWorldToScreen(pane, axisH, h, 0).x) + 0.5;
+        ctx.moveTo(sx, pane.y); ctx.lineTo(sx, pane.y + plotH);
+      }
+      for (let z = Math.floor(br.z / minor) * minor; z <= tl.z + minor; z += minor) {
+        const sy = Math.round(elevWorldToScreen(pane, axisH, 0, z).y) + 0.5;
+        ctx.moveTo(pane.x + RULER_LEFT, sy); ctx.lineTo(pane.x + pane.w, sy);
+      }
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = "rgba(51, 65, 85, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let h = Math.floor(tl.h / major) * major; h <= br.h + major; h += major) {
+      const sx = Math.round(elevWorldToScreen(pane, axisH, h, 0).x) + 0.5;
+      ctx.moveTo(sx, pane.y); ctx.lineTo(sx, pane.y + plotH);
+    }
+    for (let z = Math.floor(br.z / major) * major; z <= tl.z + major; z += major) {
+      const sy = Math.round(elevWorldToScreen(pane, axisH, 0, z).y) + 0.5;
+      ctx.moveTo(pane.x + RULER_LEFT, sy); ctx.lineTo(pane.x + pane.w, sy);
+    }
+    ctx.stroke();
+
+    // Z=0 ground line & H=0 axis
+    const z0 = elevWorldToScreen(pane, axisH, 0, 0);
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.45)";
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(pane.x + RULER_LEFT, z0.y); ctx.lineTo(pane.x + pane.w, z0.y);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(148, 163, 184, 0.3)";
+    ctx.beginPath();
+    ctx.moveTo(z0.x, pane.y); ctx.lineTo(z0.x, pane.y + plotH);
+    ctx.stroke();
+
+    // Projected particles
+    if (state.showParticles && state.discretization && state.discretization.particles) {
+      const pts = state.discretization.particles;
+      const hs = axisH === "x" ? pts.x : pts.y;
+      const zs = pts.z;
+      const types = pts.type;
+      const groups = pts.group;
+      const pressures = pts.pressure;
+      const n = hs ? hs.length : 0;
+      if (n > 0 && zs && zs.length === n) {
+        let pMin = Infinity, pMax = -Infinity;
+        if (state.colorMode === "pressure" && pressures) {
+          for (let i = 0; i < n; i++) {
+            const p = pressures[i];
+            if (p < pMin) pMin = p;
+            if (p > pMax) pMax = p;
+          }
+          if (!(pMax > pMin)) { pMin = 0; pMax = 1; }
+        }
+        const r = Math.max(1.2, state.dotSize * 0.72);
+        for (let i = 0; i < n; i++) {
+          const sp = elevWorldToScreen(pane, axisH, hs[i], zs[i]);
+          if (sp.x < pane.x + RULER_LEFT - r || sp.x > pane.x + pane.w + r || sp.y < pane.y - r || sp.y > pane.y + plotH + r) continue;
+          let col = "#38bdf8";
+          if (state.colorMode === "type") col = TYPE_CODE_TO_COLOR[types[i]] || "#94a3b8";
+          else if (state.colorMode === "group") col = GROUP_PALETTE[(Math.abs(groups[i] || 0)) % GROUP_PALETTE.length];
+          else if (state.colorMode === "pressure") col = turboColor((pressures[i] - pMin) / (pMax - pMin));
+          ctx.fillStyle = col;
+          ctx.fillRect(sp.x - r * 0.5, sp.y - r * 0.5, r, r);
+        }
+      }
+    }
+
+    // Shape Z-boxes
+    if (state.showOutlines) {
+      for (const s of state.spec.shapes) {
+        const r = elevShapeRect(pane, axisH, s);
+        const pal = TYPE_COLORS[s.type] || TYPE_COLORS.Fluid;
+        const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
+        ctx.fillStyle = pal.fill;
+        ctx.fillRect(r.x, r.y, r.w, r.h);
+        ctx.strokeStyle = isSel ? "#ffffff" : pal.stroke;
+        ctx.lineWidth = isSel ? 2.2 : 1.4;
+        ctx.strokeRect(r.x, r.y, r.w, r.h);
+
+        if (r.w > 26 && r.h > 14) {
+          ctx.fillStyle = isSel ? "#ffffff" : "#e2e8f0";
+          ctx.font = "600 10px 'Segoe UI', sans-serif";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(`${s.name} [${r.zMin.toFixed(2)}..${r.zMax.toFixed(2)}]`, r.x + r.w * 0.5, r.y + r.h * 0.5);
+        }
+
+        // Draggable Z-handles for selected shape
+        if (isSel) {
+          const midX = r.x + r.w * 0.5;
+          for (const hy of [r.y, r.y + r.h]) {
+            ctx.fillStyle = "#0b1019";
+            ctx.strokeStyle = "#38bdf8";
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.arc(midX, hy, 5.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+      }
+    }
+
+    // Probes
+    if (state.showProbes) {
+      for (const pr of state.spec.probes) {
+        const hv = axisH === "x" ? (Number(pr.x) || 0) : (Number(pr.y) || 0);
+        const zv = Number(pr.z ?? 0);
+        const pt = elevWorldToScreen(pane, axisH, hv, zv);
+        const isSel = state.selection && state.selection.kind === "probe" && state.selection.id === pr.id;
+        const col = PROBE_COLORS[pr.probeType] || "#c084fc";
+        ctx.strokeStyle = isSel ? "#ffffff" : col;
+        ctx.lineWidth = isSel ? 2.2 : 1.5;
+        ctx.beginPath();
+        ctx.moveTo(pt.x - 6, pt.y); ctx.lineTo(pt.x + 6, pt.y);
+        ctx.moveTo(pt.x, pt.y - 6); ctx.lineTo(pt.x, pt.y + 6);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = isSel ? "#ffffff" : col;
+        ctx.font = "600 10px 'Cascadia Code', monospace";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(pr.name || "Probe", pt.x + 7, pt.y - 3);
+      }
+    }
+
+    // Pane title badge
+    ctx.fillStyle = "rgba(11, 16, 25, 0.78)";
+    ctx.fillRect(pane.x + RULER_LEFT + 8, pane.y + 8, 178, 20);
+    ctx.fillStyle = "#7dd3fc";
+    ctx.font = "700 10px 'Cascadia Code', monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`${axisH === "x" ? "FRONT" : "SIDE"} (${hLabel}-Z) · Drag Z handles`, pane.x + RULER_LEFT + 14, pane.y + 18);
+
+    ctx.restore();
+
+    // Elevation Rulers
+    ctx.fillStyle = "#0e1522";
+    ctx.fillRect(pane.x, pane.y, RULER_LEFT, plotH);
+    ctx.fillRect(pane.x, pane.y + plotH, pane.w, RULER_BOTTOM);
+    ctx.strokeStyle = "#233047";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(pane.x + RULER_LEFT - 0.5, pane.y);
+    ctx.lineTo(pane.x + RULER_LEFT - 0.5, pane.y + plotH);
+    ctx.moveTo(pane.x, pane.y + plotH + 0.5);
+    ctx.lineTo(pane.x + pane.w, pane.y + plotH + 0.5);
+    ctx.stroke();
+
+    ctx.fillStyle = "#8ea0bb";
+    ctx.font = "10px 'Cascadia Code', monospace";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let z = Math.floor(br.z / major) * major; z <= tl.z + major; z += major) {
+      const sy = elevWorldToScreen(pane, axisH, 0, z).y;
+      if (sy < pane.y + 6 || sy > pane.y + plotH - 6) continue;
+      ctx.fillText(fmtAxisTick(z, major), pane.x + RULER_LEFT - 6, sy);
+    }
+
+    ctx.textAlign = "center";
+    ctx.textBaseline = "top";
+    for (let h = Math.floor(tl.h / major) * major; h <= br.h + major; h += major) {
+      const sx = elevWorldToScreen(pane, axisH, h, 0).x;
+      if (sx < pane.x + RULER_LEFT + 14 || sx > pane.x + pane.w - 14) continue;
+      ctx.fillText(fmtAxisTick(h, major), sx, pane.y + plotH + 7);
+    }
+
+    ctx.fillStyle = "#0b1019";
+    ctx.fillRect(pane.x, pane.y + plotH, RULER_LEFT, RULER_BOTTOM);
+    ctx.strokeStyle = "#233047";
+    ctx.strokeRect(pane.x + 0.5, pane.y + plotH + 0.5, RULER_LEFT - 1, RULER_BOTTOM - 1);
+    ctx.fillStyle = "#38bdf8";
+    ctx.font = "700 9.5px 'Cascadia Code', monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`${hLabel}/Z m`, pane.x + RULER_LEFT * 0.5, pane.y + plotH + RULER_BOTTOM * 0.5);
+  }
+
+  function makeOrbitBasis() {
+    const { target, yaw, pitch, dist } = state.orbit;
+    const cp = Math.cos(pitch), sp = Math.sin(pitch);
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const eye = [
+      target[0] + dist * cp * cy,
+      target[1] + dist * cp * sy,
+      target[2] + dist * sp,
+    ];
+    // Forward vector from eye to target
+    const fx = target[0] - eye[0], fy = target[1] - eye[1], fz = target[2] - eye[2];
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    const F = [fx / fl, fy / fl, fz / fl];
+    // Right = normalize(F x WorldUp(0,0,1))
+    let rx = F[1], ry = -F[0], rz = 0;
+    const rl = Math.hypot(rx, ry, rz);
+    const R = rl > 1e-6 ? [rx / rl, ry / rl, 0] : [1, 0, 0];
+    // Up = R x F
+    const U = [
+      R[1] * F[2] - R[2] * F[1],
+      R[2] * F[0] - R[0] * F[2],
+      R[0] * F[1] - R[1] * F[0],
+    ];
+    return { eye, F, R, U };
+  }
+
+  function project3D(pane, basis, x, y, z) {
+    const dx = x - basis.eye[0];
+    const dy = y - basis.eye[1];
+    const dz = z - basis.eye[2];
+    const cz = dx * basis.F[0] + dy * basis.F[1] + dz * basis.F[2];
+    if (cz <= 0.02) return null;
+    const cx = dx * basis.R[0] + dy * basis.R[1] + dz * basis.R[2];
+    const cy = dx * basis.U[0] + dy * basis.U[1] + dz * basis.U[2];
+    const f = (pane.h * 0.5) / Math.tan((state.orbit.fov * Math.PI) / 360);
+    return {
+      x: pane.x + pane.w * 0.5 + (cx / cz) * f,
+      y: pane.y + pane.h * 0.5 - (cy / cz) * f,
+      depth: cz,
+    };
+  }
+
+  function renderOrbit3DPane(pane) {
+    ctx.fillStyle = "#080d16";
+    ctx.fillRect(pane.x, pane.y, pane.w, pane.h);
+
+    const basis = makeOrbitBasis();
+
+    // 1. Ground grid at z = 0 around target
+    const [tx, ty] = state.orbit.target;
+    const span = Math.max(0.5, state.orbit.dist * 0.65);
+    const step = niceGridStep(Math.min(pane.w, pane.h) / (span * 2.5));
+    const gx0 = Math.floor((tx - span) / step) * step;
+    const gx1 = Math.ceil((tx + span) / step) * step;
+    const gy0 = Math.floor((ty - span) / step) * step;
+    const gy1 = Math.ceil((ty + span) / step) * step;
+
+    ctx.strokeStyle = "rgba(51, 65, 85, 0.38)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let x = gx0; x <= gx1 + 1e-6; x += step) {
+      const a = project3D(pane, basis, x, gy0, 0);
+      const b = project3D(pane, basis, x, gy1, 0);
+      if (a && b) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
+    }
+    for (let y = gy0; y <= gy1 + 1e-6; y += step) {
+      const a = project3D(pane, basis, gx0, y, 0);
+      const b = project3D(pane, basis, gx1, y, 0);
+      if (a && b) { ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); }
+    }
+    ctx.stroke();
+
+    // 2. Origin RGB Axes Triad
+    const axisLen = Math.max(0.15, span * 0.35);
+    const o3 = project3D(pane, basis, 0, 0, 0);
+    if (o3) {
+      const axes = [
+        { p: [axisLen, 0, 0], col: "#f87171", lbl: "X" },
+        { p: [0, axisLen, 0], col: "#4ade80", lbl: "Y" },
+        { p: [0, 0, axisLen], col: "#38bdf8", lbl: "Z" },
+      ];
+      for (const ax of axes) {
+        const e3 = project3D(pane, basis, ax.p[0], ax.p[1], ax.p[2]);
+        if (!e3) continue;
+        ctx.strokeStyle = ax.col;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(o3.x, o3.y); ctx.lineTo(e3.x, e3.y);
+        ctx.stroke();
+        ctx.fillStyle = ax.col;
+        ctx.font = "700 10px 'Cascadia Code', monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(ax.lbl, e3.x + (e3.x - o3.x) * 0.08, e3.y + (e3.y - o3.y) * 0.08);
+      }
+    }
+
+    // 3. Collect & depth-sort 3D prism faces
+    if (state.showOutlines) {
+      const faces = [];
+      for (const s of state.spec.shapes) {
+        const rings = shapePreviewRings(s);
+        const z0 = Number(s.zMin ?? 0);
+        const z1 = Number(s.zMax ?? 0.4);
+        const pal = TYPE_COLORS[s.type] || TYPE_COLORS.Fluid;
+        const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
+
+        for (const ring of rings) {
+          if (ring.length < 3) continue;
+          const bot = [], top = [];
+          let valid = true;
+          let sumD = 0;
+          for (const pt of ring) {
+            const pb = project3D(pane, basis, pt[0], pt[1], z0);
+            const pt2 = project3D(pane, basis, pt[0], pt[1], z1);
+            if (!pb || !pt2) { valid = false; break; }
+            bot.push(pb);
+            top.push(pt2);
+            sumD += pb.depth + pt2.depth;
+          }
+          if (!valid) continue;
+
+          // Bottom & top caps
+          faces.push({ pts: bot, depth: sumD / (2 * ring.length) + 0.01, fill: pal.fill, stroke: isSel ? "#ffffff" : pal.stroke, lw: isSel ? 2.0 : 1.1 });
+          faces.push({ pts: top, depth: sumD / (2 * ring.length) - 0.01, fill: pal.fill, stroke: isSel ? "#ffffff" : pal.stroke, lw: isSel ? 2.0 : 1.1 });
+
+          // Side quads (subsample very dense circles to keep 60fps crisp)
+          const stride = ring.length > 24 ? Math.ceil(ring.length / 24) : 1;
+          for (let i = 0; i < ring.length; i += stride) {
+            const j = (i + stride) % ring.length;
+            const q = [bot[i], bot[j], top[j], top[i]];
+            const qd = 0.25 * (q[0].depth + q[1].depth + q[2].depth + q[3].depth);
+            faces.push({ pts: q, depth: qd, fill: pal.fill, stroke: isSel ? "#ffffff" : pal.stroke, lw: isSel ? 1.8 : 0.9 });
+          }
+        }
+      }
+      faces.sort((a, b) => b.depth - a.depth);
+      for (const f of faces) {
+        ctx.beginPath();
+        ctx.moveTo(f.pts[0].x, f.pts[0].y);
+        for (let i = 1; i < f.pts.length; i++) ctx.lineTo(f.pts[i].x, f.pts[i].y);
+        ctx.closePath();
+        ctx.fillStyle = f.fill;
+        ctx.fill();
+        ctx.strokeStyle = f.stroke;
+        ctx.lineWidth = f.lw;
+        ctx.stroke();
+      }
+    }
+
+    // 4. 3D Particles
+    if (state.showParticles && state.discretization && state.discretization.particles) {
+      const pts = state.discretization.particles;
+      const xs = pts.x, ys = pts.y, zs = pts.z;
+      const types = pts.type, groups = pts.group, pressures = pts.pressure;
+      const n = xs ? xs.length : 0;
+      if (n > 0 && zs && zs.length === n) {
+        let pMin = Infinity, pMax = -Infinity;
+        if (state.colorMode === "pressure" && pressures) {
+          for (let i = 0; i < n; i++) {
+            const p = pressures[i];
+            if (p < pMin) pMin = p;
+            if (p > pMax) pMax = p;
+          }
+          if (!(pMax > pMin)) { pMin = 0; pMax = 1; }
+        }
+        const stride = n > 12000 ? Math.ceil(n / 12000) : 1;
+        const baseR = Math.max(1.3, state.dotSize * 0.72);
+        for (let i = 0; i < n; i += stride) {
+          const sp = project3D(pane, basis, xs[i], ys[i], zs[i]);
+          if (!sp || sp.x < pane.x || sp.x > pane.x + pane.w || sp.y < pane.y || sp.y > pane.y + pane.h) continue;
+          let col = "#38bdf8";
+          if (state.colorMode === "type") col = TYPE_CODE_TO_COLOR[types[i]] || "#94a3b8";
+          else if (state.colorMode === "group") col = GROUP_PALETTE[(Math.abs(groups[i] || 0)) % GROUP_PALETTE.length];
+          else if (state.colorMode === "pressure") col = turboColor((pressures[i] - pMin) / (pMax - pMin));
+          ctx.fillStyle = col;
+          ctx.fillRect(sp.x - baseR * 0.5, sp.y - baseR * 0.5, baseR, baseR);
+        }
+      }
+    }
+
+    // 5. 3D Probes
+    if (state.showProbes) {
+      for (const pr of state.spec.probes) {
+        const sp = project3D(pane, basis, Number(pr.x) || 0, Number(pr.y) || 0, Number(pr.z ?? 0));
+        if (!sp) continue;
+        const isSel = state.selection && state.selection.kind === "probe" && state.selection.id === pr.id;
+        const col = PROBE_COLORS[pr.probeType] || "#c084fc";
+        ctx.strokeStyle = isSel ? "#ffffff" : col;
+        ctx.lineWidth = isSel ? 2.2 : 1.5;
+        ctx.beginPath();
+        ctx.arc(sp.x, sp.y, 4.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = isSel ? "#ffffff" : col;
+        ctx.font = "600 10px 'Cascadia Code', monospace";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "bottom";
+        ctx.fillText(pr.name || "Probe", sp.x + 7, sp.y - 3);
+      }
+    }
+
+    // Corner label
+    ctx.fillStyle = "rgba(11, 16, 25, 0.78)";
+    ctx.fillRect(pane.x + 8, pane.y + pane.h - 24, 245, 18);
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "600 9.5px 'Cascadia Code', monospace";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText("3D ORBIT · Drag rotate · Right-drag pan · Wheel zoom", pane.x + 14, pane.y + pane.h - 15);
+  }
+
+  function setOrbitPreset(preset) {
+    if (preset === "iso") { state.orbit.yaw = -0.68; state.orbit.pitch = 0.48; }
+    else if (preset === "top") { state.orbit.yaw = -Math.PI / 2; state.orbit.pitch = 1.48; }
+    else if (preset === "front") { state.orbit.yaw = -Math.PI / 2; state.orbit.pitch = 0.04; }
+    else if (preset === "side") { state.orbit.yaw = 0.0; state.orbit.pitch = 0.04; }
+    renderCanvas();
+  }
+
+  function setViewMode(mode) {
+    if (Number(state.spec.dimensions) !== 3) mode = "xy";
+    state.viewMode = mode;
+    document.querySelectorAll("#viewModeBar .view-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === mode);
+    });
+    const showOrbitPresets = (mode === "3d" || mode === "split") && Number(state.spec.dimensions) === 3;
+    $("orbitPresetBar").classList.toggle("hidden", !showOrbitPresets);
+    updateDimModePill();
+    renderCanvas();
+  }
+
+  function updateDimModePill() {
+    const is3D = Number(state.spec.dimensions) === 3;
+    if (!is3D) {
+      $("dimModePill").textContent = "2D · X horizontal, Y vertical";
+      return;
+    }
+    const labels = {
+      xy: "3D · Plan (X-Y)",
+      xz: "3D · Front Elevation (X-Z)",
+      yz: "3D · Side Elevation (Y-Z)",
+      "3d": "3D · Perspective Orbit",
+      split: "3D · Split (X-Y | 3D | X-Z)",
+    };
+    $("dimModePill").textContent = labels[state.viewMode] || "3D";
+  }
+
+  // ---------------------------------------------------------------------------
   // Canvas Pointer & Keyboard Interaction
   // ---------------------------------------------------------------------------
   function getCanvasPos(ev) {
@@ -1192,8 +1851,8 @@
       sampling: "lattice",
       includeSurface: type !== "Fluid",
       offset: 0.0,
-      zMin: 0.0,
-      zMax: 0.4,
+      zMin: Number.isFinite(state.defaultZMin) ? state.defaultZMin : 0.0,
+      zMax: Number.isFinite(state.defaultZMax) && state.defaultZMax > (state.defaultZMin ?? 0) ? state.defaultZMax : (Number(state.defaultZMin) || 0) + 0.4,
       hydrostatic: type === "Fluid" && (Number(state.spec.constants.g) || 0) > 0,
       waterLevel: null,
     };
@@ -1246,6 +1905,88 @@
 
   canvas.addEventListener("mousedown", (ev) => {
     const pos = getCanvasPos(ev);
+    const pane = paneAt(pos.x, pos.y);
+
+    // 3D Orbit pane interaction
+    if (pane.kind === "3d") {
+      const isPan = ev.button === 1 || ev.button === 2 || (ev.button === 0 && (state.spaceDown || ev.shiftKey));
+      state.orbitDrag = {
+        mode: isPan ? "pan" : "rotate",
+        sx: pos.x,
+        sy: pos.y,
+        yaw: state.orbit.yaw,
+        pitch: state.orbit.pitch,
+        target: state.orbit.target.slice(),
+        pane,
+      };
+      canvas.classList.add("panning");
+      return;
+    }
+
+    // Elevation pane (X-Z / Y-Z) interaction
+    if (pane.kind === "xz" || pane.kind === "yz") {
+      const axisH = pane.kind === "xz" ? "x" : "y";
+      const cam = elevCamFor(axisH);
+      if (ev.button === 1 || ev.button === 2 || (ev.button === 0 && state.spaceDown)) {
+        state.elevDrag = { kind: "pan", pane, axisH, sx: pos.x, sy: pos.y, cx: cam.cx, cy: cam.cy };
+        canvas.classList.add("panning");
+        return;
+      }
+      if (ev.button !== 0) return;
+
+      const ew = elevScreenToWorld(pane, axisH, pos.x, pos.y);
+      const hitH = hitTestElevHandle(pane, axisH, pos.x, pos.y);
+      if (hitH) {
+        pushUndo();
+        state.elevDrag = {
+          kind: "z_handle",
+          pane,
+          axisH,
+          shape: hitH.shape,
+          handle: hitH.handle,
+          origZMin: Number(hitH.shape.zMin ?? 0),
+          origZMax: Number(hitH.shape.zMax ?? 0.4),
+        };
+        return;
+      }
+      const hitP = hitTestElevProbe(pane, axisH, pos.x, pos.y);
+      if (hitP) {
+        state.selection = { kind: "probe", id: hitP.id };
+        pushUndo();
+        state.elevDrag = {
+          kind: "move_probe",
+          pane,
+          axisH,
+          probe: hitP,
+          startW: ew,
+          origH: axisH === "x" ? (Number(hitP.x) || 0) : (Number(hitP.y) || 0),
+          origZ: Number(hitP.z ?? 0),
+          moved: false,
+        };
+        renderRegionsList(); renderProbeList(); renderInspector(); renderCanvas();
+        return;
+      }
+      const hitS = hitTestElevShape(pane, axisH, pos.x, pos.y);
+      if (hitS) {
+        state.selection = { kind: "shape", id: hitS.id };
+        pushUndo();
+        state.elevDrag = {
+          kind: "move_shape",
+          pane,
+          axisH,
+          shape: hitS,
+          startW: ew,
+          origShape: deepClone(hitS),
+          moved: false,
+        };
+        renderRegionsList(); renderProbeList(); renderInspector(); renderCanvas();
+        return;
+      }
+      state.selection = null;
+      renderRegionsList(); renderProbeList(); renderInspector(); renderCanvas();
+      return;
+    }
+
     const w = screenToWorld(pos.x, pos.y);
     const sw = snapWorld(w.x, w.y);
 
@@ -1347,7 +2088,7 @@
         probeType: ptype,
         x: sw.x,
         y: sw.y,
-        z: 0.0,
+        z: Number(state.spec.dimensions) === 3 ? (Number(state.defaultProbeZ) || 0.0) : 0.0,
         radius: null,
       };
       state.spec.probes.push(pr);
@@ -1403,8 +2144,97 @@
     state.cursorWorld = w;
     state.cursorSnapped = sw;
 
+    if (state.orbitDrag) {
+      const od = state.orbitDrag;
+      const dxPx = pos.x - od.sx;
+      const dyPx = pos.y - od.sy;
+      if (od.mode === "rotate") {
+        state.orbit.yaw = od.yaw - dxPx * 0.008;
+        state.orbit.pitch = Math.max(-1.48, Math.min(1.48, od.pitch + dyPx * 0.008));
+      } else {
+        const basis = makeOrbitBasis();
+        const scale = state.orbit.dist / Math.max(120, od.pane.h);
+        state.orbit.target = [
+          od.target[0] - dxPx * scale * basis.R[0] + dyPx * scale * basis.U[0],
+          od.target[1] - dxPx * scale * basis.R[1] + dyPx * scale * basis.U[1],
+          od.target[2] - dxPx * scale * basis.R[2] + dyPx * scale * basis.U[2],
+        ];
+      }
+      renderCanvas();
+      return;
+    }
+
+    if (state.elevDrag) {
+      const ed = state.elevDrag;
+      const cam = elevCamFor(ed.axisH);
+      if (ed.kind === "pan") {
+        cam.cx = ed.cx - (pos.x - ed.sx) / cam.scale;
+        cam.cy = ed.cy + (pos.y - ed.sy) / cam.scale;
+        renderCanvas();
+        return;
+      }
+      const ew = elevScreenToWorld(ed.pane, ed.axisH, pos.x, pos.y);
+      const step = currentSnapStep();
+      const snapVal = (v) => (step ? roundCoord(Math.round(v / step) * step) : roundCoord(v));
+      const minThick = Math.max(step || 0.01, 0.01);
+      if (ed.kind === "z_handle") {
+        const nz = snapVal(ew.z);
+        if (ed.handle === "zMax") {
+          ed.shape.zMax = Math.max(roundCoord(ed.origZMin + minThick), nz);
+          if (ed.shape.type === "Fluid" && ed.shape.hydrostatic && ed.shape.waterLevel != null) {
+            ed.shape.waterLevel = ed.shape.zMax;
+          }
+        } else {
+          ed.shape.zMin = Math.min(roundCoord(ed.origZMax - minThick), nz);
+        }
+        renderInspector();
+        renderCanvas();
+        return;
+      }
+      if (ed.kind === "move_shape") {
+        const dh = snapVal(ew.h - ed.startW.h);
+        const dz = snapVal(ew.z - ed.startW.z);
+        Object.assign(ed.shape, deepClone(ed.origShape));
+        if (ed.axisH === "x") translateShape(ed.shape, dh, 0);
+        else translateShape(ed.shape, 0, dh);
+        ed.shape.zMin = roundCoord((Number(ed.origShape.zMin) || 0) + dz);
+        ed.shape.zMax = roundCoord((Number(ed.origShape.zMax) || 0.4) + dz);
+        if (ed.shape.type === "Fluid" && ed.shape.hydrostatic && ed.shape.waterLevel != null) {
+          ed.shape.waterLevel = ed.shape.zMax;
+        }
+        ed.moved = Math.abs(dh) > 1e-9 || Math.abs(dz) > 1e-9;
+        renderInspector();
+        renderCanvas();
+        return;
+      }
+      if (ed.kind === "move_probe") {
+        const dh = snapVal(ew.h - ed.startW.h);
+        const dz = snapVal(ew.z - ed.startW.z);
+        if (ed.axisH === "x") ed.probe.x = roundCoord(ed.origH + dh);
+        else ed.probe.y = roundCoord(ed.origH + dh);
+        ed.probe.z = roundCoord(ed.origZ + dz);
+        ed.moved = Math.abs(dh) > 1e-9 || Math.abs(dz) > 1e-9;
+        renderProbeList();
+        renderInspector();
+        renderCanvas();
+        return;
+      }
+    }
+
     if (inside) {
-      $("stCursor").textContent = `X: ${sw.x.toFixed(3)} m, Y: ${sw.y.toFixed(3)} m`;
+      const hoverPane = paneAt(pos.x, pos.y);
+      if (hoverPane.kind === "xz" || hoverPane.kind === "yz") {
+        const axisH = hoverPane.kind === "xz" ? "x" : "y";
+        const ew = elevScreenToWorld(hoverPane, axisH, pos.x, pos.y);
+        const step = currentSnapStep();
+        const sh = step ? Math.round(ew.h / step) * step : ew.h;
+        const sz = step ? Math.round(ew.z / step) * step : ew.z;
+        $("stCursor").textContent = `${axisH.toUpperCase()}: ${sh.toFixed(3)} m, Z: ${sz.toFixed(3)} m`;
+      } else if (hoverPane.kind === "3d") {
+        $("stCursor").textContent = `3D Orbit (yaw ${(state.orbit.yaw * 57.3).toFixed(0)}°, pitch ${(state.orbit.pitch * 57.3).toFixed(0)}°)`;
+      } else {
+        $("stCursor").textContent = `X: ${sw.x.toFixed(3)} m, Y: ${sw.y.toFixed(3)} m`;
+      }
     }
 
     if (state.panning && state.panStart) {
@@ -1480,6 +2310,26 @@
   });
 
   window.addEventListener("mouseup", () => {
+    if (state.orbitDrag) {
+      state.orbitDrag = null;
+      canvas.classList.remove("panning");
+      return;
+    }
+
+    if (state.elevDrag) {
+      const ed = state.elevDrag;
+      state.elevDrag = null;
+      canvas.classList.remove("panning");
+      if (ed.kind === "pan") return;
+      if ((ed.kind === "move_shape" || ed.kind === "move_probe") && !ed.moved) {
+        state.undoStack.pop();
+        updateUndoButtons();
+      } else {
+        refreshAfterGeometryEdit();
+      }
+      return;
+    }
+
     if (state.panning) {
       state.panning = false;
       state.panStart = null;
@@ -1545,8 +2395,28 @@
   canvas.addEventListener("wheel", (ev) => {
     ev.preventDefault();
     const pos = getCanvasPos(ev);
-    const before = screenToWorld(pos.x, pos.y);
+    const pane = paneAt(pos.x, pos.y);
     const factor = Math.exp(-ev.deltaY * 0.0014);
+
+    if (pane.kind === "3d") {
+      state.orbit.dist = Math.max(0.15, Math.min(200, state.orbit.dist / factor));
+      renderCanvas();
+      return;
+    }
+
+    if (pane.kind === "xz" || pane.kind === "yz") {
+      const axisH = pane.kind === "xz" ? "x" : "y";
+      const cam = elevCamFor(axisH);
+      const before = elevScreenToWorld(pane, axisH, pos.x, pos.y);
+      cam.scale = Math.max(8, Math.min(8000, cam.scale * factor));
+      const after = elevScreenToWorld(pane, axisH, pos.x, pos.y);
+      cam.cx += before.h - after.h;
+      cam.cy += before.z - after.z;
+      renderCanvas();
+      return;
+    }
+
+    const before = screenToWorld(pos.x, pos.y);
     state.cam.scale = Math.max(8, Math.min(8000, state.cam.scale * factor));
     const after = screenToWorld(pos.x, pos.y);
     state.cam.cx += before.x - after.x;
@@ -1562,6 +2432,10 @@
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (!$("tank3dModal").classList.contains("hidden")) {
+        $("tank3dModal").classList.add("hidden");
+        return;
+      }
       if (!$("scriptModal").classList.contains("hidden")) {
         $("scriptModal").classList.add("hidden");
         return;
@@ -1626,6 +2500,13 @@
     else if (k === "c") setTool("circle");
     else if (k === "m") setTool("probe");
     else if (k === "f") fitToGeometry();
+    else if (Number(state.spec.dimensions) === 3) {
+      if (k === "1") setViewMode("xy");
+      else if (k === "2") setViewMode("xz");
+      else if (k === "3") setViewMode("yz");
+      else if (k === "4") setViewMode("3d");
+      else if (k === "5") setViewMode("split");
+    }
   });
 
   window.addEventListener("keyup", (ev) => {
@@ -1920,6 +2801,7 @@
           <label class="mini-field"><span>zMin (m)</span><input id="shZMin" type="number" step="0.02" value="${s.zMin ?? 0}" /></label>
           <label class="mini-field"><span>zMax (m)</span><input id="shZMax" type="number" step="0.02" value="${s.zMax ?? 0.4}" /></label>
         </div>
+        ${s.kind === "polyline" && s.closed ? `<button id="btnAddMatchingFloor" class="btn-mini" style="margin-top:6px; width:100%;" title="Create a matching Fixed floor slab below this wall">+ Add Matching Floor Slab</button>` : ""}
       </div>
     ` : "";
 
@@ -2045,6 +2927,27 @@
 
     bind("shZMin", (e) => { s.zMin = Number(e.value) || 0; });
     bind("shZMax", (e) => { s.zMax = Number(e.value) || 0.4; });
+    const btnFloor = $("btnAddMatchingFloor");
+    if (btnFloor) {
+      btnFloor.addEventListener("click", () => {
+        pushUndo();
+        const b = shapeAxisBounds(s);
+        const thick = Number(s.thickness) || roundCoord(2 * (Number(state.spec.dx) || 0.04));
+        const floor = makeNewShapeBase("rectangle", "Fixed");
+        floor.name = `${s.name}_Floor`;
+        floor.groupMarker = s.groupMarker || 1;
+        floor.x = roundCoord(b.minX);
+        floor.y = roundCoord(b.minY);
+        floor.width = roundCoord(Math.max(0.05, b.maxX - b.minX));
+        floor.height = roundCoord(Math.max(0.05, b.maxY - b.minY));
+        floor.zMin = roundCoord((Number(s.zMin) || 0) - thick);
+        floor.zMax = roundCoord(Number(s.zMin) || 0);
+        state.spec.shapes.unshift(floor);
+        state.selection = { kind: "shape", id: floor.id };
+        refreshAfterGeometryEdit();
+        showToast(`Added floor slab '${floor.name}' (z: ${floor.zMin}..${floor.zMax} m).`, "success");
+      });
+    }
     bind("shHydro", (e) => { s.hydrostatic = e.checked; });
     bind("shWL", (e) => { s.waterLevel = e.value === "" ? null : Number(e.value); });
 
@@ -2163,9 +3066,17 @@
     $("inpOutTimes").value = sp.outputTimes;
     $("inpSaveLoc").value = sp.saveLocation || "";
 
-    $("dimModePill").textContent = Number(sp.dimensions) === 3
-      ? "3D · X-Y plan view (Z vertical extrusion)"
-      : "2D · X horizontal, Y vertical";
+    const is3D = Number(sp.dimensions) === 3;
+    $("panel3DTools").classList.toggle("hidden", !is3D);
+    $("viewModeBar").classList.toggle("hidden", !is3D);
+    if (!is3D && state.viewMode !== "xy") {
+      state.viewMode = "xy";
+    }
+    document.querySelectorAll("#viewModeBar .view-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.view === state.viewMode);
+    });
+    $("orbitPresetBar").classList.toggle("hidden", !(is3D && (state.viewMode === "3d" || state.viewMode === "split")));
+    updateDimModePill();
 
     // Physics
     const c = sp.constants || {};
@@ -2255,7 +3166,16 @@
     };
 
     wire("inpSimName", (e) => { state.spec.simulationName = e.value.trim() || "CustomSPHCase"; }, false);
-    wire("selDimensions", (e) => { state.spec.dimensions = Number(e.value); }, true);
+    wire("selDimensions", (e) => {
+      const nextDim = Number(e.value);
+      state.spec.dimensions = nextDim;
+      if (nextDim === 3) {
+        if (state.viewMode === "xy") state.viewMode = "split";
+      } else {
+        state.viewMode = "xy";
+      }
+      fitToGeometry();
+    }, true);
     wire("selFloatType", (e) => { state.spec.floatType = e.value; }, true);
     wire("inpDx", (e) => {
       const v = Number(e.value);
@@ -2475,6 +3395,7 @@
     if (!tpl || !tpl.spec) return;
     if (recordUndo) pushUndo();
     state.spec = deepClone(tpl.spec);
+    state.viewMode = Number(state.spec.dimensions) === 3 ? "split" : "xy";
     state.selection = null;
     state.draft = null;
     syncAllUIFromSpec();
@@ -2632,6 +3553,144 @@
     $("btnCloseModal").addEventListener("click", () => $("scriptModal").classList.add("hidden"));
     $("scriptModal").addEventListener("click", (ev) => {
       if (ev.target === $("scriptModal")) $("scriptModal").classList.add("hidden");
+    });
+
+    // 3D View Switcher & Orbit Presets
+    document.querySelectorAll("#viewModeBar .view-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setViewMode(btn.dataset.view));
+    });
+    document.querySelectorAll("#orbitPresetBar .orbit-btn").forEach((btn) => {
+      btn.addEventListener("click", () => setOrbitPreset(btn.dataset.orbit));
+    });
+
+    // 3D Default Z-Range inputs
+    $("inpDefZMin").addEventListener("change", () => {
+      const v = Number($("inpDefZMin").value);
+      if (Number.isFinite(v)) state.defaultZMin = v;
+    });
+    $("inpDefZMax").addEventListener("change", () => {
+      const v = Number($("inpDefZMax").value);
+      if (Number.isFinite(v)) state.defaultZMax = v;
+    });
+    $("inpDefProbeZ").addEventListener("change", () => {
+      const v = Number($("inpDefProbeZ").value);
+      if (Number.isFinite(v)) state.defaultProbeZ = v;
+    });
+
+    // Quick 3D Builders
+    const closeTank3d = () => $("tank3dModal").classList.add("hidden");
+    $("btnQuickTank3D").addEventListener("click", () => {
+      const dx = Number(state.spec.dx) || 0.04;
+      $("t3dThick").value = roundCoord(Math.max(2 * dx, 0.04));
+      $("tank3dModal").classList.remove("hidden");
+    });
+    $("btnCloseTank3d").addEventListener("click", closeTank3d);
+    $("btnCancelTank3d").addEventListener("click", closeTank3d);
+    $("tank3dModal").addEventListener("click", (ev) => {
+      if (ev.target === $("tank3dModal")) closeTank3d();
+    });
+    $("t3dAddWater").addEventListener("change", () => {
+      $("t3dWaterFields").classList.toggle("hidden", !$("t3dAddWater").checked);
+    });
+    $("btnCreateTank3d").addEventListener("click", () => {
+      const x0 = Number($("t3dX").value) || 0;
+      const y0 = Number($("t3dY").value) || 0;
+      const w = Math.max(0.05, Number($("t3dW").value) || 1.6);
+      const l = Math.max(0.05, Number($("t3dL").value) || 0.8);
+      const h = Math.max(0.05, Number($("t3dH").value) || 0.6);
+      const t = Math.max(0.01, Number($("t3dThick").value) || 0.08);
+      const addWater = $("t3dAddWater").checked;
+      const ww = Math.max(0.02, Math.min(w, Number($("t3dWaterW").value) || 0.6));
+      const wh = Math.max(0.02, Math.min(h, Number($("t3dWaterH").value) || 0.32));
+
+      pushUndo();
+      const floor = makeNewShapeBase("rectangle", "Fixed");
+      floor.name = "TankFloor";
+      floor.groupMarker = 1;
+      floor.x = roundCoord(x0 - t);
+      floor.y = roundCoord(y0 - t);
+      floor.width = roundCoord(w + 2 * t);
+      floor.height = roundCoord(l + 2 * t);
+      floor.zMin = roundCoord(-t);
+      floor.zMax = 0.0;
+
+      const walls = makeNewShapeBase("polyline", "Fixed");
+      walls.name = "TankWalls";
+      walls.groupMarker = 1;
+      walls.points = [
+        [roundCoord(x0), roundCoord(y0)],
+        [roundCoord(x0 + w), roundCoord(y0)],
+        [roundCoord(x0 + w), roundCoord(y0 + l)],
+        [roundCoord(x0), roundCoord(y0 + l)],
+      ];
+      walls.thickness = roundCoord(t);
+      walls.side = "outward";
+      walls.closed = true;
+      walls.zMin = 0.0;
+      walls.zMax = roundCoord(h);
+
+      state.spec.shapes.unshift(walls);
+      state.spec.shapes.unshift(floor);
+
+      if (addWater) {
+        const water = makeNewShapeBase("rectangle", "Fluid");
+        water.name = "WaterBox";
+        water.groupMarker = 2;
+        water.x = roundCoord(x0);
+        water.y = roundCoord(y0);
+        water.width = roundCoord(ww);
+        water.height = roundCoord(l);
+        water.zMin = 0.0;
+        water.zMax = roundCoord(wh);
+        water.hydrostatic = true;
+        water.waterLevel = roundCoord(wh);
+        state.spec.shapes.push(water);
+        state.selection = { kind: "shape", id: water.id };
+      } else {
+        state.selection = { kind: "shape", id: walls.id };
+      }
+
+      closeTank3d();
+      fitToGeometry();
+      refreshAfterGeometryEdit();
+      showToast(`Created 3D Open Tank (${w}×${l}×${h} m)${addWater ? " + Water Box" : ""}.`, "success");
+    });
+
+    $("btnQuickWater3D").addEventListener("click", () => {
+      pushUndo();
+      const s = makeNewShapeBase("rectangle", "Fluid");
+      s.name = `WaterBox_${state.spec.shapes.length + 1}`;
+      s.x = 0.0;
+      s.y = 0.0;
+      s.width = 0.6;
+      s.height = 0.6;
+      s.zMin = Number.isFinite(state.defaultZMin) ? state.defaultZMin : 0.0;
+      s.zMax = Number.isFinite(state.defaultZMax) && state.defaultZMax > s.zMin ? state.defaultZMax : s.zMin + 0.32;
+      s.hydrostatic = true;
+      s.waterLevel = s.zMax;
+      state.spec.shapes.push(s);
+      state.selection = { kind: "shape", id: s.id };
+      fitToGeometry();
+      refreshAfterGeometryEdit();
+    });
+
+    $("btnQuickCyl3D").addEventListener("click", () => {
+      pushUndo();
+      const type = $("selDrawType").value === "Fluid" ? "Fixed" : $("selDrawType").value;
+      const s = makeNewShapeBase("circle", type);
+      s.name = `Cylinder_${state.spec.shapes.length + 1}`;
+      s.cx = roundCoord(state.cam.cx);
+      s.cy = roundCoord(state.cam.cy);
+      s.radius = 0.12;
+      s.segments = 48;
+      s.zMin = Number.isFinite(state.defaultZMin) ? state.defaultZMin : 0.0;
+      s.zMax = Number.isFinite(state.defaultZMax) && state.defaultZMax > s.zMin ? state.defaultZMax : s.zMin + 0.4;
+      const firstFluidIdx = state.spec.shapes.findIndex((sh) => sh.type === "Fluid");
+      if (type !== "Fluid" && firstFluidIdx >= 0) state.spec.shapes.splice(firstFluidIdx, 0, s);
+      else state.spec.shapes.push(s);
+      state.selection = { kind: "shape", id: s.id };
+      fitToGeometry();
+      refreshAfterGeometryEdit();
     });
     $("btnCopyScript").addEventListener("click", async () => {
       try {

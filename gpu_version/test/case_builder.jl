@@ -269,7 +269,7 @@ end
         @test r_tpl.handled == true
         @test occursin("200 OK", r_tpl.status)
         tpl_json = CB.parse_json(r_tpl.body)
-        @test length(tpl_json["templates"]) == 7
+        @test length(tpl_json["templates"]) == 9
 
         # GET /api/builder/status
         r_st = _http_call("GET", "/api/builder/status")

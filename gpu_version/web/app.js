@@ -1886,7 +1886,7 @@ function updateHudParticlesText(frame, displayCellCount) {
   $("hudParticles").textContent = `${frame.particleCount.toLocaleString()} pts${strideNote}${cellNote}`;
 }
 
-function syncGridCellsForCurrentFrame(frame = appState.frames[appState.currentIndex]) {
+function syncGridCellsForCurrentFrame(frame = (appState.currentFrameIdx >= 0 ? appState.frames[appState.currentFrameIdx] : null)) {
   if (!frame) return;
   if (!appState.showCells) {
     updateHudParticlesText(frame, frame.gridCellCount);

@@ -1192,6 +1192,17 @@ input[type="range"] {
   padding: 3px 7px;
   font-size: 11.5px;
 }
+.line-probe-toolbar .btn-mini.active {
+  background: rgba(56, 189, 248, 0.18);
+  color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.45);
+}
+.line-probe-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  padding-left: 2px;
+}
 .meas-chart-wrap {
   flex: 1 1 auto;
   position: relative;

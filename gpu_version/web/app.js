@@ -4,7 +4,7 @@
 // interactive measurement graphs, .vtkhdf VCR playback, live sparklines & metadata inspector.
 
 import { KernelProbeController, screenToWorldRay, pickWorldPoint3D } from "./kernel_probe.js";
-import { LineProbeController } from "./line_probe.js";
+import { LineProbeController, snapWorldPointToAngle } from "./line_probe.js";
 import { MeasurementsPanel } from "./measurements_panel.js";
 import { VtkhdfPlayer } from "./vtkhdf_player.js";
 
@@ -1366,7 +1366,10 @@ const kernelProbe = new KernelProbeController({
 const lineProbe = new LineProbeController({
   onChange: () => requestRender(false),
   toolbarEl: $("lineProbeToolbar"),
+  lineSelectEl: $("selLineProbeActive"),
   propSelectEl: $("selLineProbeProp"),
+  modeBtnEl: $("btnLineProbeMode"),
+  deleteBtnEl: $("btnDeleteLineProbe"),
   clearBtnEl: $("btnClearLineProbe"),
 });
 
@@ -2550,7 +2553,30 @@ function bindUI() {
   let downButton = -1;
   let movedPx = 0;
   let lineStartWorld = null;
+  let lineSnapRefWorld = null;
   let linePlaneNormal = [0, 0, 1];
+
+  function computeDragPlaneNormal(anchorWorld) {
+    if (camera.is3D && anchorWorld) {
+      const { eye } = camera.getMatrices(canvas.clientWidth / Math.max(canvas.clientHeight, 1));
+      const nx = eye[0] - anchorWorld[0];
+      const ny = eye[1] - anchorWorld[1];
+      const nz = eye[2] - anchorWorld[2];
+      const nlen = Math.hypot(nx, ny, nz);
+      return nlen > 1e-9 ? [nx / nlen, ny / nlen, nz / nlen] : [0, 0, 1];
+    }
+    return [0, 0, 1];
+  }
+
+  function hitTestLineProbeFromEvent(clientX, clientY) {
+    if (!lineProbe.hasLine()) return null;
+    const rect = canvas.getBoundingClientRect();
+    const cx = clientX - rect.left;
+    const cy = clientY - rect.top;
+    const asp = rect.width / Math.max(rect.height, 1);
+    const { viewProj } = camera.getMatrices(asp);
+    return lineProbe.hitTest(cx, cy, viewProj, rect.width, rect.height);
+  }
 
   function pickWorldFromEvent(clientX, clientY, frame) {
     const rect = canvas.getBoundingClientRect();
@@ -2599,21 +2625,57 @@ function bindUI() {
     downButton = e.button;
     movedPx = 0;
     lineStartWorld = null;
+    lineSnapRefWorld = null;
+
+    // Interactive editing of existing measurement lines (points, midpoint '+' handles, segments)
+    if (lineProbe.hasLine() && !e.shiftKey) {
+      const hit = hitTestLineProbeFromEvent(e.clientX, e.clientY);
+      const frame = getActiveFrame();
+      if (hit && e.button === 2 && hit.type === "point") {
+        // Right-click a control point to remove it (when line has > 2 points)
+        if (lineProbe.removePoint(hit.lineId, hit.pointIndex, frame, appState.simInit)) {
+          return;
+        }
+      }
+      if (hit && e.button === 0) {
+        if (hit.type === "point") {
+          dragMode = "line-probe-edit";
+          lineStartWorld = hit.worldPos;
+          linePlaneNormal = computeDragPlaneNormal(hit.worldPos);
+          const line = lineProbe.getLineById(hit.lineId);
+          if (line && line.points.length >= 2) {
+            const refIdx = hit.pointIndex > 0 ? hit.pointIndex - 1 : 1;
+            lineSnapRefWorld = [...line.points[refIdx]];
+          }
+          lineProbe.startPointDrag(hit.lineId, hit.pointIndex, frame, appState.simInit);
+          canvas.style.cursor = "grabbing";
+          return;
+        }
+        if (hit.type === "midpoint") {
+          dragMode = "line-probe-edit";
+          lineStartWorld = hit.worldPos;
+          linePlaneNormal = computeDragPlaneNormal(hit.worldPos);
+          const line = lineProbe.getLineById(hit.lineId);
+          if (line && line.points[hit.segIndex]) {
+            lineSnapRefWorld = [...line.points[hit.segIndex]];
+          }
+          lineProbe.insertPoint(hit.lineId, hit.insertIndex, hit.worldPos, frame, appState.simInit, true);
+          canvas.style.cursor = "grabbing";
+          return;
+        }
+        if (hit.type === "segment") {
+          lineProbe.selectLine(hit.lineId);
+        }
+      }
+    }
+
     if (e.button === 0 && e.shiftKey) {
       dragMode = "line-probe";
       const frame = getActiveFrame();
       if (frame) {
         lineStartWorld = pickWorldFromEvent(e.clientX, e.clientY, frame);
-        if (camera.is3D && lineStartWorld) {
-          const { eye } = camera.getMatrices(canvas.clientWidth / Math.max(canvas.clientHeight, 1));
-          const nx = eye[0] - lineStartWorld[0];
-          const ny = eye[1] - lineStartWorld[1];
-          const nz = eye[2] - lineStartWorld[2];
-          const nlen = Math.hypot(nx, ny, nz);
-          linePlaneNormal = nlen > 1e-9 ? [nx / nlen, ny / nlen, nz / nlen] : [0, 0, 1];
-        } else {
-          linePlaneNormal = [0, 0, 1];
-        }
+        lineSnapRefWorld = lineStartWorld ? [...lineStartWorld] : null;
+        linePlaneNormal = computeDragPlaneNormal(lineStartWorld);
       }
     } else if (!camera.is3D || e.button === 2 || e.button === 1) {
       dragMode = "pan";
@@ -2621,8 +2683,27 @@ function bindUI() {
       dragMode = "orbit";
     }
   });
+  canvas.addEventListener("dblclick", (e) => {
+    if (!lineProbe.hasLine()) return;
+    const hit = hitTestLineProbeFromEvent(e.clientX, e.clientY);
+    if (hit && (hit.type === "segment" || hit.type === "midpoint")) {
+      const frame = getActiveFrame();
+      lineProbe.insertPoint(hit.lineId, hit.insertIndex, hit.worldPos, frame, appState.simInit, false);
+    }
+  });
   canvas.addEventListener("mousemove", (e) => {
     if (dragMode) return;
+    if (lineProbe.hasLine()) {
+      const hit = hitTestLineProbeFromEvent(e.clientX, e.clientY);
+      lineProbe.setHoverTarget(hit);
+      if (hit) {
+        canvas.style.cursor = hit.type === "point" ? "grab" : hit.type === "midpoint" ? "copy" : "pointer";
+      } else {
+        canvas.style.cursor = "";
+      }
+    } else if (canvas.style.cursor) {
+      canvas.style.cursor = "";
+    }
     if (!kernelProbe.enabled) return;
     const rect = canvas.getBoundingClientRect();
     const frame = getActiveFrame();
@@ -2638,6 +2719,8 @@ function bindUI() {
     );
   });
   canvas.addEventListener("mouseleave", () => {
+    if (lineProbe.hoverTarget) lineProbe.setHoverTarget(null);
+    if (!dragMode) canvas.style.cursor = "";
     if (kernelProbe.enabled) kernelProbe.clearHover();
   });
   window.addEventListener("mousemove", (e) => {
@@ -2654,10 +2737,26 @@ function bindUI() {
           if (!lineProbe.dragging) {
             lineProbe.startDrag(lineStartWorld, frame, appState.simInit);
           }
-          const endWorld = intersectEventWithPlane(e.clientX, e.clientY, lineStartWorld, linePlaneNormal);
+          let endWorld = intersectEventWithPlane(e.clientX, e.clientY, lineStartWorld, linePlaneNormal);
+          if (endWorld && e.altKey && lineSnapRefWorld) {
+            endWorld = snapWorldPointToAngle(lineSnapRefWorld, endWorld, linePlaneNormal, 15);
+          }
           if (endWorld) {
             lineProbe.updateDrag(endWorld, frame, appState.simInit);
           }
+        }
+      }
+      return;
+    }
+    if (dragMode === "line-probe-edit") {
+      if (lineStartWorld && lineProbe.dragging) {
+        const frame = getActiveFrame();
+        let nextWorld = intersectEventWithPlane(e.clientX, e.clientY, lineStartWorld, linePlaneNormal);
+        if (nextWorld && e.altKey && lineSnapRefWorld) {
+          nextWorld = snapWorldPointToAngle(lineSnapRefWorld, nextWorld, linePlaneNormal, 15);
+        }
+        if (nextWorld) {
+          lineProbe.updateDrag(nextWorld, frame, appState.simInit);
         }
       }
       return;
@@ -2673,12 +2772,15 @@ function bindUI() {
     const prevMode = dragMode;
     const wasClick = dragMode !== null && downButton === 0 && movedPx < 5;
     dragMode = null;
-    if (prevMode === "line-probe" && lineProbe.dragging) {
+    if ((prevMode === "line-probe" || prevMode === "line-probe-edit") && lineProbe.dragging) {
       lineProbe.endDrag(getActiveFrame(), appState.simInit);
       lineStartWorld = null;
+      lineSnapRefWorld = null;
+      canvas.style.cursor = "";
       return;
     }
     lineStartWorld = null;
+    lineSnapRefWorld = null;
     if (wasClick && (kernelProbe.enabled || e.shiftKey)) {
       const rect = canvas.getBoundingClientRect();
       const cx = e.clientX - rect.left;
@@ -2713,6 +2815,11 @@ function bindUI() {
         lineProbe.clear();
         return;
       }
+    }
+    if ((e.key === "Delete" || e.key === "Backspace") && lineProbe.hasLine()) {
+      e.preventDefault();
+      lineProbe.deleteSelectedLine();
+      return;
     }
     if (e.code === "Space") {
       e.preventDefault();

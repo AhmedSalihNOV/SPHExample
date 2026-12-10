@@ -2257,7 +2257,10 @@
     wire("inpSimName", (e) => { state.spec.simulationName = e.value.trim() || "CustomSPHCase"; }, false);
     wire("selDimensions", (e) => { state.spec.dimensions = Number(e.value); }, true);
     wire("selFloatType", (e) => { state.spec.floatType = e.value; }, true);
-    wire("inpDx", (e) => { state.spec.dx = Math.max(0.0005, Number(e.value) || 0.02); }, true);
+    wire("inpDx", (e) => {
+      const v = Number(e.value);
+      state.spec.dx = (Number.isFinite(v) && v > 0) ? v : 0.02;
+    }, true);
     wire("inpSimTime", (e) => { state.spec.simulationTime = Math.max(0.001, Number(e.value) || 1.0); }, false);
     wire("inpOutTimes", (e) => { state.spec.outputTimes = Math.max(0.0001, Number(e.value) || 0.01); }, false);
     wire("inpSaveLoc", (e) => { state.spec.saveLocation = e.value.trim(); }, false);
@@ -2389,27 +2392,45 @@
 
   function updateDiscretizationUI(d) {
     const tc = d.typeCounts || {};
-    $("stTotal").textContent = `${formatNumber(d.totalParticles)} pts`;
-    $("stFluid").textContent = formatNumber(tc.Fluid || 0);
-    $("stFixed").textContent = formatNumber(tc.Fixed || 0);
-    $("stMoving").textContent = formatNumber(tc.Moving || 0);
-    $("stFloating").textContent = formatNumber(tc.Floating || 0);
-    $("stVram").textContent = `VRAM: ~${formatBytes(d.estimatedVramBytes || 0)}`;
+    if (d.previewSkipped) {
+      $("stTotal").textContent = d.latticeEstimate ? `~${formatNumber(d.latticeEstimate)} est.` : "Preview off";
+      $("stFluid").textContent = "--";
+      $("stFixed").textContent = "--";
+      $("stMoving").textContent = "--";
+      $("stFloating").textContent = "--";
+      $("stVram").textContent = "VRAM: --";
+    } else {
+      $("stTotal").textContent = `${formatNumber(d.totalParticles)} pts`;
+      $("stFluid").textContent = formatNumber(tc.Fluid || 0);
+      $("stFixed").textContent = formatNumber(tc.Fixed || 0);
+      $("stMoving").textContent = formatNumber(tc.Moving || 0);
+      $("stFloating").textContent = formatNumber(tc.Floating || 0);
+      $("stVram").textContent = `VRAM: ~${formatBytes(d.estimatedVramBytes || 0)}`;
+    }
 
     $("sumH").textContent = d.h ? `${Number(d.h).toFixed(4)} m` : "--";
     $("sumSupport").textContent = d.H ? `${Number(d.H).toFixed(4)} m` : "--";
     $("sumRecC0").textContent = d.recommendedC0 ? `${d.recommendedC0} m/s` : "--";
-    $("sumStride").textContent = d.stride > 1 ? `${d.stride}× (${formatNumber(d.previewCount)} shown)` : "1× (exact)";
+    if (d.previewSkipped) {
+      $("sumStride").textContent = `Skipped (> ${formatNumber(d.previewLimit || 2000000)} lattice)`;
+    } else {
+      $("sumStride").textContent = d.stride > 1 ? `${d.stride}× (${formatNumber(d.previewCount)} shown)` : "1× (exact)";
+    }
     if (d.bounds && d.bounds.min && d.bounds.max) {
       const lo = d.bounds.min.map((v) => Number(v).toFixed(2)).join(",");
       const hi = d.bounds.max.map((v) => Number(v).toFixed(2)).join(",");
       $("sumBounds").textContent = `[${lo}]→[${hi}]`;
     }
 
-    const gCount = (d.ghosts && d.ghosts.px) ? d.ghosts.px.length : 0;
-    const ghostTag = gCount > 0 ? ` · ${formatNumber(gCount)} ghosts` : "";
-    $("hudDiscretizeInfo").textContent = `Julia: ${state.discretizeMs} ms · ${formatNumber(d.totalParticles)} pts${ghostTag}`;
-    $("hudDiscretizeInfo").className = "muted";
+    if (d.previewSkipped) {
+      $("hudDiscretizeInfo").textContent = `Preview skipped (~${formatNumber(d.latticeEstimate || 0)} lattice nodes; dx = ${d.dx} saved for export/run)`;
+      $("hudDiscretizeInfo").className = "muted";
+    } else {
+      const gCount = (d.ghosts && d.ghosts.px) ? d.ghosts.px.length : 0;
+      const ghostTag = gCount > 0 ? ` · ${formatNumber(gCount)} ghosts` : "";
+      $("hudDiscretizeInfo").textContent = `Julia: ${state.discretizeMs} ms · ${formatNumber(d.totalParticles)} pts${ghostTag}`;
+      $("hudDiscretizeInfo").className = "muted";
+    }
 
     const warnBadge = $("stWarnBadge");
     const warns = Array.isArray(d.warnings) ? d.warnings : [];

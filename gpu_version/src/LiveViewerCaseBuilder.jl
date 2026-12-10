@@ -988,7 +988,11 @@ function _estimate_lattice_count(PG, regions, dx::Float64, dims::Int)::Int64
     total = Int64(1)
     for d in 1:dims
         span = max(0.0, ceil(hi[d] / dx) * dx - floor(lo[d] / dx) * dx)
-        cnt = Int64(round(Int64, span / dx) + 1)
+        ratio = span / dx
+        if !isfinite(ratio) || ratio >= Float64(typemax(Int64) - 1)
+            return typemax(Int64)
+        end
+        cnt = Int64(round(Int64, ratio) + 1)
         if cnt > 0 && total > div(typemax(Int64), max(cnt, Int64(1)))
             return typemax(Int64)
         end
@@ -1071,21 +1075,25 @@ function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool =
     end
 
     if isempty(regions)
-        return (; dims, dx, shapes_specs, geoms, regions, sampled = Any[], warnings, lattice_estimate = Int64(0))
+        return (; dims, dx, shapes_specs, geoms, regions, sampled = Any[], warnings,
+                  lattice_estimate = Int64(0), preview_skipped = false)
     end
 
     lattice_est = _estimate_lattice_count(PG, regions, dx, dims)
     if enforce_preview_budget && lattice_est > MAX_PREVIEW_LATTICE_NODES
-        throw(ArgumentError(
-            "Estimated lattice has $(lattice_est) nodes (limit $(MAX_PREVIEW_LATTICE_NODES) for interactive preview). " *
-            "Increase dx or reduce domain extent."
-        ))
+        push!(warnings,
+            "Live preview skipped: estimated lattice has $(lattice_est) nodes (preview limit $(MAX_PREVIEW_LATTICE_NODES)). " *
+            "dx = $(dx) is preserved for script export and simulation runs."
+        )
+        return (; dims, dx, shapes_specs, geoms, regions, sampled = Any[], warnings,
+                  lattice_estimate = lattice_est, preview_skipped = true)
     elseif lattice_est > 500_000
         push!(warnings, "Large lattice (~$(lattice_est) nodes); preview striding active.")
     end
 
     sampled = PG.sample_particles(regions, dx)
-    return (; dims, dx, shapes_specs, geoms, regions, sampled, warnings, lattice_estimate = lattice_est)
+    return (; dims, dx, shapes_specs, geoms, regions, sampled, warnings,
+              lattice_estimate = lattice_est, preview_skipped = false)
 end
 
 # ------------------------------------------------------------------------------
@@ -1105,7 +1113,7 @@ function discretize_builder_case(spec::AbstractDict)
     SE = root.SimulationEquations
 
     res = _sample_spec_regions(spec; enforce_preview_budget = true)
-    (; dims, dx, shapes_specs, geoms, sampled, warnings) = res
+    (; dims, dx, shapes_specs, geoms, regions, sampled, warnings, lattice_estimate, preview_skipped) = res
     T = _resolve_float_type(_get_str(spec, "floatType", "Float32"))
     sim_constants = _build_constants(root, spec, dims, Float64)
     sim_kernel = _build_kernel(root, spec, dims, Float64, dx)
@@ -1118,13 +1126,68 @@ function discretize_builder_case(spec::AbstractDict)
     double_pos = _get_bool(gpu_cfg, "doublePosition", false)
     r_sub = max(1, _get_int(gpu_cfg, "cellSubdivision", 1))
 
+    if preview_skipped
+        dom_lo = fill(Inf, dims)
+        dom_hi = fill(-Inf, dims)
+        fluid_lo_v = Inf
+        fluid_hi_v = -Inf
+        for r in regions
+            blo, bhi = PG.geometry_bounds(r.geometry)
+            for d in 1:dims
+                dom_lo[d] = min(dom_lo[d], Float64(blo[d]))
+                dom_hi[d] = max(dom_hi[d], Float64(bhi[d]))
+            end
+            if r.type == SG.Fluid
+                fluid_lo_v = min(fluid_lo_v, Float64(blo[dims]))
+                fluid_hi_v = max(fluid_hi_v, Float64(bhi[dims]))
+            end
+        end
+        if !all(isfinite, dom_lo) || !all(isfinite, dom_hi)
+            dom_lo = zeros(dims)
+            dom_hi = dims == 2 ? [4.0, 3.0] : [4.0, 3.0, 1.0]
+        end
+        water_depth = isfinite(fluid_hi_v) && isfinite(fluid_lo_v) ? max(0.0, fluid_hi_v - fluid_lo_v) : 0.0
+        recommended_c0 = if sim_constants.g > 0.0 && water_depth > 0.0
+            round(max(16.0 * sqrt(sim_constants.g * water_depth), 10.0); digits = 2)
+        else
+            20.0
+        end
+        return Dict{String, Any}(
+            "dimensions" => dims,
+            "dx" => dx,
+            "h" => Float64(sim_kernel.h),
+            "H" => Float64(sim_kernel.H),
+            "totalParticles" => 0,
+            "stride" => 0,
+            "previewCount" => 0,
+            "previewSkipped" => true,
+            "latticeEstimate" => lattice_estimate,
+            "previewLimit" => MAX_PREVIEW_LATTICE_NODES,
+            "typeCounts" => Dict("Fluid" => 0, "Fixed" => 0, "Moving" => 0, "Floating" => 0),
+            "regionSummaries" => Any[],
+            "bounds" => Dict("min" => dom_lo, "max" => dom_hi),
+            "estimatedVramBytes" => 0,
+            "recommendedC0" => recommended_c0,
+            "warnings" => warnings,
+            "particles" => Dict(
+                "x" => Float64[], "y" => Float64[], "z" => Float64[],
+                "type" => Int[], "group" => Int[], "rho" => Float64[], "pressure" => Float64[],
+            ),
+            "ghosts" => Dict("px" => Float64[], "py" => Float64[], "pz" => Float64[],
+                             "gx" => Float64[], "gy" => Float64[], "gz" => Float64[]),
+        )
+    end
+
     if isempty(sampled)
         return Dict{String, Any}(
             "dimensions" => dims,
             "dx" => dx,
+            "h" => Float64(sim_kernel.h),
+            "H" => Float64(sim_kernel.H),
             "totalParticles" => 0,
             "stride" => 1,
             "previewCount" => 0,
+            "previewSkipped" => false,
             "typeCounts" => Dict("Fluid" => 0, "Fixed" => 0, "Moving" => 0, "Floating" => 0),
             "regionSummaries" => Any[],
             "bounds" => Dict("min" => zeros(dims), "max" => dims == 2 ? [4.0, 3.0] : [4.0, 3.0, 1.0]),
@@ -1294,6 +1357,7 @@ function discretize_builder_case(spec::AbstractDict)
         "totalParticles" => total_n,
         "stride" => stride,
         "previewCount" => length(px_out),
+        "previewSkipped" => false,
         "typeCounts" => type_counts,
         "regionSummaries" => region_summaries,
         "bounds" => Dict("min" => dom_lo, "max" => dom_hi),

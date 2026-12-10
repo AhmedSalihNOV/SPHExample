@@ -205,7 +205,16 @@ end
 
         huge_lattice = deepcopy(by_id["dam_break_2d"])
         huge_lattice["dx"] = 1e-5
-        @test_throws ArgumentError CB.discretize_builder_case(huge_lattice)
+        huge_res = CB.discretize_builder_case(huge_lattice)
+        @test huge_res["previewSkipped"] == true
+        @test huge_res["dx"] ≈ 1e-5
+        @test huge_res["latticeEstimate"] > CB.MAX_PREVIEW_LATTICE_NODES
+        @test isempty(huge_res["particles"]["x"])
+        @test !isempty(huge_res["warnings"])
+        @test huge_res["h"] > 0
+        @test huge_res["recommendedC0"] > 0
+        huge_script = CB.generate_case_script(huge_lattice)
+        @test occursin("1.0e-5", huge_script) || occursin("1e-5", huge_script)
 
         self_intersect = deepcopy(by_id["blank_2d"])
         self_intersect["shapes"] = Any[Dict(

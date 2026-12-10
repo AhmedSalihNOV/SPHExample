@@ -1,0 +1,367 @@
+using Test
+using SPHExampleGPU
+using CUDA
+
+const CB = if isdefined(SPHExampleGPU.LiveViewerModule, :CaseBuilder)
+    SPHExampleGPU.LiveViewerModule.CaseBuilder
+else
+    _harness = Module(:_CaseBuilderTestHarness)
+    Core.include(_harness, normpath(joinpath(@__DIR__, "..", "src", "LiveViewerCaseBuilder.jl")))
+    Base.invokelatest(getfield, _harness, :CaseBuilder)
+end
+
+function _http_call(method::String, target::String, body::String = "")
+    io = IOBuffer()
+    handled = CB.handle_builder_request!(
+        nothing, method, target, Dict{String, String}(),
+        Vector{UInt8}(codeunits(body)), io,
+    )
+    raw = String(take!(io))
+    if !handled
+        return (; handled, status = "", body = "")
+    end
+    sep = findfirst("\r\n\r\n", raw)
+    sep === nothing && error("Malformed HTTP response: $raw")
+    head = raw[1:(first(sep) - 1)]
+    resp_body = raw[(last(sep) + 1):end]
+    first_line = first(split(head, "\r\n"))
+    return (; handled, status = String(first_line), body = resp_body)
+end
+
+@testset "LiveViewer Case Builder" begin
+    @testset "Zero-dependency JSON parser (parse_json)" begin
+        @test CB.parse_json("null") === nothing
+        @test CB.parse_json("true") === true
+        @test CB.parse_json("false") === false
+        @test CB.parse_json("0") === Int64(0)
+        @test CB.parse_json("-42") === Int64(-42)
+        @test CB.parse_json("3.14159") ≈ 3.14159
+        @test CB.parse_json("-1.25e-4") ≈ -1.25e-4
+        @test CB.parse_json("2E+3") ≈ 2000.0
+        @test CB.parse_json("\"hello\\n\\t\\\"\\\\\\/\\b\\f\\r\"") == "hello\n\t\"\\/\b\f\r"
+        @test CB.parse_json("\"caf\\u00e9\"") == "café"
+        @test CB.parse_json("\"\\uD83D\\uDE00\"") == "😀"
+        @test CB.parse_json("[]") == Any[]
+        @test CB.parse_json("{}") == Dict{String, Any}()
+
+        obj = CB.parse_json("""
+            {
+              "name": "DamBreak",
+              "dims": 2,
+              "dx": 0.02,
+              "active": true,
+              "meta": null,
+              "pts": [[0, 1.5], [-2.5, 3e-1]]
+            }
+        """)
+        @test obj isa Dict{String, Any}
+        @test obj["name"] == "DamBreak"
+        @test obj["dims"] === Int64(2)
+        @test obj["dx"] ≈ 0.02
+        @test obj["active"] === true
+        @test obj["meta"] === nothing
+        @test length(obj["pts"]) == 2
+        @test obj["pts"][1] == Any[Int64(0), 1.5]
+        @test obj["pts"][2][1] ≈ -2.5
+        @test obj["pts"][2][2] ≈ 0.3
+
+        @test_throws ArgumentError CB.parse_json("")
+        @test_throws ArgumentError CB.parse_json("{bad: 1}")
+        @test_throws ArgumentError CB.parse_json("[1, 2,]")
+        @test_throws ArgumentError CB.parse_json("01")
+        @test_throws ArgumentError CB.parse_json("\"ok\" 123")
+        @test_throws ArgumentError CB.parse_json("tru")
+    end
+
+    @testset "Shape Builder (2D & 3D)" begin
+        r2 = CB.build_shape_from_spec(Dict("kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 1.0, "height" => 0.5), 2)
+        @test r2 isa SPHExampleGPU.PolygonDrawing.PolyArea
+
+        c2 = CB.build_shape_from_spec(Dict("kind" => "circle", "cx" => 0.5, "cy" => 0.5, "radius" => 0.2, "n" => 32), 2)
+        @test c2 isa SPHExampleGPU.PolygonDrawing.PolyArea
+
+        rp2 = CB.build_shape_from_spec(Dict("kind" => "regular_polygon", "cx" => 0.0, "cy" => 0.0, "radius" => 0.3, "sides" => 6), 2)
+        @test rp2 isa SPHExampleGPU.PolygonDrawing.PolyArea
+
+        pg2 = CB.build_shape_from_spec(Dict("kind" => "polygon", "vertices" => Any[[0, 0], [1, 0], [0.5, 1]]), 2)
+        @test pg2 isa SPHExampleGPU.PolygonDrawing.PolyArea
+
+        pl_open = CB.build_shape_from_spec(Dict(
+            "kind" => "polyline", "points" => Any[[0, 1], [0, 0], [1, 0], [1, 1]],
+            "thickness" => 0.06, "side" => "right", "closed" => false,
+        ), 2)
+        @test pl_open isa SPHExampleGPU.PolygonDrawing.PolyArea
+
+        pl_both = CB.build_shape_from_spec(Dict(
+            "kind" => "polyline", "points" => Any[[0, 0], [1, 0]],
+            "thickness" => 0.04, "side" => "both", "closed" => false,
+        ), 2)
+        @test pl_both isa SPHExampleGPU.PolygonDrawing.PolyArea
+
+        pl_closed = CB.build_shape_from_spec(Dict(
+            "kind" => "polyline", "points" => Any[[0, 0], [1, 0], [1, 1], [0, 1]],
+            "thickness" => 0.06, "side" => "outward", "closed" => true,
+        ), 2)
+        @test pl_closed isa SPHExampleGPU.PolygonDrawing.PolyArea
+
+        r3 = CB.build_shape_from_spec(Dict(
+            "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 1.0, "height" => 0.5,
+            "zMin" => -0.1, "zMax" => 0.4,
+        ), 3)
+        @test r3 isa SPHExampleGPU.PolygonDrawing.ExtrudedPolygon
+        @test r3.bottom ≈ -0.1 && r3.top ≈ 0.4
+
+        @test_throws ArgumentError CB.build_shape_from_spec(Dict(
+            "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 1.0, "height" => 0.5,
+            "zMin" => 0.4, "zMax" => 0.4,
+        ), 3)
+        @test_throws ArgumentError CB.build_shape_from_spec(Dict(
+            "kind" => "polygon", "vertices" => Any[[0, 0], [1, 1], [1, 0], [0, 1]],
+        ), 2)
+        @test_throws ArgumentError CB.build_shape_from_spec(Dict("kind" => "unknown_shape"), 2)
+    end
+
+    @testset "Starter Templates Discretization & mDBC Ghosts" begin
+        templates = CB.builder_templates()
+        ids = [t["id"] for t in templates]
+        for expected in ("dam_break_2d", "still_wedge_2d", "wave_tank_2d",
+                         "floating_cylinder_2d", "lid_driven_cavity_2d", "dam_break_3d", "blank_2d")
+            @test expected in ids
+        end
+
+        by_id = Dict(t["id"] => t["spec"] for t in templates)
+
+        for id in ("dam_break_2d", "still_wedge_2d", "wave_tank_2d",
+                   "floating_cylinder_2d", "lid_driven_cavity_2d", "dam_break_3d")
+            spec = by_id[id]
+            res = CB.discretize_builder_case(spec)
+            @test res["totalParticles"] > 0
+            @test res["typeCounts"]["Fluid"] > 0
+            @test res["typeCounts"]["Fixed"] > 0
+            @test res["estimatedVramBytes"] > 0
+            @test res["recommendedC0"] > 0
+
+            pts = res["particles"]
+            n_prev = length(pts["x"])
+            @test n_prev == res["previewCount"]
+            @test n_prev > 0
+            @test all(isfinite, pts["x"])
+            @test all(isfinite, pts["y"])
+            @test all(isfinite, pts["z"])
+            @test all(isfinite, pts["rho"])
+            @test all(isfinite, pts["pressure"])
+
+            if spec["boundaryMode"] != "NoMDBC"
+                ghosts = res["ghosts"]
+                ng = length(ghosts["px"])
+                @test ng > 0
+                @test all(isfinite, ghosts["gx"])
+                @test all(isfinite, ghosts["gy"])
+                @test all(isfinite, ghosts["gz"])
+                dx = Float64(spec["dx"])
+                for k in 1:ng
+                    d = sqrt((ghosts["gx"][k] - ghosts["px"][k])^2 +
+                             (ghosts["gy"][k] - ghosts["py"][k])^2 +
+                             (ghosts["gz"][k] - ghosts["pz"][k])^2)
+                    @test d >= 0.25 * dx
+                end
+            end
+        end
+
+        # Specific template properties
+        db2 = CB.discretize_builder_case(by_id["dam_break_2d"])
+        pts = db2["particles"]
+        fluid_idxs = findall(==(1), pts["type"])
+        @test maximum(pts["pressure"][fluid_idxs]) > minimum(pts["pressure"][fluid_idxs])
+
+        fc2 = CB.discretize_builder_case(by_id["floating_cylinder_2d"])
+        @test fc2["typeCounts"]["Floating"] > 0
+
+        wt2 = CB.discretize_builder_case(by_id["wave_tank_2d"])
+        @test wt2["typeCounts"]["Moving"] > 0
+
+        ldc = CB.discretize_builder_case(by_id["lid_driven_cavity_2d"])
+        @test ldc["typeCounts"]["Moving"] > 0
+
+        db3 = CB.discretize_builder_case(by_id["dam_break_3d"])
+        @test db3["dimensions"] == 3
+        @test db3["bounds"]["max"][3] > db3["bounds"]["min"][3] + 0.3
+
+        blank = CB.discretize_builder_case(by_id["blank_2d"])
+        @test blank["totalParticles"] == 0
+        @test isempty(blank["particles"]["x"])
+    end
+
+    @testset "Validation of Invalid Inputs" begin
+        by_id = Dict(t["id"] => t["spec"] for t in CB.builder_templates())
+
+        bad_dx = deepcopy(by_id["dam_break_2d"])
+        bad_dx["dx"] = -0.01
+        @test_throws ArgumentError CB.discretize_builder_case(bad_dx)
+
+        zero_dx = deepcopy(by_id["dam_break_2d"])
+        zero_dx["dx"] = 0.0
+        @test_throws ArgumentError CB.discretize_builder_case(zero_dx)
+
+        huge_lattice = deepcopy(by_id["dam_break_2d"])
+        huge_lattice["dx"] = 1e-5
+        @test_throws ArgumentError CB.discretize_builder_case(huge_lattice)
+
+        self_intersect = deepcopy(by_id["blank_2d"])
+        self_intersect["shapes"] = Any[Dict(
+            "id" => "bad", "name" => "Bowtie", "type" => "Fluid", "groupMarker" => 1,
+            "kind" => "polygon", "vertices" => Any[[0.0, 0.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0]],
+        )]
+        @test_throws ArgumentError CB.discretize_builder_case(self_intersect)
+    end
+
+    @testset "Validation-Case Script Generator (generate_case_script)" begin
+        templates = CB.builder_templates()
+        for tpl in templates
+            script = CB.generate_case_script(tpl["spec"])
+            @test occursin("using SPHExampleGPU", script)
+            @test occursin("SimulationConstants{FloatType}", script)
+            @test occursin("SPHKernelInstance{Dimensions, FloatType}", script)
+            @test occursin("SimulationMetaData{", script)
+            @test occursin("RunSimulation(", script)
+            @test occursin("SimLiveViewer = SimLiveViewer", script)
+            parsed = Meta.parseall(script)
+            @test parsed.head == :toplevel
+            @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed.args)
+        end
+
+        # Verify extra model combinations parse cleanly too
+        custom = deepcopy(templates[1]["spec"])
+        custom["kernel"] = Dict("type" => "CubicSpline", "hMode" => "dx", "hFactor" => 1.2, "h" => nothing)
+        custom["viscosity"] = Dict("type" => "LaminarSPS", "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066)
+        custom["densityDiffusion"] = Dict("type" => "AntuonoDensityDiffusion")
+        custom["boundaryMode"] = "DBCPlus"
+        custom["shiftingMode"] = "PlanarShifting"
+        custom["timeStepping"] = "DualSPHysicsSymplectic"
+        s_custom = CB.generate_case_script(custom)
+        @test occursin("CubicSpline{FloatType}()", s_custom)
+        @test occursin("LaminarSPS(", s_custom)
+        @test occursin("AntuonoDensityDiffusion()", s_custom)
+        @test occursin("DBCPlus", s_custom)
+        @test occursin("PlanarShifting", s_custom)
+        @test occursin("DualSPHysicsSymplectic()", s_custom)
+        parsed = Meta.parseall(s_custom)
+        @test parsed.head == :toplevel
+        @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed.args)
+    end
+
+    @testset "HTTP Handler Routes (/api/builder/*)" begin
+        # Non-builder route ignored
+        r_other = _http_call("GET", "/api/status")
+        @test r_other.handled == false
+
+        # GET /api/builder/templates
+        r_tpl = _http_call("GET", "/api/builder/templates")
+        @test r_tpl.handled == true
+        @test occursin("200 OK", r_tpl.status)
+        tpl_json = CB.parse_json(r_tpl.body)
+        @test length(tpl_json["templates"]) == 7
+
+        # GET /api/builder/status
+        r_st = _http_call("GET", "/api/builder/status")
+        @test r_st.handled == true
+        @test occursin("200 OK", r_st.status)
+        st_json = CB.parse_json(r_st.body)
+        @test st_json["running"] === false
+
+        # POST /api/builder/discretize
+        spec_json = CB._encode_json(tpl_json["templates"][1]["spec"])
+        r_disc = _http_call("POST", "/api/builder/discretize", spec_json)
+        @test r_disc.handled == true
+        @test occursin("200 OK", r_disc.status)
+        disc_obj = CB.parse_json(r_disc.body)
+        @test disc_obj["totalParticles"] > 0
+
+        # POST /api/builder/export_script
+        r_exp = _http_call("POST", "/api/builder/export_script", spec_json)
+        @test r_exp.handled == true
+        @test occursin("200 OK", r_exp.status)
+        exp_obj = CB.parse_json(r_exp.body)
+        @test endswith(exp_obj["filename"], ".jl")
+        @test occursin("RunSimulation(", exp_obj["script"])
+
+        # Bad requests return clean 400 Bad Request JSON
+        r_bad_json = _http_call("POST", "/api/builder/discretize", "{not valid json")
+        @test r_bad_json.handled == true
+        @test occursin("400 Bad Request", r_bad_json.status)
+        @test haskey(CB.parse_json(r_bad_json.body), "error")
+
+        bad_spec = deepcopy(tpl_json["templates"][1]["spec"])
+        bad_spec["dx"] = -0.5
+        r_bad_dx = _http_call("POST", "/api/builder/discretize", CB._encode_json(bad_spec))
+        @test r_bad_dx.handled == true
+        @test occursin("400 Bad Request", r_bad_dx.status)
+        @test haskey(CB.parse_json(r_bad_dx.body), "error")
+    end
+
+    @testset "In-Memory Simulation Object Assembly & GPU Smoke Run" begin
+        by_id = Dict(t["id"] => t["spec"] for t in CB.builder_templates())
+        for id in ("dam_break_2d", "still_wedge_2d", "wave_tank_2d",
+                   "floating_cylinder_2d", "lid_driven_cavity_2d", "dam_break_3d")
+            spec = deepcopy(by_id[id])
+            spec["saveLocation"] = joinpath(@__DIR__, "_case_builder_smoke_noop")
+            built = CB._build_simulation_objects(spec)
+            @test built.total_n > 0
+            @test !isempty(built.sim_geometries)
+            sp = SPHExampleGPU.AllocateDataStructures(built.sim_geometries, built.sim_meta)
+            @test length(sp) == built.total_n
+        end
+
+        if CUDA.functional()
+            out_dir = joinpath(@__DIR__, "_case_builder_gpu_smoke")
+            viewer = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                spec = deepcopy(by_id["dam_break_2d"])
+                spec["dx"] = 0.04
+                spec["simulationTime"] = 0.02
+                spec["outputTimes"] = 0.01
+                spec["saveLocation"] = out_dir
+                res = CB.run_builder_case!(viewer, spec)
+                @test res["started"] === true
+                @test res["particleCount"] > 0
+                task = lock(CB.BUILDER_RUN_STATE.lock) do
+                    CB.BUILDER_RUN_STATE.task
+                end
+                task !== nothing && wait(task)
+                st = CB.builder_run_status()
+                @test st["running"] === false
+                @test st["lastError"] === nothing
+                vstats = live_viewer_stats(viewer)
+                @test vstats.frames_published >= 2
+                @test vstats.status == "completed"
+            finally
+                close(viewer)
+                isdir(out_dir) && rm(out_dir; recursive = true, force = true)
+            end
+
+            # Verify generated Julia script executes cleanly end-to-end on the GPU
+            script_out_dir = joinpath(@__DIR__, "_case_builder_script_smoke")
+            try
+                spec = deepcopy(by_id["dam_break_2d"])
+                spec["dx"] = 0.04
+                spec["simulationTime"] = 0.01
+                spec["outputTimes"] = 0.01
+                spec["saveLocation"] = script_out_dir
+                script = replace(CB.generate_case_script(spec), "open_live_viewer = true" => "open_live_viewer = false")
+                exec_mod = Module(:_GeneratedScriptExecTest)
+                res_particles = Base.include_string(exec_mod, script, "GeneratedDamBreak2D.jl")
+                @test length(res_particles) > 0
+            finally
+                isdir(script_out_dir) && rm(script_out_dir; recursive = true, force = true)
+            end
+        end
+    end
+
+    @testset "Coordinator Hook Auto-Registration" begin
+        mock_mod = Module(:_MockLiveViewerModule)
+        Core.eval(mock_mod, :(const BUILDER_REQUEST_HANDLER = Ref{Any}(nothing)))
+        Core.include(mock_mod, normpath(joinpath(@__DIR__, "..", "src", "LiveViewerCaseBuilder.jl")))
+        handler = Base.invokelatest(getfield, mock_mod, :BUILDER_REQUEST_HANDLER)[]
+        @test handler === Base.invokelatest(getfield, mock_mod, :handle_builder_request!)
+    end
+end

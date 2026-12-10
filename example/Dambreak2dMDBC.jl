@@ -1,89 +1,82 @@
+# 2D dam break with modified dynamic boundary conditions (mDBC) on the CPU.
+#
+# Run from the repository root with:
+#     julia --project=. -t 4,0 example/Dambreak2dMDBC.jl
 using SPHExample
 
 let
     Dimensions = 2
-    FloatType  = Float64
+    FloatType = Float64
 
-    SimConstantsDambreak = SimulationConstants{FloatType}(dx=0.01,c₀=88.14487860902641, δᵩ = 0.1, CFL=0.5)
+    dx = 0.01
+    duration = 2.0
+    open_paraview = true
 
-    # Create Geometry instances
+    SimConstants = SimulationConstants{FloatType}(
+        dx = dx,
+        c₀ = 88.14487860902641,
+        δᵩ = 0.1,
+        CFL = 0.5,
+    )
+
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        dx = SimConstants.dx,
+    )
+
+    input_dir = joinpath(@__DIR__, "..", "input", "dam_break_2d")
     FixedBoundary = Geometry{Dimensions, FloatType}(
-        CSVFile     = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_Bound_ThreeLayers.csv",
+        CSVFile = joinpath(input_dir, "DamBreak2d_Dp0.02_MDBC_Bound_ThreeLayers.csv"),
         GroupMarker = 1,
-        Type        = Fixed,   # Using the enum value Fixed
-        Motion      = nothing
+        Type = Fixed,
+        Motion = nothing,
     )
-
     Water = Geometry{Dimensions, FloatType}(
-        CSVFile     = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_Fluid_ThreeLayers.csv",
+        CSVFile = joinpath(input_dir, "DamBreak2d_Dp0.02_MDBC_Fluid_ThreeLayers.csv"),
         GroupMarker = 2,
-        Type        = Fluid,   # Using the enum value Fluid
-        Motion      = nothing
+        Type = Fluid,
+        Motion = nothing,
+    )
+    SimulationGeometry = [FixedBoundary, Water]
+
+    SimMetaData = SimulationMetaData{Dimensions, FloatType}(
+        SimulationName = "DamBreak2D",
+        SaveLocation = joinpath(@__DIR__, "..", "output", "DamBreak2D_MDBC"),
+        SimulationTime = duration,
+        OutputTimes = collect(0.01:0.01:duration),
+        VisualizeInParaview = open_paraview,
+        ExportSingleVTKHDF = true,
+        ExportGridCells = true,
+        OpenLogFile = true,
+        FlagOutputKernelValues = false,
+        FlagMDBCSimple = true,
+        FlagLog = true,
     )
 
-    # Collect the Geometry instances into a vector
-    SimulationGeometry = [FixedBoundary; Water]
+    SimViscosity = ArtificialViscosity(α = 0.01)
+    SimDensityDiffusion = LinearDensityDiffusion()
 
-    # Load in particles
+    mkpath(SimMetaData.SaveLocation)
+    CleanUpSimulationFolder(SimMetaData.SaveLocation)
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation; to_console = true)
     SimParticles = AllocateDataStructures(SimulationGeometry)
 
-    SimMetaDataDambreak  = SimulationMetaData{Dimensions,FloatType}(
-        SimulationName="DamBreak2D", 
-        SaveLocation="C:/TestSimulations/DamBreak2D_MDBC/",
-        SimulationTime=2,
-        OutputTimes=collect(0.01:0.01:2),
-        VisualizeInParaview=true,
-        ExportSingleVTKHDF=true,
-        ExportGridCells=true,
-        OpenLogFile=true,
-        FlagOutputKernelValues=false,
-        FlagMDBCSimple=true,
-        FlagLog=true
-    )
-
-    # If save directory is not already made, make it
-    if !isdir(SimMetaDataDambreak.SaveLocation)
-        mkdir(SimMetaDataDambreak.SaveLocation)
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimKernel = SimKernel,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            ParticleNormalsPath = joinpath(input_dir, "DamBreak2d_Dp0.02_MDBC_GhostNodes_ThreeLayers.csv"),
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
     end
 
-    # How to overload and define your own viscosity model:
-    # Artificial viscosity formulation.
-    # using Parameters
-    # using LinearAlgebra
-    # struct MyTurbulenceModel <: SPHViscosity
-    #     α::Float64
-    # end
-    # @inline function SPHExample.compute_viscosity(model::MyTurbulenceModel, SimKernel, SimConstants, SimParticles, xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, i, j)
-    #     @unpack ρ₀, m₀, γ, g, c₀, δᵩ, Cb, Cb⁻¹, dx = SimConstants
-    #     α = model.α
-    #     @unpack h, η² = SimKernel
-
-    #     dᵢⱼ =  sqrt(abs(dot(xᵢⱼ,xᵢⱼ)))
-    #     ρᵢ  = SimParticles.Density[i]
-    #     ρⱼ  = SimParticles.Density[j]
-
-    #     invd²η²   =  1.0 / (dᵢⱼ*dᵢⱼ+η²)
-    #     ρ̄ = (ρᵢ + ρⱼ) * 0.5
-    #     cond = dot(vᵢⱼ, xᵢⱼ)
-    #     flag = cond < 0 ? one(eltype(cond)) : zero(eltype(cond))
-    #     μ = h * cond * invd²η²
-    #     Π = -m₀ * (flag * (-α * c₀ * μ) / ρ̄) * ∇ᵢWᵢⱼ
-    #     return 0*Π, -Π*0
-    # end
-
-    SimLogger = SimulationLogger(SimMetaDataDambreak.SaveLocation; to_console=true)
-
-    CleanUpSimulationFolder(SimMetaDataDambreak.SaveLocation)
-
-    @profview RunSimulation(
-        SimGeometry          = SimulationGeometry,
-        SimMetaData          = SimMetaDataDambreak,
-        SimConstants         = SimConstantsDambreak,
-        SimKernel            = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); dx = SimConstantsDambreak.dx),
-        SimLogger            = SimLogger,
-        SimParticles         = SimParticles,
-        SimViscosity         = ArtificialViscosity(α = 0.01),
-        SimDensityDiffusion  = LinearDensityDiffusion(),
-        ParticleNormalsPath  = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_GhostNodes_ThreeLayers.csv"
-    )
+    return SimParticles
 end

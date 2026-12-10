@@ -1,19 +1,20 @@
-# DualSPHysics 5.4 examples/main/18_Bathymetry (CaseBathymetry2D), drawn and run
-# with SPHExampleGPU: regular waves from a piston travel over a bathymetry made
-# from surveyed XYZ points, then shoal and break on its beach. The bed is built
-# here from the bundled points as the reference builds it: the points are moved,
-# scaled and selected, sampled on a 2 m grid and extended, and the 2D case is a
-# section through that grid. Reference x/z coordinates map to simulation x/y.
-# Including or running this file starts the simulation. Requires an NVIDIA GPU.
+# DualSPHysics 5.4 examples/main/18_Bathymetry (CaseBathymetry2D): regular piston waves shoaling over surveyed bathymetry.
+# Requires an NVIDIA GPU with CUDA.
 #
-#     julia --project=gpu_version -t 2,0 gpu_version/example/Bathymetry2d.jl
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/Bathymetry2d.jl
 using SPHExampleGPU
 using Meshes: Point, PointSet, DelaunayTesselation, tesselate, elements, topology, indices
 using Random: Xoshiro
 
 let
     Dimensions = 2
-    FloatType  = Float32
+    FloatType = Float32
+
+    dx = 0.2
+    simulation_time = 30.0
+    open_paraview = true
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     # Survey points (x, y, z) in metres, moved to the reference's frame with
     # heights scaled by 1.8, inside the area the reference selects.
@@ -56,13 +57,12 @@ let
 
     # Flume in metres. The still water level is at y = 0 and the bed lies 6 m
     # below it at the piston, whose wet particle column stands at x = 0.8 m.
-    dx                = 0.2
     still_water_level = 0.0
-    piston_face       = 0.8
-    piston_top        = 6.0
-    shore_node        = findfirst(node -> last(node) >= still_water_level, bed)
+    piston_face = 0.8
+    piston_top = 6.0
+    shore_node = findfirst(node -> last(node) >= still_water_level, bed)
     (x_wet, z_wet), (x_dry, z_dry) = bed[shore_node - 1], bed[shore_node]
-    shoreline         = x_wet + (still_water_level - z_wet) * (x_dry - x_wet) / (z_dry - z_wet)
+    shoreline = x_wet + (still_water_level - z_wet) * (x_dry - x_wet) / (z_dry - z_wet)
 
     # The bed grows downwards from the water, with four particle layers to fill
     # the kernel support. The piston is as thick and slides one spacing above the
@@ -132,24 +132,28 @@ let
     # slope at both ends; with it, the motion matches the one DualSPHysics writes
     # for this case. It is sampled with its exact velocity, so the cubic Hermite
     # interpolation follows it closely.
-    ramp(t)  = (s = min(t / T, 1.0); s^2 * (6 - 8s + 3s^2))
+    ramp(t) = (s = min(t / T, 1.0); s^2 * (6 - 8s + 3s^2))
     ramp′(t) = (s = min(t / T, 1.0); 12s * (1 - s)^2 / T)
-    stroke(t)  = a₁ * sin(ω * t) + a₂ * sin(2ω * t)
+    stroke(t) = a₁ * sin(ω * t) + a₂ * sin(2ω * t)
     stroke′(t) = a₁ * ω * cos(ω * t) + 2a₂ * ω * cos(2ω * t)
-    simulation_time = 30.0
     times = range(0.0, simulation_time + T; step = T / 200)
     PistonMotion = PrescribedMotion(Piston.GroupMarker;
-        translation = SampledTrajectory(times, [(ramp(t) * stroke(t), 0.0) for t in times];
-                                        velocities = [(ramp′(t) * stroke(t) + ramp(t) * stroke′(t), 0.0) for t in times]),
-        center      = (0.0, 0.0),
+        translation = SampledTrajectory(
+            times,
+            [(ramp(t) * stroke(t), 0.0) for t in times];
+            velocities = [(ramp′(t) * stroke(t) + ramp(t) * stroke′(t), 0.0) for t in times],
+        ),
+        center = (0.0, 0.0),
     )
 
     # Water depths along the flume, from x = 6 m, where DualSPHysics writes the
     # theoretical elevation, to the shallows in front of the beach. Each gauge
     # stands on the bed; subtract its initial depth for the wave elevation.
     WaveGauges = MeasurementConfig(
-        water_column_probes = [WaterColumnProbe("WG" * lpad(round(Int, x), 2, '0'), (x, bed_height(x)); radius = dx)
-                               for x in [6.0; 10.0:5.0:75.0]],
+        water_column_probes = [
+            WaterColumnProbe("WG" * lpad(round(Int, x), 2, '0'), (x, bed_height(x)); radius = dx)
+            for x in [6.0; 10.0:5.0:75.0]
+        ],
     )
 
     SimMetaData = SimulationMetaData{
@@ -160,42 +164,58 @@ let
         NoMDBC,
         StoreLog,
     }(
-        SimulationName      = "Bathymetry2D",
-        SaveLocation        = joinpath(@__DIR__, "..", "output", "bathymetry_2d"),
-        SimulationTime      = simulation_time,
-        OutputTimes         = 0.1,
-        VisualizeInParaview = true,
-        ExportSingleVTKHDF  = true,
-        ExportGridCells     = true,
-        OpenLogFile         = true,
+        SimulationName = "Bathymetry2D",
+        SaveLocation = joinpath(@__DIR__, "..", "output", "bathymetry_2d"),
+        SimulationTime = simulation_time,
+        OutputTimes = 0.1,
+        VisualizeInParaview = open_paraview,
+        ExportSingleVTKHDF = true,
+        ExportGridCells = true,
+        OpenLogFile = true,
         # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
-        GPUDoublePosition   = false,
+        GPUDoublePosition = false,
     )
 
     # h = 1.2 √2 dx, the reference's coefh = 1.2 in 2D.
-    SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(1.2 * sqrt(2) * dx))
-    SimViscosity        = ArtificialViscosity()
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        h = FloatType(1.2 * sqrt(2) * dx),
+    )
+    SimViscosity = ArtificialViscosity()
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
-
-    SimLogger    = SimulationLogger(SimMetaData.SaveLocation)
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
-
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
-    SavePolygonVTKHDF(joinpath(SimMetaData.SaveLocation, "Bathymetry2D_Geometry.vtkhdf"), (; tank, piston, water))
-
-    RunSimulation(
-        SimGeometry         = SimulationGeometry,
-        SimMetaData         = SimMetaData,
-        SimConstants        = SimConstants,
-        SimLogger           = SimLogger,
-        SimParticles        = SimParticles,
-        SimKernel           = SimKernel,
-        SimViscosity        = SimViscosity,
-        SimDensityDiffusion = SimDensityDiffusion,
-        SimTimeStepping     = SymplecticTimeStepping(),
-        SimMotion           = PistonMotion,
-        SimMeasurements     = WaveGauges,
+    SavePolygonVTKHDF(
+        joinpath(SimMetaData.SaveLocation, "Bathymetry2D_Geometry.vtkhdf"),
+        (; tank, piston, water),
     )
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimKernel = SimKernel,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimMotion = PistonMotion,
+            SimMeasurements = WaveGauges,
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
+    return SimParticles
 end

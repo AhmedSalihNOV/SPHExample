@@ -1,5 +1,8 @@
-# Usage: julia --project=. example/PreviewMultipleFloatingCylinders2d.jl output_dir
-# Uses ParaView's bundled Python, Pillow and matplotlib; no Julia dependencies added.
+# Post-processing preview renderer for MultipleFloatingCylinders2d.jl outputs.
+# Uses ParaView's bundled Python, Pillow, and matplotlib; no extra Julia dependencies required.
+#
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/PreviewMultipleFloatingCylinders2d.jl <output_dir>
 """
     preview_multiple_floating_cylinders(output_dir)
 

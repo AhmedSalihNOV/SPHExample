@@ -53,7 +53,8 @@ using ..GPUPairwiseTimesteps: PairSignalPartials, predictor_reset_signal
 using ..GPUConfiguration: effective_configuration, configuration_snapshot, log_effective_configuration
 using ..GPUFloating
 using ..OpenBoundaries
-using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_download_frame!, publish_telemetry!, end_simulation!
+using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_download_frame!, publish_telemetry!,
+                          publish_measurement_sample!, end_simulation!, resolve_live_viewer
 using ..Constraints: RigidBodyDynamics
 using ..SimulationResults: SimulationResult
 
@@ -4500,6 +4501,7 @@ end
        SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping, SimDivergenceCleaning,
        SimDensityObserver, SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion,
        ParaviewPressureRange, SimL2Policy, SimLiveViewer) = a
+    SimLiveViewer = resolve_live_viewer(SimLiveViewer)
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     SimGeometry isa Vector{SPHGeometry{Dimensions, FloatType}} ||
         throw(MethodError(run_simulation!, (SimGeometry, SimMetaData)))
@@ -4584,7 +4586,7 @@ end
     if SimMetaData.VariableResolution !== nothing
         return run_variable_resolution(; SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
             SimViscosity,SimDensityDiffusion,SimTimeStepping,ParticleNormalsPath,SimMeasurements,SimExternalForces,
-            SimDamping,SimRotation,SimMotion,ParaviewPressureRange,SimStateSampling)
+            SimDamping,SimRotation,SimMotion,ParaviewPressureRange,SimStateSampling,SimLiveViewer)
     end
     SimRotation === nothing || (Dimensions == 2 && BMode === NoMDBC && SimMetaData.Periodicity === nothing) ||
         throw(ArgumentError("SimRotation currently requires a nonperiodic 2D DBC case (NoMDBC)"))
@@ -4949,6 +4951,8 @@ end
         constants = SimConstants,
         damping,
         floating_state = initial_floating, floating_markers,
+        on_measurement_sample = SimLiveViewer === nothing ? nothing :
+            (t, mw) -> publish_measurement_sample!(SimLiveViewer, t, mw),
     )
 
     # Motion of the floating bodies at every output time, one row per body.
@@ -5020,6 +5024,15 @@ end
     os.live_viewer = SimLiveViewer
     has_floating && _run_log_floating!(os, SimMetaData.TotalTime, initial_floating)
 
+    # When LiveViewer is active, ensure Velocity, Density, Type, and GroupMarker
+    # are included in device-to-host staging downloads without altering the
+    # OutputVariables written to VTKHDF. Zero-viewer runs keep download_fields untouched.
+    if SimLiveViewer !== nothing
+        live_extras = Symbol[f for f in (:Velocity, :Density, :Type, :GroupMarker)
+                             if hasproperty(gpu, f) && !isempty(getproperty(gpu, f))]
+        download_fields = Tuple(unique(vcat(collect(download_fields), live_extras)))
+    end
+
     # Two pinned download buffers feed a collector, which copies completed
     # frames into a reusable, memory-budgeted host queue. The disk writer owns
     # SimParticles and consumes queued frames in order. Staging buffers return
@@ -5082,17 +5095,19 @@ end
     initial_steps = SimMetaData.Iteration
     os.initial_steps = initial_steps
 
-    # Save initial state, use 1 else this cannot be used to index fid vector
-    SimMetaData.OutputIterationCounter = 1
-    output.save_particles(SimMetaData.OutputIterationCounter; body_state = initial_floating)
-    output.save_grid(SimMetaData.OutputIterationCounter, CartesianIndex{Dimensions}[], SimParticles)
     if SimLiveViewer !== nothing
         begin_simulation!(SimLiveViewer, SimGeometry, SimMetaData, SimConstants, SimKernel,
             SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping;
             configuration = state.configuration, gpu_buffers, output_memory,
             damping, paraview_pressure_range, initial_floating, floating_markers,
-            output_vars = output.variable_names)
+            output_vars = output.variable_names,
+            measurement_writer = output.measurement_writer)
     end
+
+    # Save initial state, use 1 else this cannot be used to index fid vector
+    SimMetaData.OutputIterationCounter = 1
+    output.save_particles(SimMetaData.OutputIterationCounter; body_state = initial_floating)
+    output.save_grid(SimMetaData.OutputIterationCounter, CartesianIndex{Dimensions}[], SimParticles)
 
     free    = Channel{OutputDownload{Dimensions}}(length(staging))
     jobs    = Channel{OutputFrameJob{Dimensions}}(length(staging))

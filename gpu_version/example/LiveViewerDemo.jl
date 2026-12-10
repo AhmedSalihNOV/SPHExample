@@ -41,19 +41,40 @@ function run_live_demo(;
         Dimensions = 2
         FloatType = Float32
         dx = 0.02
-        SimConstants = SimulationConstants{FloatType}(dx = dx, c₀ = 42.48576250492629, δᵩ = 0.1, CFL = 0.5)
+
+        SimConstants = SimulationConstants{FloatType}(
+            dx = dx,
+            c₀ = 42.48576250492629,
+            δᵩ = 0.1,
+            CFL = 0.5,
+        )
+
+        SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+            WendlandC2();
+            dx = SimConstants.dx,
+        )
+
+        input_dir = joinpath(@__DIR__, "..", "input", "dam_break_2d")
         FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-            CSVFile = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_Bound_ThreeLayers.csv",
+            CSVFile = joinpath(input_dir, "DamBreak2d_Dp0.02_MDBC_Bound_ThreeLayers.csv"),
             GroupMarker = 1,
             Type = Fixed,
         )
         Water = SPHGeometry{Dimensions, FloatType}(
-            CSVFile = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_Fluid_ThreeLayers.csv",
+            CSVFile = joinpath(input_dir, "DamBreak2d_Dp0.02_MDBC_Fluid_ThreeLayers.csv"),
             GroupMarker = 2,
             Type = Fluid,
         )
-        SimGeometry = [FixedBoundary; Water]
-        SimMetaData = SimulationMetaData{Dimensions, FloatType, NoShifting, NoKernelOutput, SimpleMDBC, StoreLog}(
+        SimulationGeometry = [FixedBoundary, Water]
+
+        SimMetaData = SimulationMetaData{
+            Dimensions,
+            FloatType,
+            NoShifting,
+            NoKernelOutput,
+            SimpleMDBC,
+            StoreLog,
+        }(
             SimulationName = "DamBreak2D_MDBC_Live",
             SaveLocation = save_dir,
             SimulationTime = sim_time === nothing ? 1.6 : sim_time,
@@ -67,39 +88,67 @@ function run_live_demo(;
             GPURadialInteractions = true,
             GPUFuseCorrector = true,
         )
+
+        SimViscosity = ArtificialViscosity(α = 0.02)
+        SimDensityDiffusion = LinearDensityDiffusion()
+
         SimLogger = SimulationLogger(save_dir)
-        SimParticles = AllocateDataStructures(SimGeometry, SimMetaData)
-        SimKernel = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); dx = SimConstants.dx)
-        res = RunSimulation(
-            SimGeometry = SimGeometry,
-            SimMetaData = SimMetaData,
-            SimConstants = SimConstants,
-            SimKernel = SimKernel,
-            SimLogger = SimLogger,
-            SimParticles = SimParticles,
-            SimViscosity = ArtificialViscosity(α = 0.02),
-            SimDensityDiffusion = LinearDensityDiffusion(),
-            SimTimeStepping = SymplecticTimeStepping(),
-            ParticleNormalsPath = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_GhostNodes_ThreeLayers.csv",
-            SimLiveViewer = viewer,
-        )
+        SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+
+        res = try
+            RunSimulation(
+                SimGeometry = SimulationGeometry,
+                SimMetaData = SimMetaData,
+                SimConstants = SimConstants,
+                SimKernel = SimKernel,
+                SimLogger = SimLogger,
+                SimParticles = SimParticles,
+                SimViscosity = SimViscosity,
+                SimDensityDiffusion = SimDensityDiffusion,
+                SimTimeStepping = SymplecticTimeStepping(),
+                ParticleNormalsPath = joinpath(input_dir, "DamBreak2d_Dp0.02_MDBC_GhostNodes_ThreeLayers.csv"),
+                SimLiveViewer = viewer,
+            )
+        finally
+            isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        end
     else
         Dimensions = 3
         FloatType = Float32
         dx = 0.0085
-        SimConstants = SimulationConstants{FloatType}(Dimensions; dx = dx, c₀ = 33.14, CFL = 0.2)
+
+        SimConstants = SimulationConstants{FloatType}(Dimensions;
+            dx = dx,
+            c₀ = 33.14,
+            CFL = 0.2,
+        )
+
+        SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+            WendlandC2();
+            h = FloatType(1 * sqrt(3 * dx^2)),
+        )
+
+        input_dir = joinpath(@__DIR__, "..", "input", "dam_break_3d")
         FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-            CSVFile = "./input/dam_break_3d/DamBreak3d_Dp$(dx)_Bound.csv",
+            CSVFile = joinpath(input_dir, "DamBreak3d_Dp$(dx)_Bound.csv"),
             GroupMarker = 1,
             Type = Fixed,
         )
         Water = SPHGeometry{Dimensions, FloatType}(
-            CSVFile = "./input/dam_break_3d/DamBreak3d_Dp$(dx)_Fluid.csv",
+            CSVFile = joinpath(input_dir, "DamBreak3d_Dp$(dx)_Fluid.csv"),
             GroupMarker = 2,
             Type = Fluid,
         )
-        SimGeometry = [FixedBoundary; Water]
-        SimMetaData = SimulationMetaData{Dimensions, FloatType, NoShifting, NoKernelOutput, NoMDBC, StoreLog}(
+        SimulationGeometry = [FixedBoundary, Water]
+
+        SimMetaData = SimulationMetaData{
+            Dimensions,
+            FloatType,
+            NoShifting,
+            NoKernelOutput,
+            NoMDBC,
+            StoreLog,
+        }(
             SimulationName = "DamBreak3D_Live",
             SaveLocation = save_dir,
             SimulationTime = sim_time === nothing ? 1.2 : sim_time,
@@ -113,21 +162,29 @@ function run_live_demo(;
             GPULanesPerParticle = 1,
             GPUDoublePosition = false,
         )
+
+        SimViscosity = ArtificialViscosity(α = 0.1)
+        SimDensityDiffusion = LinearDensityDiffusion()
+
         SimLogger = SimulationLogger(save_dir)
-        SimParticles = AllocateDataStructures(SimGeometry, SimMetaData)
-        SimKernel = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(1 * sqrt(3 * dx^2)))
-        res = RunSimulation(
-            SimGeometry = SimGeometry,
-            SimMetaData = SimMetaData,
-            SimConstants = SimConstants,
-            SimKernel = SimKernel,
-            SimLogger = SimLogger,
-            SimParticles = SimParticles,
-            SimViscosity = ArtificialViscosity(α = 0.1),
-            SimDensityDiffusion = LinearDensityDiffusion(),
-            SimTimeStepping = SymplecticTimeStepping(),
-            SimLiveViewer = viewer,
-        )
+        SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+
+        res = try
+            RunSimulation(
+                SimGeometry = SimulationGeometry,
+                SimMetaData = SimMetaData,
+                SimConstants = SimConstants,
+                SimKernel = SimKernel,
+                SimLogger = SimLogger,
+                SimParticles = SimParticles,
+                SimViscosity = SimViscosity,
+                SimDensityDiffusion = SimDensityDiffusion,
+                SimTimeStepping = SymplecticTimeStepping(),
+                SimLiveViewer = viewer,
+            )
+        finally
+            isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        end
     end
 
     println("Finished: steps=", res.performance.steps,

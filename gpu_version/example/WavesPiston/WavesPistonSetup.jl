@@ -121,20 +121,49 @@ function write_piston_comparison(case)
 end
 
 "Run a piston-wave variant and write particles, geometry, wave gauges and theory at x = 6 m."
-function run_waves_piston(; kwargs...)
+function run_waves_piston(;
+    open_live_viewer::Bool = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+    kwargs...,
+)
     case = waves_piston_case(; kwargs...)
     (; metadata) = case
+
     mkpath(metadata.SaveLocation)
-    particles = AllocateDataStructures(case.geometry, metadata)
-    logger = SimulationLogger(metadata.SaveLocation)
     CleanUpSimulationFolder(metadata.SaveLocation)
-    SavePolygonVTKHDF(joinpath(metadata.SaveLocation, metadata.SimulationName * "_Geometry.vtkhdf"), case.shapes)
+    SavePolygonVTKHDF(
+        joinpath(metadata.SaveLocation, metadata.SimulationName * "_Geometry.vtkhdf"),
+        case.shapes,
+    )
     theory = joinpath(PISTON_WAVE_DATA, "$(titlecase(string(case.waves)))Theory.csv")
     cp(theory, joinpath(metadata.SaveLocation, metadata.SimulationName * "_Theory.csv"); force = true)
-    simulation = RunSimulation(SimGeometry = case.geometry, SimMetaData = metadata, SimConstants = case.constants,
-        SimParticles = particles, SimLogger = logger, SimKernel = case.kernel,
-        SimViscosity = ArtificialViscosity(boundary_factor = 0), SimDensityDiffusion = FourtakasDensityDiffusion(),
-        SimTimeStepping = case.scheme, SimMotion = case.motion, SimDamping = case.damping, SimMeasurements = case.measurements)
+
+    SimLogger = SimulationLogger(metadata.SaveLocation)
+    SimParticles = AllocateDataStructures(case.geometry, metadata)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = metadata.SimulationName) : nothing
+
+    simulation = try
+        RunSimulation(
+            SimGeometry = case.geometry,
+            SimMetaData = metadata,
+            SimConstants = case.constants,
+            SimParticles = SimParticles,
+            SimLogger = SimLogger,
+            SimKernel = case.kernel,
+            SimViscosity = ArtificialViscosity(boundary_factor = 0),
+            SimDensityDiffusion = FourtakasDensityDiffusion(),
+            SimTimeStepping = case.scheme,
+            SimMotion = case.motion,
+            SimDamping = case.damping,
+            SimMeasurements = case.measurements,
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
     comparison = write_piston_comparison(case)
-    return (; case, simulation, particles, comparison)
+    return (; case, simulation, particles = SimParticles, comparison)
 end

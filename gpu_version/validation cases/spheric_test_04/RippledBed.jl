@@ -17,6 +17,7 @@ let
     dx = 0.0025                # Particle spacing [m] (must divide 1.6 m and 0.5 m)
     boundary_mode = SimpleMDBC # SimpleMDBC or NoMDBC
     open_paraview = true       # Open the combined particle + circulation comparison in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     length_x = 1.6
     height = 0.5
@@ -117,6 +118,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -130,9 +132,13 @@ let
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = SymplecticTimeStepping(),
             SimExternalForces = SimExternalForces,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Build the ParaView particle + vortex circulation comparison state.

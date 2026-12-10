@@ -23,6 +23,7 @@ let
     lattice_jitter = 0.25          # Initial deterministic perturbation before isotropic packing relaxation
     relax_iterations = 15          # Colagrossi et al. (2012) periodic packing passes (breaks Cartesian lock-in with near-zero initial ∇C)
     open_paraview = get(ENV, "TGV_OPEN_PARAVIEW", "true") == "true" # Open animated vortex + analytical KE & center-pressure charts in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     L = 1.0
     U0 = 1.0
@@ -239,6 +240,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -252,9 +254,13 @@ let
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = RK4TimeStepping(),
             SimMeasurements = SimMeasurements,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Compare mean kinetic energy and domain-center pressure against SPHERIC Test 22 analytical curves.

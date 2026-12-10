@@ -1,22 +1,21 @@
-# DualSPHysics 5.4 examples/main/12_FloatingWaves (CaseFloatingWavesVal), drawn
-# and run with SPHExampleGPU: a small 2D floating box in nonlinear waves made by
-# a flap (video: https://youtu.be/nwbS8QcDnm4). The flap turns about a hinge at
-# the bed, following the bundled angle signal, and the waves break on a gentle
-# beach. The wave elevations and the box's heave, roll and sway can be compared
-# with the experiment of Hadžić et al. (2005) in example/data/floating_waves.
-# Reference x/z coordinates map to simulation x/y. Including or running this
-# file starts the simulation. Requires an NVIDIA GPU.
+# DualSPHysics 5.4 examples/main/12_FloatingWaves (CaseFloatingWavesVal): 2D floating box in flap-generated nonlinear waves.
+# Requires an NVIDIA GPU with CUDA.
 #
-#     julia --project=gpu_version -t 2,0 gpu_version/example/FloatingWavesFlap2d.jl
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/FloatingWavesFlap2d.jl
 using SPHExampleGPU
 
 let
     Dimensions = 2
-    FloatType  = Float32
+    FloatType = Float32
+
+    dx = 0.002
+    duration = 15.0
+    open_paraview = true
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     # Flume in metres: a flap hinged at the origin, a flat bed and a 1:10 beach
     # from x = 4 m. The bed extends 0.5 m behind the flap, where the tank is dry.
-    dx          = 0.002
     water_depth = 0.4
     flap_height = 0.6
     bed_start   = -0.5
@@ -106,42 +105,58 @@ let
         NoMDBC,
         StoreLog,
     }(
-        SimulationName      = "FloatingWavesFlap2D",
-        SaveLocation        = joinpath(@__DIR__, "..", "output", "floating_waves_flap_2d"),
-        SimulationTime      = 15,
-        OutputTimes         = 0.05,
-        VisualizeInParaview = true,
-        ExportSingleVTKHDF  = true,
-        ExportGridCells     = true,
-        OpenLogFile         = true,
+        SimulationName = "FloatingWavesFlap2D",
+        SaveLocation = joinpath(@__DIR__, "..", "output", "floating_waves_flap_2d"),
+        SimulationTime = duration,
+        OutputTimes = 0.05,
+        VisualizeInParaview = open_paraview,
+        ExportSingleVTKHDF = true,
+        ExportGridCells = true,
+        OpenLogFile = true,
         # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
-        GPUDoublePosition   = false,
+        GPUDoublePosition = false,
     )
 
     # h = 1.2 √2 dx, the reference's coefh = 1.2 in 2D.
-    SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(1.2 * sqrt(2) * dx))
-    SimViscosity        = ArtificialViscosity()
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        h = FloatType(1.2 * sqrt(2) * dx),
+    )
+    SimViscosity = ArtificialViscosity()
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
-
-    SimLogger    = SimulationLogger(SimMetaData.SaveLocation)
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
-
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
-    SavePolygonVTKHDF(joinpath(SimMetaData.SaveLocation, "FloatingWavesFlap2D_Geometry.vtkhdf"), (; tank, flap, box, water))
-
-    RunSimulation(
-        SimGeometry         = SimulationGeometry,
-        SimMetaData         = SimMetaData,
-        SimConstants        = SimConstants,
-        SimLogger           = SimLogger,
-        SimParticles        = SimParticles,
-        SimKernel           = SimKernel,
-        SimViscosity        = SimViscosity,
-        SimDensityDiffusion = SimDensityDiffusion,
-        SimTimeStepping     = SymplecticTimeStepping(),
-        SimMotion           = FlapMotion,
-        SimMeasurements     = WaveGauges,
+    SavePolygonVTKHDF(
+        joinpath(SimMetaData.SaveLocation, "FloatingWavesFlap2D_Geometry.vtkhdf"),
+        (; tank, flap, box, water),
     )
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimKernel = SimKernel,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimMotion = FlapMotion,
+            SimMeasurements = WaveGauges,
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
+    return SimParticles
 end

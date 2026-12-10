@@ -1,21 +1,21 @@
-# DualSPHysics 5.4 examples/main/12_FloatingWaves (CaseFloatingWavesVal2), drawn
-# and run with SPHExampleGPU: a 2D floating box in regular waves made by a piston
-# (video: https://youtu.be/VnBVXMVNV7s). The piston follows second-order wave
-# maker theory for 0.1 m high, 1.2 s waves in 0.4 m of water, and the box's
-# surge, heave and roll can be compared with the experiment of Ren et al. (2015)
-# in example/data/floating_waves. Reference x/z coordinates map to simulation
-# x/y. Including or running this file starts the simulation. Requires an NVIDIA GPU.
+# DualSPHysics 5.4 examples/main/12_FloatingWaves (CaseFloatingWavesVal2): 2D floating box in regular piston waves.
+# Requires an NVIDIA GPU with CUDA.
 #
-#     julia --project=gpu_version -t 2,0 gpu_version/example/FloatingWavesPiston2d.jl
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/FloatingWavesPiston2d.jl
 using SPHExampleGPU
 
 let
     Dimensions = 2
-    FloatType  = Float32
+    FloatType = Float32
+
+    dx = 0.005
+    simulation_time = 13.5
+    open_paraview = true
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     # Flume in metres: a piston, a flat bed and a straight beach rising 1.8 m over
     # 7 m from x = 5 m. Walls end at 0.75 m, where the reference crops its domain.
-    dx          = 0.005
     water_depth = 0.4
     piston_x    = 0.205  # face towards the water
     beach_toe   = (5.0, 0.0)
@@ -100,12 +100,14 @@ let
     # x = a₁ sin ωt + a₂ sin 2ωt, starting at full speed as in the reference (no
     # ramp). It is sampled with its exact velocity, so the cubic Hermite
     # interpolation follows it closely.
-    simulation_time = 13.5
     times = range(0.0, simulation_time + wave_period; step = wave_period / 200)
     PistonMotion = PrescribedMotion(Piston.GroupMarker;
-        translation = SampledTrajectory(times, [(a₁ * sin(ω * t) + a₂ * sin(2ω * t), 0.0) for t in times];
-                                        velocities = [(a₁ * ω * cos(ω * t) + 2a₂ * ω * cos(2ω * t), 0.0) for t in times]),
-        center      = (0.0, 0.0),
+        translation = SampledTrajectory(
+            times,
+            [(a₁ * sin(ω * t) + a₂ * sin(2ω * t), 0.0) for t in times];
+            velocities = [(a₁ * ω * cos(ω * t) + 2a₂ * ω * cos(2ω * t), 0.0) for t in times],
+        ),
+        center = (0.0, 0.0),
     )
 
     # Water height above the bed between the piston and the box; subtract the
@@ -122,42 +124,58 @@ let
         NoMDBC,
         StoreLog,
     }(
-        SimulationName      = "FloatingWavesPiston2D",
-        SaveLocation        = joinpath(@__DIR__, "..", "output", "floating_waves_piston_2d"),
-        SimulationTime      = simulation_time,
-        OutputTimes         = 0.05,
-        VisualizeInParaview = true,
-        ExportSingleVTKHDF  = true,
-        ExportGridCells     = true,
-        OpenLogFile         = true,
+        SimulationName = "FloatingWavesPiston2D",
+        SaveLocation = joinpath(@__DIR__, "..", "output", "floating_waves_piston_2d"),
+        SimulationTime = simulation_time,
+        OutputTimes = 0.05,
+        VisualizeInParaview = open_paraview,
+        ExportSingleVTKHDF = true,
+        ExportGridCells = true,
+        OpenLogFile = true,
         # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
-        GPUDoublePosition   = false,
+        GPUDoublePosition = false,
     )
 
     # h = 1.2 √2 dx, the reference's coefh = 1.2 in 2D.
-    SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(1.2 * sqrt(2) * dx))
-    SimViscosity        = ArtificialViscosity()
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        h = FloatType(1.2 * sqrt(2) * dx),
+    )
+    SimViscosity = ArtificialViscosity()
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
-
-    SimLogger    = SimulationLogger(SimMetaData.SaveLocation)
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
-
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
-    SavePolygonVTKHDF(joinpath(SimMetaData.SaveLocation, "FloatingWavesPiston2D_Geometry.vtkhdf"), (; tank, piston, box, water))
-
-    RunSimulation(
-        SimGeometry         = SimulationGeometry,
-        SimMetaData         = SimMetaData,
-        SimConstants        = SimConstants,
-        SimLogger           = SimLogger,
-        SimParticles        = SimParticles,
-        SimKernel           = SimKernel,
-        SimViscosity        = SimViscosity,
-        SimDensityDiffusion = SimDensityDiffusion,
-        SimTimeStepping     = SymplecticTimeStepping(),
-        SimMotion           = PistonMotion,
-        SimMeasurements     = WaveGauges,
+    SavePolygonVTKHDF(
+        joinpath(SimMetaData.SaveLocation, "FloatingWavesPiston2D_Geometry.vtkhdf"),
+        (; tank, piston, box, water),
     )
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimKernel = SimKernel,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimMotion = PistonMotion,
+            SimMeasurements = WaveGauges,
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
+    return SimParticles
 end

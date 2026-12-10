@@ -29,7 +29,7 @@ end
 
 function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
         SimViscosity,SimDensityDiffusion,SimTimeStepping,ParticleNormalsPath,SimMeasurements,SimExternalForces,
-        SimDamping,SimRotation,SimMotion,ParaviewPressureRange)
+        SimDamping,SimRotation,SimMotion,ParaviewPressureRange,SimLiveViewer=nothing)
     meta,config = SimMetaData,SimMetaData.VariableResolution
     validate_resolution_solver(meta,SimGeometry,SimParticles,SimViscosity,SimDensityDiffusion,SimTimeStepping,
         SimMeasurements,SimExternalForces,SimRotation,SimMotion)
@@ -82,7 +82,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
     host_springs = nothing
     host_spring_starts = nothing
     host_nbodies = 0
-    local domains,h,state,frame
+    local domains,h,state,frame,nested_gpu_buffers
     history_path = joinpath(meta.SaveLocation,meta.SimulationName*"_History.csv")
     try
         @timeit timer "00 Initialization" begin
@@ -149,18 +149,30 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                     put!(free_slots,slot)
                 end
             end
+            nested_gpu_buffers = (;
+                particles=map(d -> (d.particles,d.predictor.particles),domains),
+                support=map(d -> (d.support,d.predictor.support),domains),
+                cells=map(d -> (d.cells,d.predictor.cells),domains),
+                auxiliary=(domains,h,state.f,state.i),
+            )
             if store_log
                 log_effective_configuration(SimLogger,state.configuration;phase="nested-resolution startup")
                 LOGGER.InitializeLogger(SimLogger,SimConstants,meta,SimKernel,viscosity,density_diffusion,
                     vcat(geometries...),SimParticles;
-                    gpu_buffers=(;particles=map(d -> (d.particles,d.predictor.particles),domains),
-                        support=map(d -> (d.support,d.predictor.support),domains),
-                        cells=map(d -> (d.cells,d.predictor.cells),domains),auxiliary=(domains,h,state.f,state.i)))
+                    gpu_buffers=nested_gpu_buffers)
                 log_line(SimLogger,"Nested resolution: $n levels; spacings=$(map(c -> c.dx,plan.constants)); followed group=$(config.follow)")
+            end
+            if SimLiveViewer !== nothing
+                begin_simulation!(SimLiveViewer, vcat(geometries...), meta, SimConstants, SimKernel,
+                    frame, viscosity, density_diffusion, scheme;
+                    configuration=state.configuration, gpu_buffers=nested_gpu_buffers,
+                    damping, paraview_pressure_range=ParaviewPressureRange,
+                    initial_floating=body, floating_markers=body === nothing ? Int[] : Int[config.follow],
+                    output_vars=output.variable_names)
             end
             CUDA.synchronize()
         end
-        function write_hierarchy_frame_data!(counter, t, iter, events, cur_snapshots, body; replace_frame::Bool=true)
+        function write_hierarchy_frame_data!(counter, t, iter, events, cur_snapshots, body; replace_frame::Bool=true, dt::Float64=Float64(meta.CurrentTimeStep))
             started = time_ns()
             all(e -> e[4] == 0,events) || error("Non-finite nested-resolution state at t=$t")
             if replace_frame
@@ -168,9 +180,27 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
             end
             latest_snapshots[] = cur_snapshots
             output.save_particles(counter,t;body_state=body)
+            grid_cells = nothing
             if meta.ExportGridCells
                 cells = occupied_cells_host(frame.Position,SimKernel.H⁻¹)
                 output.save_grid(counter,cells,frame,t)
+                grid_cells = cells
+            end
+            if SimLiveViewer !== nothing && counter > 1
+                wall_t = LOGGER.elapsed_wall_time(SimLogger)
+                publish_host_frame!(SimLiveViewer, frame;
+                    frame_index=counter, iteration=iter, sim_time=Float64(t),
+                    dt=dt, wall_time=wall_t, grid_cells=grid_cells)
+                exec_path = state.graph_batches > 0 ? (state.direct_batches > 0 ? :mixed : :cuda_graph) : :direct
+                publish_telemetry!(SimLiveViewer;
+                    frame=counter, iteration=iter, sim_time=Float64(t),
+                    dt=dt, wall_time=wall_t,
+                    cell_list_rebuilds=sum(d.cells.nrebuilds+d.predictor.cells.nrebuilds for d in domains),
+                    grid_dims=Tuple(first(domains).cells.grid.dims),
+                    frozen_particles=sum(d.cells.frozen_total for d in domains),
+                    readbacks=state.readbacks, captured_graphs=length(state.graphs),
+                    execution_path=exec_path, floating_state=body,
+                    floating_markers=body === nothing ? Int[] : Int[config.follow])
             end
             counts = map(s -> count(==(Fluid),s.Type),cur_snapshots)
             mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1;init=0.0)
@@ -221,7 +251,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                                     include_buffers=config.include_buffers, scheme, resolution_level=Int8(i-1))
                             end
                             body_snap = _staged_body_copy(slot.body)
-                            write_hierarchy_frame_data!(job.counter, job.time, job.iteration, events, cur_snaps, body_snap)
+                            write_hierarchy_frame_data!(job.counter, job.time, job.iteration, events, cur_snaps, body_snap; dt=job.dt)
                         finally
                             isopen(free_slots) && put!(free_slots, slot)
                         end
@@ -252,7 +282,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                 meta.OutputIterationCounter = frames
                 store_log && LogStep(SimLogger,meta,timer)
                 meta.StepsTakenForLastOutput = meta.Iteration
-                put!(jobs,(; slot, counter=frames, time=meta.TotalTime, iteration=meta.Iteration))
+                put!(jobs,(; slot, counter=frames, time=meta.TotalTime, iteration=meta.Iteration, dt=Float64(meta.CurrentTimeStep)))
             else
                 write_frame_sync!()
             end
@@ -342,5 +372,13 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
         captured_graphs=length(state.graphs),resolution=(;level_particles=map(length,snapshots),capacities=map(d -> length(d.particles),domains),
             dormant_slots=map(d -> d.cells.frozen_total,domains),events=map(d -> Array(d.events),domains),history_path))
     AutoOpenParaview(meta,SimConstants,meta.OutputVariables;pressure_range=ParaviewPressureRange,show_damping=!isempty(damping))
-    return SimulationResult(final_state,performance,diagnostics,status == "finished" ? :completed : :interrupted,configuration_snapshot(state))
+    cfg_snap = configuration_snapshot(state)
+    result = SimulationResult(final_state,performance,diagnostics,status == "finished" ? :completed : :interrupted,cfg_snap)
+    if SimLiveViewer !== nothing
+        end_simulation!(SimLiveViewer, status == "finished" ? "completed" : status,
+            SimParticles, performance, diagnostics, cfg_snap, nested_gpu_buffers, nothing;
+            final_time=Float64(meta.TotalTime), final_iteration=Int(meta.Iteration),
+            final_dt=Float64(meta.CurrentTimeStep), final_frame=Int(frames))
+    end
+    return result
 end

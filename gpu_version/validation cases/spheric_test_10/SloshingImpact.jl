@@ -21,6 +21,7 @@ let
     dx = 0.002                  # Particle spacing [m] (2 mm default; 1.5 mm or 1 mm for fine resolution)
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC (rotating walls via PrescribedMotion)
     open_paraview = true        # Open animated sloshing tank + experimental sensor pressure chart in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     is_roof = startswith(case_name, "roof")
     is_oil = endswith(case_name, "oil")
@@ -139,6 +140,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -153,9 +155,13 @@ let
             SimTimeStepping = SymplecticTimeStepping(),
             SimMotion = TankMotion,
             SimMeasurements = SimMeasurements,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Extract simulated sensor pressure history and compare against CEHINAV-UPM experiment.

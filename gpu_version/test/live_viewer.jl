@@ -2,20 +2,40 @@ using Test
 using Sockets
 using SHA
 using Base64
+using HDF5
 using StaticArrays
+using StructArrays
 using CUDA
 using SPHExampleGPU
 
-function _http_get(host::String, port::Int, path::String)
+function _http_request(host::String, port::Int, method::String, path::String;
+                       body::Union{Vector{UInt8}, String} = UInt8[],
+                       content_type::Union{Nothing, String} = nothing,
+                       extra_headers::Vector{Pair{String, String}} = Pair{String, String}[])
+    payload = body isa String ? Vector{UInt8}(codeunits(body)) : body
     sock = connect(host, port)
     try
-        write(sock, "GET $(path) HTTP/1.1\r\nHost: $(host):$(port)\r\nConnection: close\r\n\r\n")
+        hdrs = "$(method) $(path) HTTP/1.1\r\n" *
+               "Host: $(host):$(port)\r\n" *
+               "Connection: close\r\n"
+        if content_type !== nothing
+            hdrs *= "Content-Type: $(content_type)\r\n"
+        end
+        if method in ("POST", "PUT", "PATCH") || !isempty(payload)
+            hdrs *= "Content-Length: $(length(payload))\r\n"
+        end
+        for (k, val) in extra_headers
+            hdrs *= "$(k): $(val)\r\n"
+        end
+        hdrs *= "\r\n"
+        write(sock, hdrs)
+        isempty(payload) || write(sock, payload)
         raw = read(sock)
         str = String(copy(raw))
         sep = findfirst("\r\n\r\n", str)
         sep === nothing && error("Malformed HTTP response")
         head = str[1:first(sep)-1]
-        body = raw[last(sep)+1:end]
+        resp_body = raw[last(sep)+1:end]
         lines = split(head, "\r\n")
         status_line = lines[1]
         headers = Dict{String, String}()
@@ -24,11 +44,13 @@ function _http_get(host::String, port::Int, path::String)
             idx === nothing && continue
             headers[lowercase(strip(l[1:idx-1]))] = strip(l[idx+1:end])
         end
-        return (status = status_line, headers = headers, body = body)
+        return (status = status_line, headers = headers, body = resp_body)
     finally
         close(sock)
     end
 end
+
+_http_get(host::String, port::Int, path::String) = _http_request(host, port, "GET", path)
 
 function _ws_connect(host::String, port::Int, path::String = "/ws")
     sock = connect(host, port)
@@ -386,6 +408,885 @@ end
                 end
             finally
                 close(v)
+            end
+        end
+
+        @testset "HTTP CORS, OPTIONS & /api/builder/* delegation hook" begin
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                port = live_viewer_stats(v).port
+                r_opt = _http_request("127.0.0.1", port, "OPTIONS", "/api/vtkhdf/open")
+                @test occursin("204", r_opt.status)
+                @test occursin("POST", get(r_opt.headers, "access-control-allow-methods", ""))
+                @test occursin("DELETE", get(r_opt.headers, "access-control-allow-methods", ""))
+                @test occursin("Content-Type", get(r_opt.headers, "access-control-allow-headers", ""))
+
+                # Default registered CaseBuilder handler serves /api/builder/templates
+                r_tpl = _http_request("127.0.0.1", port, "GET", "/api/builder/templates")
+                @test occursin("200 OK", r_tpl.status)
+                @test occursin("\"dam_break_2d\"", String(r_tpl.body))
+
+                # Without handler registered -> 501; with custom handler -> delegates
+                captured = Ref{Any}(nothing)
+                old_handler = SPHExampleGPU.LiveViewerModule.BUILDER_REQUEST_HANDLER[]
+                try
+                    SPHExampleGPU.LiveViewerModule.BUILDER_REQUEST_HANDLER[] = nothing
+                    r_501 = _http_request("127.0.0.1", port, "GET", "/api/builder/ping")
+                    @test occursin("501", r_501.status)
+
+                    SPHExampleGPU.LiveViewerModule.BUILDER_REQUEST_HANDLER[] = function (lv, method, target, headers, body_bytes, sock)
+                        captured[] = (; method, target, body = String(copy(body_bytes)))
+                        SPHExampleGPU.LiveViewerModule._http_response(sock, "200 OK", "application/json; charset=utf-8",
+                            "{\"ok\":true,\"echo\":\"" * method * "\"}")
+                    end
+                    r_b = _http_request("127.0.0.1", port, "POST", "/api/builder/preview?dim=2";
+                        body = "{\"dx\":0.02}", content_type = "application/json")
+                    @test occursin("200 OK", r_b.status)
+                    @test occursin("\"echo\":\"POST\"", String(r_b.body))
+                    @test captured[].method == "POST"
+                    @test captured[].target == "/api/builder/preview?dim=2"
+                    @test captured[].body == "{\"dx\":0.02}"
+                finally
+                    SPHExampleGPU.LiveViewerModule.BUILDER_REQUEST_HANDLER[] = old_handler
+                end
+
+                # launch_case_builder opens server pointing at /builder.html
+                v_cb = launch_case_builder(; port = 0, open_browser = false)
+                try
+                    @test isopen(v_cb)
+                    @test v_cb.open_path == "/builder.html"
+                    cb_port = live_viewer_stats(v_cb).port
+                    r_bh = _http_get("127.0.0.1", cb_port, "/builder.html")
+                    @test occursin("200 OK", r_bh.status)
+                    @test occursin("Case Builder", String(r_bh.body))
+                finally
+                    close(v_cb)
+                end
+            finally
+                close(v)
+            end
+        end
+
+        @testset "Bounding-box ignores Frozen outliers & non-finite coords" begin
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                pos = SVector{2, Float64}[
+                    SVector(0.0, 0.0),
+                    SVector(1.0, 2.0),
+                    SVector(1.0e6, -1.0e6), # Frozen sentinel outlier
+                    SVector(NaN, 0.5),      # Non-finite coordinate
+                ]
+                vel = SVector{2, Float32}[
+                    SVector(1.0f0, 0.0f0),
+                    SVector(0.0f0, 2.0f0),
+                    SVector(999.0f0, 0.0f0),
+                    SVector(NaN32, 0.0f0),
+                ]
+                sp = StructArray((;
+                    Position = pos,
+                    Velocity = vel,
+                    Density = Float32[1000, 1000, 1000, 1000],
+                    Type = ParticleType[Fluid, Fixed, Frozen, Fluid],
+                    GroupMarker = UInt[1, 2, 3, 1],
+                ))
+                SPHExampleGPU.LiveViewerModule.publish_host_frame!(v, sp;
+                    frame_index = 1, iteration = 1, sim_time = 0.0, dt = 1e-4,
+                    wall_time = 0.0, force = true)
+                sleep(0.05)
+
+                port = live_viewer_stats(v).port
+                ws = _ws_connect("127.0.0.1", port)
+                try
+                    _ws_read_frame(ws.sock) # hello
+                    fr = _ws_read_frame(ws.sock)
+                    @test fr.opcode == 0x02
+                    hdr = _parse_sphv_header(fr.payload)
+                    @test hdr.bmin[1] ≈ 0.0f0
+                    @test hdr.bmin[2] ≈ 0.0f0
+                    @test hdr.bmax[1] ≈ 1.0f0
+                    @test hdr.bmax[2] ≈ 2.0f0
+                    @test hdr.max_speed ≈ 2.0f0
+                finally
+                    close(ws.sock)
+                end
+
+                # Fallback when ALL particles are Frozen
+                sp_frozen = StructArray((;
+                    Position = SVector{2, Float64}[SVector(-3.0, 4.0), SVector(5.0, 6.0)],
+                    Velocity = SVector{2, Float32}[SVector(0.0f0, 0.0f0), SVector(0.0f0, 0.0f0)],
+                    Density = Float32[1000, 1000],
+                    Type = ParticleType[Frozen, Frozen],
+                    GroupMarker = UInt[1, 1],
+                ))
+                SPHExampleGPU.LiveViewerModule.publish_host_frame!(v, sp_frozen;
+                    frame_index = 2, iteration = 2, sim_time = 0.1, dt = 1e-4,
+                    wall_time = 0.1, force = true)
+                sleep(0.05)
+                ws2 = _ws_connect("127.0.0.1", port)
+                try
+                    _ws_read_frame(ws2.sock) # hello
+                    fr = _ws_read_frame(ws2.sock)
+                    hdr = _parse_sphv_header(fr.payload)
+                    @test hdr.bmin[1] ≈ -3.0f0 && hdr.bmax[1] ≈ 5.0f0
+                    @test hdr.bmin[2] ≈ 4.0f0 && hdr.bmax[2] ≈ 6.0f0
+                finally
+                    close(ws2.sock)
+                end
+            finally
+                close(v)
+            end
+        end
+
+        @testset "PeriodicBoundary (shifted/unshifted) & PeriodicBox streaming" begin
+            # 1. Shifted PeriodicBoundary{2}
+            dir1 = mktempdir()
+            T = Float32
+            dx = T(0.02)
+            consts = SimulationConstants{T}(2; dx = dx, c₀ = T(30.0), CFL = T(0.2))
+            kernel = SPHKernelInstance{2, T}(WendlandC2(); dx = dx)
+            p_axis = PeriodicBoundary{2}(1; min = 0.0, max = 0.4, shift = (0.0, 0.04))
+            wall_pos = [SVector{2, Float64}(i * 0.02, -l * 0.02) for l in 0:1 for i in 0:19]
+            fluid_pos = [SVector{2, Float64}(i * 0.02, k * 0.02) for k in 1:3 for i in 0:19]
+            geom1 = [
+                SPHGeometry{2, T}(wall_pos; Density = consts.ρ₀, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, T}(fluid_pos; Density = consts.ρ₀, GroupMarker = 2, Type = Fluid),
+            ]
+            meta1 = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "PeriodicAxisLV", SaveLocation = dir1,
+                SimulationTime = 0.01, OutputTimes = 0.005,
+                Periodicity = p_axis, VisualizeInParaview = false, OpenLogFile = false,
+                ExportSingleVTKHDF = true, ExportGridCells = false,
+            )
+            particles1 = AllocateDataStructures(geom1, meta1)
+            logger1 = SimulationLogger(dir1)
+            v1 = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                res1 = RunSimulation(; SimGeometry = geom1, SimMetaData = meta1, SimConstants = consts,
+                    SimKernel = kernel, SimLogger = logger1, SimParticles = particles1,
+                    SimViscosity = ArtificialViscosity(α = 0.05),
+                    SimDensityDiffusion = LinearDensityDiffusion(),
+                    SimTimeStepping = SymplecticTimeStepping(), SimLiveViewer = v1)
+                @test res1.termination_reason == :completed
+                init1 = v1.cached_init_json
+                @test init1 !== nothing
+                @test occursin("\"kind\":\"axis\"", init1)
+                @test occursin("\"axis\":1", init1)
+                @test occursin("\"min\":0.0", init1)
+                @test occursin("\"max\":0.4", init1)
+                @test occursin("\"shift\":[0.0,0.04]", init1)
+                @test occursin("\"kernelType\":\"WendlandC2\"", init1)
+                @test occursin("\"alphaD\":", init1)
+                @test occursin("\"eta2\":", init1)
+                @test occursin("\"k\":2.0", init1)
+            finally
+                close(v1)
+            end
+
+            # 2. PeriodicBox{2} (2D Taylor-Green torus with GPUPeriodicImages = true)
+            dir2 = mktempdir()
+            p_box = PeriodicBox{2}((0.0, 0.0), (0.4, 0.4))
+            torus_pos = [SVector{2, Float64}((i + 0.5) * 0.02, (j + 0.5) * 0.02) for j in 0:19 for i in 0:19]
+            geom2 = [SPHGeometry{2, T}(torus_pos; Density = consts.ρ₀, GroupMarker = 1, Type = Fluid)]
+            meta2 = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "PeriodicBoxLV", SaveLocation = dir2,
+                SimulationTime = 0.01, OutputTimes = 0.005,
+                Periodicity = p_box, GPUPeriodicImages = true,
+                OutputVariables = ["Velocity", "Pressure", "Density"],
+                VisualizeInParaview = false, OpenLogFile = false,
+                ExportSingleVTKHDF = true, ExportGridCells = false,
+            )
+            particles2 = AllocateDataStructures(geom2, meta2)
+            logger2 = SimulationLogger(dir2)
+            v2 = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                res2 = RunSimulation(; SimGeometry = geom2, SimMetaData = meta2, SimConstants = consts,
+                    SimKernel = kernel, SimLogger = logger2, SimParticles = particles2,
+                    SimViscosity = ArtificialViscosity(α = 0.05),
+                    SimDensityDiffusion = LinearDensityDiffusion(),
+                    SimTimeStepping = SymplecticTimeStepping(), SimLiveViewer = v2)
+                @test res2.termination_reason == :completed
+                init2 = v2.cached_init_json
+                @test init2 !== nothing
+                @test occursin("\"kind\":\"box\"", init2)
+                @test occursin("\"min\":[0.0,0.0]", init2)
+                @test occursin("\"max\":[0.4,0.4]", init2)
+                @test occursin("\"lengths\":[0.4,0.4]", init2)
+            finally
+                close(v2)
+            end
+        end
+
+        @testset "DampingCylinder (3D) & DampingZone/DampingBox/UniformFlowZone serialization" begin
+            # Direct serialization check for all 4 zone types
+            dz = DampingZone((0.5, 0.0), (1.0, 0.0); overlimit = 0.2, rate = 12.0)
+            db = DampingBox(((0.2, 0.2), (0.8, 0.8)), ((0.0, 0.0), (1.0, 1.0)); overlimit = 0.1, rate = 15.0)
+            uf = UniformFlowZone((0.0, 0.0), (0.3, 0.4); direction = (1.0, 0.0), times = (0.0, 1.0), speeds = (0.5, 0.5))
+            dc = DampingCylinder((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.2, 0.5; overlimit = 0.1, rate = 8.0)
+
+            s2 = SPHExampleGPU.LiveViewerModule._serialize_damping((dz, db, uf), 2)
+            @test length(s2) == 3
+            @test s2[1].kind == "plane" && s2[1].length ≈ 0.5 && s2[1].overlimit ≈ 0.2
+            @test s2[2].kind == "box"
+            @test s2[2].minPoint == [0.0, 0.0] && s2[2].maxPoint == [1.0, 1.0]
+            @test s2[2].innerMin == [0.2, 0.2] && s2[2].innerMax == [0.8, 0.8]
+            @test s2[3].kind == "uniform_flow" && s2[3].minPoint == [0.0, 0.0] && s2[3].maxPoint == [0.3, 0.4]
+
+            s3 = SPHExampleGPU.LiveViewerModule._serialize_damping(dc, 3)
+            @test length(s3) == 1 && s3[1].kind == "cylinder"
+            @test s3[1].radiusMin ≈ 0.2 && s3[1].radiusMax ≈ 0.5 && s3[1].overlimit ≈ 0.1
+
+            # End-to-end 3D GPU run with DampingCylinder
+            dir3 = mktempdir()
+            kw3 = _make_tiny_box_case(3, dir3; sim_time = 0.01, output_times = 0.005)
+            dc3 = DampingCylinder((5.0, 2.0, 1.0), (5.0, 2.0, 2.0), 0.05, 0.15; overlimit = 0.05, rate = 10.0)
+            v3 = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                res3 = RunSimulation(; kw3..., SimDamping = dc3, SimLiveViewer = v3)
+                @test res3.termination_reason == :completed
+                @test occursin("\"kind\":\"cylinder\"", v3.cached_init_json)
+                @test occursin("\"radiusMin\":0.05", v3.cached_init_json)
+                @test occursin("\"radiusMax\":0.15", v3.cached_init_json)
+            finally
+                close(v3)
+            end
+        end
+
+        @testset "Slim OutputVariables still streams complete fields to LiveViewer" begin
+            dir = mktempdir()
+            kw = _make_tiny_box_case(2, dir; sim_time = 0.02, output_times = 0.01)
+            kw.SimMetaData.OutputVariables = ["Velocity", "Pressure"]
+            kw.SimMetaData.ExportGridCells = false
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true, max_fps = 60.0)
+            received_bin = Vector{UInt8}[]
+            received_text = String[]
+            try
+                port = live_viewer_stats(v).port
+                ws = _ws_connect("127.0.0.1", port)
+                _ws_read_frame(ws.sock) # hello
+                reader = @async begin
+                    while isopen(ws.sock)
+                        fr = try _ws_read_frame(ws.sock) catch; break end
+                        fr.opcode == 0x01 && push!(received_text, String(fr.payload))
+                        fr.opcode == 0x02 && push!(received_bin, fr.payload)
+                        fr.opcode == 0x08 && break
+                    end
+                end
+
+                res = RunSimulation(; kw..., SimLiveViewer = v)
+                @test res.termination_reason == :completed
+                t0 = time()
+                while !any(s -> occursin("\"type\":\"sim_end\"", s), received_text) && (time() - t0) < 3.0
+                    sleep(0.02)
+                end
+                close(ws.sock)
+                wait(reader)
+
+                # LiveViewer frames (including mid-run download frames!) must carry Vel, Density, Type, GroupMarker
+                @test length(received_bin) >= 2
+                for payload in received_bin
+                    hdr = _parse_sphv_header(payload)
+                    @test (hdr.field_mask & UInt32(0x0f)) == UInt32(0x0f) # Vel | Rho | Type | Group
+                    # Inspect particle records to verify both Fluid (1) & Fixed (2) types and GroupMarkers 1 & 2
+                    recs = reinterpret(SPHExampleGPU.LiveViewerModule.LiveParticleRecord, payload[97:96 + Int(hdr.particle_count) * 32])
+                    tset = Set(r.meta & UInt32(0xff) for r in recs)
+                    gset = Set((r.meta >> 8) & UInt32(0xffff) for r in recs)
+                    @test UInt32(1) in tset && UInt32(2) in tset
+                    @test UInt32(1) in gset && UInt32(2) in gset
+                end
+
+                # Meanwhile VTKHDF file must ONLY contain Velocity & Pressure in PointData!
+                h5path = joinpath(dir, kw.SimMetaData.SimulationName * ".vtkhdf")
+                h5open(h5path, "r") do f
+                    pkeys = sort(collect(keys(f["VTKHDF/PointData"])))
+                    @test pkeys == ["Pressure", "Velocity"]
+                end
+            finally
+                close(v)
+            end
+        end
+
+        @testset "MeasurementConfig live streaming, moving probe, late-join & /api/measurements" begin
+            dir = mktempdir()
+            kw = _make_tiny_box_case(2, dir; sim_time = 0.03, output_times = 0.01)
+            kw.SimMetaData.ExportGridCells = false
+            meas_cfg = MeasurementConfig(;
+                pressure_probes = [
+                    MeasurementProbe("p_static", (5.10, 2.04)),
+                    MeasurementProbe("p_moving", (5.08, 2.04); trajectory = t -> (5.08 + 0.5 * t, 2.04)),
+                ],
+                velocity_probes = [
+                    MeasurementProbe("v_wet", (5.10, 2.04)),
+                    MeasurementProbe("v_dry", (9.00, 9.00)), # out of support -> NaN -> JSON null
+                ],
+                water_column_probes = [
+                    WaterColumnProbe("wc1", (5.10, 2.00)),
+                ],
+                free_surface = FreeSurfaceDomain((5.04, 2.00), (5.18, 2.10), 0.05),
+                sample_every = 1,
+            )
+
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true, max_fps = 60.0)
+            received_text = String[]
+            try
+                port = live_viewer_stats(v).port
+                ws = _ws_connect("127.0.0.1", port)
+                _ws_read_frame(ws.sock) # hello
+                reader = @async begin
+                    while isopen(ws.sock)
+                        fr = try _ws_read_frame(ws.sock) catch; break end
+                        fr.opcode == 0x01 && push!(received_text, String(fr.payload))
+                        fr.opcode == 0x08 && break
+                    end
+                end
+
+                res = RunSimulation(; kw..., SimMeasurements = meas_cfg, SimLiveViewer = v)
+                @test res.termination_reason == :completed
+                t0 = time()
+                while !any(s -> occursin("\"type\":\"sim_end\"", s), received_text) && (time() - t0) < 3.0
+                    sleep(0.02)
+                end
+                close(ws.sock)
+                wait(reader)
+
+                # Verify sim_init includes serialized measurements config
+                init_msgs = filter(s -> occursin("\"type\":\"sim_init\"", s), received_text)
+                @test !isempty(init_msgs)
+                @test occursin("\"measurements\":{", init_msgs[1])
+                @test occursin("\"p_static\"", init_msgs[1])
+                @test occursin("\"p_moving\"", init_msgs[1])
+                @test occursin("\"moving\":true", init_msgs[1])
+                @test occursin("\"v_wet\"", init_msgs[1])
+                @test occursin("\"wc1\"", init_msgs[1])
+                @test occursin("\"freeSurface\":{", init_msgs[1])
+
+                # Verify live measurement_sample messages arrived for all frames (frame 1 + subsequent)
+                sample_msgs = filter(s -> occursin("\"type\":\"measurement_sample\"", s), received_text)
+                @test length(sample_msgs) == res.diagnostics.output_frames
+                @test any(s -> occursin("null", s), sample_msgs) # dry probe NaN -> JSON null
+
+                # Verify moving probe moved across recorded history
+                @test length(v.measurement_times) == res.diagnostics.output_frames
+                @test length(v.measurement_pressure_locs) == res.diagnostics.output_frames
+                @test v.measurement_pressure_locs[end][2][1] > v.measurement_pressure_locs[1][2][1]
+
+                # Verify REST GET /api/measurements returns full history
+                r_m = _http_get("127.0.0.1", port, "/api/measurements")
+                @test occursin("200 OK", r_m.status)
+                m_body = String(r_m.body)
+                @test occursin("\"type\":\"measurement_history\"", m_body)
+                @test occursin("\"p_static\"", m_body)
+                @test occursin("\"waterColumn\":", m_body)
+                @test occursin("\"freeSurface\":", m_body)
+
+                # Verify late-joining WS client receives full measurement_history on connect
+                ws_late = _ws_connect("127.0.0.1", port)
+                try
+                    got_hist = false
+                    for _ in 1:8
+                        fr = _ws_read_frame(ws_late.sock)
+                        if fr.opcode == 0x01 && occursin("\"type\":\"measurement_history\"", String(fr.payload))
+                            got_hist = true
+                            break
+                        end
+                    end
+                    @test got_hist
+                finally
+                    close(ws_late.sock)
+                end
+
+                # Also verify the MultiBlock VTKHDF file produced here can be opened & replayed!
+                h5path = joinpath(dir, kw.SimMetaData.SimulationName * ".vtkhdf")
+                @test isfile(h5path)
+
+                # Upload via POST /api/vtkhdf/upload (streaming from socket)
+                raw_h5 = read(h5path)
+                r_up = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/upload?filename=meas_replay.vtkhdf";
+                    body = raw_h5, content_type = "application/octet-stream")
+                @test occursin("200 OK", r_up.status)
+                up_str = String(r_up.body)
+                @test occursin("\"isMultiblock\":true", up_str)
+                @test occursin("\"isTemporal\":true", up_str)
+                @test occursin("\"kernelType\":\"WendlandC2\"", up_str)
+                @test occursin("\"measurementHistory\":{", up_str)
+                @test occursin("\"p_static\"", up_str)
+                @test occursin("\"p_moving\"", up_str)
+                @test occursin("\"wc1\"", up_str)
+                @test occursin("\"freeSurface\":{", up_str)
+
+                sid = SPHExampleGPU.LiveViewerModule._json_extract_string(up_str, "sessionId")
+                @test sid !== nothing
+                tmp_uploaded_path = lock(v.vtkhdf_lock) do
+                    v.vtkhdf_sessions[sid].filepath
+                end
+                @test isfile(tmp_uploaded_path)
+
+                # Fetch frame 0 & last frame binary payloads
+                r_f0 = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid)&frame=0")
+                @test occursin("200 OK", r_f0.status)
+                @test occursin("octet-stream", r_f0.headers["content-type"])
+                hdr0 = _parse_sphv_header(r_f0.body)
+                @test hdr0.magic == 0x53504856
+                @test hdr0.dims == 2
+                @test hdr0.particle_count == length(kw.SimParticles)
+                @test (hdr0.flags & UInt32(2)) != 0 # FRAME_FLAG_INITIAL
+
+                # Fetch strided frame with maxParticles=10
+                r_fstride = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid)&frame=0&maxParticles=10")
+                @test occursin("200 OK", r_fstride.status)
+                hdr_s = _parse_sphv_header(r_fstride.body)
+                @test hdr_s.particle_count <= 10
+                @test hdr_s.stride > 1
+                @test hdr_s.total_particles == length(kw.SimParticles)
+
+                # Delete uploaded session -> removes temp file & closes handle
+                r_del = _http_request("127.0.0.1", port, "DELETE", "/api/vtkhdf/session?id=$(sid)")
+                @test occursin("200 OK", r_del.status)
+                @test occursin("\"closed\":true", String(r_del.body))
+                @test !isfile(tmp_uploaded_path)
+                r_gone = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid)&frame=0")
+                @test occursin("404", r_gone.status)
+            finally
+                close(v)
+            end
+        end
+
+        @testset "RK4TimeStepping + ConsistentShifting + UpdatedMDBC streaming" begin
+            dir = mktempdir()
+            T = Float32
+            dx = T(0.02)
+            consts = SimulationConstants{T}(2; dx = dx, c₀ = T(30.0), CFL = T(0.2))
+            kernel = SPHKernelInstance{2, T}(WendlandC2(); dx = dx)
+            wall_pos = [SVector{2, Float64}(i * 0.02, -l * 0.02) for l in 0:1 for i in 0:9]
+            wall_ghosts = [SVector{2, Float64}(p[1], 0.02 - p[2]) for p in wall_pos]
+            wall_normals = [SVector{2, Float32}(0.0f0, 1.0f0) for _ in wall_pos]
+            wall_sa = particle_struct_array(wall_pos, consts.ρ₀; GhostPoints = wall_ghosts, GhostNormals = wall_normals)
+            fluid_pos = [SVector{2, Float64}(i * 0.02, k * 0.02) for k in 1:4 for i in 1:8]
+            geom = [
+                SPHGeometry{2, T}(; Particles = wall_sa, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, T}(fluid_pos; Density = consts.ρ₀, GroupMarker = 2, Type = Fluid),
+            ]
+            meta = SimulationMetaData{2, T, ConsistentShifting, NoKernelOutput, UpdatedMDBC, NoLog}(
+                SimulationName = "RK4UpdatedMDBCLV", SaveLocation = dir,
+                SimulationTime = 0.01, OutputTimes = 0.005,
+                VisualizeInParaview = false, OpenLogFile = false,
+                ExportSingleVTKHDF = true, ExportGridCells = false,
+            )
+            particles = AllocateDataStructures(geom, meta)
+            logger = SimulationLogger(dir)
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                res = RunSimulation(; SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
+                    SimKernel = kernel, SimLogger = logger, SimParticles = particles,
+                    SimViscosity = ArtificialViscosity(α = 0.05),
+                    SimDensityDiffusion = LinearDensityDiffusion(),
+                    SimTimeStepping = RK4TimeStepping(), SimLiveViewer = v)
+                @test res.termination_reason == :completed
+                @test occursin("RK4TimeStepping", v.cached_init_json)
+                @test occursin("ConsistentShifting", v.cached_init_json)
+                @test occursin("UpdatedMDBC", v.cached_init_json)
+                @test occursin("\"clonedPressureBoundary\":true", v.cached_init_json)
+
+                port = live_viewer_stats(v).port
+                ws = _ws_connect("127.0.0.1", port)
+                try
+                    got_bin = false
+                    for _ in 1:6
+                        fr = _ws_read_frame(ws.sock)
+                        if fr.opcode == 0x02
+                            hdr = _parse_sphv_header(fr.payload)
+                            @test (hdr.field_mask & UInt32(32)) != 0 # FIELD_CLONED_WALL_P
+                            got_bin = true
+                            break
+                        end
+                    end
+                    @test got_bin
+                finally
+                    close(ws.sock)
+                end
+            finally
+                close(v)
+            end
+        end
+
+        @testset "VariableResolution 2D two-domain streaming with SimLiveViewer" begin
+            dir = mktempdir()
+            T = Float32
+            dx_c = T(0.05)
+            dx_f = T(0.025)
+            consts_c = SimulationConstants{T}(2; dx = dx_c, c₀ = T(30.0), CFL = T(0.2))
+            consts_f = SimulationConstants{T}(2; dx = dx_f, c₀ = T(30.0), CFL = T(0.2))
+            kernel_c = SPHKernelInstance{2, T}(WendlandC2(); h = T(1.5 * dx_c))
+            kernel_f = SPHKernelInstance{2, T}(WendlandC2(); h = T(1.5 * dx_f))
+            region = VariableResolutionBox((0.4, -0.15), (1.4, 0.8))
+
+            # Simple coarse & fine fluid + floor blocks
+            c_wall = [SVector{2, Float64}(i * 0.05, -l * 0.05) for l in 0:2 for i in 0:36]
+            c_fluid = [SVector{2, Float64}(i * 0.05, k * 0.05) for k in 1:6 for i in 2:34]
+            f_wall = [SVector{2, Float64}(0.25 + i * 0.025, -l * 0.025) for l in 0:2 for i in 0:52]
+            f_fluid = [SVector{2, Float64}(0.25 + i * 0.025, k * 0.025) for k in 1:12 for i in 1:51]
+            c_geom = [
+                SPHGeometry{2, T}(c_wall; Density = consts_c.ρ₀, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, T}(c_fluid; Density = consts_c.ρ₀, GroupMarker = 2, Type = Fluid),
+            ]
+            f_geom = [
+                SPHGeometry{2, T}(f_wall; Density = consts_f.ρ₀, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, T}(f_fluid; Density = consts_f.ρ₀, GroupMarker = 2, Type = Fluid),
+            ]
+            vr_cfg = VariableResolutionConfig(region; fine_geometry = f_geom,
+                fine_constants = consts_f, fine_kernel = kernel_f, particle_reserve = 2048)
+            meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "VRLiveViewer2D", SaveLocation = dir,
+                SimulationTime = 0.004, OutputTimes = [0.002],
+                VariableResolution = vr_cfg, GPUUseGraph = false,
+                GPUClipTimeStepToOutput = true, GPUAsyncOutput = true,
+                ExportSingleVTKHDF = true, ExportGridCells = false,
+                VisualizeInParaview = false, OpenLogFile = false,
+            )
+            particles = AllocateDataStructures(c_geom, meta)
+            logger = SimulationLogger(dir)
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true, max_fps = 60.0)
+            received_text = String[]
+            received_bin = Vector{UInt8}[]
+            try
+                port = live_viewer_stats(v).port
+                ws = _ws_connect("127.0.0.1", port)
+                _ws_read_frame(ws.sock) # hello
+                reader = @async begin
+                    while isopen(ws.sock)
+                        fr = try _ws_read_frame(ws.sock) catch; break end
+                        fr.opcode == 0x01 && push!(received_text, String(fr.payload))
+                        fr.opcode == 0x02 && push!(received_bin, fr.payload)
+                        fr.opcode == 0x08 && break
+                    end
+                end
+                res = RunSimulation(; SimGeometry = c_geom, SimMetaData = meta, SimConstants = consts_c,
+                    SimKernel = kernel_c, SimLogger = logger, SimParticles = particles,
+                    SimViscosity = ArtificialViscosity(α = 0.05),
+                    SimDensityDiffusion = LinearDensityDiffusion(),
+                    SimTimeStepping = SymplecticTimeStepping(), SimLiveViewer = v)
+                @test res.termination_reason == :completed
+                t0 = time()
+                while !any(s -> occursin("\"type\":\"sim_end\"", s), received_text) && (time() - t0) < 3.0
+                    sleep(0.02)
+                end
+                close(ws.sock)
+                wait(reader)
+
+                @test any(s -> occursin("\"type\":\"sim_init\"", s) && occursin("\"variableResolution\":true", s), received_text)
+                @test any(s -> occursin("\"type\":\"sim_end\"", s) && occursin("\"status\":\"completed\"", s), received_text)
+                @test length(received_bin) >= 2
+                @test _parse_sphv_header(last(received_bin)).particle_count == length(particles)
+
+                # Also verify VTKHDF replay on this VR output file via POST /api/vtkhdf/open!
+                h5path = joinpath(dir, "VRLiveViewer2D.vtkhdf")
+                @test isfile(h5path)
+                escaped_path = replace(h5path, "\\" => "\\\\")
+                r_open = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/open";
+                    body = "{\"path\":\"$(escaped_path)\"}", content_type = "application/json")
+                @test occursin("200 OK", r_open.status)
+                open_str = String(r_open.body)
+                @test occursin("\"isTemporal\":true", open_str)
+                @test occursin("\"frameCount\":3", open_str)
+                sid = SPHExampleGPU.LiveViewerModule._json_extract_string(open_str, "sessionId")
+                r_f1 = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid)&frame=1")
+                @test occursin("200 OK", r_f1.status)
+                @test _parse_sphv_header(r_f1.body).particle_count > 0
+                r_del = _http_request("127.0.0.1", port, "DELETE", "/api/vtkhdf/session?id=$(sid)")
+                @test occursin("200 OK", r_del.status)
+                @test isfile(h5path) # Local file must NEVER be deleted!
+            finally
+                close(v)
+            end
+        end
+
+        @testset "Universal LiveViewer auto-activation (enable_live_viewer! & ENV)" begin
+            disable_live_viewer!()
+            @test default_live_viewer() === nothing
+
+            # 1. Global enable_live_viewer!
+            v_global = enable_live_viewer!(; port = 0, open_browser = false, keep_alive = true)
+            try
+                @test default_live_viewer() === v_global
+                dir = mktempdir()
+                kw = _make_tiny_box_case(2, dir; sim_time = 0.01, output_times = 0.005)
+                kw.SimMetaData.ExportGridCells = false
+                res = RunSimulation(; kw...) # NO SimLiveViewer kwarg!
+                @test res.termination_reason == :completed
+                @test v_global.frames_published[] >= 2
+                @test occursin("LiveViewerTest_2D", something(v_global.cached_init_json, ""))
+            finally
+                disable_live_viewer!()
+            end
+            @test default_live_viewer() === nothing
+
+            # 2. ENV["SPH_LIVE_VIEWER"] = "true"
+            old_lv   = get(ENV, "SPH_LIVE_VIEWER", nothing)
+            old_open = get(ENV, "SPH_LIVE_OPEN", nothing)
+            old_port = get(ENV, "SPH_LIVE_PORT", nothing)
+            try
+                ENV["SPH_LIVE_VIEWER"] = "true"
+                ENV["SPH_LIVE_OPEN"]   = "false"
+                ENV["SPH_LIVE_PORT"]   = "0"
+                dir = mktempdir()
+                kw = _make_tiny_box_case(2, dir; sim_time = 0.01, output_times = 0.005)
+                kw.SimMetaData.ExportGridCells = false
+                res = RunSimulation(; kw...)
+                @test res.termination_reason == :completed
+                v_env = default_live_viewer()
+                @test v_env !== nothing
+                @test isopen(v_env)
+                @test v_env.frames_published[] >= 2
+            finally
+                disable_live_viewer!()
+                old_lv === nothing ? delete!(ENV, "SPH_LIVE_VIEWER") : (ENV["SPH_LIVE_VIEWER"] = old_lv)
+                old_open === nothing ? delete!(ENV, "SPH_LIVE_OPEN") : (ENV["SPH_LIVE_OPEN"] = old_open)
+                old_port === nothing ? delete!(ENV, "SPH_LIVE_PORT") : (ENV["SPH_LIVE_PORT"] = old_port)
+            end
+        end
+
+        @testset "VTKHDF Replay: Static pressure-only, variable-count, list & open_vtkhdf_viewer" begin
+            dir = mktempdir()
+            # 1. Static pressure-only PolyData (no Density, no Type, no Steps)
+            pts_static = [SVector{3, Float64}(i * 0.05, j * 0.05, 0.0) for j in 0:3 for i in 0:4]
+            press_static = Float32[1000.0f0 * k for k in eachindex(pts_static)]
+            static_path = joinpath(dir, "pressure_only.vtkhdf")
+            SaveVTKHDF(static_path, pts_static, ["Pressure"], press_static)
+
+            # 2. Variable-count temporal PolyData with changing point counts per frame
+            vr_path = joinpath(dir, "var_count.vtkhdf")
+            h5open(vr_path, "w") do f
+                root = HDF5.create_group(f, "VTKHDF")
+                GenerateGeometryStructure(root, ["Density", "Pressure", "Type"], Float32[], Float32[], Int8[])
+                GenerateStepStructure(root, ["Density", "Pressure", "Type"], Float32[], Float32[], Int8[])
+                for (step, n) in enumerate((12, 18, 9))
+                    pts = [SVector{3, Float64}(i * 0.02, step * 0.02, 0.0) for i in 1:n]
+                    rho = Float32[1000.0f0 + Float32(i) for i in 1:n]
+                    pres = Float32[Float32(EquationOfStateGamma7(r, 30.0f0, 1000.0f0)) for r in rho]
+                    typ = fill(Int8(1), n)
+                    AppendVTKHDFData(root, 0.01 * (step - 1), pts, ["Density", "Pressure", "Type"], rho, pres, typ)
+                end
+            end
+
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                port = live_viewer_stats(v).port
+
+                # Open static pressure-only file
+                ep1 = replace(static_path, "\\" => "\\\\")
+                r1 = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/open";
+                    body = "{\"path\":\"$(ep1)\"}", content_type = "application/json")
+                @test occursin("200 OK", r1.status)
+                s1 = String(r1.body)
+                @test occursin("\"isTemporal\":false", s1)
+                @test occursin("\"frameCount\":1", s1)
+                @test occursin("\"dimensions\":2", s1)
+                @test occursin("\"pressureOnlyMode\":true", s1)
+                @test occursin("\"gamma\":1.0", s1)
+                @test occursin("\"c0\":100.0", s1)
+                sid1 = SPHExampleGPU.LiveViewerModule._json_extract_string(s1, "sessionId")
+                rf1 = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid1)&frame=0")
+                @test occursin("200 OK", rf1.status)
+                hdr1 = _parse_sphv_header(rf1.body)
+                @test hdr1.particle_count == length(pts_static)
+                recs1 = reinterpret(SPHExampleGPU.LiveViewerModule.LiveParticleRecord, rf1.body[97:96 + length(pts_static) * 32])
+                for k in eachindex(pts_static)
+                    # Linear EOS in shader: 100^2 * (rho - 1000) == Pressure
+                    @test 10000.0f0 * (recs1[k].rho - 1000.0f0) ≈ press_static[k] rtol = 1e-3
+                    @test (recs1[k].meta & UInt32(0xff)) == UInt32(1) # defaulted to Fluid
+                end
+
+                # Open variable-count temporal PolyData & check EOS inference (c0 ≈ 30, rho0 ≈ 1000)
+                ep2 = replace(vr_path, "\\" => "\\\\")
+                r2 = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/open";
+                    body = "{\"path\":\"$(ep2)\"}", content_type = "application/json")
+                @test occursin("200 OK", r2.status)
+                s2 = String(r2.body)
+                @test occursin("\"frameCount\":3", s2)
+                @test occursin("\"pointCounts\":[12,18,9]", s2)
+                @test occursin("\"variableResolution\":true", s2)
+                c0_inf = SPHExampleGPU.LiveViewerModule._json_extract_number(s2, "c0")
+                @test c0_inf !== nothing && abs(c0_inf - 30.0) < 0.5
+                sid2 = SPHExampleGPU.LiveViewerModule._json_extract_string(s2, "sessionId")
+                for (f0, expected_n) in ((0, 12), (1, 18), (2, 9))
+                    rf = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid2)&frame=$(f0)")
+                    @test occursin("200 OK", rf.status)
+                    @test _parse_sphv_header(rf.body).particle_count == expected_n
+                end
+
+                # Directory list endpoint
+                r_list = _http_get("127.0.0.1", port, "/api/vtkhdf/list")
+                @test occursin("200 OK", r_list.status)
+                list_str = String(r_list.body)
+                @test occursin("\"files\":[", list_str)
+                @test !occursin("_GridCells.vtkhdf", list_str)
+            finally
+                close(v)
+            end
+
+            # Test open_vtkhdf_viewer convenience entry point + GET /api/vtkhdf/session
+            v_ov = open_vtkhdf_viewer(static_path; port = 0, open_browser = false)
+            try
+                @test isopen(v_ov)
+                @test length(v_ov.vtkhdf_sessions) == 1
+                port = live_viewer_stats(v_ov).port
+                r_st = _http_get("127.0.0.1", port, "/api/status")
+                @test occursin("200 OK", r_st.status)
+                ov_sid = first(keys(v_ov.vtkhdf_sessions))
+                r_gs = _http_get("127.0.0.1", port, "/api/vtkhdf/session?id=$(ov_sid)")
+                @test occursin("200 OK", r_gs.status)
+                gs_body = String(copy(r_gs.body))
+                @test occursin("\"sessionId\":\"$(ov_sid)\"", gs_body)
+                @test occursin("\"frameCount\":1", gs_body)
+            finally
+                close(v_ov)
+            end
+            @test !isopen(v_ov)
+            @test isempty(v_ov.vtkhdf_sessions)
+            @test isfile(static_path)
+        end
+
+        @testset "OpenBoundaries (Frozen reserves), DualSPHysicsSymplectic, GPUWorkspace & Floating VTKHDF replay" begin
+            T = Float32
+
+            # 1. OpenChannel with Frozen reserve particles -> finite non-exploding bounds
+            dir_ob = mktempdir()
+            water = [SVector(Float64(x), Float64(y)) for x in 0.02:0.02:0.38 for y in 0.02:0.02:0.12]
+            inlet = [SVector(0.0, Float64(y)) for y in 0.02:0.02:0.12]
+            outlet = [SVector(0.4, Float64(y)) for y in 0.02:0.02:0.12]
+            ob_geom0 = [SPHGeometry{2, T}(pts; Density = 1000, Type = Fluid, GroupMarker = m)
+                        for (m, pts) in enumerate((water, inlet, outlet))]
+            flow = OpenChannel{T}(Inlet = 0.0, Outlet = 0.4, WaterLevel = 0.12, Velocity = 0.5, Spacing = 0.02, Duration = 0.01, InletLayers = 5, OutletLayers = 5)
+            ob_geom = open_channel_geometry(ob_geom0, flow)
+            ob_meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "OpenBoundaryLV", SaveLocation = dir_ob,
+                SimulationTime = 0.01, OutputTimes = 0.005,
+                VisualizeInParaview = false, OpenLogFile = false,
+                ExportSingleVTKHDF = true, ExportGridCells = false,
+            )
+            ob_particles = AllocateDataStructures(ob_geom, ob_meta)
+            ob_consts = SimulationConstants{T}(2; dx = T(0.02), g = T(0.0), c₀ = T(20.0))
+            ob_kernel = SPHKernelInstance{2, T}(WendlandC2(); h = T(0.03))
+            ob_logger = SimulationLogger(dir_ob)
+            v_ob = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                res_ob = RunSimulation(; SimGeometry = ob_geom, SimMetaData = ob_meta, SimConstants = ob_consts,
+                    SimKernel = ob_kernel, SimLogger = ob_logger, SimParticles = ob_particles,
+                    SimViscosity = ArtificialViscosity(α = 0.05),
+                    SimDensityDiffusion = LinearDensityDiffusion(),
+                    SimTimeStepping = SymplecticTimeStepping(),
+                    SimOpenBoundaries = flow, SimLiveViewer = v_ob)
+                @test res_ob.termination_reason == :completed
+                @test res_ob.diagnostics.frozen_particles > 0
+                port = live_viewer_stats(v_ob).port
+                ws = _ws_connect("127.0.0.1", port)
+                try
+                    got_bin = false
+                    for _ in 1:6
+                        fr = _ws_read_frame(ws.sock)
+                        if fr.opcode == 0x02
+                            hdr = _parse_sphv_header(fr.payload)
+                            @test isfinite(hdr.bmin[1]) && isfinite(hdr.bmax[1])
+                            @test hdr.bmin[1] >= -0.5f0 && hdr.bmax[1] <= 1.0f0
+                            got_bin = true
+                            break
+                        end
+                    end
+                    @test got_bin
+                finally
+                    close(ws.sock)
+                end
+            finally
+                close(v_ob)
+            end
+
+            # 2. DualSPHysicsSymplectic streaming
+            dir_ds = mktempdir()
+            kw_ds = _make_tiny_box_case(2, dir_ds; sim_time = 0.005, output_times = 0.005)
+            meta_ds = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "DualSPHysicsLV", SaveLocation = dir_ds,
+                SimulationTime = 0.005, OutputTimes = 0.005,
+                GPUDoublePosition = true, GPUUseGraph = false, GPUFixedGrid = false,
+                GPUCacheInteractionFields = false, GPUBoundaryForces = false,
+                GPULanesPerParticle = 1, ExportSingleVTKHDF = true, ExportGridCells = false,
+                VisualizeInParaview = false, OpenLogFile = false,
+            )
+            p_ds = AllocateDataStructures(kw_ds.SimGeometry, meta_ds)
+            l_ds = SimulationLogger(dir_ds)
+            v_ds = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                res_ds = RunSimulation(; SimGeometry = kw_ds.SimGeometry, SimMetaData = meta_ds,
+                    SimConstants = kw_ds.SimConstants, SimKernel = kw_ds.SimKernel,
+                    SimLogger = l_ds, SimParticles = p_ds,
+                    SimViscosity = ArtificialViscosity(α = 0.05),
+                    SimDensityDiffusion = FourtakasDensityDiffusion(),
+                    SimTimeStepping = DualSPHysicsSymplectic(), SimLiveViewer = v_ds)
+                @test res_ds.termination_reason == :completed
+                @test occursin("DualSPHysicsSymplectic", v_ds.cached_init_json)
+            finally
+                close(v_ds)
+            end
+
+            # 3. GPUWorkspace reuse with SimLiveViewer
+            ws_gpu = GPUWorkspace()
+            v_ws = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                for run_idx in 1:2
+                    dir_w = mktempdir()
+                    kw_w = _make_tiny_box_case(2, dir_w; sim_time = 0.005, output_times = 0.005)
+                    kw_w.SimMetaData.ExportGridCells = false
+                    res_w = RunSimulation(; kw_w..., SimWorkspace = ws_gpu, SimLiveViewer = v_ws)
+                    @test res_w.termination_reason == :completed
+                end
+                @test ws_gpu.runs == 2
+                @test ws_gpu.reuses == 1
+            finally
+                close(v_ws)
+            end
+
+            # 4. FloatingBodies block extraction in VTKHDF replay
+            dir_fl = mktempdir()
+            dx = T(0.02)
+            consts_fl = SimulationConstants{T}(2; dx = dx, c₀ = T(30.0), CFL = T(0.2))
+            kernel_fl = SPHKernelInstance{2, T}(WendlandC2(); dx = dx)
+            fl_wall = [SVector{2, Float64}(i * 0.02, -l * 0.02) for l in 0:1 for i in 0:9]
+            fl_fluid = [SVector{2, Float64}(i * 0.02, k * 0.02) for k in 1:4 for i in 1:8]
+            fl_body = [SVector{2, Float64}(0.08 + i * 0.02, 0.12 + k * 0.02) for k in 0:1 for i in 0:1]
+            fl_geom = [
+                SPHGeometry{2, T}(fl_wall; Density = consts_fl.ρ₀, GroupMarker = 1, Type = Fixed),
+                SPHGeometry{2, T}(fl_fluid; Density = consts_fl.ρ₀, GroupMarker = 2, Type = Fluid),
+                SPHGeometry{2, T}(fl_body; Density = consts_fl.ρ₀, GroupMarker = 3, Type = Floating,
+                    Floating = FloatingDetails{T}(RelativeWeight = T(0.5))),
+            ]
+            fl_meta = SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "FloatingReplayLV", SaveLocation = dir_fl,
+                SimulationTime = 0.01, OutputTimes = 0.005,
+                ExportSingleVTKHDF = true, ExportGridCells = false,
+                VisualizeInParaview = false, OpenLogFile = false,
+            )
+            fl_particles = AllocateDataStructures(fl_geom, fl_meta)
+            fl_logger = SimulationLogger(dir_fl)
+            res_fl = RunSimulation(; SimGeometry = fl_geom, SimMetaData = fl_meta,
+                SimConstants = consts_fl, SimKernel = kernel_fl, SimLogger = fl_logger,
+                SimParticles = fl_particles, SimViscosity = ArtificialViscosity(α = 0.05),
+                SimDensityDiffusion = LinearDensityDiffusion(),
+                SimTimeStepping = SymplecticTimeStepping())
+            @test res_fl.termination_reason == :completed
+
+            fl_path = joinpath(dir_fl, "FloatingReplayLV.vtkhdf")
+            v_fl = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                port = live_viewer_stats(v_fl).port
+                ep = replace(fl_path, "\\" => "\\\\")
+                r_fl = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/open";
+                    body = "{\"path\":\"$(ep)\"}", content_type = "application/json")
+                @test occursin("200 OK", r_fl.status)
+                s_fl = String(r_fl.body)
+                @test occursin("\"isMultiblock\":true", s_fl)
+                @test occursin("\"hasFloating\":true", s_fl)
+                @test occursin("\"floatingFrames\":[[", s_fl)
+                @test occursin("\"groupMarker\":3", s_fl)
+            finally
+                close(v_fl)
             end
         end
     end

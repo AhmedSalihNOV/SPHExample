@@ -43,22 +43,38 @@ Generate the wave tank and run its CUDA simulation. Geometry, particle CSVs,
 an animated polygon preview and solver output are saved below `save_location`.
 Use a new output directory for each run. Returns a `SimulationResult`.
 """
-function run_wavemaker(; FloatType = Float32, dx = 0.02, simulation_time = 10.0,
-        output_interval = 0.1,
-        cache_fields = false, lanes = 1, boundary_forces = false,
-        cell_subdivision = 2, cache_periodic_queries = false, periodic_images = true,
-        interaction_always_inline = true, interaction_fastmath = true,
-        stationary = false,
-        density_diffusion = FourtakasDensityDiffusion(),
-        time_stepping = nothing, periodic_cell_coordinates = true, fast_math = true,
-        visualize = true, open_log_file = true, use_graph = false,
-        double_position = true, measurements = false,
-        save_location = joinpath(@__DIR__, "..", "..", "output", "wavemaker"))
+function run_wavemaker(;
+    FloatType = Float32,
+    dx = 0.02,
+    simulation_time = 10.0,
+    output_interval = 0.1,
+    cache_fields = false,
+    lanes = 1,
+    boundary_forces = false,
+    cell_subdivision = 2,
+    cache_periodic_queries = false,
+    periodic_images = true,
+    interaction_always_inline = true,
+    interaction_fastmath = true,
+    stationary = false,
+    density_diffusion = FourtakasDensityDiffusion(),
+    time_stepping = nothing,
+    periodic_cell_coordinates = true,
+    fast_math = true,
+    visualize = true,
+    open_log_file = true,
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+    use_graph = false,
+    double_position = true,
+    measurements = false,
+    save_location = joinpath(@__DIR__, "..", "..", "output", "wavemaker"),
+)
     isfinite(simulation_time) && 0 < simulation_time <= 100 ||
         throw(ArgumentError("simulation_time must be finite and in (0, 100]"))
     isfinite(output_interval) && output_interval > 0 ||
         throw(ArgumentError("output_interval must be finite and positive"))
-    dimensions = 3
+
+    Dimensions = 3
     T = FloatType
 
     # Geometry is kept in a separate, editable file.
@@ -68,35 +84,50 @@ function run_wavemaker(; FloatType = Float32, dx = 0.02, simulation_time = 10.0,
     # Physical constants follow CaseWavemaker_Def.xml. Automatic sound speed
     # uses the sampled fluid depth, as in GenCase, rather than the polygon height.
     sampled_depth = case.water_level - minimum(last, case.positions.water)
-    constants = SimulationConstants{T}(dimensions;
+    SimConstants = SimulationConstants{T}(Dimensions;
         dx = dx,
         ρ₀ = 1000.0,
         g = 9.81,
-        c₀ = 20sqrt(9.81 * sampled_depth),
+        c₀ = 20 * sqrt(9.81 * sampled_depth),
         CFL = 0.2,
         δᵩ = 0.1,
     )
 
-    fixed_boundary = SPHGeometry{dimensions,T}(;
-        Particles = particle_struct_array(case.positions.fixed, constants.ρ₀),
+    h = 1.5 * sqrt(3) * dx
+    # The matched reference case uses a larger regularization than the package default.
+    SimKernel = SPHKernelInstance{Dimensions, T}(
+        WendlandC2();
+        h = T(h),
+        η² = T((0.1 * h)^2),
+    )
+
+    FixedBoundary = SPHGeometry{Dimensions, T}(;
+        Particles = particle_struct_array(case.positions.fixed, SimConstants.ρ₀),
         GroupMarker = 1,
         Type = Fixed,
     )
-    piston = SPHGeometry{dimensions,T}(;
-        Particles = particle_struct_array(case.positions.piston, constants.ρ₀),
+    Piston = SPHGeometry{Dimensions, T}(;
+        Particles = particle_struct_array(case.positions.piston, SimConstants.ρ₀),
         GroupMarker = 2,
         Type = Moving,
     )
-    water = SPHGeometry{dimensions,T}(case.positions.water;
-        Density = hydrostatic_density(case.positions.water, constants; water_level = case.water_level),
+    Water = SPHGeometry{Dimensions, T}(
+        case.positions.water;
+        Density = hydrostatic_density(case.positions.water, SimConstants; water_level = case.water_level),
         GroupMarker = 3,
         Type = Fluid,
     )
-    geometry = [fixed_boundary, piston, water]
+    SimulationGeometry = [FixedBoundary, Piston, Water]
+
+    SimMeasurements = measurements ?
+        MeasurementConfig(
+            water_column_probes = [WaterColumnProbe("WG0", (1.0, 1.0, 0.0); radius = 2 * dx)],
+        ) :
+        nothing
 
     # The distributed reference uses DBC, without ghost-node correction.
-    metadata = SimulationMetaData{
-        dimensions,
+    SimMetaData = SimulationMetaData{
+        Dimensions,
         T,
         NoShifting,
         NoKernelOutput,
@@ -127,51 +158,59 @@ function run_wavemaker(; FloatType = Float32, dx = 0.02, simulation_time = 10.0,
         GPUClipTimeStepToOutput = false,
     )
 
-    h = 1.5sqrt(3) * dx
-    # The matched reference case uses a larger regularization than the package default.
-    kernel = SPHKernelInstance{dimensions,T}(WendlandC2(); h = T(h), η² = T((0.1h)^2))
     if time_stepping === nothing
-        border = 0.05h
-        xmin, xmax = extrema(first,case.positions.fixed)
-        zmin, zmax = extrema(last,case.positions.fixed)
+        border = 0.05 * h
+        xmin, xmax = extrema(first, case.positions.fixed)
+        zmin, zmax = extrema(last, case.positions.fixed)
         time_stepping = DualSPHysicsSymplectic(;
-            smoothing_length = h, sound_speed = 20sqrt(9.81 * sampled_depth),
+            smoothing_length = h,
+            sound_speed = 20 * sqrt(9.81 * sampled_depth),
             domain_min = (xmin - border, 0.0, zmin - border),
-            domain_max = (xmax + border, 2.0, zmax + border + 0.5 * (zmax - zmin + 2border)),
-            density_min = 700.0, density_max = 1300.0, fast_math, cache_periodic_queries, periodic_images)
+            domain_max = (xmax + border, 2.0, zmax + border + 0.5 * (zmax - zmin + 2 * border)),
+            density_min = 700.0,
+            density_max = 1300.0,
+            fast_math = fast_math,
+            cache_periodic_queries = cache_periodic_queries,
+            periodic_images = periodic_images,
+        )
     end
-    viscosity = ArtificialViscosity(α = 0.02)
-    probes = measurements ? MeasurementConfig(
-        water_column_probes = [WaterColumnProbe("WG0", (1.0, 1.0, 0.0); radius = 2dx)],
-    ) : nothing
+    SimViscosity = ArtificialViscosity(α = 0.02)
 
     mkpath(save_location)
-    save_wavemaker_geometry(save_location, case, geometry)
+    save_wavemaker_geometry(save_location, case, SimulationGeometry)
     preview_times = collect(0.0:output_interval:simulation_time)
     last(preview_times) < simulation_time && push!(preview_times, Float64(simulation_time))
-    SavePolygonMotionSequence(joinpath(save_location, "Wavemaker_Motion.vtkhdf"), case.surfaces;
+    SavePolygonMotionSequence(
+        joinpath(save_location, "Wavemaker_Motion.vtkhdf"),
+        case.surfaces;
         motions = (; piston = (point, time) -> motion_position(piston_motion, point, time)),
         times = preview_times,
     )
 
-    particles = AllocateDataStructures(geometry, metadata)
-    logger = SimulationLogger(save_location)
-    try
-        return RunSimulation(
-            SimGeometry = geometry,
-            SimMetaData = metadata,
-            SimConstants = constants,
-            SimLogger = logger,
-            SimParticles = particles,
-            SimKernel = kernel,
-            SimViscosity = viscosity,
+    SimLogger = SimulationLogger(save_location)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    return try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimKernel = SimKernel,
+            SimViscosity = SimViscosity,
             SimDensityDiffusion = density_diffusion,
             SimTimeStepping = time_stepping,
             SimMotion = piston_motion,
-            SimMeasurements = probes,
+            SimMeasurements = SimMeasurements,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
-        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 end
 

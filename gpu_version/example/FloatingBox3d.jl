@@ -1,18 +1,20 @@
-# DualSPHysics examples/main/11_Floating (CaseFloating), drawn and run with
-# SPHExampleGPU: a 3D floating box in a wave tank, periodic across the tank
-# width, driven by a piston in sinusoidal motion, with δ-SPH density diffusion
-# (video: https://youtu.be/hdgJJJ_5Mxo). Including or running this file starts
-# the simulation. Requires an NVIDIA GPU.
+# DualSPHysics examples/main/11_Floating (CaseFloating): 3D floating box in a periodic wave tank.
+# Requires an NVIDIA GPU with CUDA.
 #
-#     julia --project=gpu_version -t 2,0 gpu_version/example/FloatingBox3d.jl
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/FloatingBox3d.jl
 using SPHExampleGPU
 
 let
     Dimensions = 3
-    FloatType  = Float32
+    FloatType = Float32
+
+    dx = 0.1
+    duration = 10.0
+    open_paraview = true
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     # Tank in metres: x along the tank, y across it (periodic), z up.
-    dx = 0.1
     tank_length, tank_width, tank_height = 16.0, 6.0, 6.0
     water_height = 4.0
     piston_x, piston_thickness, piston_height = 0.7, 0.3, 5.0
@@ -98,43 +100,59 @@ let
         NoMDBC,
         StoreLog,
     }(
-        SimulationName      = "FloatingBox3D",
-        SaveLocation        = joinpath(@__DIR__, "..", "output", "floating_box_3d"),
-        SimulationTime      = 10,
-        OutputTimes         = 0.1,
-        VisualizeInParaview = true,
-        ExportSingleVTKHDF  = true,
-        ExportGridCells     = false,
-        OpenLogFile         = true,
-        Periodicity         = PeriodicBoundary{Dimensions}(2; min = y_min, max = y_max),
+        SimulationName = "FloatingBox3D",
+        SaveLocation = joinpath(@__DIR__, "..", "output", "floating_box_3d"),
+        SimulationTime = duration,
+        OutputTimes = 0.1,
+        VisualizeInParaview = open_paraview,
+        ExportSingleVTKHDF = true,
+        ExportGridCells = false,
+        OpenLogFile = true,
+        Periodicity = PeriodicBoundary{Dimensions}(2; min = y_min, max = y_max),
         # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
-        GPUDoublePosition   = false,
+        GPUDoublePosition = false,
     )
 
     # h = √3 dx, the reference's coefh = 1 in 3D.
-    SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(sqrt(3) * dx))
-    SimViscosity        = ArtificialViscosity()
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        h = FloatType(sqrt(3) * dx),
+    )
+    SimViscosity = ArtificialViscosity()
     SimDensityDiffusion = LinearDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
-
-    SimLogger    = SimulationLogger(SimMetaData.SaveLocation)
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
-
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
-    SavePolygonVTKHDF(joinpath(SimMetaData.SaveLocation, "FloatingBox3D_Geometry.vtkhdf"), (; bed, wall, piston, box, water))
-
-    RunSimulation(
-        SimGeometry         = SimulationGeometry,
-        SimMetaData         = SimMetaData,
-        SimConstants        = SimConstants,
-        SimLogger           = SimLogger,
-        SimParticles        = SimParticles,
-        SimKernel           = SimKernel,
-        SimViscosity        = SimViscosity,
-        SimDensityDiffusion = SimDensityDiffusion,
-        SimTimeStepping     = SymplecticTimeStepping(),
-        SimMotion           = PistonMotion,
-        SimMeasurements     = WaveGauges,
+    SavePolygonVTKHDF(
+        joinpath(SimMetaData.SaveLocation, "FloatingBox3D_Geometry.vtkhdf"),
+        (; bed, wall, piston, box, water),
     )
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimKernel = SimKernel,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimMotion = PistonMotion,
+            SimMeasurements = WaveGauges,
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
+    return SimParticles
 end

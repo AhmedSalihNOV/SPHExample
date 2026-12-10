@@ -20,6 +20,7 @@ let
     dx = 0.005                  # Particle spacing [m] (official paper uses 0.0035; 0.005 is faster and resolves all slots)
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC
     open_paraview = true        # Open animated breakwater + 3-wall pressure comparison in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     cases = Dict(
         1 => (tag = "n1", holes = 2, B = 0.20, b_prime = 0.08, H_wave = 0.08, T_wave = 1.2, sim_time = 7.5),
@@ -261,6 +262,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -275,9 +277,13 @@ let
             SimTimeStepping = SymplecticTimeStepping(),
             SimMotion = PistonMotion,
             SimMeasurements = SimMeasurements,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Extract spatial dynamic pressure profiles at each wall's SWL wave-crest peak (after initial transient).

@@ -1,6 +1,8 @@
-# 2D dam-break particles are generated in this file, then the GPU solver runs.
-# Including or running this file starts the simulation. Requires an NVIDIA GPU.
+# 2D dam break with generated particles and mDBC ghost nodes on the GPU.
+# Particles are generated in this file, then the GPU solver runs.
+# Requires an NVIDIA GPU with CUDA.
 #
+# Run from the repository root with:
 #     julia --project=gpu_version gpu_version/example/Dambreak2dMDBC.jl
 #
 # FloatType = Float32 is usually 2-4x faster than Float64 on consumer and
@@ -11,19 +13,28 @@ using Meshes
 using StructArrays
 using StaticArrays: SVector
 
-function run_dambreak_2d()
+function run_dambreak_2d(;
+    open_paraview::Bool = true,
+    open_live_viewer::Bool = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+)
     Dimensions = 2
     FloatType = Float32
 
-    SimConstantsDambreak = SimulationConstants{FloatType}(
-        dx = 0.01,
+    dx = 0.01
+    duration = 2.0
+
+    SimConstants = SimulationConstants{FloatType}(
+        dx = dx,
         c₀ = 88.14487860902641,
         δᵩ = 0.1,
         CFL = 0.5,
     )
 
-    # Create SPHGeometry instances
-    # Sample particles here; the generator script supplies shape definitions.
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        dx = SimConstants.dx,
+    )
+
     # The commented CSV inputs below are the DualSPHysics Dp0.02 files: set
     # dx = 0.02 when using them. Compare generated and CSV runs at the same dx;
     # at dx = 0.01 the flow develops cavities that dx = 0.02 smooths out.
@@ -32,46 +43,47 @@ function run_dambreak_2d()
         ParticleRegion("Bound", polygons.tank, Fixed),
         ParticleRegion("Fluid", polygons.water, Fluid),
     ]
-    sampled = sample_particles(regions, SimConstantsDambreak.dx)
+    sampled = sample_particles(regions, SimConstants.dx)
     positions(name) = only(r.positions for r in sampled if r.name == name)
     water_level = maximum(last, positions("Fluid"))
 
     wall_positions = positions("Bound")
-    dx = SimConstantsDambreak.dx
-    mirror_x(x) = x < dx / 2 ? dx - x : x > 4 - dx / 2 ? 8 - dx - x : x
-    ghosts =
-        [SVector(mirror_x(x[1]), x[2] < dx / 2 ? dx - x[2] : x[2]) for x in wall_positions]
+    spacing = SimConstants.dx
+    mirror_x(x) = x < spacing / 2 ? spacing - x : x > 4 - spacing / 2 ? 8 - spacing - x : x
+    ghosts = [
+        SVector(mirror_x(x[1]), x[2] < spacing / 2 ? spacing - x[2] : x[2])
+        for x in wall_positions
+    ]
 
     FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(positions("Bound"), SimConstantsDambreak.ρ₀;
+        Particles = particle_struct_array(
+            wall_positions,
+            SimConstants.ρ₀;
             GhostPoints = ghosts,
             GhostNormals = ghosts .- wall_positions,
         ),
-        # CSVFile     = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_Bound_ThreeLayers.csv",
+        # CSVFile = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_Bound_ThreeLayers.csv",
         GroupMarker = 1,
-        Type = Fixed,   # Using the enum value Fixed
+        Type = Fixed,
         Motion = nothing,
     )
-
     Water = SPHGeometry{Dimensions, FloatType}(
         Particles = StructArray((
             Position = positions("Fluid"),
             Density = hydrostatic_density(
                 positions("Fluid"),
-                SimConstantsDambreak;
+                SimConstants;
                 water_level,
             ),
         )),
-        # CSVFile     = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_Fluid_ThreeLayers.csv",
+        # CSVFile = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_Fluid_ThreeLayers.csv",
         GroupMarker = 2,
-        Type = Fluid,   # Using the enum value Fluid
+        Type = Fluid,
         Motion = nothing,
     )
+    SimulationGeometry = [FixedBoundary, Water]
 
-    # Collect the SPHGeometry instances into a vector
-    SimulationGeometry = [FixedBoundary; Water]
-
-    SimMetaDataDambreak = SimulationMetaData{
+    SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         NoShifting,
@@ -81,64 +93,44 @@ function run_dambreak_2d()
     }(
         SimulationName = "DamBreak2D",
         SaveLocation = "C:/TestSimulations/DamBreak2D_MDBC_GPU/",
-        SimulationTime = 2,
-        OutputTimes = collect(0.01:0.01:2),
-        VisualizeInParaview = true,
+        SimulationTime = duration,
+        OutputTimes = collect(0.01:0.01:duration),
+        VisualizeInParaview = open_paraview,
         ExportSingleVTKHDF = true,
         ExportGridCells = true,
         OpenLogFile = true,
     )
 
-    # If save directory is not already made, make it
-    if !isdir(SimMetaDataDambreak.SaveLocation)
-        mkpath(SimMetaDataDambreak.SaveLocation)
+    SimViscosity = ZeroViscosity()
+    SimDensityDiffusion = LinearDensityDiffusion()
+
+    mkpath(SimMetaData.SaveLocation)
+    CleanUpSimulationFolder(SimMetaData.SaveLocation)
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    return try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimKernel = SimKernel,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            # ParticleNormalsPath = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_GhostNodes_ThreeLayers.csv",
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
-
-    # How to overload and define your own viscosity model:
-    # Artificial viscosity formulation.
-    # using Parameters
-    # using LinearAlgebra
-    # struct MyTurbulenceModel <: SPHViscosity
-    #     α::Float64
-    # end
-    # The densities of the evaluated state and their reciprocals are passed in
-    # (ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹); do not read them from SimParticles.
-    # @inline function SPHExampleGPU.compute_viscosity(model::MyTurbulenceModel, SimKernel, SimConstants, SimParticles, xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j)
-    #     @unpack ρ₀, m₀, γ, g, c₀, δᵩ, Cb, Cb⁻¹, dx = SimConstants
-    #     α = typeof(m₀)(model.α)
-    #     @unpack h, η² = SimKernel
-
-    #     invd²η²   =  1.0 / (d² + η²)
-    #     ρ̄ = (ρᵢ + ρⱼ) * 0.5
-    #     cond = dot(vᵢⱼ, xᵢⱼ)
-    #     flag = cond < 0 ? one(eltype(cond)) : zero(eltype(cond))
-    #     μ = h * cond * invd²η²
-    #     Π = -m₀ * (flag * (-α * c₀ * μ) / ρ̄) * ∇ᵢWᵢⱼ
-    #     return 0*Π, -Π*0
-    # end
-
-    # Load in particles
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaDataDambreak)
-
-    SimLogger = SimulationLogger(SimMetaDataDambreak.SaveLocation)
-
-    CleanUpSimulationFolder(SimMetaDataDambreak.SaveLocation)
-
-    RunSimulation(
-        SimGeometry = SimulationGeometry,
-        SimMetaData = SimMetaDataDambreak,
-        SimConstants = SimConstantsDambreak,
-        SimKernel = SPHKernelInstance{Dimensions, FloatType}(
-            WendlandC2();
-            dx = SimConstantsDambreak.dx,
-        ),
-        SimLogger = SimLogger,
-        SimParticles = SimParticles,
-        SimViscosity = ZeroViscosity(),
-        SimDensityDiffusion = LinearDensityDiffusion(),
-        SimTimeStepping = SymplecticTimeStepping(),
-        # ParticleNormalsPath  = "./input/dam_break_2d/DamBreak2d_Dp0.02_MDBC_GhostNodes_ThreeLayers.csv"
-    )
 end
 
 """

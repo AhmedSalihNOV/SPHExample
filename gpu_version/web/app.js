@@ -1,6 +1,11 @@
 // SPHExampleGPU Live WebGPU Application
 // Zero-parse binary frame upload, on-demand WebGPU rendering, 3D sphere impostors,
-// 2D anti-aliased discs, wireframe overlays, live sparklines & metadata inspector.
+// 2D anti-aliased discs, wireframe overlays, physical SPH kernel probe,
+// interactive measurement graphs, .vtkhdf VCR playback, live sparklines & metadata inspector.
+
+import { KernelProbeController, screenToWorldRay, pickWorldPoint3D } from "./kernel_probe.js";
+import { MeasurementsPanel } from "./measurements_panel.js";
+import { VtkhdfPlayer } from "./vtkhdf_player.js";
 
 const SPHV_MAGIC = 0x53504856;
 const SPHV_HEADER_BYTES = 96;
@@ -267,44 +272,52 @@ class Camera {
     this.fov = (42 * Math.PI) / 180;
     this.domainMin = [0, 0, 0];
     this.domainMax = [1, 1, 1];
+    this.dx = 0.02;
+    this.domainScale = 1.0;
   }
 
-  fitBounds(bmin, bmax, is3D, aspect = 1.4) {
+  fitBounds(bmin, bmax, is3D, aspect = 1.4, dx = this.dx) {
     this.is3D = is3D;
+    if (Number.isFinite(dx) && dx > 0) this.dx = dx;
     this.domainMin = [bmin[0], bmin[1], is3D ? bmin[2] : 0];
     this.domainMax = [bmax[0], bmax[1], is3D ? bmax[2] : 0];
     const cx = 0.5 * (this.domainMin[0] + this.domainMax[0]);
     const cy = 0.5 * (this.domainMin[1] + this.domainMax[1]);
     const cz = is3D ? 0.5 * (this.domainMin[2] + this.domainMax[2]) : 0;
-    const sx = Math.max(this.domainMax[0] - this.domainMin[0], 1e-3);
-    const sy = Math.max(this.domainMax[1] - this.domainMin[1], 1e-3);
-    const sz = is3D ? Math.max(this.domainMax[2] - this.domainMin[2], 1e-3) : 0;
+    const minSpan = Math.max((this.dx || 0) * 4, 1e-6);
+    const sx = Math.max(this.domainMax[0] - this.domainMin[0], minSpan);
+    const sy = Math.max(this.domainMax[1] - this.domainMin[1], minSpan);
+    const sz = is3D ? Math.max(this.domainMax[2] - this.domainMin[2], minSpan) : 0;
+    this.domainScale = Math.max(sx, sy, sz, minSpan);
     this.target = [cx, cy, cz];
     if (is3D) {
       const radius = 0.5 * Math.hypot(sx, sy, sz);
-      this.distance = Math.max(radius / Math.sin(this.fov * 0.5) * 1.15, 0.1);
+      this.distance = Math.max((radius / Math.sin(this.fov * 0.5)) * 1.15, minSpan * 2.0, 1e-4);
       this.yaw = -0.78;
       this.pitch = 0.38;
     } else {
-      this.orthoHalfHeight = Math.max(sy * 0.62, (sx * 0.58) / Math.max(aspect, 0.4), 0.05);
-      this.distance = Math.max(sx, sy) * 2.5 + 1.0;
+      this.orthoHalfHeight = Math.max(sy * 0.62, (sx * 0.58) / Math.max(aspect, 0.4), minSpan * 0.5, 1e-5);
+      this.distance = Math.max(sx, sy, minSpan) * 2.5;
     }
   }
 
-  setPreset(preset, aspect) {
+  setPreset(preset, aspect, dx = this.dx) {
+    if (Number.isFinite(dx) && dx > 0) this.dx = dx;
     const cx = 0.5 * (this.domainMin[0] + this.domainMax[0]);
     const cy = 0.5 * (this.domainMin[1] + this.domainMax[1]);
     const cz = this.is3D ? 0.5 * (this.domainMin[2] + this.domainMax[2]) : 0;
     this.target = [cx, cy, cz];
-    const sx = Math.max(this.domainMax[0] - this.domainMin[0], 1e-3);
-    const sy = Math.max(this.domainMax[1] - this.domainMin[1], 1e-3);
-    const sz = this.is3D ? Math.max(this.domainMax[2] - this.domainMin[2], 1e-3) : 0;
+    const minSpan = Math.max((this.dx || 0) * 4, 1e-6);
+    const sx = Math.max(this.domainMax[0] - this.domainMin[0], minSpan);
+    const sy = Math.max(this.domainMax[1] - this.domainMin[1], minSpan);
+    const sz = this.is3D ? Math.max(this.domainMax[2] - this.domainMin[2], minSpan) : 0;
+    this.domainScale = Math.max(sx, sy, sz, minSpan);
     if (!this.is3D) {
-      this.orthoHalfHeight = Math.max(sy * 0.62, (sx * 0.58) / Math.max(aspect, 0.4), 0.05);
+      this.orthoHalfHeight = Math.max(sy * 0.62, (sx * 0.58) / Math.max(aspect, 0.4), minSpan * 0.5, 1e-5);
       return;
     }
     const radius = 0.5 * Math.hypot(sx, sy, sz);
-    this.distance = Math.max(radius / Math.sin(this.fov * 0.5) * 1.15, 0.1);
+    this.distance = Math.max((radius / Math.sin(this.fov * 0.5)) * 1.15, minSpan * 2.0, 1e-4);
     if (preset === "front") {
       this.yaw = -Math.PI * 0.5;
       this.pitch = 0.05;
@@ -332,17 +345,18 @@ class Camera {
         this.target[2] + this.distance * sp,
       ];
       const viewMat = mat4LookAt(eye, this.target, [0, 0, 1]);
-      const near = Math.max(this.distance * 0.004, 1e-4);
-      const far = Math.max(this.distance * 40.0, 20.0);
+      const near = Math.max(this.distance * 0.002, this.domainScale * 1e-5, 1e-7);
+      const far = Math.max(this.distance * 50.0, this.domainScale * 100.0, near * 1000.0);
       const projMat = mat4PerspectiveZO(this.fov, aspect, near, far);
       const viewProj = mat4Multiply(projMat, viewMat);
       return { viewMat, projMat, viewProj, eye };
     } else {
-      const hh = Math.max(this.orthoHalfHeight, 1e-4);
+      const hh = Math.max(this.orthoHalfHeight, 1e-6);
       const hw = hh * Math.max(aspect, 0.1);
-      const eye = [this.target[0], this.target[1], 10.0];
+      const zExtent = Math.max(this.domainScale * 10.0, hh * 10.0, 1e-3);
+      const eye = [this.target[0], this.target[1], zExtent];
       const viewMat = mat4LookAt(eye, [this.target[0], this.target[1], 0.0], [0, 1, 0]);
-      const projMat = mat4OrthoZO(-hw, hw, -hh, hh, 0.1, 100.0);
+      const projMat = mat4OrthoZO(-hw, hw, -hh, hh, zExtent * 0.001, zExtent * 10.0);
       const viewProj = mat4Multiply(projMat, viewMat);
       return { viewMat, projMat, viewProj, eye };
     }
@@ -375,9 +389,9 @@ class Camera {
   zoom(deltaY) {
     const factor = Math.exp(deltaY * 0.0012);
     if (this.is3D) {
-      this.distance = Math.max(0.01, Math.min(5000, this.distance * factor));
+      this.distance = Math.max(1e-4, Math.min(1e6, this.distance * factor));
     } else {
-      this.orthoHalfHeight = Math.max(0.005, Math.min(2000, this.orthoHalfHeight * factor));
+      this.orthoHalfHeight = Math.max(1e-5, Math.min(1e5, this.orthoHalfHeight * factor));
     }
   }
 }
@@ -875,7 +889,7 @@ function pushBox(arr, mn, mx, r, g, b, a, is3D) {
 }
 
 function niceStep(span) {
-  const raw = Math.max(span, 1e-4) / 10;
+  const raw = Math.max(span, 1e-9) / 10;
   const exp = Math.pow(10, Math.floor(Math.log10(raw)));
   const frac = raw / exp;
   if (frac < 1.5) return exp;
@@ -884,14 +898,200 @@ function niceStep(span) {
   return 10 * exp;
 }
 
+function pushDashedLine(arr, ax, ay, az, bx, by, bz, r, g, b, a, segments = 12) {
+  for (let i = 0; i < segments; i += 2) {
+    const t0 = i / segments;
+    const t1 = Math.min(1, (i + 1) / segments);
+    pushLine(
+      arr,
+      ax + (bx - ax) * t0, ay + (by - ay) * t0, az + (bz - az) * t0,
+      ax + (bx - ax) * t1, ay + (by - ay) * t1, az + (bz - az) * t1,
+      r, g, b, a
+    );
+  }
+}
+
+function pushDashedBox(arr, mn, mx, r, g, b, a, is3D) {
+  const [x0, y0, z0] = mn;
+  const [x1, y1, z1] = mx;
+  if (!is3D) {
+    pushDashedLine(arr, x0, y0, 0, x1, y0, 0, r, g, b, a);
+    pushDashedLine(arr, x1, y0, 0, x1, y1, 0, r, g, b, a);
+    pushDashedLine(arr, x1, y1, 0, x0, y1, 0, r, g, b, a);
+    pushDashedLine(arr, x0, y1, 0, x0, y0, 0, r, g, b, a);
+    return;
+  }
+  pushDashedLine(arr, x0, y0, z0, x1, y0, z0, r, g, b, a);
+  pushDashedLine(arr, x1, y0, z0, x1, y1, z0, r, g, b, a);
+  pushDashedLine(arr, x1, y1, z0, x0, y1, z0, r, g, b, a);
+  pushDashedLine(arr, x0, y1, z0, x0, y0, z0, r, g, b, a);
+
+  pushDashedLine(arr, x0, y0, z1, x1, y0, z1, r, g, b, a);
+  pushDashedLine(arr, x1, y0, z1, x1, y1, z1, r, g, b, a);
+  pushDashedLine(arr, x1, y1, z1, x0, y1, z1, r, g, b, a);
+  pushDashedLine(arr, x0, y1, z1, x0, y0, z1, r, g, b, a);
+
+  pushDashedLine(arr, x0, y0, z0, x0, y0, z1, r, g, b, a);
+  pushDashedLine(arr, x1, y0, z0, x1, y0, z1, r, g, b, a);
+  pushDashedLine(arr, x1, y1, z0, x1, y1, z1, r, g, b, a);
+  pushDashedLine(arr, x0, y1, z0, x0, y1, z1, r, g, b, a);
+}
+
+function pushCylinderZone(arr, z, mn, mx, is3D) {
+  const ox = (z.origin && z.origin[0]) || 0;
+  const oy = (z.origin && z.origin[1]) || 0;
+  const oz = is3D ? ((z.origin && z.origin[2]) || 0) : 0;
+  let dx = (z.direction && z.direction[0]) || 0;
+  let dy = (z.direction && z.direction[1]) || 0;
+  let dz = (z.direction && z.direction[2]) || 1;
+  const len = Math.hypot(dx, dy, dz) || 1;
+  dx /= len; dy /= len; dz /= len;
+
+  // Orthonormal basis (u, v) perpendicular to axis
+  let ux, uy, uz;
+  if (Math.abs(dz) < 0.9) {
+    ux = -dy; uy = dx; uz = 0;
+  } else {
+    ux = 1; uy = 0; uz = 0;
+  }
+  const ulen = Math.hypot(ux, uy, uz) || 1;
+  ux /= ulen; uy /= ulen; uz /= ulen;
+  const vx = dy * uz - dz * uy;
+  const vy = dz * ux - dx * uz;
+  const vz = dx * uy - dy * ux;
+
+  const rMin = Math.max(0, Number(z.radiusMin) || 0);
+  const rMax = Math.max(rMin, Number(z.radiusMax) || 0);
+  if (!(rMax > 0)) return;
+
+  const drawRing = (center, radius, col, segs = 40) => {
+    const step = (Math.PI * 2) / segs;
+    for (let i = 0; i < segs; i++) {
+      const a0 = i * step, a1 = (i + 1) * step;
+      const c0 = Math.cos(a0) * radius, s0 = Math.sin(a0) * radius;
+      const c1 = Math.cos(a1) * radius, s1 = Math.sin(a1) * radius;
+      pushLine(
+        arr,
+        center[0] + ux * c0 + vx * s0, center[1] + uy * c0 + vy * s0, center[2] + uz * c0 + vz * s0,
+        center[0] + ux * c1 + vx * s1, center[1] + uy * c1 + vy * s1, center[2] + uz * c1 + vz * s1,
+        col[0], col[1], col[2], col[3]
+      );
+    }
+  };
+
+  const colInner = [0.96, 0.72, 0.24, 0.55];
+  const colOuter = [0.96, 0.55, 0.14, 0.85];
+
+  if (!is3D) {
+    if (rMin > 0) drawRing([ox, oy, 0], rMin, colInner, 40);
+    drawRing([ox, oy, 0], rMax, colOuter, 48);
+    return;
+  }
+
+  // Project domain bounding box corners onto cylinder axis to find axial span
+  let sMin = Infinity, sMax = -Infinity;
+  for (let ix = 0; ix < 2; ix++) {
+    const px = (ix === 0 ? mn[0] : mx[0]) - ox;
+    for (let iy = 0; iy < 2; iy++) {
+      const py = (iy === 0 ? mn[1] : mx[1]) - oy;
+      for (let iz = 0; iz < 2; iz++) {
+        const pz = (iz === 0 ? mn[2] : mx[2]) - oz;
+        const proj = px * dx + py * dy + pz * dz;
+        if (proj < sMin) sMin = proj;
+        if (proj > sMax) sMax = proj;
+      }
+    }
+  }
+  if (!Number.isFinite(sMin) || !(sMax > sMin)) { sMin = -0.5; sMax = 0.5; }
+
+  const pBot = [ox + dx * sMin, oy + dy * sMin, oz + dz * sMin];
+  const pTop = [ox + dx * sMax, oy + dy * sMax, oz + dz * sMax];
+  if (rMin > 0) {
+    drawRing(pBot, rMin, colInner, 36);
+    drawRing(pTop, rMin, colInner, 36);
+  }
+  drawRing(pBot, rMax, colOuter, 44);
+  drawRing(pTop, rMax, colOuter, 44);
+
+  // 4 axial rails on outer and inner cylinders
+  for (let k = 0; k < 4; k++) {
+    const ang = (k * Math.PI) / 2;
+    const ca = Math.cos(ang), sa = Math.sin(ang);
+    const rx = ux * ca + vx * sa, ry = uy * ca + vy * sa, rz = uz * ca + vz * sa;
+    pushLine(
+      arr,
+      pBot[0] + rx * rMax, pBot[1] + ry * rMax, pBot[2] + rz * rMax,
+      pTop[0] + rx * rMax, pTop[1] + ry * rMax, pTop[2] + rz * rMax,
+      colOuter[0], colOuter[1], colOuter[2], 0.70
+    );
+    if (rMin > 0) {
+      pushLine(
+        arr,
+        pBot[0] + rx * rMin, pBot[1] + ry * rMin, pBot[2] + rz * rMin,
+        pTop[0] + rx * rMin, pTop[1] + ry * rMin, pTop[2] + rz * rMin,
+        colInner[0], colInner[1], colInner[2], 0.42
+      );
+    }
+  }
+}
+
+function pushPeriodicityOverlay(arr, per, mn, mx, is3D) {
+  if (!per || typeof per !== "object") return;
+  const cR = 0.16, cG = 0.86, cB = 0.96, cA = 0.78;
+  if (per.kind === "box" && Array.isArray(per.min) && Array.isArray(per.max)) {
+    const pmn = [per.min[0] || 0, per.min[1] || 0, is3D ? (per.min[2] || 0) : 0];
+    const pmx = [per.max[0] || 0, per.max[1] || 0, is3D ? (per.max[2] || 0) : 0];
+    pushDashedBox(arr, pmn, pmx, cR, cG, cB, cA, is3D);
+    return;
+  }
+  if (per.kind === "axis") {
+    const ax = Math.max(0, Math.min(is3D ? 2 : 1, (per.axis || 1) - 1));
+    const lo = Number(per.min);
+    const hi = Number(per.max);
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return;
+    if (!is3D) {
+      const other = ax === 0 ? 1 : 0;
+      for (const val of [lo, hi]) {
+        const a = [0, 0, 0], b = [0, 0, 0];
+        a[ax] = val; b[ax] = val;
+        a[other] = mn[other]; b[other] = mx[other];
+        pushDashedLine(arr, a[0], a[1], 0, b[0], b[1], 0, cR, cG, cB, cA, 14);
+      }
+      // Subtle top connector line indicating periodic pairing
+      const p0 = [0, 0, 0], p1 = [0, 0, 0];
+      p0[ax] = lo; p1[ax] = hi;
+      p0[other] = mx[other]; p1[other] = mx[other];
+      pushLine(arr, p0[0], p0[1], 0, p1[0], p1[1], 0, cR, cG, cB, 0.35);
+    } else {
+      const others = [0, 1, 2].filter((d) => d !== ax);
+      const o0 = others[0], o1 = others[1];
+      for (const val of [lo, hi]) {
+        const corners = [
+          [0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0],
+        ];
+        corners[0][ax] = val; corners[0][o0] = mn[o0]; corners[0][o1] = mn[o1];
+        corners[1][ax] = val; corners[1][o0] = mx[o0]; corners[1][o1] = mn[o1];
+        corners[2][ax] = val; corners[2][o0] = mx[o0]; corners[2][o1] = mx[o1];
+        corners[3][ax] = val; corners[3][o0] = mn[o0]; corners[3][o1] = mx[o1];
+        for (let i = 0; i < 4; i++) {
+          const a = corners[i], b = corners[(i + 1) % 4];
+          pushDashedLine(arr, a[0], a[1], a[2], b[0], b[1], b[2], cR, cG, cB, cA, 12);
+        }
+      }
+    }
+  }
+}
+
 function buildOverlayLines(state) {
   const arr = [];
   const is3D = state.dimensions === 3;
   const mn = state.domainMin;
   const mx = state.domainMax;
-  const spanX = Math.max(mx[0] - mn[0], 1e-3);
-  const spanY = Math.max(mx[1] - mn[1], 1e-3);
-  const spanZ = is3D ? Math.max(mx[2] - mn[2], 1e-3) : 0;
+  const dx = (state.simInit && state.simInit.constants && state.simInit.constants.dx) || 0;
+  const minSpan = Math.max(dx * 4, 1e-6);
+  const spanX = Math.max(mx[0] - mn[0], minSpan);
+  const spanY = Math.max(mx[1] - mn[1], minSpan);
+  const spanZ = is3D ? Math.max(mx[2] - mn[2], minSpan) : 0;
   const maxSpan = Math.max(spanX, spanY, spanZ);
 
   // 1. Reference grid (XY floor at z = mn[2] in 3D, or XY backdrop in 2D)
@@ -902,30 +1102,34 @@ function buildOverlayLines(state) {
     const gx1 = Math.ceil((mx[0] + pad) / step) * step;
     const gy0 = Math.floor((mn[1] - pad) / step) * step;
     const gy1 = Math.ceil((mx[1] + pad) / step) * step;
-    const zPlane = is3D ? mn[2] - 0.002 * maxSpan : -0.05;
+    const zPlane = is3D ? mn[2] - 0.002 * maxSpan : -0.02 * maxSpan;
+    const eps = step * 1e-4;
     let count = 0;
-    for (let x = gx0; x <= gx1 + 1e-6 && count < 120; x += step, count++) {
+    for (let x = gx0; x <= gx1 + eps && count < 120; x += step, count++) {
       const major = Math.abs(Math.round(x / step)) % 5 === 0;
       const a = major ? 0.16 : 0.08;
       pushLine(arr, x, gy0, zPlane, x, gy1, zPlane, 0.58, 0.72, 0.90, a);
     }
     count = 0;
-    for (let y = gy0; y <= gy1 + 1e-6 && count < 120; y += step, count++) {
+    for (let y = gy0; y <= gy1 + eps && count < 120; y += step, count++) {
       const major = Math.abs(Math.round(y / step)) % 5 === 0;
       const a = major ? 0.16 : 0.08;
       pushLine(arr, gx0, y, zPlane, gx1, y, zPlane, 0.58, 0.72, 0.90, a);
     }
   }
 
-  // 2. Domain bounding box & world coordinate axes triad
+  // 2. Domain bounding box, world axes triad & periodic boundary indicators
   if (state.showBbox) {
     pushBox(arr, mn, mx, 0.35, 0.55, 0.78, 0.42, is3D);
-    const axisLen = Math.max(maxSpan * 0.16, 0.04);
+    const axisLen = Math.max(maxSpan * 0.16, 1e-6);
     const ox = mn[0], oy = mn[1], oz = is3D ? mn[2] : 0;
     pushLine(arr, ox, oy, oz, ox + axisLen, oy, oz, 0.95, 0.32, 0.32, 0.92); // X red
     pushLine(arr, ox, oy, oz, ox, oy + axisLen, oz, 0.28, 0.88, 0.48, 0.92); // Y green
     if (is3D) {
       pushLine(arr, ox, oy, oz, ox, oy, oz + axisLen, 0.25, 0.62, 0.98, 0.92); // Z blue
+    }
+    if (state.simInit && state.simInit.periodicity) {
+      pushPeriodicityOverlay(arr, state.simInit.periodicity, mn, mx, is3D);
     }
   }
 
@@ -944,7 +1148,7 @@ function buildOverlayLines(state) {
     pushBox(arr, cmin, cmax, 0.98, 0.75, 0.20, 0.75, is3D);
   }
 
-  // 4. Damping / Uniform Flow Zones
+  // 4. Damping / Uniform Flow Zones (box, uniform_flow, plane, cylinder)
   if (state.showDamping && state.simInit && Array.isArray(state.simInit.dampingZones)) {
     for (const z of state.simInit.dampingZones) {
       if (z.kind === "box" || z.kind === "uniform_flow") {
@@ -957,16 +1161,18 @@ function buildOverlayLines(state) {
         const d = [z.direction[0], z.direction[1], is3D ? (z.direction[2] || 0) : 0];
         const e = [o[0] + d[0] * z.length, o[1] + d[1] * z.length, o[2] + d[2] * z.length];
         pushLine(arr, o[0], o[1], o[2], e[0], e[1], e[2], 0.96, 0.60, 0.16, 0.85);
+      } else if (z.kind === "cylinder") {
+        pushCylinderZone(arr, z, mn, mx, is3D);
       }
     }
   }
 
   // 5. Floating bodies (center crosshair + velocity vector)
   if (state.showFloating && Array.isArray(state.floatingBodies)) {
-    const r = Math.max(maxSpan * 0.035, 0.02);
+    const r = Math.max(maxSpan * 0.035, 1e-6);
     for (const b of state.floatingBodies) {
       const [cx, cy, cz] = b.center;
-      const zc = is3D ? cz : 0.01;
+      const zc = is3D ? cz : Math.max(dx * 0.1, 1e-6);
       pushLine(arr, cx - r, cy, zc, cx + r, cy, zc, 0.98, 0.45, 0.35, 0.95);
       pushLine(arr, cx, cy - r, zc, cx, cy + r, zc, 0.98, 0.45, 0.35, 0.95);
       if (is3D) {
@@ -980,6 +1186,12 @@ function buildOverlayLines(state) {
       }
     }
   }
+
+  // 6. Measurement points & free-surface overlays
+  measurementsPanel.appendOverlayLines(arr, state);
+
+  // 7. Physical SPH kernel mouse probe reticle & pinned markers
+  kernelProbe.appendOverlayLines(arr, state);
 
   return new Float32Array(arr);
 }
@@ -1094,6 +1306,7 @@ const appState = {
   showFloor: true,
   showDamping: true,
   showFloating: true,
+  showMeasurements: true,
   showCells: false,
   sliceEnabled: false,
   clipFracMin: [0, 0, 0],
@@ -1112,6 +1325,7 @@ const appState = {
   currentFrameIdx: -1,
   droppedFrames: 0,
   wsLatencyMs: null,
+  liveSnapshot: null,
 
   // Dirty-flag on-demand rendering
   dirty: true,
@@ -1128,6 +1342,32 @@ const charts = {
   spd: new SparklineChart($("chSpd"), "#fbbf24", "rgba(251, 191, 36, 0.14)", 180, true),
   prs: new SparklineChart($("chPrs"), "#f472b6", "rgba(244, 114, 182, 0.14)", 180, false),
 };
+
+const kernelProbe = new KernelProbeController({
+  onChange: (markLines) => requestRender(markLines),
+});
+
+const measurementsPanel = new MeasurementsPanel({
+  onOverlayChange: (markLines) => requestRender(markLines),
+  onSeekTime: (targetTime) => seekToSimulationTime(targetTime),
+});
+
+const vtkhdfPlayer = new VtkhdfPlayer({
+  parseBinaryFrame,
+  getMaxParticles: () => appState.maxParticles,
+  onSessionOpened: (session) => handleVtkhdfSessionOpened(session),
+  onFrameReady: (frame, idx, session) => handleVtkhdfFrameReady(frame, idx, session),
+  onExitToLive: () => handleVtkhdfExitToLive(),
+});
+
+function getActiveFrame() {
+  if (vtkhdfPlayer.active) return vtkhdfPlayer.currentFrame;
+  return appState.currentFrameIdx >= 0 ? appState.frames[appState.currentFrameIdx] : null;
+}
+
+function getCurrentDx() {
+  return (appState.simInit && appState.simInit.constants && appState.simInit.constants.dx) || 0.02;
+}
 
 function showBanner(title, text) {
   $("bannerTitle").textContent = title;
@@ -1184,14 +1424,15 @@ function renderTick(ts) {
     appState.linesDirty = false;
   }
 
-  const dx = appState.simInit ? appState.simInit.constants.dx : 0.02;
+  const dx = getCurrentDx();
   const c = appState.simInit ? appState.simInit.constants : null;
   const is3D = appState.dimensions === 3;
   const mn = appState.domainMin;
   const mx = appState.domainMax;
-  const spanX = Math.max(mx[0] - mn[0], 1e-4);
-  const spanY = Math.max(mx[1] - mn[1], 1e-4);
-  const spanZ = is3D ? Math.max(mx[2] - mn[2], 1e-4) : 1.0;
+  const minSpan = Math.max(dx * 4, 1e-6);
+  const spanX = Math.max(mx[0] - mn[0], minSpan);
+  const spanY = Math.max(mx[1] - mn[1], minSpan);
+  const spanZ = is3D ? Math.max(mx[2] - mn[2], minSpan) : 1.0;
 
   let typeMask = 0;
   for (let t = 1; t <= 5; t++) {
@@ -1209,7 +1450,7 @@ function renderTick(ts) {
   if (appState.sliceEnabled) optionBits |= 16;
   if (appState.neutralWalls) optionBits |= 32;
 
-  const curFrame = appState.currentFrameIdx >= 0 ? appState.frames[appState.currentFrameIdx] : null;
+  const curFrame = getActiveFrame();
   const cellEdge = curFrame && curFrame.cellEdge > 0
     ? curFrame.cellEdge
     : (appState.simInit ? appState.simInit.cellEdge : 0);
@@ -1234,7 +1475,7 @@ function renderTick(ts) {
       cellEdge,
       wallDitherLevel: 0.16,
       minVal: appState.minVal,
-      maxVal: appState.maxVal > appState.minVal ? appState.maxVal : appState.minVal + 1e-5,
+      maxVal: appState.maxVal > appState.minVal ? appState.maxVal : appState.minVal + 1e-12,
       rho0: c ? c.rho0 : 1000.0,
       c0: c ? c.c0 : 40.0,
       gamma: c ? c.gamma : 7.0,
@@ -1258,9 +1499,44 @@ function renderTick(ts) {
     captureCb
   );
 
+  renderOverlay2D();
+
   appState.dirty = false;
   appState.lastRenderTimestamp = ts;
   $("hudRenderMs").textContent = `${renderer.lastRenderMs.toFixed(2)} ms GPU`;
+}
+
+function renderOverlay2D() {
+  const overlay = $("overlayCanvas");
+  if (!overlay) return;
+  const cssW = overlay.clientWidth;
+  const cssH = overlay.clientHeight;
+  if (cssW <= 0 || cssH <= 0) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const targetW = Math.round(cssW * dpr);
+  const targetH = Math.round(cssH * dpr);
+  if (overlay.width !== targetW || overlay.height !== targetH) {
+    overlay.width = targetW;
+    overlay.height = targetH;
+  }
+  const ctx = overlay.getContext("2d");
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const hasMeasLabels = appState.showMeasurements && measurementsPanel.getTotalProbeCount() > 0;
+  const hasProbeLabels = kernelProbe.enabled || kernelProbe.pinnedProbes.length > 0;
+  if (hasMeasLabels || hasProbeLabels) {
+    const aspect = cssW / Math.max(cssH, 1);
+    const { viewProj } = camera.getMatrices(aspect);
+    if (hasMeasLabels) {
+      measurementsPanel.drawCanvas2DLabels(ctx, viewProj, cssW, cssH, appState);
+    }
+    if (hasProbeLabels) {
+      kernelProbe.drawCanvas2DLabels(ctx, viewProj, cssW, cssH);
+    }
+  }
+  ctx.restore();
 }
 
 // -----------------------------------------------------------------------------
@@ -1304,7 +1580,7 @@ function setStatusBadge(status) {
   appState.status = status;
   const el = $("statusBadge");
   el.textContent = status;
-  el.className = "pill pill-" + (["running", "completed", "interrupted", "failed"].includes(status) ? status : "idle");
+  el.className = "pill pill-" + (["running", "completed", "interrupted", "failed", "vtk"].includes(status) ? status : "idle");
 }
 
 function renderKV(containerId, pairs) {
@@ -1320,21 +1596,29 @@ function renderKV(containerId, pairs) {
   }
 }
 
-function populateMetadata(init) {
+function populateMetadata(init, { fitCamera = true } = {}) {
+  if (!init) return;
   appState.simInit = init;
   appState.dimensions = init.dimensions || 3;
   $("simName").textContent = init.simulationName || "SPH Simulation";
-  $("dimBadge").textContent = `${appState.dimensions}D · ${init.floatType}`;
+  $("dimBadge").textContent = `${appState.dimensions}D · ${init.floatType || "Float32"}`;
   $("sliceAxisZ").style.display = appState.dimensions === 3 ? "" : "none";
+  const depthRow = $("probeDepthRow");
+  if (depthRow) depthRow.style.display = appState.dimensions === 3 ? "" : "none";
+
+  const c = init.constants || {};
+  const dx = Number.isFinite(c.dx) && c.dx > 0 ? c.dx : 0.02;
 
   if (init.initialBounds) {
     const mn = init.initialBounds.min;
     const mx = init.initialBounds.max;
     appState.domainMin = [mn[0] || 0, mn[1] || 0, appState.dimensions === 3 ? (mn[2] || 0) : 0];
     appState.domainMax = [mx[0] || 1, mx[1] || 1, appState.dimensions === 3 ? (mx[2] || 1) : 0];
-    const canvasEl = $("gpuCanvas");
-    const asp = canvasEl ? canvasEl.clientWidth / Math.max(canvasEl.clientHeight, 1) : 1.4;
-    camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, asp);
+    if (fitCamera) {
+      const canvasEl = $("gpuCanvas");
+      const asp = canvasEl ? canvasEl.clientWidth / Math.max(canvasEl.clientHeight, 1) : 1.4;
+      camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, asp, dx);
+    }
   }
 
   // Use hydrostatic pressure range preset when switching to Pressure field
@@ -1345,10 +1629,9 @@ function populateMetadata(init) {
     $("inpMaxVal").value = appState.maxVal.toPrecision(4);
   }
 
-  const c = init.constants || {};
   const m = init.models || {};
   renderKV("metaPhysics", [
-    ["Kernel", m.kernel || "--"],
+    ["Kernel", c.kernelType || m.kernel || "--"],
     ["dx / h / H", `${formatCompact(c.dx)} / ${formatCompact(c.h)} / ${formatCompact(c.H)} m`],
     ["ρ₀ / c₀ / γ", `${formatCompact(c.rho0)} / ${formatCompact(c.c0)} / ${formatCompact(c.gamma)}`],
     ["Gravity g", `${formatCompact(c.g)} m/s²`],
@@ -1360,7 +1643,7 @@ function populateMetadata(init) {
     ["Density diffusion", m.densityDiffusion || "--"],
     ["Shifting", m.shiftingMode || "--"],
     ["Output schedule", init.outputSchedule || "--"],
-    ["Precision", `${init.floatType} (pos: ${init.positionFloatType})`],
+    ["Precision", `${init.floatType || "--"} (pos: ${init.positionFloatType || "--"})`],
     ["Periodicity", init.periodicity ? `${init.periodicity.kind}` : "None"],
   ]);
 
@@ -1425,6 +1708,34 @@ function populateMemory(info) {
   renderKV("metaMem", rows);
 }
 
+function updateFloatingUI(floating) {
+  if (Array.isArray(floating) && floating.length > 0) {
+    appState.floatingBodies = floating;
+    $("floatingSection").classList.remove("hidden");
+    const list = $("floatingList");
+    list.innerHTML = "";
+    for (const b of floating) {
+      const div = document.createElement("div");
+      div.className = "floating-item";
+      const f = b.force || [0, 0, 0];
+      const v = b.velocity || [0, 0, 0];
+      const c = b.center || [0, 0, 0];
+      const fmag = Math.hypot(f[0] || 0, f[1] || 0, f[2] || 0);
+      const vmag = Math.hypot(v[0] || 0, v[1] || 0, v[2] || 0);
+      div.innerHTML =
+        `<strong>Body ${b.body} (Grp ${b.groupMarker})</strong><br>` +
+        `Pos: (${c.map((val) => Number(val || 0).toFixed(3)).join(", ")})<br>` +
+        `|v|: ${vmag.toFixed(3)} m/s · |F|: ${fmag.toFixed(2)} N`;
+      list.appendChild(div);
+    }
+    if (appState.showFloating) appState.linesDirty = true;
+  } else {
+    appState.floatingBodies = null;
+    $("floatingSection").classList.add("hidden");
+    if (appState.showFloating) appState.linesDirty = true;
+  }
+}
+
 function updateTelemetryUI(t) {
   const simEnd = appState.simInit ? appState.simInit.simulationTime : 0;
   $("timeLabel").textContent = `${(t.time || 0).toFixed(3)} / ${simEnd.toFixed(3)} s`;
@@ -1462,22 +1773,7 @@ function updateTelemetryUI(t) {
 
   // Floating body telemetry
   if (Array.isArray(t.floating) && t.floating.length > 0) {
-    appState.floatingBodies = t.floating;
-    $("floatingSection").classList.remove("hidden");
-    const list = $("floatingList");
-    list.innerHTML = "";
-    for (const b of t.floating) {
-      const div = document.createElement("div");
-      div.className = "floating-item";
-      const fmag = Math.hypot(b.force[0], b.force[1], b.force[2]);
-      const vmag = Math.hypot(b.velocity[0], b.velocity[1], b.velocity[2]);
-      div.innerHTML =
-        `<strong>Body ${b.body} (Grp ${b.groupMarker})</strong><br>` +
-        `Pos: (${b.center.map((v) => v.toFixed(3)).join(", ")})<br>` +
-        `|v|: ${vmag.toFixed(3)} m/s · |F|: ${fmag.toFixed(2)} N`;
-      list.appendChild(div);
-    }
-    if (appState.showFloating) appState.linesDirty = true;
+    updateFloatingUI(t.floating);
   }
 }
 
@@ -1529,10 +1825,7 @@ function parseBinaryFrame(arrayBuffer) {
   };
 }
 
-function displayFrame(idx) {
-  if (idx < 0 || idx >= appState.frames.length) return;
-  appState.currentFrameIdx = idx;
-  const frame = appState.frames[idx];
+function applyFrameToViewport(frame, pushSparklines = false) {
   renderer.uploadFrame(frame);
 
   // Update bounding box subtly if simulation expands
@@ -1549,14 +1842,14 @@ function displayFrame(idx) {
       let lo = stats.fieldMin;
       let hi = stats.fieldMax;
       if (appState.colorField === 0) lo = 0; // Speed always starts at 0
-      if (hi - lo < 1e-5) hi = lo + 1.0;
+      if (hi - lo < 1e-12) hi = lo + Math.max(Math.abs(lo) * 0.1, 1e-6);
       appState.minVal = lo;
       appState.maxVal = hi;
       $("inpMinVal").value = Number(lo.toPrecision(4));
       $("inpMaxVal").value = Number(hi.toPrecision(4));
       drawColorbar();
     }
-    if (appState.liveFollow) {
+    if (pushSparklines) {
       $("chSpdVal").textContent = stats.maxSpeed.toFixed(2);
       charts.spd.push(stats.maxSpeed);
       const pKpa = stats.maxPressure / 1000.0;
@@ -1568,6 +1861,24 @@ function displayFrame(idx) {
   const strideNote = frame.stride > 1 ? ` (1/${frame.stride} of ${frame.totalParticles.toLocaleString()})` : "";
   const cellNote = frame.gridCellCount > 0 ? ` · ${frame.gridCellCount.toLocaleString()} cells` : "";
   $("hudParticles").textContent = `${frame.particleCount.toLocaleString()} pts${strideNote}${cellNote}`;
+
+  // Sync measurements cursor & kernel probe readouts
+  measurementsPanel.setCurrentTime(frame.simTime);
+  if (kernelProbe.enabled || kernelProbe.pinnedProbes.length > 0) {
+    kernelProbe.reevaluateAll(frame, appState.simInit);
+  }
+  const needLines = appState.showMeasurements && measurementsPanel.getTotalProbeCount() > 0;
+  requestRender(needLines);
+}
+
+function displayFrame(idx) {
+  if (idx < 0 || idx >= appState.frames.length) return;
+  appState.currentFrameIdx = idx;
+  const frame = appState.frames[idx];
+  if (vtkhdfPlayer.active) return;
+
+  applyFrameToViewport(frame, appState.liveFollow);
+
   $("sldTimeline").max = Math.max(0, appState.frames.length - 1);
   $("sldTimeline").value = idx;
   $("lblTimeline").textContent = `Frame #${frame.frameIndex} · t=${frame.simTime.toFixed(3)}s`;
@@ -1583,8 +1894,139 @@ function displayFrame(idx) {
       $("progressBar").style.width = `${pct.toFixed(2)}%`;
     }
   }
+}
 
-  requestRender(false);
+function seekToSimulationTime(targetTime) {
+  if (!Number.isFinite(targetTime)) return;
+  if (vtkhdfPlayer.active) {
+    vtkhdfPlayer.seekTime(targetTime);
+    return;
+  }
+  if (appState.frames.length === 0) return;
+  let bestIdx = 0;
+  let bestDiff = Infinity;
+  for (let i = 0; i < appState.frames.length; i++) {
+    const d = Math.abs(appState.frames[i].simTime - targetTime);
+    if (d < bestDiff) {
+      bestDiff = d;
+      bestIdx = i;
+    }
+  }
+  appState.liveFollow = false;
+  $("btnLiveFollow").classList.remove("active");
+  $("btnLiveFollow").textContent = "❚❚ PAUSED";
+  sendServerConfig();
+  displayFrame(bestIdx);
+}
+
+// -----------------------------------------------------------------------------
+// VTKHDF Playback Mode <-> Live Mode Transitions
+// -----------------------------------------------------------------------------
+function handleVtkhdfSessionOpened(session) {
+  if (!appState.liveSnapshot) {
+    appState.liveSnapshot = {
+      simInit: appState.simInit,
+      status: appState.status,
+      domainMin: [...appState.domainMin],
+      domainMax: [...appState.domainMax],
+      floatingBodies: appState.floatingBodies,
+      measurementsSnap: measurementsPanel.snapshotState(),
+      liveFollow: appState.liveFollow,
+    };
+  }
+  sendServerConfig(); // pause live frame push while viewing VTKHDF
+
+  const init = session.simInit ? { ...session.simInit } : {
+    simulationName: session.filename,
+    dimensions: 3,
+    floatType: "Float32",
+    constants: { dx: 0.02, rho0: 1000, c0: 40, gamma: 7, backgroundPressure: 0 },
+  };
+  if (!init.simulationName) init.simulationName = session.filename;
+  if (session.times && session.times.length > 0) {
+    init.initialTime = session.times[0];
+    init.simulationTime = session.times[session.times.length - 1];
+  }
+
+  setStatusBadge("vtk");
+  $("statusBadge").textContent = "VTKHDF";
+  kernelProbe.clearPins();
+  updateFloatingUI(null);
+  populateMetadata(init, { fitCamera: true });
+
+  measurementsPanel.reset(init.simulationName, init.dimensions || 3);
+  if (init.measurements) {
+    measurementsPanel.setMetadata(init.measurements, init.simulationName, init.dimensions || 3);
+  }
+  if (session.measurementHistory) {
+    measurementsPanel.loadHistory(session.measurementHistory);
+  }
+}
+
+function handleVtkhdfFrameReady(frame, idx, session) {
+  // Fit camera on first VTKHDF frame if simInit lacked initialBounds
+  if (idx === 0 && (!session.simInit || !session.simInit.initialBounds) && frame.particleCount > 0) {
+    appState.dimensions = frame.dimensions || 3;
+    appState.domainMin = [frame.bboxMin[0], frame.bboxMin[1], appState.dimensions === 3 ? frame.bboxMin[2] : 0];
+    appState.domainMax = [frame.bboxMax[0], frame.bboxMax[1], appState.dimensions === 3 ? frame.bboxMax[2] : 0];
+    const canvasEl = $("gpuCanvas");
+    const asp = canvasEl ? canvasEl.clientWidth / Math.max(canvasEl.clientHeight, 1) : 1.4;
+    camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, asp, getCurrentDx());
+    $("dimBadge").textContent = `${appState.dimensions}D · VTKHDF`;
+    $("sliceAxisZ").style.display = appState.dimensions === 3 ? "" : "none";
+    const depthRow = $("probeDepthRow");
+    if (depthRow) depthRow.style.display = appState.dimensions === 3 ? "" : "none";
+    appState.linesDirty = true;
+  }
+
+  if (session.floatingFrames && idx < session.floatingFrames.length) {
+    updateFloatingUI(session.floatingFrames[idx]);
+  }
+
+  applyFrameToViewport(frame, false);
+
+  const times = session.times || [];
+  const tEnd = times.length > 0 ? times[times.length - 1] : (appState.simInit ? appState.simInit.simulationTime : frame.simTime);
+  const pct = session.frameCount > 1 ? (idx / (session.frameCount - 1)) * 100 : 100;
+  $("timeLabel").textContent = `${frame.simTime.toFixed(4)} / ${(tEnd || 0).toFixed(4)} s`;
+  $("progressPct").textContent = `${pct.toFixed(0)}%`;
+  $("progressBar").style.width = `${pct.toFixed(2)}%`;
+  $("etaLabel").textContent = `${idx + 1}/${session.frameCount}`;
+}
+
+function handleVtkhdfExitToLive() {
+  const snap = appState.liveSnapshot;
+  appState.liveSnapshot = null;
+  kernelProbe.clearPins();
+
+  if (snap) {
+    setStatusBadge(snap.status || "idle");
+    if (snap.simInit) {
+      populateMetadata(snap.simInit, { fitCamera: true });
+    } else {
+      $("simName").textContent = "Waiting for simulation…";
+    }
+    appState.domainMin = snap.domainMin;
+    appState.domainMax = snap.domainMax;
+    updateFloatingUI(snap.floatingBodies);
+    measurementsPanel.restoreState(snap.measurementsSnap);
+    appState.liveFollow = snap.liveFollow;
+    $("btnLiveFollow").classList.toggle("active", appState.liveFollow);
+    $("btnLiveFollow").textContent = appState.liveFollow ? "● LIVE" : "❚❚ PAUSED";
+  } else {
+    setStatusBadge("idle");
+  }
+
+  sendServerConfig();
+  fetchInitialMeasurementsREST();
+  if (appState.frames.length > 0) {
+    const targetIdx = appState.liveFollow ? appState.frames.length - 1 : Math.max(0, appState.currentFrameIdx);
+    displayFrame(targetIdx);
+  } else {
+    renderer.particleCount = 0;
+    renderer.gridCellCount = 0;
+    requestRender(true);
+  }
 }
 
 function pushIncomingFrame(frame) {
@@ -1601,6 +2043,8 @@ function pushIncomingFrame(frame) {
     appState.ringBytes -= old.buffer.byteLength;
     if (appState.currentFrameIdx > 0) appState.currentFrameIdx--;
   }
+
+  if (vtkhdfPlayer.active) return;
 
   if (appState.liveFollow) {
     displayFrame(appState.frames.length - 1);
@@ -1620,11 +2064,30 @@ function sendServerConfig() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   ws.send(JSON.stringify({
     type: "config",
-    paused: !appState.liveFollow,
+    paused: !appState.liveFollow || vtkhdfPlayer.active,
     sendGrid: appState.showCells,
     maxFps: appState.maxFps,
     maxParticles: appState.maxParticles,
   }));
+}
+
+async function fetchInitialMeasurementsREST() {
+  try {
+    const resp = await fetch("/api/measurements", { cache: "no-store" });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data && Array.isArray(data.times) && data.times.length > 0) {
+      if (vtkhdfPlayer.active && appState.liveSnapshot) {
+        // Hydrate background snapshot so Back-to-Live has full live measurements
+        const tmp = new MeasurementsPanel({ onOverlayChange: () => {}, onSeekTime: () => {} });
+        tmp.restoreState(appState.liveSnapshot.measurementsSnap);
+        tmp.loadHistory(data);
+        appState.liveSnapshot.measurementsSnap = tmp.snapshotState();
+      } else if (!vtkhdfPlayer.active) {
+        measurementsPanel.loadHistory(data);
+      }
+    }
+  } catch {}
 }
 
 function connectWebSocket() {
@@ -1641,6 +2104,7 @@ function connectWebSocket() {
   ws.onopen = () => {
     $("connDot").className = "brand-dot connected";
     sendServerConfig();
+    fetchInitialMeasurementsREST();
     if (pingTimer) clearInterval(pingTimer);
     pingTimer = setInterval(() => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -1654,17 +2118,36 @@ function connectWebSocket() {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === "hello") {
-        setStatusBadge(msg.status || "idle");
+        if (!vtkhdfPlayer.active) setStatusBadge(msg.status || "idle");
         if (msg.title) document.title = `${msg.title} · SPHExampleGPU WebGPU`;
       } else if (msg.type === "sim_init") {
+        if (vtkhdfPlayer.active && appState.liveSnapshot) {
+          appState.liveSnapshot.simInit = msg;
+          appState.liveSnapshot.status = "running";
+          return;
+        }
         setStatusBadge("running");
         Object.values(charts).forEach((ch) => ch.clear());
-        appState.floatingBodies = null;
-        $("floatingSection").classList.add("hidden");
-        populateMetadata(msg);
+        updateFloatingUI(null);
+        populateMetadata(msg, { fitCamera: true });
+        measurementsPanel.reset(msg.simulationName, msg.dimensions || 3);
+        if (msg.measurements) {
+          measurementsPanel.setMetadata(msg.measurements, msg.simulationName, msg.dimensions || 3);
+        }
+      } else if (msg.type === "measurement_sample") {
+        if (vtkhdfPlayer.active) return;
+        measurementsPanel.pushSample(msg);
+      } else if (msg.type === "measurement_history") {
+        if (vtkhdfPlayer.active) return;
+        measurementsPanel.loadHistory(msg);
       } else if (msg.type === "telemetry") {
+        if (vtkhdfPlayer.active) return;
         updateTelemetryUI(msg);
       } else if (msg.type === "sim_end") {
+        if (vtkhdfPlayer.active && appState.liveSnapshot) {
+          appState.liveSnapshot.status = msg.status || "completed";
+          return;
+        }
         setStatusBadge(msg.status || "completed");
         if (msg.gpuInfo) populateMemory(msg.gpuInfo);
         if (msg.performance) {
@@ -1722,13 +2205,14 @@ function bindUI() {
   // Color & field
   $("selColorField").addEventListener("change", (e) => {
     appState.colorField = Number(e.target.value);
+    const activeFrame = getActiveFrame();
     if (appState.colorField === 1 && appState.simInit && appState.simInit.pressureRange && !appState.autoScale) {
       appState.minVal = appState.simInit.pressureRange[0];
       appState.maxVal = appState.simInit.pressureRange[1];
       $("inpMinVal").value = appState.minVal;
       $("inpMaxVal").value = appState.maxVal;
-    } else if (appState.autoScale && appState.currentFrameIdx >= 0) {
-      const stats = computeFluidSampleStats(appState.frames[appState.currentFrameIdx], appState.simInit, appState.colorField);
+    } else if (appState.autoScale && activeFrame) {
+      const stats = computeFluidSampleStats(activeFrame, appState.simInit, appState.colorField);
       if (stats) {
         appState.minVal = appState.colorField === 0 ? 0 : stats.fieldMin;
         appState.maxVal = stats.fieldMax > appState.minVal ? stats.fieldMax : appState.minVal + 1;
@@ -1761,14 +2245,16 @@ function bindUI() {
 
   $("chkAutoScale").addEventListener("change", (e) => {
     appState.autoScale = e.target.checked;
-    if (appState.autoScale && appState.currentFrameIdx >= 0) {
-      displayFrame(appState.currentFrameIdx);
+    const activeFrame = getActiveFrame();
+    if (appState.autoScale && activeFrame) {
+      applyFrameToViewport(activeFrame, false);
     }
   });
 
   $("btnAutoRange").addEventListener("click", () => {
-    if (appState.currentFrameIdx < 0) return;
-    const stats = computeFluidSampleStats(appState.frames[appState.currentFrameIdx], appState.simInit, appState.colorField);
+    const activeFrame = getActiveFrame();
+    if (!activeFrame) return;
+    const stats = computeFluidSampleStats(activeFrame, appState.simInit, appState.colorField);
     if (!stats) return;
     appState.minVal = appState.colorField === 0 ? 0 : stats.fieldMin;
     appState.maxVal = stats.fieldMax > appState.minVal ? stats.fieldMax : appState.minVal + 1;
@@ -1812,11 +2298,25 @@ function bindUI() {
   $("chkShowFloor").addEventListener("change", (e) => { appState.showFloor = e.target.checked; requestRender(true); });
   $("chkShowDamping").addEventListener("change", (e) => { appState.showDamping = e.target.checked; requestRender(true); });
   $("chkShowFloating").addEventListener("change", (e) => { appState.showFloating = e.target.checked; requestRender(true); });
+  $("chkShowMeasurements").addEventListener("change", (e) => { appState.showMeasurements = e.target.checked; requestRender(true); });
   $("chkShowCells").addEventListener("change", (e) => {
     appState.showCells = e.target.checked;
     sendServerConfig();
     requestRender();
   });
+
+  // Physical SPH Kernel Probe controls
+  const setProbeMode = (enabled) => {
+    kernelProbe.setEnabled(enabled);
+    $("chkProbeEnable").checked = enabled;
+    $("btnProbeToggle").classList.toggle("active", enabled);
+    $("gpuCanvas").classList.toggle("probe-cursor", enabled);
+  };
+  $("chkProbeEnable").addEventListener("change", (e) => setProbeMode(e.target.checked));
+  $("btnProbeToggle").addEventListener("click", () => setProbeMode(!kernelProbe.enabled));
+  $("chkProbeFluidOnly").addEventListener("change", (e) => kernelProbe.setFluidOnly(e.target.checked));
+  $("selProbeDepth3D").addEventListener("change", (e) => kernelProbe.setDepthMode3D(e.target.value));
+  $("btnClearPins").addEventListener("click", () => kernelProbe.clearPins());
 
   $("chkSliceEnable").addEventListener("change", (e) => {
     appState.sliceEnabled = e.target.checked;
@@ -1855,8 +2355,9 @@ function bindUI() {
     appState.powerPreference = e.target.value;
     $("adapterName").textContent = "Switching…";
     const ok = await renderer.init(appState.powerPreference);
-    if (ok && appState.currentFrameIdx >= 0) {
-      renderer.uploadFrame(appState.frames[appState.currentFrameIdx]);
+    const activeFrame = getActiveFrame();
+    if (ok && activeFrame) {
+      renderer.uploadFrame(activeFrame);
       requestRender(true);
     }
   });
@@ -1874,6 +2375,7 @@ function bindUI() {
   $("selMaxParticles").addEventListener("change", (e) => {
     appState.maxParticles = Number(e.target.value);
     sendServerConfig();
+    if (vtkhdfPlayer.active) vtkhdfPlayer.invalidateForMaxParticles();
   });
 
   // Header & Panel toggles
@@ -1908,13 +2410,13 @@ function bindUI() {
   // Camera preset buttons
   const aspect = () => $("gpuCanvas").clientWidth / Math.max($("gpuCanvas").clientHeight, 1);
   $("btnCamFit").addEventListener("click", () => {
-    camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, aspect());
+    camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, aspect(), getCurrentDx());
     requestRender();
   });
-  $("btnCamFront").addEventListener("click", () => { camera.setPreset("front", aspect()); requestRender(); });
-  $("btnCamSide").addEventListener("click", () => { camera.setPreset("side", aspect()); requestRender(); });
-  $("btnCamTop").addEventListener("click", () => { camera.setPreset("top", aspect()); requestRender(); });
-  $("btnCamIso").addEventListener("click", () => { camera.setPreset("iso", aspect()); requestRender(); });
+  $("btnCamFront").addEventListener("click", () => { camera.setPreset("front", aspect(), getCurrentDx()); requestRender(); });
+  $("btnCamSide").addEventListener("click", () => { camera.setPreset("side", aspect(), getCurrentDx()); requestRender(); });
+  $("btnCamTop").addEventListener("click", () => { camera.setPreset("top", aspect(), getCurrentDx()); requestRender(); });
+  $("btnCamIso").addEventListener("click", () => { camera.setPreset("iso", aspect(), getCurrentDx()); requestRender(); });
 
   // Live / Scrub timeline
   const setLiveFollow = (live) => {
@@ -1940,25 +2442,50 @@ function bindUI() {
     if (appState.currentFrameIdx < appState.frames.length - 1) displayFrame(appState.currentFrameIdx + 1);
   });
 
-  // Mouse camera controls
+  // Mouse camera controls + Physical SPH Kernel Probe hover & click-to-pin
   const canvas = $("gpuCanvas");
   let dragMode = null; // "orbit" | "pan"
   let lastX = 0, lastY = 0;
+  let downX = 0, downY = 0;
+  let downButton = -1;
+  let movedPx = 0;
 
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("mousedown", (e) => {
-    lastX = e.clientX;
-    lastY = e.clientY;
+    lastX = downX = e.clientX;
+    lastY = downY = e.clientY;
+    downButton = e.button;
+    movedPx = 0;
     if (!camera.is3D || e.button === 2 || e.button === 1 || e.shiftKey) {
       dragMode = "pan";
     } else if (e.button === 0) {
       dragMode = "orbit";
     }
   });
+  canvas.addEventListener("mousemove", (e) => {
+    if (dragMode) return;
+    if (!kernelProbe.enabled) return;
+    const rect = canvas.getBoundingClientRect();
+    const frame = getActiveFrame();
+    if (!frame) return;
+    kernelProbe.handleMouseMove(
+      e.clientX - rect.left,
+      e.clientY - rect.top,
+      rect.width,
+      rect.height,
+      camera,
+      appState,
+      frame
+    );
+  });
+  canvas.addEventListener("mouseleave", () => {
+    if (kernelProbe.enabled) kernelProbe.clearHover();
+  });
   window.addEventListener("mousemove", (e) => {
     if (!dragMode) return;
     const dx = e.clientX - lastX;
     const dy = e.clientY - lastY;
+    movedPx += Math.hypot(dx, dy);
     lastX = e.clientX;
     lastY = e.clientY;
     if (dragMode === "orbit") {
@@ -1968,7 +2495,35 @@ function bindUI() {
     }
     requestRender();
   });
-  window.addEventListener("mouseup", () => { dragMode = null; });
+  window.addEventListener("mouseup", (e) => {
+    const wasClick = dragMode !== null && downButton === 0 && movedPx < 5;
+    dragMode = null;
+    if (wasClick && (kernelProbe.enabled || e.shiftKey)) {
+      const rect = canvas.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      if (cx >= 0 && cy >= 0 && cx <= rect.width && cy <= rect.height) {
+        const frame = getActiveFrame();
+        if (frame) {
+          let worldPos = kernelProbe.enabled ? kernelProbe.hoverPos : null;
+          if (!worldPos) {
+            const asp = rect.width / Math.max(rect.height, 1);
+            const { viewProj } = camera.getMatrices(asp);
+            const ray = screenToWorldRay(cx, cy, rect.width, rect.height, viewProj);
+            if (ray) {
+              if (camera.is3D) {
+                worldPos = pickWorldPoint3D(ray, frame, appState.simInit, camera, appState, kernelProbe.depthMode3D, kernelProbe.fluidOnly);
+              } else if (Math.abs(ray.dir[2]) > 1e-12) {
+                const t = -ray.origin[2] / ray.dir[2];
+                worldPos = [ray.origin[0] + t * ray.dir[0], ray.origin[1] + t * ray.dir[1], 0];
+              }
+            }
+          }
+          if (worldPos) kernelProbe.pinAt(worldPos, frame, appState.simInit);
+        }
+      }
+    }
+  });
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
     camera.zoom(e.deltaY);
@@ -1977,12 +2532,29 @@ function bindUI() {
 
   // Keyboard shortcuts
   window.addEventListener("keydown", (e) => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT" || e.target.tagName === "TEXTAREA") return;
+    if (e.key === "Escape" && vtkhdfPlayer.modalOpen) {
+      vtkhdfPlayer.closeModal();
+      return;
+    }
     if (e.code === "Space") {
       e.preventDefault();
-      setLiveFollow(!appState.liveFollow);
+      if (vtkhdfPlayer.active) vtkhdfPlayer.togglePlay();
+      else setLiveFollow(!appState.liveFollow);
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      if (vtkhdfPlayer.active) { vtkhdfPlayer.pause(); vtkhdfPlayer.step(-1); }
+      else { setLiveFollow(false); if (appState.currentFrameIdx > 0) displayFrame(appState.currentFrameIdx - 1); }
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      if (vtkhdfPlayer.active) { vtkhdfPlayer.pause(); vtkhdfPlayer.step(1); }
+      else { setLiveFollow(false); if (appState.currentFrameIdx < appState.frames.length - 1) displayFrame(appState.currentFrameIdx + 1); }
+    } else if (e.key === "k" || e.key === "K") {
+      setProbeMode(!kernelProbe.enabled);
+    } else if (e.key === "m" || e.key === "M") {
+      measurementsPanel.toggleDrawer();
     } else if (e.key === "f" || e.key === "F" || e.key === "r" || e.key === "R") {
-      camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3);
+      camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, aspect(), getCurrentDx());
       requestRender();
     } else if (e.key === "w" || e.key === "W") {
       const modes = ["solid", "ghost", "hidden"];
@@ -2001,6 +2573,10 @@ function bindUI() {
     }
   });
 
+  // Sub-module UI bindings
+  measurementsPanel.bindUI();
+  vtkhdfPlayer.bindUI();
+
   // Resize observer so WebGPU viewport stays crisp on window or panel resize
   const ro = new ResizeObserver(() => requestRender());
   ro.observe(canvas);
@@ -2015,8 +2591,12 @@ async function main() {
   showBanner("Initializing WebGPU…", "Requesting graphics adapter and connecting to SPHExampleGPU live server.");
   await renderer.init(appState.powerPreference);
   connectWebSocket();
+  const initialVtkSession = new URLSearchParams(window.location.search).get("vtkhdf");
+  if (initialVtkSession) {
+    vtkhdfPlayer.attachSessionById(initialVtkSession);
+  }
   // Expose lightweight debug hook for automated browser checks
-  window.__sphLiveApp = { appState, renderer, camera, requestRender };
+  window.__sphLiveApp = { appState, renderer, camera, requestRender, kernelProbe, measurementsPanel, vtkhdfPlayer };
 }
 
 main();

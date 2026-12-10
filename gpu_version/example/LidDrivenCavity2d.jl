@@ -1,26 +1,20 @@
-# GPU simulation of the Re = 100, 2D lid-driven cavity in the Rocky 2025 R1
-# verification manual. Requires an NVIDIA GPU with CUDA.
-#
+# 2D lid-driven cavity (Re = 100, Rocky 2025 R1 verification) on the GPU.
 # Particles and ghost nodes are generated in this file, then the GPU solver runs.
-# Including or running this file starts the simulation:
+# Requires an NVIDIA GPU with CUDA.
+#
+# Run from the repository root with:
 #     julia --project=gpu_version gpu_version/example/LidDrivenCavity2d.jl
 #
-# The top wall has a prescribed horizontal velocity but does not translate out
-# of the cavity (`MoveParticles = false`). The lid spans the outside width of
-# the tank to overlap both side walls. mDBC, density diffusion and shifting
-# keep the fluid coupled to the lid throughout the run. The default duration
-# is the 60 s specified by ANSYS. Optional arguments are
-# [save_dir] [dx] [duration] [input_dir].
+# Optional arguments: [save_dir] [dx] [duration] [input_dir].
 using SPHExampleGPU
 using Meshes
 using StaticArrays: SVector
 using StructArrays
 
-
 """
     run_lid_driven_cavity_2d(; FloatType = Float32, dx = 0.01,
         simulation_time = 60.0, output_interval = 0.5, visualize = true,
-        open_log_file = true, mdbc = true, shifting = true,
+        open_log_file = true, open_live_viewer = ..., mdbc = true, shifting = true,
         density_diffusion = true, input_dir, save_location)
 
 Run the Re = 100 cavity with particles and ghost nodes generated in memory. Set `mdbc`, `shifting`, or
@@ -34,6 +28,7 @@ function run_lid_driven_cavity_2d(;
     output_interval = 0.5,
     visualize::Bool = true,
     open_log_file::Bool = true,
+    open_live_viewer::Bool = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
     mdbc::Bool = true,
     shifting::Bool = true,
     density_diffusion::Bool = true,
@@ -47,9 +42,15 @@ function run_lid_driven_cavity_2d(;
     (isfinite(output_interval) && output_interval > 0) ||
         throw(ArgumentError("output_interval must be finite and positive"))
 
-    # Generate particles and boundary ghost nodes directly inside the run.
+    Dimensions = 2
     T = FloatType
+
     SimConstants = lid_driven_cavity_2d_constants(T; dx)
+    SimKernel = SPHKernelInstance{Dimensions, T}(
+        WendlandC2();
+        h = T(1.2 * sqrt(2) * dx),
+    )
+
     shapes = lid_driven_cavity_2d_shapes()
     regions = [
         ParticleRegion("Fixed", shapes.walls, Fixed),
@@ -57,11 +58,12 @@ function run_lid_driven_cavity_2d(;
         ParticleRegion("Fluid", shapes.fluid, Fluid),
     ]
     sampled = sample_particles(regions, dx)
-    simulation_geometry = map(enumerate(sampled)) do (marker, region)
+    SimulationGeometry = map(enumerate(sampled)) do (marker, region)
         positions = region.positions
         particles = if region.type != Fluid
             ghosts = [
-                SVector{2, Float64}(lid_driven_cavity_ghost_node(x, dx)) for x in positions
+                SVector{2, Float64}(lid_driven_cavity_ghost_node(x, dx))
+                for x in positions
             ]
             particle_struct_array(
                 positions,
@@ -72,16 +74,15 @@ function run_lid_driven_cavity_2d(;
         else
             particle_struct_array(positions, SimConstants.ρ₀)
         end
-        motion =
-            region.type == Moving ?
-            MotionDetails{2, T}(
+        motion = region.type == Moving ?
+            MotionDetails{Dimensions, T}(
                 Velocity = T(LID_CAVITY_LID_SPEED),
                 StartTime = zero(T),
                 Duration = T(simulation_time),
-                Direction = SVector{2, T}(one(T), zero(T)),
+                Direction = SVector{Dimensions, T}(one(T), zero(T)),
                 MoveParticles = false,
             ) : nothing
-        SPHGeometry{2, T}(
+        SPHGeometry{Dimensions, T}(
             Particles = particles,
             GroupMarker = marker,
             # CSVFile = joinpath(input_dir, "LidDrivenCavity2D_Dp$(dx)_$(region.name).csv"),
@@ -90,10 +91,16 @@ function run_lid_driven_cavity_2d(;
         )
     end
 
-    mkpath(save_location)
     BMode = mdbc ? SimpleMDBC : NoMDBC
     SMode = shifting ? PlanarShifting : NoShifting
-    meta = SimulationMetaData{2, T, SMode, NoKernelOutput, BMode, StoreLog}(
+    SimMetaData = SimulationMetaData{
+        Dimensions,
+        T,
+        SMode,
+        NoKernelOutput,
+        BMode,
+        StoreLog,
+    }(
         SimulationName = "LidDrivenCavity2D",
         SaveLocation = save_location,
         SimulationTime = T(simulation_time),
@@ -104,24 +111,39 @@ function run_lid_driven_cavity_2d(;
         GPUBoundaryForces = false,
         GPUMaxStepsPerSync = 256,
     )
-    particles = AllocateDataStructures(simulation_geometry, meta)
-    logger = SimulationLogger(save_location)
-    kernel = SPHKernelInstance{2, T}(WendlandC2(); h = T(1.2 * sqrt(2) * dx))
 
-    RunSimulation(
-        SimGeometry = simulation_geometry,
-        SimMetaData = meta,
-        SimConstants = SimConstants,
-        SimKernel = kernel,
-        SimLogger = logger,
-        SimParticles = particles,
-        SimViscosity = lid_driven_cavity_2d_viscosity(),
-        SimDensityDiffusion = density_diffusion ? ZeroGravityLinearDensityDiffusion() :
-                              ZeroDensityDiffusion(),
-        SimTimeStepping = SymplecticTimeStepping(),
-        # ParticleNormalsPath = joinpath(input_dir, "LidDrivenCavity2D_Dp$(dx)_GhostNodes.csv"),
-    )
-    return (; particles, meta)
+    SimViscosity = lid_driven_cavity_2d_viscosity()
+    SimDensityDiffusion = density_diffusion ?
+        ZeroGravityLinearDensityDiffusion() : ZeroDensityDiffusion()
+
+    mkpath(SimMetaData.SaveLocation)
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimKernel = SimKernel,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            # ParticleNormalsPath = joinpath(input_dir, "LidDrivenCavity2D_Dp$(dx)_GhostNodes.csv"),
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
+    return (; particles = SimParticles, meta = SimMetaData)
 end
 
 const LID_CAVITY_DENSITY = 10.0

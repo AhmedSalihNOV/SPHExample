@@ -1,5 +1,8 @@
-# DualSPHysics 5.4 examples/main/04_ExternalForces, generated entirely in Julia.
-# julia --project=gpu_version gpu_version/example/ExternalForces.jl [output_dir] [dx] [duration]
+# DualSPHysics 5.4 examples/main/04_ExternalForces: 3D external linear and angular acceleration on the GPU.
+# Requires an NVIDIA GPU with CUDA.
+#
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/ExternalForces.jl [output_dir] [dx] [duration]
 using SPHExampleGPU
 using StaticArrays: SVector
 
@@ -13,9 +16,12 @@ groups have the reference's upward acceleration ramp followed by oscillatory
 angular acceleration about y. No CSV files or external installation are needed.
 """
 function external_forces_3d_geometry(; dx = 0.02, FloatType = Float32)
-    isfinite(dx) && 0 < dx <= 0.05 || throw(ArgumentError("dx must be finite and in (0, 0.05] to resolve the sphere"))
+    isfinite(dx) && 0 < dx <= 0.05 ||
+        throw(ArgumentError("dx must be finite and in (0, 0.05] to resolve the sphere"))
+
+    Dimensions = 3
     T = FloatType
-    V = SVector{3,Float64}
+    V = SVector{3, Float64}
     walls, sphere, left, right = V[], V[], V[], V[]
     extent = ceil(Int, 0.5 / dx) + 2
     tolerance = 1e-8 * dx
@@ -30,18 +36,40 @@ function external_forces_3d_geometry(; dx = 0.02, FloatType = Float32)
             0.1607 - tolerance <= p[1] <= 0.482 + tolerance && push!(right, p)
         end
     end
+
     water_level = maximum(last, left)
     depth = water_level - minimum(last, left)
-    constants = SimulationConstants{T}(3; dx, g = 9.81, c₀ = 40sqrt(9.81depth),
-        CFL = 0.25, δᵩ = 0.1)
-    geometry = [SPHGeometry{3,T}(points;
-        Density = hydrostatic_density(points, constants; water_level), GroupMarker = marker,
-        Type = marker <= 2 ? Fixed : Fluid) for (marker, points) in enumerate((walls, sphere, left, right))]
+    constants = SimulationConstants{T}(Dimensions;
+        dx = dx,
+        g = 9.81,
+        c₀ = 40 * sqrt(9.81 * depth),
+        CFL = 0.25,
+        δᵩ = 0.1,
+    )
+    geometry = [
+        SPHGeometry{Dimensions, T}(
+            points;
+            Density = hydrostatic_density(points, constants; water_level),
+            GroupMarker = marker,
+            Type = marker <= 2 ? Fixed : Fluid,
+        )
+        for (marker, points) in enumerate((walls, sphere, left, right))
+    ]
     times = [0.0, 1.0, 3.0, [3 + k / 10 for k in 1:20]...]
     linear = [SVector(0.0, 0.0, k == 2 ? 15.0 : 0.0) for k in eachindex(times)]
-    angular = [SVector(0.0, k <= 3 || k == length(times) ? 0.0 : 20sinpi((k - 3) / 10), 0.0) for k in eachindex(times)]
-    forces = Tuple(ExternalForce{3,T}(marker; times, linear_acceleration = linear,
-        angular_acceleration = angular) for marker in (3, 4))
+    angular = [
+        SVector(0.0, k <= 3 || k == length(times) ? 0.0 : 20 * sinpi((k - 3) / 10), 0.0)
+        for k in eachindex(times)
+    ]
+    forces = Tuple(
+        ExternalForce{Dimensions, T}(
+            marker;
+            times = times,
+            linear_acceleration = linear,
+            angular_acceleration = angular,
+        )
+        for marker in (3, 4)
+    )
     return (; geometry, constants, forces)
 end
 
@@ -51,33 +79,83 @@ end
 Run the generated external-forces case with symplectic stepping and Wendland C2.
 Returns a `SimulationResult`; the last two seconds exercise the angular terms.
 """
-function run_external_forces_3d(; FloatType = Float32, dx = 0.02, simulation_time = 5.0,
-        output_interval = 0.02, visualize = true, open_log_file = true, use_graph = true,
-        save_location = joinpath(@__DIR__, "..", "output", "external_forces_3d"))
-    isfinite(simulation_time) && simulation_time > 0 || throw(ArgumentError("simulation_time must be finite and positive"))
-    isfinite(output_interval) && output_interval > 0 || throw(ArgumentError("output_interval must be finite and positive"))
-    case = external_forces_3d_geometry(; dx, FloatType)
+function run_external_forces_3d(;
+    FloatType = Float32,
+    dx = 0.02,
+    simulation_time = 5.0,
+    output_interval = 0.02,
+    visualize = true,
+    open_log_file = true,
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+    use_graph = true,
+    save_location = joinpath(@__DIR__, "..", "output", "external_forces_3d"),
+)
+    isfinite(simulation_time) && simulation_time > 0 ||
+        throw(ArgumentError("simulation_time must be finite and positive"))
+    isfinite(output_interval) && output_interval > 0 ||
+        throw(ArgumentError("output_interval must be finite and positive"))
+
+    Dimensions = 3
     T = FloatType
-    mkpath(save_location)
-    meta = SimulationMetaData{3,T,NoShifting,NoKernelOutput,NoMDBC,StoreLog}(
-        SimulationName = "ExternalForces3D", SaveLocation = save_location,
-        SimulationTime = simulation_time, OutputTimes = output_interval,
-        VisualizeInParaview = visualize, OpenLogFile = open_log_file,
-        GPUUseGraph = use_graph, GPUCellSubdivision = 1, ExportGridCells = true)
-    particles = AllocateDataStructures(case.geometry, meta)
-    logger = SimulationLogger(save_location)
-    try
-        return RunSimulation(SimGeometry = case.geometry, SimMetaData = meta, SimParticles = particles,
-            SimConstants = case.constants, SimKernel = SPHKernelInstance{3,T}(WendlandC2(); h = T(0.8sqrt(3) * dx)),
-            SimLogger = logger, SimTimeStepping = SymplecticTimeStepping(),
-            SimViscosity = ArtificialViscosity(α = 0.1), SimDensityDiffusion = LinearDensityDiffusion(),
-            SimExternalForces = case.forces)
+    case = external_forces_3d_geometry(; dx, FloatType)
+
+    SimKernel = SPHKernelInstance{Dimensions, T}(
+        WendlandC2();
+        h = T(0.8 * sqrt(3) * dx),
+    )
+
+    SimMetaData = SimulationMetaData{
+        Dimensions,
+        T,
+        NoShifting,
+        NoKernelOutput,
+        NoMDBC,
+        StoreLog,
+    }(
+        SimulationName = "ExternalForces3D",
+        SaveLocation = save_location,
+        SimulationTime = simulation_time,
+        OutputTimes = output_interval,
+        VisualizeInParaview = visualize,
+        OpenLogFile = open_log_file,
+        GPUUseGraph = use_graph,
+        GPUCellSubdivision = 1,
+        ExportGridCells = true,
+    )
+
+    SimViscosity = ArtificialViscosity(α = 0.1)
+    SimDensityDiffusion = LinearDensityDiffusion()
+
+    mkpath(SimMetaData.SaveLocation)
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(case.geometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    return try
+        RunSimulation(
+            SimGeometry = case.geometry,
+            SimMetaData = SimMetaData,
+            SimParticles = SimParticles,
+            SimConstants = case.constants,
+            SimKernel = SimKernel,
+            SimLogger = SimLogger,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimExternalForces = case.forces,
+            SimLiveViewer = SimLiveViewer,
+        )
     finally
-        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 end
 
 run_external_forces_3d(;
     save_location = length(ARGS) >= 1 ? ARGS[1] : joinpath(@__DIR__, "..", "output", "external_forces_3d"),
     dx = length(ARGS) >= 2 ? parse(Float64, ARGS[2]) : 0.02,
-    simulation_time = length(ARGS) >= 3 ? parse(Float64, ARGS[3]) : 5.0)
+    simulation_time = length(ARGS) >= 3 ? parse(Float64, ARGS[3]) : 5.0,
+)

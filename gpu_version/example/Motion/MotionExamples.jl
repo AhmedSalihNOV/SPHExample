@@ -91,47 +91,94 @@ GPU integration on a small boundary-particle set; its SimulationResult is
 returned in `simulation`. The primary `MotionXX.vtkhdf` always contains polygon
 surfaces, while optional particle output is named `MotionXX_Particles.vtkhdf`.
 """
-function run_motion_example(number; dimensions = 3, FloatType = Float32, dx = nothing,
-        simulation_time = nothing, output_interval = nothing, visualize = true,
-        open_log_file = true, simulate_particles = false, use_graph = true,
-        time_stepping = SymplecticTimeStepping(),
-        save_location = joinpath(@__DIR__,"..","..","output","Motion","Motion"*lpad(number,2,'0')))
-    case = motion_example(number;dimensions,FloatType,dx)
+function run_motion_example(
+    number;
+    dimensions = 3,
+    FloatType = Float32,
+    dx = nothing,
+    simulation_time = nothing,
+    output_interval = nothing,
+    visualize = true,
+    open_log_file = true,
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+    simulate_particles = false,
+    use_graph = true,
+    time_stepping = SymplecticTimeStepping(),
+    save_location = joinpath(@__DIR__, "..", "..", "output", "Motion", "Motion" * lpad(number, 2, '0')),
+)
+    case = motion_example(number; dimensions, FloatType, dx)
     duration = simulation_time === nothing ? case.duration : Float64(simulation_time)
     interval = output_interval === nothing ? case.output_interval : Float64(output_interval)
-    duration <= case.duration || throw(ArgumentError("simulation_time exceeds the reference case's duration $(case.duration)"))
-    times = motion_frame_times(duration,interval)
+    duration <= case.duration ||
+        throw(ArgumentError("simulation_time exceeds the reference case's duration $(case.duration)"))
+    times = motion_frame_times(duration, interval)
+
     mkpath(save_location)
-    name = "Motion"*lpad(number,2,'0')
-    geometry_path = joinpath(save_location,name*"_Geometry.vtkhdf")
-    motion_path = joinpath(save_location,name*".vtkhdf")
-    moving_parts = [part for part in case.parts if any(node -> node.group_marker == part.mk+1,case.motion.motions)]
+    name = "Motion" * lpad(number, 2, '0')
+    geometry_path = joinpath(save_location, name * "_Geometry.vtkhdf")
+    motion_path = joinpath(save_location, name * ".vtkhdf")
+    moving_parts = [part for part in case.parts if any(node -> node.group_marker == part.mk + 1, case.motion.motions)]
     transforms = NamedTuple{Tuple(part.name for part in moving_parts)}(
-        Tuple(polygon_trajectory(case.motion,part.mk) for part in moving_parts))
-    SavePolygonVTKHDF(geometry_path,case.regions)
-    SavePolygonMotionSequence(motion_path,case.regions;motions=transforms,times)
-    label_case_regions(geometry_path,case.parts)
-    label_case_regions(motion_path,case.parts)
+        Tuple(polygon_trajectory(case.motion, part.mk) for part in moving_parts),
+    )
+    SavePolygonVTKHDF(geometry_path, case.regions)
+    SavePolygonMotionSequence(motion_path, case.regions; motions = transforms, times)
+    label_case_regions(geometry_path, case.parts)
+    label_case_regions(motion_path, case.parts)
+
     simulation = nothing
     if simulate_particles
-        metadata = SimulationMetaData{3,FloatType,NoShifting,NoKernelOutput,NoMDBC,StoreLog}(
-            SimulationName=name*"_Particles",SaveLocation=save_location,
-            SimulationTime=duration,OutputTimes=interval,GPUUseGraph=use_graph,
-            GPUDoublePosition=false,GPUClipTimeStepToOutput=true,GPUCellSubdivision=1,
-            ExportGridCells=false,VisualizeInParaview=false,OpenLogFile=open_log_file)
-        particles = AllocateDataStructures(case.geometry,metadata)
-        logger = SimulationLogger(save_location)
+        SimMetaData = SimulationMetaData{
+            3,
+            FloatType,
+            NoShifting,
+            NoKernelOutput,
+            NoMDBC,
+            StoreLog,
+        }(
+            SimulationName = name * "_Particles",
+            SaveLocation = save_location,
+            SimulationTime = duration,
+            OutputTimes = interval,
+            GPUUseGraph = use_graph,
+            GPUDoublePosition = false,
+            GPUClipTimeStepToOutput = true,
+            GPUCellSubdivision = 1,
+            ExportGridCells = false,
+            VisualizeInParaview = false,
+            OpenLogFile = open_log_file,
+        )
+        SimKernel = SPHKernelInstance{3, FloatType}(
+            WendlandC2();
+            dx = FloatType(case.dx),
+        )
+        SimLogger = SimulationLogger(save_location)
+        SimParticles = AllocateDataStructures(case.geometry, SimMetaData)
+        SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
         try
-            simulation = RunSimulation(SimGeometry=case.geometry,SimMetaData=metadata,SimParticles=particles,
-                SimConstants=case.constants,SimKernel=SPHKernelInstance{3,FloatType}(WendlandC2();dx=FloatType(case.dx)),
-                SimLogger=logger,SimTimeStepping=time_stepping,SimViscosity=ZeroViscosity(),
-                SimDensityDiffusion=ZeroDensityDiffusion(),SimMotion=case.motion)
+            simulation = RunSimulation(
+                SimGeometry = case.geometry,
+                SimMetaData = SimMetaData,
+                SimParticles = SimParticles,
+                SimConstants = case.constants,
+                SimKernel = SimKernel,
+                SimLogger = SimLogger,
+                SimTimeStepping = time_stepping,
+                SimViscosity = ZeroViscosity(),
+                SimDensityDiffusion = ZeroDensityDiffusion(),
+                SimMotion = case.motion,
+                SimLiveViewer = SimLiveViewer,
+            )
         finally
-            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+            if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+                close(SimLiveViewer)
+            end
         end
     end
+
     visualize && OpenParaviewFile(motion_path)
-    return (;geometry_path,motion_path,times,case,simulation)
+    return (; geometry_path, motion_path, times, case, simulation)
 end
 
 end

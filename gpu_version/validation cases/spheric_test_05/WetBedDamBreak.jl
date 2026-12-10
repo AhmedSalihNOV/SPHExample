@@ -19,6 +19,7 @@ let
     dx = 0.002                 # Particle spacing [m] (2 mm default; 1 mm for fine resolution)
     boundary_mode = NoMDBC     # NoMDBC (default), SimpleMDBC, or UpdatedMDBC
     open_paraview = true       # Open animated dam break + Janosi experimental overlay in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     tank_length = 2.0          # Flume length [m]
     tank_height = 0.30         # Flume wall height [m]
@@ -174,6 +175,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -187,9 +189,13 @@ let
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = SymplecticTimeStepping(),
             SimMotion = GateMotion,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Extract simulated free-surface profiles at the experimental snapshot times and compare with Janosi et al. (2004).

@@ -1,26 +1,25 @@
-# DualSPHysics 5.4 examples/main/17_WaveRunup (CaseWaveRunup), drawn and run
-# with SPHExampleGPU. The measured CIEMito piston signal generates waves that
-# run up a slope covered by 98 fixed armour blocks. This is the reference's
-# three-dimensional, transversely periodic case: x/y/z remain x/y/z.
-# Including or running this file starts the simulation. Requires an NVIDIA GPU.
+# DualSPHysics 5.4 examples/main/17_WaveRunup (CaseWaveRunup): 3D wave run-up on armour blocks on the GPU.
+# Requires an NVIDIA GPU with CUDA.
 #
-#     julia --project=gpu_version -t 2,0 gpu_version/example/WaveRunup3d.jl
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/WaveRunup3d.jl
 using SPHExampleGPU
 using StaticArrays: SVector
 using LinearAlgebra: cross, dot, norm
 
 let
     Dimensions = 3
-    FloatType  = Float32
+    FloatType = Float32
 
-    dx                = 0.008
+    dx = 0.008
     still_water_level = 0.25
-    piston_face       = 0.0
-    piston_top        = 0.55
-    bed_start         = -0.5
-    bed_end           = 7.0
-    simulation_time   = 20.0
-    data_dir          = joinpath(@__DIR__, "data", "wave_runup")
+    piston_face = 0.0
+    piston_top = 0.55
+    bed_start = -0.5
+    bed_end = 7.0
+    simulation_time = 20.0
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
+    data_dir = joinpath(@__DIR__, "data", "wave_runup")
 
     # GenCase clips the 0.37 m wide case to 46 rows at y = 0:0.008:0.36.
     # Periodic faces are half a spacing outside those rows: the period is
@@ -204,29 +203,45 @@ let
 
     # h = 1.5 √3 dx, the reference's coefh = 1.5 in 3D. Match its artificial
     # viscosity (zero wall-viscosity factor) and Fourtakas inner diffusion.
-    SimKernel           = SPHKernelInstance{Dimensions, FloatType}(WendlandC2(); h = FloatType(1.5 * sqrt(3) * dx))
-    SimViscosity        = ArtificialViscosity(boundary_factor = 0)
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        h = FloatType(1.5 * sqrt(3) * dx),
+    )
+    SimViscosity = ArtificialViscosity(boundary_factor = 0)
     SimDensityDiffusion = FourtakasDensityDiffusion()
 
     mkpath(SimMetaData.SaveLocation)
-
-    SimLogger    = SimulationLogger(SimMetaData.SaveLocation)
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
-
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
-    SavePolygonVTKHDF(joinpath(SimMetaData.SaveLocation, "WaveRunup3D_Geometry.vtkhdf"), (; tank, slope, blocks, piston, water))
-
-    RunSimulation(
-        SimGeometry         = SimulationGeometry,
-        SimMetaData         = SimMetaData,
-        SimConstants        = SimConstants,
-        SimLogger           = SimLogger,
-        SimParticles        = SimParticles,
-        SimKernel           = SimKernel,
-        SimViscosity        = SimViscosity,
-        SimDensityDiffusion = SimDensityDiffusion,
-        SimTimeStepping     = SymplecticTimeStepping(),
-        SimMotion           = PistonMotion,
-        SimMeasurements     = WaveGauges,
+    SavePolygonVTKHDF(
+        joinpath(SimMetaData.SaveLocation, "WaveRunup3D_Geometry.vtkhdf"),
+        (; tank, slope, blocks, piston, water),
     )
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimKernel = SimKernel,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimMotion = PistonMotion,
+            SimMeasurements = WaveGauges,
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
+    return SimParticles
 end

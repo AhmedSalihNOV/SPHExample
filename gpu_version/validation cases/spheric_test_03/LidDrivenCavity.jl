@@ -20,6 +20,7 @@ let
     N = 100                    # Fluid particles per side (SPHERIC Test 03 uses 50, 70, or 100)
     boundary_mode = SimpleMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC
     open_paraview = true       # Open animated cavity + Ghia (1982) centerline charts in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     L = 1.0
     U_lid = 1.0
@@ -121,6 +122,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -134,9 +136,13 @@ let
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = RK4TimeStepping(),
             SimMeasurements = SimMeasurements,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Extract steady-state centerline velocity profiles and kinetic energy history.

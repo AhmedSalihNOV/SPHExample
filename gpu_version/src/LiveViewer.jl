@@ -7,18 +7,27 @@ using Printf
 using Dates
 using StaticArrays
 using CUDA
+using HDF5
 using StructArrays: StructArray
 
 using ..SimulationGeometry: ParticleType, Fluid, Fixed, Moving, Floating, Frozen, SPHGeometry
 using ..SimulationMetaDataConfiguration: SimulationMetaData, ClonedPressureBoundary, position_float_type, host_position_float_type
 using ..SimulationConstantsConfiguration: SimulationConstants
 using ..SPHKernels: SPHKernelInstance
+using ..SPHMeasurements: MeasurementWriter
 using ..SimulationLoggerConfiguration: gpu_memory_bytes
 using ..GPUCellGrid: decode_occupied_cells!, gpu_occupied_cells_valid, occupied_cells_host
 using ..DampingZones: DampingZone, DampingBox, DampingCylinder, UniformFlowZone
 using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 
-export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_viewer_stats
+export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_viewer_stats,
+       enable_live_viewer!, disable_live_viewer!, default_live_viewer, open_vtkhdf_viewer,
+       launch_case_builder
+
+const MAX_JSON_BODY_BYTES     = 32 * 1024 * 1024 # 32 MiB
+const BUILDER_REQUEST_HANDLER = Ref{Any}(nothing)
+
+abstract type AbstractVTKHDFSession end
 
 # ------------------------------------------------------------------------------
 # Binary wire protocol constants (little-endian, 16-byte aligned for WebGPU)
@@ -165,6 +174,107 @@ end
 function _json_extract_string(msg::AbstractString, key::AbstractString)
     m = match(Regex("\"" * key * "\"\\s*:\\s*\"([^\"]*)\""), msg)
     return m === nothing ? nothing : String(m.captures[1])
+end
+
+function _json_extract_string_unescaped(msg::AbstractString, key::AbstractString)
+    pat = Regex("\"" * key * "\"\\s*:\\s*\"")
+    m = match(pat, msg)
+    m === nothing && return nothing
+    pos = nextind(msg, m.offset + ncodeunits(m.match) - 1)
+    io = IOBuffer()
+    escaped = false
+    n_end = lastindex(msg)
+    while pos <= n_end
+        c = msg[pos]
+        if escaped
+            if c == '"'
+                write(io, '"')
+            elseif c == '\\'
+                write(io, '\\')
+            elseif c == '/'
+                write(io, '/')
+            elseif c == 'n'
+                write(io, '\n')
+            elseif c == 'r'
+                write(io, '\r')
+            elseif c == 't'
+                write(io, '\t')
+            elseif c == 'b'
+                write(io, '\b')
+            elseif c == 'f'
+                write(io, '\f')
+            elseif c == 'u'
+                hex_chars = Char[]
+                p2 = pos
+                for _ in 1:4
+                    p2 = nextind(msg, p2)
+                    p2 <= n_end || break
+                    push!(hex_chars, msg[p2])
+                end
+                if length(hex_chars) == 4
+                    cp = tryparse(UInt32, String(hex_chars); base = 16)
+                    cp === nothing || write(io, Char(cp))
+                    pos = p2
+                end
+            else
+                write(io, c)
+            end
+            escaped = false
+        elseif c == '\\'
+            escaped = true
+        elseif c == '"'
+            return String(take!(io))
+        else
+            write(io, c)
+        end
+        pos = nextind(msg, pos)
+    end
+    return nothing
+end
+
+function _url_decode(s::AbstractString)::String
+    bytes = UInt8[]
+    cu = codeunits(String(s))
+    i = 1
+    n = length(cu)
+    while i <= n
+        b = cu[i]
+        if b == UInt8('+')
+            push!(bytes, UInt8(' '))
+            i += 1
+        elseif b == UInt8('%') && i + 2 <= n
+            hi = tryparse(UInt8, String(cu[i+1:i+2]); base = 16)
+            if hi !== nothing
+                push!(bytes, hi)
+                i += 3
+            else
+                push!(bytes, b)
+                i += 1
+            end
+        else
+            push!(bytes, b)
+            i += 1
+        end
+    end
+    return String(bytes)
+end
+
+function _parse_query(target::AbstractString)::Dict{String, String}
+    q = Dict{String, String}()
+    qidx = findfirst('?', target)
+    qidx === nothing && return q
+    qs = SubString(target, nextind(target, qidx))
+    for part in split(qs, '&'; keepempty = false)
+        eq = findfirst('=', part)
+        if eq === nothing
+            q[_url_decode(part)] = ""
+        else
+            k = _url_decode(SubString(part, firstindex(part), prevind(part, eq)))
+            val = _url_decode(SubString(part, nextind(part, eq)))
+            q[k] = val
+        end
+    end
+    return q
 end
 
 function _json_extract_bool(msg::AbstractString, key::AbstractString)
@@ -337,6 +447,7 @@ mutable struct LiveViewer
     keep_alive::Bool
     title::Union{Nothing, String}
     web_root::String
+    open_path::String
 
     # Server lifecycle
     server::Union{Nothing, Sockets.TCPServer}
@@ -378,6 +489,22 @@ mutable struct LiveViewer
     pending_text_msgs::Vector{String}
     pending_telemetry::Union{Nothing, String}
 
+    # Measurement points & full-simulation history (protected by msg_lock)
+    cached_measurements_config::Any
+    measurement_times::Vector{Float64}
+    measurement_sampled::Vector{Bool}
+    measurement_pressure::Vector{Vector{Float64}}
+    measurement_pressure_locs::Vector{Vector{NTuple{3, Float64}}}
+    measurement_velocity::Vector{Vector{NTuple{3, Float64}}}
+    measurement_velocity_locs::Vector{Vector{NTuple{3, Float64}}}
+    measurement_water_column::Vector{Vector{Float64}}
+    measurement_water_column_locs::Vector{Vector{NTuple{3, Float64}}}
+    measurement_free_surface::Vector{Vector{Float64}}
+
+    # VTKHDF replay sessions
+    vtkhdf_lock::ReentrantLock
+    vtkhdf_sessions::Dict{String, AbstractVTKHDFSession}
+
     # Wakeup signaling for broadcaster task (non-blocking)
     wake_pending::Threads.Atomic{Bool}
     wake_channel::Channel{Nothing}
@@ -415,16 +542,18 @@ function LiveViewer(;
     auto_start::Bool = true,
     title::Union{Nothing, AbstractString} = nothing,
     web_root::AbstractString = WEB_ROOT,
+    open_path::AbstractString = "/",
 )
     port >= 0 || throw(ArgumentError("port must be nonnegative, got $port"))
     fps = Float64(max_fps)
     (isfinite(fps) && fps > 0.0) || throw(ArgumentError("max_fps must be finite and positive, got $max_fps"))
     max_particles >= 0 || throw(ArgumentError("max_particles must be nonnegative, got $max_particles"))
     min_ns = UInt64(max(1, round(Int64, 1e9 / fps)))
+    norm_open = isempty(open_path) ? "/" : (startswith(open_path, "/") ? String(open_path) : "/" * String(open_path))
 
     viewer = LiveViewer(
         String(host), Int(port), 0, fps, Int(max_particles), open_browser, keep_alive,
-        title === nothing ? nothing : String(title), String(web_root),
+        title === nothing ? nothing : String(title), String(web_root), norm_open,
         nothing, nothing, nothing, Threads.Atomic{Bool}(false), false, time_ns(),
         ReentrantLock(), LiveClient[], 1,
         Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0),
@@ -434,6 +563,12 @@ function LiveViewer(;
         1, 2, 3, 0, 0, 0,
         Threads.Atomic{UInt64}(0), Threads.Atomic{UInt64}(0),
         ReentrantLock(), "idle", nothing, nothing, nothing, String[], nothing,
+        nothing, Float64[], Bool[],
+        Vector{Float64}[], Vector{NTuple{3, Float64}}[],
+        Vector{NTuple{3, Float64}}[], Vector{NTuple{3, Float64}}[],
+        Vector{Float64}[], Vector{NTuple{3, Float64}}[],
+        Vector{Float64}[],
+        ReentrantLock(), Dict{String, AbstractVTKHDFSession}(),
         Threads.Atomic{Bool}(false), Channel{Nothing}(1),
         CartesianIndex{2}[], CartesianIndex{3}[],
         Set{CartesianIndex{2}}(), Set{CartesianIndex{3}}(),
@@ -547,10 +682,11 @@ function start_live_viewer!(v::LiveViewer)
     v.broadcast_task = _spawn_viewer_task(() -> _broadcaster_loop!(v))
     v.accept_task = _spawn_viewer_task(() -> _accept_loop!(v, server))
     url = live_viewer_url(v)
-    @info "SPHExampleGPU WebGPU LiveViewer listening at $(url)"
+    open_url = v.open_path == "/" ? url : (rstrip(url, '/') * v.open_path)
+    @info "SPHExampleGPU WebGPU LiveViewer listening at $(open_url)"
     if v.open_browser && !v.browser_opened
         v.browser_opened = true
-        _open_browser_url(url)
+        _open_browser_url(open_url)
     end
     return v
 end
@@ -598,7 +734,80 @@ function stop_live_viewer!(v::LiveViewer)
             end
         end
     end
+    _close_all_vtkhdf_sessions!(v)
     return v
+end
+
+# ------------------------------------------------------------------------------
+# Global default viewer & ENV["SPH_LIVE_VIEWER"] universal auto-activation
+# ------------------------------------------------------------------------------
+const _DEFAULT_VIEWER_LOCK = ReentrantLock()
+const _DEFAULT_VIEWER      = Ref{Union{Nothing, LiveViewer}}(nothing)
+
+"""
+    default_live_viewer() -> Union{Nothing, LiveViewer}
+
+Return the active global default `LiveViewer` set by `enable_live_viewer!` or
+`ENV["SPH_LIVE_VIEWER"]`, or `nothing` if none is running.
+"""
+function default_live_viewer()::Union{Nothing, LiveViewer}
+    return lock(_DEFAULT_VIEWER_LOCK) do
+        v = _DEFAULT_VIEWER[]
+        (v !== nothing && isopen(v)) ? v : nothing
+    end
+end
+
+"""
+    enable_live_viewer!(; kwargs...) -> LiveViewer
+
+Start (or return the already-running) global default `LiveViewer` used
+automatically by all subsequent `RunSimulation` calls unless an explicit
+`SimLiveViewer` is supplied.
+"""
+function enable_live_viewer!(; kwargs...)::LiveViewer
+    return lock(_DEFAULT_VIEWER_LOCK) do
+        v = _DEFAULT_VIEWER[]
+        if v !== nothing && isopen(v)
+            return v
+        end
+        v = LiveViewer(; kwargs...)
+        _DEFAULT_VIEWER[] = v
+        return v
+    end
+end
+
+"""
+    disable_live_viewer!()
+
+Stop and clear the global default `LiveViewer`.
+"""
+function disable_live_viewer!()
+    v = lock(_DEFAULT_VIEWER_LOCK) do
+        old = _DEFAULT_VIEWER[]
+        _DEFAULT_VIEWER[] = nothing
+        old
+    end
+    v === nothing || stop_live_viewer!(v)
+    return nothing
+end
+
+function resolve_live_viewer(explicit::Union{Nothing, LiveViewer})::Union{Nothing, LiveViewer}
+    explicit !== nothing && return explicit
+    return lock(_DEFAULT_VIEWER_LOCK) do
+        v = _DEFAULT_VIEWER[]
+        if v !== nothing && isopen(v)
+            return v
+        end
+        flag = lowercase(strip(get(ENV, "SPH_LIVE_VIEWER", "false")))
+        if flag in ("1", "true", "yes")
+            open_browser = lowercase(strip(get(ENV, "SPH_LIVE_OPEN", "true"))) != "false"
+            port = something(tryparse(Int, strip(get(ENV, "SPH_LIVE_PORT", "8088"))), 8088)
+            v = LiveViewer(; open_browser = open_browser, keep_alive = true, port = port)
+            _DEFAULT_VIEWER[] = v
+            return v
+        end
+        return nothing
+    end
 end
 
 # ------------------------------------------------------------------------------
@@ -615,20 +824,37 @@ const MIME_TYPES = Dict{String, String}(
     ".ico"  => "image/x-icon",
 )
 
-function _http_response(sock::TCPSocket, status::String, content_type::String, body::AbstractVector{UInt8})
+function _http_response(sock::TCPSocket, status::String, content_type::String, body::AbstractVector{UInt8}; head_only::Bool = false)
     header = "HTTP/1.1 $(status)\r\n" *
              "Content-Type: $(content_type)\r\n" *
              "Content-Length: $(length(body))\r\n" *
              "Cache-Control: no-cache, no-store, must-revalidate\r\n" *
              "Access-Control-Allow-Origin: *\r\n" *
+             "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n" *
+             "Access-Control-Allow-Headers: Content-Type\r\n" *
              "Connection: close\r\n\r\n"
     write(sock, header)
-    isempty(body) || write(sock, body)
+    (!head_only && !isempty(body)) && write(sock, body)
     return nothing
 end
 
-_http_response(sock::TCPSocket, status::String, content_type::String, body::String) =
-    _http_response(sock, status, content_type, Vector{UInt8}(codeunits(body)))
+_http_response(sock::TCPSocket, status::String, content_type::String, body::String; head_only::Bool = false) =
+    _http_response(sock, status, content_type, Vector{UInt8}(codeunits(body)); head_only = head_only)
+
+_http_json_error(sock::TCPSocket, status::String, message::AbstractString) =
+    _http_response(sock, status, "application/json; charset=utf-8", to_json((; error = String(message))))
+
+function _read_http_body(sock::TCPSocket, headers::Dict{String, String}, max_bytes::Int)
+    cl_str = strip(get(headers, "content-length", ""))
+    isempty(cl_str) && return (:ok, UInt8[])
+    cl = tryparse(Int64, cl_str)
+    (cl === nothing || cl < 0) && return (:bad, UInt8[])
+    cl > Int64(max_bytes) && return (:too_large, UInt8[])
+    cl == 0 && return (:ok, UInt8[])
+    buf = Vector{UInt8}(undef, Int(cl))
+    _read_exact!(sock, buf, Int(cl)) || return (:bad, UInt8[])
+    return (:ok, buf)
+end
 
 function _serve_static(v::LiveViewer, sock::TCPSocket, target::String)
     path_only = first(split(target, '?'))
@@ -794,10 +1020,12 @@ function _handle_websocket!(v::LiveViewer, sock::TCPSocket, headers::Dict{String
         ))
         _send_client_text!(v, client, hello)
 
-        init_json, telem_json, end_json = lock(v.msg_lock) do
-            (v.cached_init_json, v.cached_telemetry_json, v.cached_end_json)
+        init_json, meas_hist_json, telem_json, end_json = lock(v.msg_lock) do
+            hist = isempty(v.measurement_times) ? nothing : _build_measurement_history_json_unlocked(v)
+            (v.cached_init_json, hist, v.cached_telemetry_json, v.cached_end_json)
         end
         init_json === nothing || _send_client_text!(v, client, init_json)
+        meas_hist_json === nothing || _send_client_text!(v, client, meas_hist_json)
         telem_json === nothing || _send_client_text!(v, client, telem_json)
 
         # Send latest cached binary frame if one exists
@@ -859,18 +1087,72 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
         end
 
         upgrade = lowercase(get(headers, "upgrade", ""))
-        path_only = first(split(target, '?'))
+        path_only = String(first(split(target, '?')))
         if path_only == "/ws" && upgrade == "websocket"
             is_ws = true
             _handle_websocket!(v, sock, headers)
             return nothing
         end
 
-        if method != "GET" && method != "HEAD"
+        if method == "OPTIONS"
+            _http_response(sock, "204 No Content", "text/plain; charset=utf-8", UInt8[])
+            return nothing
+        end
+
+        if startswith(path_only, "/api/builder/")
+            handler = BUILDER_REQUEST_HANDLER[]
+            if handler === nothing
+                _http_json_error(sock, "501 Not Implemented", "Case builder handler is not registered")
+                return nothing
+            end
+            body_status, body_bytes = if method in ("POST", "PUT", "PATCH", "DELETE")
+                _read_http_body(sock, headers, MAX_JSON_BODY_BYTES)
+            else
+                (:ok, UInt8[])
+            end
+            if body_status === :too_large
+                _http_json_error(sock, "413 Payload Too Large", "Request body exceeds 32 MiB limit")
+                return nothing
+            elseif body_status !== :ok
+                _http_json_error(sock, "400 Bad Request", "Invalid request body")
+                return nothing
+            end
+            Base.invokelatest(handler, v, String(method), target, headers, body_bytes, sock)
+            return nothing
+        end
+
+        if method == "POST"
+            if path_only == "/api/vtkhdf/upload"
+                _handle_vtkhdf_upload!(v, target, headers, sock)
+                return nothing
+            elseif path_only == "/api/vtkhdf/open"
+                body_status, body_bytes = _read_http_body(sock, headers, MAX_JSON_BODY_BYTES)
+                if body_status === :too_large
+                    _http_json_error(sock, "413 Payload Too Large", "Request body exceeds 32 MiB limit")
+                elseif body_status !== :ok
+                    _http_json_error(sock, "400 Bad Request", "Invalid request body")
+                else
+                    _handle_vtkhdf_open!(v, body_bytes, sock)
+                end
+                return nothing
+            else
+                _http_json_error(sock, "404 Not Found", "Unknown POST route: $(path_only)")
+                return nothing
+            end
+        elseif method == "DELETE"
+            if path_only == "/api/vtkhdf/session"
+                _handle_vtkhdf_delete!(v, target, sock)
+                return nothing
+            else
+                _http_json_error(sock, "404 Not Found", "Unknown DELETE route: $(path_only)")
+                return nothing
+            end
+        elseif method != "GET" && method != "HEAD"
             _http_response(sock, "405 Method Not Allowed", "text/plain; charset=utf-8", "Method Not Allowed")
             return nothing
         end
 
+        head_only = (method == "HEAD")
         if path_only == "/api/status"
             body = to_json((;
                 running = v.running[],
@@ -886,7 +1168,16 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
                 bytesSent = v.bytes_sent[],
                 uptimeSeconds = (time_ns() - v.started_ns) / 1e9,
             ))
-            _http_response(sock, "200 OK", "application/json; charset=utf-8", body)
+            _http_response(sock, "200 OK", "application/json; charset=utf-8", body; head_only = head_only)
+        elseif path_only == "/api/measurements"
+            body = _build_measurement_history_json(v)
+            _http_response(sock, "200 OK", "application/json; charset=utf-8", body; head_only = head_only)
+        elseif path_only == "/api/vtkhdf/list"
+            _handle_vtkhdf_list!(v, sock)
+        elseif path_only == "/api/vtkhdf/session"
+            _handle_vtkhdf_get_session!(v, target, sock)
+        elseif path_only == "/api/vtkhdf/frame"
+            _handle_vtkhdf_frame!(v, target, sock)
         else
             _serve_static(v, sock, target)
         end
@@ -1054,8 +1345,9 @@ end
     return nothing
 end
 
-@inline function _pack_header!(
+@inline function _pack_header_at!(
     buf::Vector{UInt8},
+    base::Int,
     dimensions::Int,
     frame_index::Int,
     iteration::Int,
@@ -1073,7 +1365,6 @@ end
     max_speed::Float32,
     flags::UInt32,
 )
-    base = WS_MAX_HEADER_BYTES + 1
     _write_le!(buf, base + 0,  SPHV_MAGIC)
     _write_le!(buf, base + 4,  SPHV_VERSION)
     _write_le!(buf, base + 6,  UInt16(dimensions))
@@ -1099,8 +1390,38 @@ end
     return nothing
 end
 
+@inline function _pack_header!(
+    buf::Vector{UInt8},
+    dimensions::Int,
+    frame_index::Int,
+    iteration::Int,
+    particle_count::Int,
+    total_particles::Int,
+    stride::Int,
+    field_mask::UInt32,
+    sim_time::Float64,
+    dt::Float64,
+    wall_time::Float64,
+    grid_cell_count::Int,
+    cell_edge::Float32,
+    bmin::NTuple{3, Float32},
+    bmax::NTuple{3, Float32},
+    max_speed::Float32,
+    flags::UInt32,
+)
+    return _pack_header_at!(
+        buf, WS_MAX_HEADER_BYTES + 1,
+        dimensions, frame_index, iteration, particle_count, total_particles,
+        stride, field_mask, sim_time, dt, wall_time, grid_cell_count, cell_edge,
+        bmin, bmax, max_speed, flags,
+    )
+end
+
 # Specialized typed inner packing loop: zero allocations, computes bbox and maxSpeed
 # in the exact same linear pass over L2/L3-hot downloaded arrays.
+# Ignores non-finite coordinates and Frozen particles (type 5) for bounds when any
+# active finite particles exist, so OpenBoundaries / fixed-grid sentinels cannot
+# blow up camera bounds.
 function _pack_particles_typed!(
     buf::Vector{UInt8},
     positions::AbstractVector{SVector{D, TP}},
@@ -1123,6 +1444,10 @@ function _pack_particles_typed!(
 
     min_x = typemax(Float32); min_y = typemax(Float32); min_z = D == 3 ? typemax(Float32) : 0.0f0
     max_x = -typemax(Float32); max_y = -typemax(Float32); max_z = D == 3 ? -typemax(Float32) : 0.0f0
+    fmin_x = typemax(Float32); fmin_y = typemax(Float32); fmin_z = D == 3 ? typemax(Float32) : 0.0f0
+    fmax_x = -typemax(Float32); fmax_y = -typemax(Float32); fmax_z = D == 3 ? -typemax(Float32) : 0.0f0
+    has_active = false
+    has_frozen = false
     max_v2 = 0.0f0
 
     start_byte = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + 1
@@ -1140,13 +1465,32 @@ function _pack_particles_typed!(
                 py = Float32(p[2])
                 pz = D == 3 ? Float32(p[3]) : 0.0f0
             end
-            if px < min_x; min_x = px; end
-            if px > max_x; max_x = px; end
-            if py < min_y; min_y = py; end
-            if py > max_y; max_y = py; end
-            if D == 3
-                if pz < min_z; min_z = pz; end
-                if pz > max_z; max_z = pz; end
+
+            tcode = has_type ? UInt32(UInt8(types[idx])) : UInt32(1)
+            gcode = has_group ? (UInt32(groups[idx]) & UInt32(0xffff)) : UInt32(0)
+
+            if isfinite(px) && isfinite(py) && isfinite(pz)
+                if tcode != UInt32(5)
+                    has_active = true
+                    if px < min_x; min_x = px; end
+                    if px > max_x; max_x = px; end
+                    if py < min_y; min_y = py; end
+                    if py > max_y; max_y = py; end
+                    if D == 3
+                        if pz < min_z; min_z = pz; end
+                        if pz > max_z; max_z = pz; end
+                    end
+                else
+                    has_frozen = true
+                    if px < fmin_x; fmin_x = px; end
+                    if px > fmax_x; fmax_x = px; end
+                    if py < fmin_y; fmin_y = py; end
+                    if py > fmax_y; fmax_y = py; end
+                    if D == 3
+                        if pz < fmin_z; fmin_z = pz; end
+                        if pz > fmax_z; fmax_z = pz; end
+                    end
+                end
             end
 
             if has_vel
@@ -1155,23 +1499,25 @@ function _pack_particles_typed!(
                 vy = Float32(v[2])
                 vz = D == 3 ? Float32(v[3]) : 0.0f0
                 v2 = vx * vx + vy * vy + vz * vz
-                if v2 > max_v2; max_v2 = v2; end
+                if isfinite(v2) && tcode != UInt32(5) && v2 > max_v2
+                    max_v2 = v2
+                end
             else
                 vx = 0.0f0; vy = 0.0f0; vz = 0.0f0
             end
             rho = has_rho ? Float32(densities[idx]) : 1000.0f0
-            tcode = has_type ? UInt32(UInt8(types[idx])) : UInt32(1)
-            gcode = has_group ? (UInt32(groups[idx]) & UInt32(0xffff)) : UInt32(0)
             meta = (tcode & UInt32(0xff)) | (gcode << 8)
             unsafe_store!(dst, LiveParticleRecord(px, py, pz, rho, vx, vy, vz, meta), out_i)
             idx += stride
         end
     end
-    if out_count == 0
-        min_x = 0.0f0; min_y = 0.0f0; min_z = 0.0f0
-        max_x = 0.0f0; max_y = 0.0f0; max_z = 0.0f0
+    if has_active
+        return (min_x, min_y, min_z), (max_x, max_y, max_z), sqrt(max_v2)
+    elseif has_frozen
+        return (fmin_x, fmin_y, fmin_z), (fmax_x, fmax_y, fmax_z), sqrt(max_v2)
+    else
+        return (0.0f0, 0.0f0, 0.0f0), (0.0f0, 0.0f0, 0.0f0), sqrt(max_v2)
     end
-    return (min_x, min_y, min_z), (max_x, max_y, max_z), sqrt(max_v2)
 end
 
 function _pack_grid_cells_typed!(
@@ -1227,10 +1573,11 @@ function _serialize_damping(damping, D::Int)
         if z isa DampingBox
             push!(out, (;
                 id = idx, kind = "box",
-                minPoint = [Float64(z.minimum_min[k]) for k in 1:D],
+                minPoint = [Float64(z.maximum_min[k]) for k in 1:D],
                 maxPoint = [Float64(z.maximum_max[k]) for k in 1:D],
-                innerMin = [Float64(z.minimum_max[k]) for k in 1:D],
-                innerMax = [Float64(z.maximum_min[k]) for k in 1:D],
+                innerMin = [Float64(z.minimum_min[k]) for k in 1:D],
+                innerMax = [Float64(z.minimum_max[k]) for k in 1:D],
+                overlimit = Float64(z.overlimit),
                 rate = Float64(z.rate),
             ))
         elseif z isa UniformFlowZone
@@ -1239,6 +1586,7 @@ function _serialize_damping(damping, D::Int)
                 minPoint = [Float64(z.lower[k]) for k in 1:D],
                 maxPoint = [Float64(z.upper[k]) for k in 1:D],
                 direction = [Float64(z.direction[k]) for k in 1:D],
+                axis = Int(z.axis),
             ))
         elseif z isa DampingZone
             push!(out, (;
@@ -1256,6 +1604,7 @@ function _serialize_damping(damping, D::Int)
                 direction = [Float64(z.axis_direction[k]) for k in 1:3],
                 radiusMin = Float64(z.radius_min),
                 radiusMax = Float64(z.radius_max),
+                overlimit = Float64(z.overlimit),
                 rate = Float64(z.rate),
             ))
         end
@@ -1269,19 +1618,226 @@ function _serialize_periodicity(p, D::Int)
         return (;
             kind = "axis",
             axis = Int(p.axis),
-            min = Float64(p.min),
-            max = Float64(p.max),
-            shift = [Float64(p.shift[k]) for k in 1:D],
+            min = Float64(p.lower),
+            max = Float64(p.upper),
+            shift = [d == Int(p.axis) ? 0.0 : Float64(p.translation[d]) for d in 1:D],
         )
     elseif p isa PeriodicBox
         return (;
             kind = "box",
-            axes = [Int(a) for a in p.axes],
-            min = [Float64(x) for x in p.min],
-            max = [Float64(x) for x in p.max],
+            min = [Float64(p.lower[d]) for d in 1:D],
+            max = [Float64(p.upper[d]) for d in 1:D],
+            lengths = [Float64(p.lengths[d]) for d in 1:D],
         )
     end
     return (; kind = string(typeof(p)))
+end
+
+function _serialize_grid_dims(gd)::Vector{Int}
+    gd === nothing && return Int[]
+    if gd isa NamedTuple
+        vals = values(gd)
+        isempty(vals) && return Int[]
+        return _serialize_grid_dims(first(vals))
+    elseif gd isa Tuple
+        isempty(gd) && return Int[]
+        if first(gd) isa Integer
+            return Int[Int(x) for x in gd]
+        else
+            return _serialize_grid_dims(first(gd))
+        end
+    elseif gd isa AbstractVector
+        isempty(gd) && return Int[]
+        if first(gd) isa Integer
+            return Int[Int(x) for x in gd]
+        else
+            return _serialize_grid_dims(first(gd))
+        end
+    end
+    return Int[]
+end
+
+# ------------------------------------------------------------------------------
+# Measurements configuration & full-simulation history streaming
+# ------------------------------------------------------------------------------
+function _serialize_measurements_config(@nospecialize(writer))
+    writer === nothing && return nothing
+    plan = writer.plan
+    D = plan.dimension
+    p_probes = [
+        (;
+            name = plan.pressure_names[i],
+            location = [Float64(plan.pressure_locations[1, i]),
+                        Float64(plan.pressure_locations[2, i]),
+                        D == 3 ? Float64(plan.pressure_locations[3, i]) : 0.0],
+            moving = plan.pressure_trajectories[i] !== nothing,
+        ) for i in eachindex(plan.pressure_names)
+    ]
+    v_probes = [
+        (;
+            name = plan.velocity_names[i],
+            location = [Float64(plan.velocity_locations[1, i]),
+                        Float64(plan.velocity_locations[2, i]),
+                        D == 3 ? Float64(plan.velocity_locations[3, i]) : 0.0],
+            moving = plan.velocity_trajectories[i] !== nothing,
+        ) for i in eachindex(plan.velocity_names)
+    ]
+    wc_probes = [
+        (;
+            name = plan.column_names[i],
+            location = [Float64(plan.column_locations[1, i]),
+                        Float64(plan.column_locations[2, i]),
+                        D == 3 ? Float64(plan.column_locations[3, i]) : 0.0],
+            radius = Float64(plan.column_radii[i]),
+        ) for i in eachindex(plan.column_names)
+    ]
+    fs = if isempty(plan.surface_axes)
+        nothing
+    else
+        n_bins = size(plan.surface_locations, 2)
+        locs = Vector{Vector{Float64}}(undef, n_bins)
+        for i in 1:n_bins
+            pt = [0.0, 0.0, 0.0]
+            for axis in 1:D
+                if axis == plan.vertical_axis
+                    pt[axis] = Float64(plan.surface_lower[axis])
+                else
+                    h_idx = findfirst(==(axis), plan.surface_axes)
+                    pt[axis] = Float64(plan.surface_locations[h_idx, i])
+                end
+            end
+            locs[i] = pt
+        end
+        (;
+            lower = collect(Float64, plan.surface_lower),
+            upper = collect(Float64, plan.surface_upper),
+            spacing = Float64(plan.surface_spacing),
+            shape = collect(Int, plan.surface_shape),
+            axes = collect(Int, plan.surface_axes),
+            locations = locs,
+        )
+    end
+    return (;
+        verticalAxis = Int(plan.vertical_axis),
+        sampleEvery = Int(plan.sample_every),
+        pressureProbes = p_probes,
+        velocityProbes = v_probes,
+        waterColumnProbes = wc_probes,
+        freeSurface = fs,
+    )
+end
+
+function _reset_measurement_history_unlocked!(v::LiveViewer, cfg)
+    v.cached_measurements_config = cfg
+    empty!(v.measurement_times)
+    empty!(v.measurement_sampled)
+    empty!(v.measurement_pressure)
+    empty!(v.measurement_pressure_locs)
+    empty!(v.measurement_velocity)
+    empty!(v.measurement_velocity_locs)
+    empty!(v.measurement_water_column)
+    empty!(v.measurement_water_column_locs)
+    empty!(v.measurement_free_surface)
+    return nothing
+end
+
+function _build_measurement_history_json_unlocked(v::LiveViewer)::String
+    payload = (;
+        type = "measurement_history",
+        config = v.cached_measurements_config,
+        times = v.measurement_times,
+        sampled = v.measurement_sampled,
+        pressure = isempty(v.measurement_pressure) ? nothing : v.measurement_pressure,
+        pressureLocations = isempty(v.measurement_pressure_locs) ? nothing : v.measurement_pressure_locs,
+        velocity = isempty(v.measurement_velocity) ? nothing : v.measurement_velocity,
+        velocityLocations = isempty(v.measurement_velocity_locs) ? nothing : v.measurement_velocity_locs,
+        waterColumn = isempty(v.measurement_water_column) ? nothing : v.measurement_water_column,
+        waterColumnLocations = isempty(v.measurement_water_column_locs) ? nothing : v.measurement_water_column_locs,
+        freeSurface = isempty(v.measurement_free_surface) ? nothing : v.measurement_free_surface,
+    )
+    return to_json(payload)
+end
+
+function _build_measurement_history_json(v::LiveViewer)::String
+    return lock(v.msg_lock) do
+        _build_measurement_history_json_unlocked(v)
+    end
+end
+
+@noinline function publish_measurement_sample!(v::LiveViewer, time::Float64, @nospecialize(writer))
+    (v.running[] && writer !== nothing) || return nothing
+    plan = writer.plan
+    sampled = mod(writer.output_frames_seen - 1, plan.sample_every) == 0
+    sample_time = Float64(writer.last_sample_time)
+
+    p_vals = writer.pressure === nothing ? nothing : copy(writer.pressure_values)
+    p_locs = if writer.pressure === nothing
+        nothing
+    else
+        pts = writer.pressure.points
+        NTuple{3, Float64}[(Float64(pts[1, i]), Float64(pts[2, i]), Float64(pts[3, i])) for i in 1:size(pts, 2)]
+    end
+
+    v_vals = if writer.velocity === nothing
+        nothing
+    else
+        vm = writer.velocity_values
+        NTuple{3, Float64}[(Float64(vm[1, i]), Float64(vm[2, i]), Float64(vm[3, i])) for i in 1:size(vm, 2)]
+    end
+    v_locs = if writer.velocity === nothing
+        nothing
+    else
+        pts = writer.velocity.points
+        NTuple{3, Float64}[(Float64(pts[1, i]), Float64(pts[2, i]), Float64(pts[3, i])) for i in 1:size(pts, 2)]
+    end
+
+    wc_vals = writer.column_height === nothing ? nothing : copy(writer.column_values)
+    wc_locs = if writer.column_height === nothing
+        nothing
+    else
+        pts = writer.column_height.points
+        NTuple{3, Float64}[(Float64(pts[1, i]), Float64(pts[2, i]), Float64(pts[3, i])) for i in 1:size(pts, 2)]
+    end
+
+    fs_vals = writer.surface_height === nothing ? nothing : copy(writer.surface_values)
+
+    should_wake = false
+    lock(v.msg_lock) do
+        if v.cached_measurements_config === nothing
+            v.cached_measurements_config = _serialize_measurements_config(writer)
+        end
+        push!(v.measurement_times, Float64(time))
+        push!(v.measurement_sampled, sampled)
+        p_vals === nothing || push!(v.measurement_pressure, p_vals)
+        p_locs === nothing || push!(v.measurement_pressure_locs, p_locs)
+        v_vals === nothing || push!(v.measurement_velocity, v_vals)
+        v_locs === nothing || push!(v.measurement_velocity_locs, v_locs)
+        wc_vals === nothing || push!(v.measurement_water_column, wc_vals)
+        wc_locs === nothing || push!(v.measurement_water_column_locs, wc_locs)
+        fs_vals === nothing || push!(v.measurement_free_surface, fs_vals)
+
+        if v.client_count[] > 0
+            sample_idx = length(v.measurement_times) - 1
+            msg = to_json((;
+                type = "measurement_sample",
+                index = sample_idx,
+                time = Float64(time),
+                sampled = sampled,
+                sampleTime = sample_time,
+                pressure = p_vals,
+                pressureLocations = p_locs,
+                velocity = v_vals,
+                velocityLocations = v_locs,
+                waterColumn = wc_vals,
+                waterColumnLocations = wc_locs,
+                freeSurface = fs_vals,
+            ))
+            push!(v.pending_text_msgs, msg)
+            should_wake = true
+        end
+    end
+    should_wake && _wake_broadcaster!(v)
+    return nothing
 end
 
 function _serialize_floating_state(bs, markers, D::Int, origin)
@@ -1385,6 +1941,7 @@ end
     @nospecialize(initial_floating = nothing),
     floating_markers::Vector{Int} = Int[],
     output_vars::Vector{String} = String[],
+    @nospecialize(measurement_writer = nothing),
 )
     v.running[] || start_live_viewer!(v)
 
@@ -1408,20 +1965,18 @@ end
         _ensure_slot_capacity!(s, base_bytes)
     end
 
-    # Compute initial bounds and type counts in a single pass
+    # Compute initial bounds (ignoring non-finite & Frozen particles unless all are Frozen)
+    # and type counts in a single pass
     pos = SimParticles.Position
     pt = SimParticles.Type
-    bmin = MVector{3, Float64}(Inf, Inf, D == 3 ? Inf : 0.0)
-    bmax = MVector{3, Float64}(-Inf, -Inf, D == 3 ? -Inf : 0.0)
+    a_min = MVector{3, Float64}(Inf, Inf, D == 3 ? Inf : 0.0)
+    a_max = MVector{3, Float64}(-Inf, -Inf, D == 3 ? -Inf : 0.0)
+    f_min = MVector{3, Float64}(Inf, Inf, D == 3 ? Inf : 0.0)
+    f_max = MVector{3, Float64}(-Inf, -Inf, D == 3 ? -Inf : 0.0)
+    has_active = false
+    has_frozen = false
     n_fluid = 0; n_fixed = 0; n_moving = 0; n_floating = 0; n_frozen = 0
     @inbounds for i in eachindex(pos)
-        p = pos[i]
-        x = Float64(p[1]); y = Float64(p[2]); z = D == 3 ? Float64(p[3]) : 0.0
-        x < bmin[1] && (bmin[1] = x); x > bmax[1] && (bmax[1] = x)
-        y < bmin[2] && (bmin[2] = y); y > bmax[2] && (bmax[2] = y)
-        if D == 3
-            z < bmin[3] && (bmin[3] = z); z > bmax[3] && (bmax[3] = z)
-        end
         ti = pt[i]
         if ti == Fluid
             n_fluid += 1
@@ -1434,9 +1989,31 @@ end
         elseif ti == Frozen
             n_frozen += 1
         end
+        p = pos[i]
+        x = Float64(p[1]); y = Float64(p[2]); z = D == 3 ? Float64(p[3]) : 0.0
+        (isfinite(x) && isfinite(y) && isfinite(z)) || continue
+        if ti != Frozen
+            has_active = true
+            x < a_min[1] && (a_min[1] = x); x > a_max[1] && (a_max[1] = x)
+            y < a_min[2] && (a_min[2] = y); y > a_max[2] && (a_max[2] = y)
+            if D == 3
+                z < a_min[3] && (a_min[3] = z); z > a_max[3] && (a_max[3] = z)
+            end
+        else
+            has_frozen = true
+            x < f_min[1] && (f_min[1] = x); x > f_max[1] && (f_max[1] = x)
+            y < f_min[2] && (f_min[2] = y); y > f_max[2] && (f_max[2] = y)
+            if D == 3
+                z < f_min[3] && (f_min[3] = z); z > f_max[3] && (f_max[3] = z)
+            end
+        end
     end
-    if isempty(pos)
-        fill!(bmin, 0.0); fill!(bmax, 0.0)
+    bmin, bmax = if has_active
+        (collect(a_min), collect(a_max))
+    elseif has_frozen
+        (collect(f_min), collect(f_max))
+    else
+        ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
     end
 
     type_counts = (;
@@ -1491,6 +2068,7 @@ end
     out_schedule = SimMetaData.OutputTimes isa AbstractVector ?
         "$(length(SimMetaData.OutputTimes)) custom times" :
         "every $(SimMetaData.OutputTimes) s"
+    meas_cfg = _serialize_measurements_config(measurement_writer)
 
     init_payload = (;
         type = "sim_init",
@@ -1508,6 +2086,10 @@ end
             dx = Float64(SimConstants.dx),
             h = Float64(SimKernel.h),
             H = Float64(SimKernel.H),
+            k = Float64(SimKernel.k),
+            alphaD = Float64(SimKernel.αD),
+            eta2 = Float64(SimKernel.η²),
+            kernelType = string(nameof(typeof(SimKernel.kernel))),
             rho0 = Float64(SimConstants.ρ₀),
             c0 = Float64(SimConstants.c₀),
             gamma = Float64(SimConstants.γ),
@@ -1533,7 +2115,7 @@ end
         gpuInfo = _device_info_snapshot(gpu_buffers, output_memory),
         geometries = geoms,
         typeCounts = type_counts,
-        initialBounds = (; min = collect(bmin), max = collect(bmax)),
+        initialBounds = (; min = bmin, max = bmax),
         pressureRange = paraview_pressure_range === nothing ? nothing : [Float64(paraview_pressure_range[1]), Float64(paraview_pressure_range[2])],
         outputVariables = output_vars,
         hasFloating = initial_floating !== nothing,
@@ -1542,6 +2124,7 @@ end
         cellEdge = Float64(v.sim_cell_edge),
         periodicity = _serialize_periodicity(SimMetaData.Periodicity, D),
         dampingZones = _serialize_damping(damping, D),
+        measurements = meas_cfg,
         viewerConfig = (; maxFps = v.default_max_fps, maxParticles = v.default_max_particles),
     )
     init_json = to_json(init_payload)
@@ -1552,6 +2135,7 @@ end
         v.cached_telemetry_json = nothing
         v.cached_end_json = nothing
         v.pending_telemetry = nothing
+        _reset_measurement_history_unlocked!(v, meas_cfg)
         push!(v.pending_text_msgs, init_json)
     end
     _wake_broadcaster!(v)
@@ -1720,6 +2304,7 @@ end
     positions = SimParticles.Position
     D = length(eltype(positions))
     total_n = length(positions)
+    v.sim_particle_count = total_n
     velocities = hasproperty(SimParticles, :Velocity) ? SimParticles.Velocity : nothing
     densities  = hasproperty(SimParticles, :Density) ? SimParticles.Density : nothing
     types      = hasproperty(SimParticles, :Type) ? SimParticles.Type : nothing
@@ -1833,7 +2418,7 @@ end
         mparticleStepsPerSec = inst_mp_per_sec,
         avgMparticleStepsPerSec = mp_per_sec,
         cellListRebuilds = cell_list_rebuilds,
-        gridDims = collect(Int, grid_dims),
+        gridDims = _serialize_grid_dims(grid_dims),
         frozenParticles = frozen_particles,
         readbacks = readbacks,
         capturedGraphs = captured_graphs,
@@ -1898,7 +2483,7 @@ end
             particleCount = Int(diagnostics.particle_count),
             outputFrames = Int(diagnostics.output_frames),
             cellListRebuilds = Int(diagnostics.cell_list_rebuilds),
-            gridDims = collect(Int, diagnostics.grid_dims),
+            gridDims = _serialize_grid_dims(diagnostics.grid_dims),
             frozenParticles = Int(diagnostics.frozen_particles),
             stepStateReadbacks = Int(diagnostics.step_state_readbacks),
             capturedGraphs = Int(diagnostics.captured_graphs),
@@ -1931,6 +2516,39 @@ end
         stop_live_viewer!(v)
     end
     return nothing
+end
+
+include("LiveViewerVTKHDF.jl")
+include("LiveViewerCaseBuilder.jl")
+
+"""
+    launch_case_builder(; host = "127.0.0.1", port = 8088, open_browser = true,
+                          keep_alive = true, title = "SPHExampleGPU Case Builder",
+                          kwargs...) -> LiveViewer
+
+Start the `LiveViewer` server and open the interactive browser-based Case
+Builder GUI (`/builder.html`) for drawing SPH geometries on a grid, inspecting
+exact particle discretization, configuring simulation parameters, exporting
+runnable `.jl` scripts, and launching simulations live into the WebGPU viewer.
+"""
+function launch_case_builder(;
+    host::AbstractString = "127.0.0.1",
+    port::Integer = 8088,
+    open_browser::Bool = true,
+    keep_alive::Bool = true,
+    title::AbstractString = "SPHExampleGPU Case Builder",
+    kwargs...,
+)::LiveViewer
+    return LiveViewer(;
+        host = host,
+        port = port,
+        open_browser = open_browser,
+        keep_alive = keep_alive,
+        auto_start = true,
+        open_path = "/builder.html",
+        title = title,
+        kwargs...,
+    )
 end
 
 end # module LiveViewerModule

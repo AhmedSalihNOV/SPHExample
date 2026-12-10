@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPHExampleGPU · Case Builder GUI</title>
+  <link rel="stylesheet" href="/builder.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-dot" id="builderDot"></span>
+          <span class="brand-name">SPHExampleGPU</span>
+          <span class="brand-tag">Case Builder GUI</span>
+        </div>
+        <a href="/" class="nav-pill" title="Switch to WebGPU Live Viewer">← Live Viewer</a>
+        <span id="runStatePill" class="pill pill-idle">Ready</span>
+      </div>
+
+      <div class="topbar-center">
+        <select id="selTemplate" class="template-select" title="Load a starter SPH preset">
+          <option value="">Load Preset…</option>
+        </select>
+        <button id="btnUndo" class="btn btn-icon" title="Undo (Ctrl+Z)" disabled>↶</button>
+        <button id="btnRedo" class="btn btn-icon" title="Redo (Ctrl+Y)" disabled>↷</button>
+        <button id="btnFitTop" class="btn btn-icon" title="Fit geometry to view (F)">Fit</button>
+      </div>
+
+      <div class="topbar-right">
+        <button id="btnDiscretize" class="btn btn-accent" title="Run exact Julia particle discretization">
+          <span>◎ Discretize</span>
+        </button>
+        <button id="btnExportJl" class="btn" title="Generate runnable Julia validation-case script">
+          <span>&lt;/&gt; Export .jl</span>
+        </button>
+        <button id="btnRunLive" class="btn btn-run" title="Launch simulation on NVIDIA GPU in LiveViewer">
+          <span>▶ Run in LiveViewer</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Sidebar: Drawing Tools, Grid/Preview, Regions List, Selected Inspector -->
+      <aside class="sidebar sidebar-left">
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Drawing Tools</h3>
+            <span id="activeToolBadge" class="mono muted" style="font-size:10px;">Select (V)</span>
+          </div>
+          <div class="tool-grid">
+            <button class="tool-btn active" data-tool="select" title="Select, drag, resize or edit vertices (V)">
+              <span class="tool-kbd">V</span>
+              <svg viewBox="0 0 24 24"><path d="M5 3l14 9-7 1.5L9 20z"/></svg>
+              <span>Select</span>
+            </button>
+            <button class="tool-btn" data-tool="rectangle" title="Click-drag rectangle (R)">
+              <span class="tool-kbd">R</span>
+              <svg viewBox="0 0 24 24"><rect x="4" y="6" width="16" height="12" rx="1"/></svg>
+              <span>Rect</span>
+            </button>
+            <button class="tool-btn" data-tool="polygon" title="Click polygon vertices, double-click/Enter to close (P)">
+              <span class="tool-kbd">P</span>
+              <svg viewBox="0 0 24 24"><polygon points="12,3 21,9 18,20 6,20 3,9"/></svg>
+              <span>Polygon</span>
+            </button>
+            <button class="tool-btn" data-tool="polyline" title="Click polyline wall vertices, double-click/Enter to finish (W)">
+              <span class="tool-kbd">W</span>
+              <svg viewBox="0 0 24 24"><polyline points="4,6 4,19 20,19 20,6"/></svg>
+              <span>Wall</span>
+            </button>
+            <button class="tool-btn" data-tool="circle" title="Click center and drag radius (C)">
+              <span class="tool-kbd">C</span>
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>
+              <span>Circle</span>
+            </button>
+            <button class="tool-btn" data-tool="probe" title="Click to place measurement probe (M)">
+              <span class="tool-kbd">M</span>
+              <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="12" y1="3" x2="12" y2="7"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="3" y1="12" x2="7" y2="12"/><line x1="17" y1="12" x2="21" y2="12"/></svg>
+              <span>Probe</span>
+            </button>
+          </div>
+
+          <!-- New Shape Defaults -->
+          <div class="draw-defaults">
+            <label class="mini-field">
+              <span>New Shape Type</span>
+              <select id="selDrawType">
+                <option value="Fluid" selected>Fluid</option>
+                <option value="Fixed">Fixed</option>
+                <option value="Moving">Moving</option>
+                <option value="Floating">Floating</option>
+              </select>
+            </label>
+            <label class="mini-field">
+              <span>Wall Side / Probe</span>
+              <select id="selDrawWallSide">
+                <option value="right" selected>Wall: Right</option>
+                <option value="left">Wall: Left</option>
+                <option value="both">Wall: Center</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="toolHint" class="tool-hint">
+            Click shape to select, drag body to move, drag handles to resize. Middle/Right-drag or Space+Drag to pan; Wheel to zoom.
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Grid &amp; Particle Preview</h3>
+          </div>
+          <div class="field-grid">
+            <div class="ctrl-row">
+              <label class="check-row"><input id="chkSnap" type="checkbox" checked /><span>Snap to grid</span></label>
+              <select id="selSnapStep" style="width:110px;">
+                <option value="dx" selected>1 × dx</option>
+                <option value="0.5dx">0.5 × dx</option>
+                <option value="0.02">0.02 m</option>
+                <option value="0.05">0.05 m</option>
+                <option value="0.1">0.10 m</option>
+                <option value="0.25">0.25 m</option>
+                <option value="0">Off</option>
+              </select>
+            </div>
+            <label class="check-row">
+              <input id="chkAutoDiscretize" type="checkbox" checked />
+              <span>Auto-discretize on edits (250ms)</span>
+            </label>
+            <label class="ctrl-row">
+              <span>Color particles</span>
+              <select id="selColorMode">
+                <option value="type" selected>Particle Type</option>
+                <option value="group">Group Marker</option>
+                <option value="pressure">Hydrostatic Pressure</option>
+              </select>
+            </label>
+            <div class="grid-2">
+              <label class="check-row"><input id="chkShowOutlines" type="checkbox" checked /><span>Outlines</span></label>
+              <label class="check-row"><input id="chkShowParticles" type="checkbox" checked /><span>Particles</span></label>
+              <label class="check-row"><input id="chkShowGhosts" type="checkbox" checked /><span>mDBC Ghosts</span></label>
+              <label class="check-row"><input id="chkShowProbes" type="checkbox" checked /><span>Probes</span></label>
+            </div>
+            <label class="slider-row">
+              <div class="slider-top"><span>Particle dot size</span><span id="lblDotSize" class="mono">3.0 px</span></div>
+              <input id="sldDotSize" type="range" min="1.5" max="8" step="0.5" value="3" />
+            </label>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Regions (Priority Order)</h3>
+            <span class="muted" style="font-size:9.5px;">1st wins overlaps</span>
+          </div>
+          <div id="regionList" class="region-list"></div>
+        </section>
+
+        <section class="panel-section" style="flex: 1 0 auto;">
+          <div class="section-header">
+            <h3 id="inspectorTitle">Inspector</h3>
+            <button id="btnDeleteSelected" class="btn-danger-mini hidden" title="Delete selected (Del)">Delete</button>
+          </div>
+          <div id="inspectorBody">
+            <div class="inspector-empty">Select a region or probe on the grid to inspect and edit exact coordinates.</div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- Center Interactive Coordinate Grid -->
+      <section class="canvas-column">
+        <div class="canvas-stage" id="canvasStage">
+          <canvas id="gridCanvas"></canvas>
+
+          <!-- Floating Canvas Top HUD -->
+          <div class="canvas-hud-top">
+            <div class="canvas-hud-group">
+              <button id="btnZoomIn" class="hud-btn" title="Zoom in (+)">+</button>
+              <button id="btnZoomOut" class="hud-btn" title="Zoom out (-)">−</button>
+              <button id="btnFitHud" class="hud-btn" title="Fit domain (F)">Fit</button>
+              <button id="btnResetOrigin" class="hud-btn" title="Center origin (0, 0)">Origin</button>
+              <span id="dimModePill" class="dim-mode-pill">2D · X horizontal, Y vertical</span>
+            </div>
+            <div class="canvas-hud-group mono" style="font-size:10.5px;">
+              <span id="hudDiscretizeInfo" class="muted">Idle</span>
+            </div>
+          </div>
+
+          <!-- Hydrostatic Pressure Colorbar (visible in Pressure mode) -->
+          <div id="pressureLegend" class="pressure-legend hidden">
+            <div class="pressure-legend-title">Pressure P (Pa)</div>
+            <div class="pressure-legend-body">
+              <div class="pressure-bar"></div>
+              <div class="pressure-ticks mono">
+                <span id="pLegMax">0</span>
+                <span id="pLegMid">0</span>
+                <span id="pLegMin">0</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Toast Notifications -->
+          <div id="toastContainer" class="toast-container"></div>
+        </div>
+
+        <!-- Bottom Status Bar -->
+        <footer class="statusbar mono">
+          <div class="status-group">
+            <span id="stCursor">X: 0.000 m, Y: 0.000 m</span>
+            <span class="status-sep">|</span>
+            <span id="stSnap" class="muted">Snap: 0.02 m</span>
+          </div>
+          <div class="status-group">
+            <span id="stTotal">0 pts</span>
+            <span class="status-sep">·</span>
+            <span class="type-stat"><i class="swatch sw-Fluid"></i><span id="stFluid">0</span></span>
+            <span class="type-stat"><i class="swatch sw-Fixed"></i><span id="stFixed">0</span></span>
+            <span class="type-stat"><i class="swatch sw-Moving"></i><span id="stMoving">0</span></span>
+            <span class="type-stat"><i class="swatch sw-Floating"></i><span id="stFloating">0</span></span>
+            <span class="status-sep">|</span>
+            <span id="stVram" title="Estimated live GPU device buffers">VRAM: --</span>
+            <span id="stWarnBadge" class="pill pill-warn hidden" style="cursor:pointer;" title="Click to view warnings">0 warn</span>
+          </div>
+        </footer>
+      </section>
+
+      <!-- Right Sidebar: Tabbed Simulation Parameters -->
+      <aside class="sidebar sidebar-right">
+        <div class="tabs-bar">
+          <button class="tab-btn active" data-tab="general">General</button>
+          <button class="tab-btn" data-tab="physics">Physics</button>
+          <button class="tab-btn" data-tab="gpu">GPU</button>
+          <button class="tab-btn" data-tab="probes">Probes</button>
+        </div>
+
+        <!-- Tab 1: General -->
+        <div id="tab-general" class="tab-pane active">
+          <section class="panel-section">
+            <div class="section-header"><h3>Case &amp; Resolution</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row">
+                <span>SimulationName</span>
+                <input id="inpSimName" type="text" value="DamBreak2D" />
+              </label>
+              <label class="ctrl-row">
+                <span>Dimensions</span>
+                <select id="selDimensions">
+                  <option value="2" selected>2D (X-Y vertical)</option>
+                  <option value="3">3D (X-Y + Z prism)</option>
+                </select>
+              </label>
+              <label class="ctrl-row">
+                <span>FloatType</span>
+                <select id="selFloatType">
+                  <option value="Float32" selected>Float32 (fast GPU)</option>
+                  <option value="Float64">Float64 (reference)</option>
+                </select>
+              </label>
+              <label class="ctrl-row">
+                <span>Spacing dx (m)</span>
+                <input id="inpDx" type="number" step="0.002" min="0.0005" value="0.02" />
+              </label>
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-header"><h3>Time &amp; Storage</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row">
+                <span>SimulationTime (s)</span>
+                <input id="inpSimTime" type="number" step="0.1" min="0.001" value="1.6" />
+              </label>
+              <label class="ctrl-row">
+                <span>OutputTimes (s)</span>
+                <input id="inpOutTimes" type="number" step="0.005" min="0.0001" value="0.01" />
+              </label>
+              <label class="mini-field">
+                <span>SaveLocation (blank = auto temp dir)</span>
+                <input id="inpSaveLoc" type="text" placeholder="Optional output folder path" />
+              </label>
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-header"><h3>Case Summary</h3></div>
+            <div class="sub-card mono" style="font-size:11px; gap:4px;">
+              <div class="ctrl-row"><span class="muted">Smoothing h</span><span id="sumH">--</span></div>
+              <div class="ctrl-row"><span class="muted">Support H = 2h</span><span id="sumSupport">--</span></div>
+              <div class="ctrl-row"><span class="muted">Recommended c₀</span><span id="sumRecC0">--</span></div>
+              <div class="ctrl-row"><span class="muted">Preview stride</span><span id="sumStride">1×</span></div>
+              <div class="ctrl-row"><span class="muted">Domain bounds</span><span id="sumBounds" style="font-size:10px;">--</span></div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Tab 2: Physics -->
+        <div id="tab-physics" class="tab-pane">
+          <section class="panel-section">
+            <div class="section-header">
+              <h3>SimulationConstants</h3>
+              <button id="btnAutoC0" class="btn-mini" title="Set c₀ from current water depth">Auto c₀</button>
+            </div>
+            <div class="grid-2">
+              <label class="mini-field"><span>ρ₀ (kg/m³)</span><input id="inpRho0" type="number" step="10" value="1000" /></label>
+              <label class="mini-field"><span>g (m/s²)</span><input id="inpG" type="number" step="0.01" value="9.81" /></label>
+              <label class="mini-field"><span>c₀ (m/s)</span><input id="inpC0" type="number" step="0.5" value="35" /></label>
+              <label class="mini-field"><span>γ (EOS)</span><input id="inpGamma" type="number" step="1" value="7" /></label>
+              <label class="mini-field"><span>CFL</span><input id="inpCFL" type="number" step="0.05" min="0.01" value="0.2" /></label>
+              <label class="mini-field"><span>δᵩ (diffusion)</span><input id="inpDeltaPhi" type="number" step="0.02" min="0" value="0.1" /></label>
+            </div>
+            <label class="ctrl-row" style="margin-top:6px;">
+              <span>BackgroundPressure</span>
+              <input id="inpBgPressure" type="number" step="100" value="0" />
+            </label>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-header"><h3>Kernel &amp; Boundaries</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row">
+                <span>SPH Kernel</span>
+                <select id="selKernel">
+                  <option value="WendlandC2" selected>WendlandC2</option>
+                  <option value="CubicSpline">CubicSpline</option>
+                </select>
+              </label>
+              <label class="ctrl-row">
+                <span>h definition</span>
+                <select id="selHMode">
+                  <option value="factor" selected>coefh × √D × dx</option>
+                  <option value="dx">2 × dx (default)</option>
+                  <option value="explicit">Explicit h [m]</option>
+                </select>
+              </label>
+              <label id="rowHFactor" class="ctrl-row">
+                <span>coefh factor</span>
+                <input id="inpHFactor" type="number" step="0.05" min="0.5" value="1.3" />
+              </label>
+              <label id="rowHExplicit" class="ctrl-row hidden">
+                <span>Explicit h (m)</span>
+                <input id="inpHExplicit" type="number" step="0.002" min="0.001" value="0.036" />
+              </label>
+              <label class="ctrl-row">
+                <span>BoundaryMode</span>
+                <select id="selBoundaryMode">
+                  <option value="NoMDBC">NoMDBC (DBC)</option>
+                  <option value="SimpleMDBC" selected>SimpleMDBC</option>
+                  <option value="UpdatedMDBC">UpdatedMDBC</option>
+                  <option value="UpdatedMDBCNoPenetration">UpdatedMDBCNoPenetration</option>
+                  <option value="DBCPlus">DBCPlus</option>
+                </select>
+              </label>
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-header"><h3>Viscosity &amp; Diffusion</h3></div>
+            <div class="field-grid">
+              <label class="ctrl-row">
+                <span>Viscosity</span>
+                <select id="selViscosity">
+                  <option value="ArtificialViscosity" selected>ArtificialViscosity</option>
+                  <option value="Laminar">Laminar</option>
+                  <option value="LaminarSPS">LaminarSPS</option>
+                  <option value="ZeroViscosity">ZeroViscosity</option>
+                </select>
+              </label>
+              <div id="viscArtificialFields" class="grid-2">
+                <label class="mini-field"><span>α</span><input id="inpViscAlpha" type="number" step="0.005" min="0" value="0.02" /></label>
+                <label class="mini-field"><span>boundary_factor</span><input id="inpViscBF" type="number" step="0.1" min="0" value="1.0" /></label>
+              </div>
+              <div id="viscLaminarFields" class="grid-2 hidden">
+                <label class="mini-field"><span>ν₀ (m²/s)</span><input id="inpViscNu0" type="number" step="any" min="0" value="0.000001" /></label>
+                <div id="viscSpsExtra" class="hidden">
+                  <label class="mini-field"><span>Smagorinsky</span><input id="inpViscSmag" type="number" step="0.01" min="0" value="0.12" /></label>
+                </div>
+              </div>
+              <label class="ctrl-row">
+                <span>DensityDiffusion</span>
+                <select id="selDensityDiff">
+                  <option value="LinearDensityDiffusion" selected>Linear</option>
+                  <option value="ZeroGravityLinearDensityDiffusion">ZeroGravityLinear</option>
+                  <option value="ComplexDensityDiffusion">Complex</option>
+                  <option value="FourtakasDensityDiffusion">Fourtakas</option>
+                  <option value="AntuonoDensityDiffusion">Antuono</option>
+                  <option value="ZeroDensityDiffusion">Zero</option>
+                </select>
+              </label>
+              <label class="ctrl-row">
+                <span>ShiftingMode</span>
+                <select id="selShifting">
+                  <option value="NoShifting" selected>NoShifting</option>
+                  <option value="PlanarShifting">PlanarShifting</option>
+                  <option value="ConsistentShifting">ConsistentShifting</option>
+                </select>
+              </label>
+              <label class="ctrl-row">
+                <span>TimeStepping</span>
+                <select id="selTimeStepping">
+                  <option value="SymplecticTimeStepping" selected>Symplectic</option>
+                  <option value="SingleNeighborTimeStepping">SingleNeighbor</option>
+                  <option value="RK4TimeStepping">RK4</option>
+                  <option value="DualSPHysicsSymplectic">DualSPHysicsSymplectic</option>
+                </select>
+              </label>
+            </div>
+          </section>
+        </div>
+
+        <!-- Tab 3: GPU & Output -->
+        <div id="tab-gpu" class="tab-pane">
+          <section class="panel-section">
+            <div class="section-header"><h3>CUDA Execution &amp; Grid</h3></div>
+            <div class="field-grid">
+              <div class="grid-2">
+                <label class="mini-field"><span>GPUCellSubdivision</span><input id="inpCellSub" type="number" min="1" max="8" step="1" value="1" /></label>
+                <label class="mini-field"><span>GPUXCellSubdivision</span><input id="inpXCellSub" type="number" min="1" max="16" step="1" value="4" /></label>
+              </div>
+              <label class="check-row"><input id="chkUseGraph" type="checkbox" checked /><span>GPUUseGraph (CUDA graph batching)</span></label>
+              <label class="check-row"><input id="chkDoublePos" type="checkbox" /><span>GPUDoublePosition (Float64 pos)</span></label>
+              <label class="check-row"><input id="chkOriginShift" type="checkbox" checked /><span>GPUOriginShift (origin-centered Float32)</span></label>
+              <label class="check-row"><input id="chkTIC" type="checkbox" /><span>GPUTensileInstabilityControl (TIC)</span></label>
+            </div>
+          </section>
+
+          <section class="panel-section">
+            <div class="section-header"><h3>VTKHDF Output</h3></div>
+            <div class="field-grid">
+              <label class="check-row"><input id="chkSingleVtk" type="checkbox" checked /><span>ExportSingleVTKHDF</span></label>
+              <label class="check-row"><input id="chkExportGrid" type="checkbox" /><span>ExportGridCells</span></label>
+              <div style="margin-top:4px;">
+                <div class="mini-field" style="margin-bottom:5px;"><span>OutputVariables</span></div>
+                <div class="outvar-grid" id="outVarGrid">
+                  <label class="check-row"><input type="checkbox" value="Velocity" checked /><span>Velocity</span></label>
+                  <label class="check-row"><input type="checkbox" value="Pressure" checked /><span>Pressure</span></label>
+                  <label class="check-row"><input type="checkbox" value="Density" checked /><span>Density</span></label>
+                  <label class="check-row"><input type="checkbox" value="Acceleration" /><span>Acceleration</span></label>
+                  <label class="check-row"><input type="checkbox" value="ID" /><span>ID</span></label>
+                  <label class="check-row"><input type="checkbox" value="Type" checked /><span>Type</span></label>
+                  <label class="check-row"><input type="checkbox" value="GroupMarker" checked /><span>GroupMarker</span></label>
+                  <label class="check-row"><input type="checkbox" value="GhostPoints" /><span>GhostPoints</span></label>
+                  <label class="check-row"><input type="checkbox" value="GhostNormals" /><span>GhostNormals</span></label>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- Tab 4: Probes -->
+        <div id="tab-probes" class="tab-pane">
+          <section class="panel-section">
+            <div class="section-header">
+              <h3>Measurement Probes</h3>
+              <button id="btnAddProbe" class="btn-mini">+ Add Probe</button>
+            </div>
+            <div class="ctrl-row" style="margin-bottom:8px;">
+              <span>Default probe tool</span>
+              <select id="selProbeDefaultType">
+                <option value="pressure" selected>Pressure</option>
+                <option value="velocity">Velocity</option>
+                <option value="water_column">Water Column</option>
+              </select>
+            </div>
+            <div id="probeList" class="field-grid"></div>
+          </section>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Export Julia Script Modal -->
+  <div id="scriptModal" class="modal-backdrop hidden">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h2 id="modalScriptTitle">Generated Julia Validation-Case Script</h2>
+          <span id="modalScriptMeta" class="mono muted" style="font-size:10.5px;"></span>
+        </div>
+        <div class="modal-actions">
+          <button id="btnCopyScript" class="btn btn-accent">Copy to Clipboard</button>
+          <button id="btnDownloadScript" class="btn">Download .jl</button>
+          <button id="btnCloseModal" class="btn">✕</button>
+        </div>
+      </div>
+      <div class="script-code-wrap">
+        <pre id="scriptCodePre"></pre>
+      </div>
+      <div class="modal-footer">
+        <span class="mono" id="modalRunCmd">julia --project=gpu_version CustomCase.jl</span>
+        <span>Press Esc to close</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="/builder.js"></script>
+</body>
+</html>

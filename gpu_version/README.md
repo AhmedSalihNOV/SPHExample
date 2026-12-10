@@ -5318,6 +5318,30 @@ julia --project=gpu_version -t 1,1 gpu_version/example/LiveViewerDemo.jl
 SPH_LIVE_CASE=2d julia --project=gpu_version -t 1,1 gpu_version/example/LiveViewerDemo.jl
 ```
 
+To visualize **any** example or SPHERIC validation case live without editing
+code, set `SPH_LIVE_VIEWER=true` (or call `enable_live_viewer!()` in the REPL):
+
+```bash
+SPH_LIVE_VIEWER=true julia --project=gpu_version "gpu_version/validation cases/spheric_test_22/TaylorGreenVortex.jl"
+SPH_LIVE_VIEWER=true julia --project=gpu_version gpu_version/example/VResolutionDamBreak2d.jl
+```
+
+To inspect an existing `.vtkhdf` result file offline (or upload/drag-and-drop
+any `.vtkhdf` in the browser via **Open `.vtkhdf`**):
+
+```julia
+viewer = open_vtkhdf_viewer("gpu_version/output/my_run/Result.vtkhdf")
+```
+
+To launch the interactive **Case Builder GUI** for drawing geometries on a grid,
+previewing exact Julia particle discretization, configuring parameters,
+exporting validation-case-style `.jl` scripts, and running directly into the
+live WebGPU viewer:
+
+```julia
+viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
+```
+
 ### Zero-slowdown design
 
 - **No extra CUDA work:** `LiveViewer` taps frames already copied to host memory
@@ -5349,8 +5373,41 @@ SPH_LIVE_CASE=2d julia --project=gpu_version -t 1,1 gpu_version/example/LiveView
   `Cool-Warm`, `Inferno`) with continuous or manual color ranging.
 - **Cutaway & overlays:** Solid / Bayer-dithered Ghost / Hidden walls, per-type
   visibility toggles, 3D/2D axis slice box, domain bounds & reference grid,
-  damping/uniform-flow boxes, floating-body centers & velocity vectors, and
-  opt-in live instanced occupied SPH cell-grid wireframes (`ExportGridCells = true`).
+  damping/uniform-flow boxes & cylinders, periodic boundary indicators,
+  floating-body centers & velocity vectors, and opt-in live instanced occupied
+  SPH cell-grid wireframes (`ExportGridCells = true`).
+- **Physical SPH Kernel Mouse Probe (`K`):** Move the mouse across 2D or 3D
+  fluid domains to evaluate Shepard-normalized physical fields using the exact
+  simulation kernel (`WendlandC2` or `CubicSpline`, smoothing length `h`,
+  support radius `H`, periodic wrapping) — showing interpolated pressure `P`,
+  density `ρ`, velocity `v`, kernel completeness `C(x)` (Interior / Free Surface
+  / Air), divergence `∇·v`, vorticity `ω`, and neighbor count `N_nbr`, with a
+  live support-radius reticle and click-to-pin probes.
+- **Measurement Points & Full-Simulation Graphs (`M`):** Displays all
+  `PressureProbes`, `VelocityProbes`, `WaterColumnProbes`, and `FreeSurface`
+  locations with live projected labels on the viewport and a resizable
+  interactive multi-series chart drawer covering the entire simulation history
+  (probe toggles, hover readout, synced timeline cursor, click-to-seek, summary
+  statistics, and CSV export) — works for live runs, late-joining browsers, and
+  replayed `.vtkhdf` files.
+- **Full `.vtkhdf` Upload & VCR Replay:** Upload `.vtkhdf` files via drag-and-drop
+  or the **Open `.vtkhdf`** modal (streamed to disk for multi-hundred-MB runs),
+  browse local workspace results, or open directly via `open_vtkhdf_viewer(path)`
+  with full-range scrubbing, Play/Pause, speed control (`0.25×`–`Max`), loop,
+  LRU frame caching, and full measurement/probe integration.
+- **Interactive GUI Case Builder (`/builder.html` / `launch_case_builder()`):**
+  Draw rectangles, polygons, thick polyline walls, circles, and measurement
+  probes on a snap-to-grid metric canvas; inspect real-time Julia particle
+  discretization (`PolygonDrawing` + `ParticleGenerator`), hydrostatic pressure,
+  mDBC ghost normals, and estimated GPU VRAM; configure all physics, kernel,
+  boundary, shifting, time-stepping, and GPU parameters; export clean
+  validation-case-style `.jl` scripts; or launch simulations directly on the GPU
+  into LiveViewer.
+- **Universal simulation support:** Works across uniform-resolution, two-level
+  and nested `VariableResolution`, `PeriodicBoundary`, `PeriodicBox`,
+  `DampingZone`/`DampingBox`/`DampingCylinder`/`UniformFlowZone`, `OpenBoundaries`,
+  `RK4TimeStepping`, `DualSPHysicsSymplectic`, `GPUWorkspace`, micro-scale
+  domains, slim `OutputVariables`, and all 11 SPHERIC validation cases.
 - **Live dashboard & scrubbing:** Progress/ETA bar, solver KPIs (`Iteration`,
   `Δt`, `M particle-steps/s`, `ms/step`, cell-list rebuilds, grid dimensions,
   CUDA graph execution path), 4 live sparklines (`Δt`, throughput, max fluid
@@ -5384,11 +5441,13 @@ gpu_version/
 │   ├── GPUKernels.jl                 # interaction, mDBC, half/final step kernels
 │   ├── GPUFloating.jl                # floating rigid bodies: force sums, body update, rigid placement
 │   ├── LiveViewer.jl                 # zero-dependency HTTP/WebSocket live WebGPU streaming server
+│   ├── LiveViewerVTKHDF.jl           # streaming .vtkhdf upload, workspace browser & on-demand frame replay
+│   ├── LiveViewerCaseBuilder.jl      # GUI case builder backend (discretization, script export & live run)
 │   ├── SPHCellList.jl                # device containers, time loop, RunSimulation
 │   ├── SPHMeasurements.jl            # output-time pressure, velocity and surface samples
 │   ├── PrecompileWorkload.jl         # tiny example runs cached at precompile time
 │   └── ...                           # unchanged host side files from src/
-├── web/                  # browser-based WebGPU live viewer (HTML, CSS, WGSL, JS)
+├── web/                  # WebGPU live viewer (kernel probe, measurements, VTKHDF player) & Case Builder GUI
 ├── example/              # GPU versions of the example scripts (including LiveViewerDemo.jl)
 ├── benchmark/            # CPU/GPU benchmark harness (shared case list)
 └── test/                 # unit tests and CPU vs GPU comparison
@@ -5434,12 +5493,15 @@ infinities, all-thread broadcast, shared-storage reuse, and generic fallback:
 julia --project=gpu_version gpu_version/test/reductions.jl
 ```
 
-Run the focused checks for the WebGPU live viewer (HTTP asset serving, RFC 6455
-WebSocket handshake/control messages, 2D & 3D GPU streaming, origin-shift
-unshifting, grid-cell packets, late-join hydration, and exact solver parity):
+Run the focused checks for the WebGPU live viewer (HTTP/CORS/WebSocket, 2D & 3D
+GPU streaming, periodic/damping/VR/RK4/open-boundary modes, measurement history
+streaming, `.vtkhdf` upload/replay, and exact solver parity) and the GUI Case
+Builder (JSON parser, 2D/3D discretization, mDBC ghosts, script export, and
+direct GPU launch):
 
 ```bash
 julia --project=gpu_version -t 1,1 gpu_version/test/live_viewer.jl
+julia --project=gpu_version -t 1,1 gpu_version/test/case_builder.jl
 ```
 
 Compare warmed, alternating **complete solver runs** (including particle/grid

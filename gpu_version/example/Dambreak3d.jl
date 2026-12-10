@@ -1,4 +1,5 @@
-# GPU version of example/Dambreak3d.jl. Requires an NVIDIA GPU with CUDA.
+# 3D dam break simulation on the GPU.
+# Requires an NVIDIA GPU with CUDA.
 #
 # Run from the repository root with:
 #     julia --project=gpu_version gpu_version/example/Dambreak3d.jl
@@ -14,33 +15,38 @@ let
     Dimensions = 3
     FloatType = Float32
 
-    # --- SPH constants ---
     dx = 0.0085
-    SimConstantsDambreak3D = SimulationConstants{FloatType}(Dimensions;
+    duration = 1.6
+    open_paraview = true
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
+
+    SimConstants = SimulationConstants{FloatType}(Dimensions;
         dx = dx,
         c₀ = 33.14,
         CFL = 0.2,
     )
 
-    # --- SPHGeometry ---
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        h = FloatType(1 * sqrt(3 * dx^2)),
+    )
+
+    input_dir = joinpath(@__DIR__, "..", "input", "dam_break_3d")
     FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-        CSVFile = "./input/dam_break_3d/DamBreak3d_Dp$(dx)_Bound.csv",
+        CSVFile = joinpath(input_dir, "DamBreak3d_Dp$(dx)_Bound.csv"),
         GroupMarker = 1,
         Type = Fixed,
         Motion = nothing,
     )
     Water = SPHGeometry{Dimensions, FloatType}(
-        CSVFile = "./input/dam_break_3d/DamBreak3d_Dp$(dx)_Fluid.csv",
+        CSVFile = joinpath(input_dir, "DamBreak3d_Dp$(dx)_Fluid.csv"),
         GroupMarker = 2,
         Type = Fluid,
         Motion = nothing,
     )
-    SimulationGeometry = [FixedBoundary; Water]
+    SimulationGeometry = [FixedBoundary, Water]
 
-    # --- Allocate particles ---
-
-    # --- Simulation metadata & logging ---
-    SimMetaDataDambreak3D = SimulationMetaData{
+    SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         NoShifting,
@@ -49,10 +55,10 @@ let
         StoreLog,
     }(
         SimulationName = "DamBreak3D_Test",
-        SaveLocation = "C:/TestSimulations/DamBreak3D_GPU",
-        SimulationTime = 1.6,
+        SaveLocation = joinpath(@__DIR__, "..", "output", "DamBreak3D_GPU"),
+        SimulationTime = duration,
         OutputTimes = 0.01,
-        VisualizeInParaview = true,
+        VisualizeInParaview = open_paraview,
         ExportSingleVTKHDF = true,
         ExportGridCells = true,
         OpenLogFile = true,
@@ -62,38 +68,40 @@ let
         GPUDoublePosition = false,
     )
 
-    if !isdir(SimMetaDataDambreak3D.SaveLocation)
-        mkpath(SimMetaDataDambreak3D.SaveLocation)
-    end
-
-    SimLogger = SimulationLogger(SimMetaDataDambreak3D.SaveLocation)
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaDataDambreak3D)
-
-    @warn("""
-    3D mode enabled but lightly tested.
-    With only one boundary layer, fluid may leak when the column relaxes.
-    """)
-
-    CleanUpSimulationFolder(SimMetaDataDambreak3D.SaveLocation)
-
-    # --- Kernel, viscosity & diffusion ---
-    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
-        WendlandC2();
-        h = FloatType(1 * sqrt(3 * dx^2)),
-    )
     SimViscosity = ArtificialViscosity(α = 0.1)
     SimDensityDiffusion = LinearDensityDiffusion()
 
-    # --- Run simulation ---
-    RunSimulation(
-        SimGeometry = SimulationGeometry,
-        SimMetaData = SimMetaDataDambreak3D,
-        SimConstants = SimConstantsDambreak3D,
-        SimKernel = SimKernel,
-        SimLogger = SimLogger,
-        SimParticles = SimParticles,
-        SimViscosity = SimViscosity,
-        SimDensityDiffusion = SimDensityDiffusion,
-        SimTimeStepping = SymplecticTimeStepping(),
-    )
+    @warn """
+    3D mode enabled but lightly tested.
+    With only one boundary layer, fluid may leak when the column relaxes.
+    """
+
+    mkpath(SimMetaData.SaveLocation)
+    CleanUpSimulationFolder(SimMetaData.SaveLocation)
+
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimKernel = SimKernel,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
+    return SimParticles
 end

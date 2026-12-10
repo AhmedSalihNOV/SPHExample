@@ -1,6 +1,8 @@
-# A video-inspired, motor-driven floating paddle wheel in a periodic 3D trough.
-# Run from the repository root:
-# julia --project=gpu_version -t 2,0 gpu_version/example/WheelPeriodic3d.jl [output_dir] [dx] [duration]
+# 3D motor-driven floating paddle wheel in a periodic trough on the GPU.
+# Requires an NVIDIA GPU with CUDA.
+#
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/WheelPeriodic3d.jl [output_dir] [dx] [duration]
 module PeriodicWheelCase
 
 using SPHExampleGPU
@@ -198,18 +200,41 @@ end
 Prepare the exact solver inputs on the host, including initial velocities.
 Does not create files, loggers or device buffers; useful for inspecting t = 0.
 """
-function prepare_wheel_periodic_3d(c::WheelPeriodicConfig = WheelPeriodicConfig();
-        save_location = joinpath(@__DIR__, "..", "output", "wheel_periodic_3d"),
-        FloatType = Float32, visualize = false, open_log_file = false, use_graph = true)
+function prepare_wheel_periodic_3d(
+    c::WheelPeriodicConfig = WheelPeriodicConfig();
+    save_location = joinpath(@__DIR__, "..", "output", "wheel_periodic_3d"),
+    FloatType = Float32,
+    visualize = false,
+    open_log_file = false,
+    use_graph = true,
+)
+    Dimensions = 3
     case = wheel_periodic_geometry(c; FloatType)
-    meta = SimulationMetaData{3,FloatType,NoShifting,NoKernelOutput,NoMDBC,StoreLog}(
-        SimulationName = "WheelPeriodic3D", SaveLocation = abspath(save_location),
-        SimulationTime = c.simulation_time, OutputTimes = c.output_interval,
-        VisualizeInParaview = visualize, OpenLogFile = open_log_file,
-        Periodicity = case.periodicity, GPUCellSubdivision = 2, GPUDoublePosition = false, GPULanesPerParticle = 1,
-        GPUUseGraph = use_graph, GPUClipTimeStepToOutput = true,
-        GPUFixedGrid = true, GPUGridExpansion = ((false, false), (true, true), (false, true)),
-        ExportSingleVTKHDF = true, ExportGridCells = false)
+    meta = SimulationMetaData{
+        Dimensions,
+        FloatType,
+        NoShifting,
+        NoKernelOutput,
+        NoMDBC,
+        StoreLog,
+    }(
+        SimulationName = "WheelPeriodic3D",
+        SaveLocation = abspath(save_location),
+        SimulationTime = c.simulation_time,
+        OutputTimes = c.output_interval,
+        VisualizeInParaview = visualize,
+        OpenLogFile = open_log_file,
+        Periodicity = case.periodicity,
+        GPUCellSubdivision = 2,
+        GPUDoublePosition = false,
+        GPULanesPerParticle = 1,
+        GPUUseGraph = use_graph,
+        GPUClipTimeStepToOutput = true,
+        GPUFixedGrid = true,
+        GPUGridExpansion = ((false, false), (true, true), (false, true)),
+        ExportSingleVTKHDF = true,
+        ExportGridCells = false,
+    )
     particles = AllocateDataStructures(case.geometry, meta)
     return (; case, meta, particles)
 end
@@ -222,12 +247,20 @@ viscosity, hydrostatic initialization and density diffusion. Requires CUDA.
 Reject a nonempty output directory so existing user data cannot be overwritten.
 Return the standard `SimulationResult`, including the final floating-body state.
 """
-function run_wheel_periodic_3d(c::WheelPeriodicConfig = WheelPeriodicConfig();
-        save_location = joinpath(@__DIR__, "..", "output", "wheel_periodic_3d_dp0.0125_LinearDensityDiffusion_GPULanesPerParticle=1"), kwargs...)
+function run_wheel_periodic_3d(
+    c::WheelPeriodicConfig = WheelPeriodicConfig();
+    save_location = joinpath(@__DIR__, "..", "output", "wheel_periodic_3d_dp0.0125_LinearDensityDiffusion_GPULanesPerParticle=1"),
+    open_live_viewer::Bool = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+    kwargs...,
+)
     save = abspath(save_location)
     ispath(save) && (!isdir(save) || !isempty(readdir(save))) &&
         throw(ArgumentError("output path must be a new or empty directory: $save"))
+
     setup = prepare_wheel_periodic_3d(c; save_location = save, kwargs...)
+    SimViscosity = ArtificialViscosity(α = c.artificial_viscosity)
+    SimDensityDiffusion = LinearDensityDiffusion()
+
     mkpath(save)
     # Record all assumptions, including the full vector, separately from the
     # solver log and the wheel's angular velocity in the floating-body CSV.
@@ -237,15 +270,28 @@ function run_wheel_periodic_3d(c::WheelPeriodicConfig = WheelPeriodicConfig();
             println(io, name, " = ", getproperty(c, name))
         end
     end
-    logger = SimulationLogger(save)
-    try
-        return RunSimulation(SimGeometry = setup.case.geometry, SimMetaData = setup.meta,
-            SimParticles = setup.particles, SimConstants = setup.case.constants,
-            SimKernel = setup.case.kernel, SimLogger = logger,
-            SimTimeStepping = SingleNeighborTimeStepping(), SimViscosity = ArtificialViscosity(α = c.artificial_viscosity),
-            SimDensityDiffusion = LinearDensityDiffusion())
+
+    SimLogger = SimulationLogger(save)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = setup.meta.SimulationName) : nothing
+
+    return try
+        RunSimulation(
+            SimGeometry = setup.case.geometry,
+            SimMetaData = setup.meta,
+            SimParticles = setup.particles,
+            SimConstants = setup.case.constants,
+            SimKernel = setup.case.kernel,
+            SimLogger = SimLogger,
+            SimTimeStepping = SingleNeighborTimeStepping(),
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimLiveViewer = SimLiveViewer,
+        )
     finally
-        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 end
 

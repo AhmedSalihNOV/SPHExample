@@ -20,6 +20,7 @@ let
     boundary_mode = NoMDBC     # NoMDBC (fast DBC default) or UpdatedMDBC (rotating flap + rotating floating box)
     duration = 10.0            # Simulation duration [s] (covers Elevation, Motions, and Rotation data)
     open_paraview = true       # Open animated floating box + Hadzic (2005) comparison charts in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     # Flume & floating box geometry (Hadzic et al., 2005; SPHERIC Test 12).
     # Official 3D aluminum box: 0.10 m long x 0.05 m high x 0.29 m wide,
@@ -194,6 +195,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -208,9 +210,13 @@ let
             SimTimeStepping = SymplecticTimeStepping(),
             SimMotion = FlapMotion,
             SimMeasurements = WaveGauges,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Extract wave elevations and rigid-body heave/sway/roll histories and compare with Hadzic et al. (2005).

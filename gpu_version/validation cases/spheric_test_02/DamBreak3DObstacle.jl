@@ -18,6 +18,7 @@ let
     dx = 0.02                   # Particle spacing [m] (0.02 default; 0.01833 matches SPHERIC Table 1; 0.01 fine)
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, or UpdatedMDBC
     open_paraview = true        # Open 3D dam break + MARIN H2/H4/P1/P3 comparison in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     # Official SPHERIC Test 02 / MARIN geometry (all dimensions in metres).
     tank_x = 3.22
@@ -168,6 +169,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -181,9 +183,13 @@ let
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = SymplecticTimeStepping(),
             SimMeasurements = SimMeasurements,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     AutoOpenParaview(SimMetaData, SimConstants, SimMetaData.OutputVariables;

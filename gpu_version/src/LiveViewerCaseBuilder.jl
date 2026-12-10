@@ -1,0 +1,2540 @@
+# Interactive GUI Case Builder backend for SPHExampleGPU LiveViewer.
+#
+# Designed to be `include`d inside `module LiveViewerModule` (or loaded
+# standalone in tests). Avoids top-level `using ..ParticleGenerator` and
+# `using ..SPHCellList` so load order inside `SPHExampleGPU.jl` never fails.
+
+module CaseBuilder
+
+using Sockets
+using Printf
+using Dates
+using LinearAlgebra: dot, norm
+using StaticArrays
+using StructArrays
+using Meshes
+
+export parse_json,
+       build_shape_from_spec,
+       discretize_builder_case,
+       generate_case_script,
+       run_builder_case!,
+       builder_templates,
+       handle_builder_request!,
+       BUILDER_RUN_STATE
+
+const MAX_PREVIEW_LATTICE_NODES = 2_000_000
+const MAX_PREVIEW_PARTICLES     = 80_000
+const MAX_PREVIEW_GHOSTS        = 5_000
+
+# ------------------------------------------------------------------------------
+# Runtime parent-module resolution (load-order safe)
+# ------------------------------------------------------------------------------
+function _sph_root()
+    m = @__MODULE__
+    for _ in 1:5
+        if isdefined(m, :PolygonDrawing) && isdefined(m, :ParticleGenerator) && isdefined(m, :SPHCellList)
+            return m
+        end
+        p = parentmodule(m)
+        p === m && break
+        m = p
+    end
+    if isdefined(Main, :SPHExampleGPU)
+        return Main.SPHExampleGPU
+    end
+    error("SPHExampleGPU module could not be resolved from CaseBuilder")
+end
+
+function _encode_json(x)::String
+    pm = parentmodule(@__MODULE__)
+    if isdefined(pm, :to_json)
+        return pm.to_json(x)
+    end
+    return _fallback_to_json(x)
+end
+
+function _fallback_json_escape(io::IO, s::AbstractString)
+    write(io, '"')
+    for c in s
+        if c == '"'
+            write(io, "\\\"")
+        elseif c == '\\'
+            write(io, "\\\\")
+        elseif c == '\n'
+            write(io, "\\n")
+        elseif c == '\r'
+            write(io, "\\r")
+        elseif c == '\t'
+            write(io, "\\t")
+        elseif codepoint(c) < 0x20
+            @printf(io, "\\u%04x", UInt32(codepoint(c)))
+        else
+            write(io, c)
+        end
+    end
+    write(io, '"')
+    return nothing
+end
+
+function _fallback_write_json(io::IO, x)
+    if x === nothing
+        write(io, "null")
+    elseif x isa Bool
+        write(io, x ? "true" : "false")
+    elseif x isa Integer
+        print(io, x)
+    elseif x isa AbstractFloat
+        isfinite(x) ? print(io, x) : write(io, "null")
+    elseif x isa AbstractString
+        _fallback_json_escape(io, x)
+    elseif x isa Symbol
+        _fallback_json_escape(io, String(x))
+    elseif x isa Enum
+        _fallback_json_escape(io, string(x))
+    elseif x isa Union{AbstractVector, Tuple}
+        write(io, '[')
+        first_item = true
+        for item in x
+            first_item || write(io, ',')
+            first_item = false
+            _fallback_write_json(io, item)
+        end
+        write(io, ']')
+    elseif x isa NamedTuple
+        write(io, '{')
+        first_item = true
+        for (k, v) in pairs(x)
+            first_item || write(io, ',')
+            first_item = false
+            _fallback_json_escape(io, String(k))
+            write(io, ':')
+            _fallback_write_json(io, v)
+        end
+        write(io, '}')
+    elseif x isa AbstractDict
+        write(io, '{')
+        first_item = true
+        for (k, v) in x
+            first_item || write(io, ',')
+            first_item = false
+            _fallback_json_escape(io, string(k))
+            write(io, ':')
+            _fallback_write_json(io, v)
+        end
+        write(io, '}')
+    else
+        _fallback_json_escape(io, string(x))
+    end
+    return nothing
+end
+
+function _fallback_to_json(x)::String
+    io = IOBuffer()
+    _fallback_write_json(io, x)
+    return String(take!(io))
+end
+
+# ------------------------------------------------------------------------------
+# 1. Zero-dependency recursive descent JSON parser
+# ------------------------------------------------------------------------------
+mutable struct _JsonParser
+    bytes::Vector{UInt8}
+    pos::Int
+    len::Int
+end
+
+_JsonParser(s::AbstractString) = (b = Vector{UInt8}(codeunits(String(s))); _JsonParser(b, 1, length(b)))
+
+@inline function _skip_ws!(p::_JsonParser)
+    b = p.bytes
+    n = p.len
+    i = p.pos
+    @inbounds while i <= n
+        c = b[i]
+        if c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
+            i += 1
+        else
+            break
+        end
+    end
+    p.pos = i
+    return nothing
+end
+
+function _parse_hex4(p::_JsonParser)::UInt32
+    p.pos + 3 <= p.len || throw(ArgumentError("Truncated \\uXXXX escape at byte $(p.pos)"))
+    val = UInt32(0)
+    @inbounds for k in 0:3
+        c = p.bytes[p.pos + k]
+        d = if 0x30 <= c <= 0x39
+            UInt32(c - 0x30)
+        elseif 0x41 <= c <= 0x46
+            UInt32(c - 0x41 + 10)
+        elseif 0x61 <= c <= 0x66
+            UInt32(c - 0x61 + 10)
+        else
+            throw(ArgumentError("Invalid hex digit in \\u escape at byte $(p.pos + k)"))
+        end
+        val = (val << 4) | d
+    end
+    p.pos += 4
+    return val
+end
+
+function _parse_string!(p::_JsonParser)::String
+    p.pos <= p.len && p.bytes[p.pos] == 0x22 ||
+        throw(ArgumentError("Expected '\"' at byte $(p.pos)"))
+    p.pos += 1
+    io = IOBuffer()
+    b = p.bytes
+    n = p.len
+    while p.pos <= n
+        c = @inbounds b[p.pos]
+        if c == 0x22 # '"'
+            p.pos += 1
+            return String(take!(io))
+        elseif c == 0x5c # '\\'
+            p.pos += 1
+            p.pos <= n || throw(ArgumentError("Unterminated escape sequence"))
+            esc = @inbounds b[p.pos]
+            p.pos += 1
+            if esc == 0x22
+                write(io, '"')
+            elseif esc == 0x5c
+                write(io, '\\')
+            elseif esc == 0x2f
+                write(io, '/')
+            elseif esc == 0x62
+                write(io, '\b')
+            elseif esc == 0x66
+                write(io, '\f')
+            elseif esc == 0x6e
+                write(io, '\n')
+            elseif esc == 0x72
+                write(io, '\r')
+            elseif esc == 0x74
+                write(io, '\t')
+            elseif esc == 0x75
+                u1 = _parse_hex4(p)
+                if 0xd800 <= u1 <= 0xdbff
+                    # UTF-16 surrogate pair
+                    if p.pos + 1 <= n && b[p.pos] == 0x5c && b[p.pos + 1] == 0x75
+                        p.pos += 2
+                        u2 = _parse_hex4(p)
+                        (0xdc00 <= u2 <= 0xdfff) || throw(ArgumentError("Invalid low surrogate in \\u escape"))
+                        cp = 0x10000 + ((u1 - 0xd800) << 10) + (u2 - 0xdc00)
+                        print(io, Char(cp))
+                    else
+                        throw(ArgumentError("Missing low surrogate after high surrogate"))
+                    end
+                else
+                    print(io, Char(u1))
+                end
+            else
+                throw(ArgumentError("Invalid escape character '\\$(Char(esc))' at byte $(p.pos - 1)"))
+            end
+        elseif c < 0x20
+            throw(ArgumentError("Unescaped control character in JSON string at byte $(p.pos)"))
+        else
+            write(io, c)
+            p.pos += 1
+        end
+    end
+    throw(ArgumentError("Unterminated JSON string"))
+end
+
+function _parse_number!(p::_JsonParser)
+    start = p.pos
+    b = p.bytes
+    n = p.len
+    is_float = false
+    if p.pos <= n && b[p.pos] == 0x2d # '-'
+        p.pos += 1
+    end
+    p.pos <= n || throw(ArgumentError("Unexpected end of number"))
+    if b[p.pos] == 0x30 # '0'
+        p.pos += 1
+        if p.pos <= n && (0x30 <= b[p.pos] <= 0x39)
+            throw(ArgumentError("Leading zeros not allowed in JSON number at byte $start"))
+        end
+    elseif 0x31 <= b[p.pos] <= 0x39
+        p.pos += 1
+        while p.pos <= n && (0x30 <= b[p.pos] <= 0x39)
+            p.pos += 1
+        end
+    else
+        throw(ArgumentError("Invalid JSON number at byte $start"))
+    end
+    if p.pos <= n && b[p.pos] == 0x2e # '.'
+        is_float = true
+        p.pos += 1
+        (p.pos <= n && 0x30 <= b[p.pos] <= 0x39) || throw(ArgumentError("Expected digit after '.' at byte $(p.pos)"))
+        while p.pos <= n && (0x30 <= b[p.pos] <= 0x39)
+            p.pos += 1
+        end
+    end
+    if p.pos <= n && (b[p.pos] == 0x65 || b[p.pos] == 0x45) # 'e' or 'E'
+        is_float = true
+        p.pos += 1
+        if p.pos <= n && (b[p.pos] == 0x2b || b[p.pos] == 0x2d)
+            p.pos += 1
+        end
+        (p.pos <= n && 0x30 <= b[p.pos] <= 0x39) || throw(ArgumentError("Expected exponent digits at byte $(p.pos)"))
+        while p.pos <= n && (0x30 <= b[p.pos] <= 0x39)
+            p.pos += 1
+        end
+    end
+    num_str = String(@view b[start:(p.pos - 1)])
+    if !is_float
+        v = tryparse(Int64, num_str)
+        v !== nothing && return v
+    end
+    f = tryparse(Float64, num_str)
+    f !== nothing || throw(ArgumentError("Failed to parse JSON number: $num_str"))
+    return f
+end
+
+function _parse_array!(p::_JsonParser)::Vector{Any}
+    p.pos += 1 # skip '['
+    arr = Any[]
+    _skip_ws!(p)
+    if p.pos <= p.len && p.bytes[p.pos] == 0x5d # ']'
+        p.pos += 1
+        return arr
+    end
+    while true
+        push!(arr, _parse_value!(p))
+        _skip_ws!(p)
+        p.pos <= p.len || throw(ArgumentError("Unterminated JSON array"))
+        c = p.bytes[p.pos]
+        if c == 0x2c # ','
+            p.pos += 1
+        elseif c == 0x5d # ']'
+            p.pos += 1
+            return arr
+        else
+            throw(ArgumentError("Expected ',' or ']' in JSON array at byte $(p.pos)"))
+        end
+    end
+end
+
+function _parse_object!(p::_JsonParser)::Dict{String, Any}
+    p.pos += 1 # skip '{'
+    obj = Dict{String, Any}()
+    _skip_ws!(p)
+    if p.pos <= p.len && p.bytes[p.pos] == 0x7d # '}'
+        p.pos += 1
+        return obj
+    end
+    while true
+        _skip_ws!(p)
+        key = _parse_string!(p)
+        _skip_ws!(p)
+        (p.pos <= p.len && p.bytes[p.pos] == 0x3a) || throw(ArgumentError("Expected ':' after object key at byte $(p.pos)"))
+        p.pos += 1
+        obj[key] = _parse_value!(p)
+        _skip_ws!(p)
+        p.pos <= p.len || throw(ArgumentError("Unterminated JSON object"))
+        c = p.bytes[p.pos]
+        if c == 0x2c # ','
+            p.pos += 1
+        elseif c == 0x7d # '}'
+            p.pos += 1
+            return obj
+        else
+            throw(ArgumentError("Expected ',' or '}' in JSON object at byte $(p.pos)"))
+        end
+    end
+end
+
+function _match_literal!(p::_JsonParser, lit::String)::Bool
+    m = ncodeunits(lit)
+    p.pos + m - 1 <= p.len || return false
+    @inbounds for k in 1:m
+        p.bytes[p.pos + k - 1] == codeunit(lit, k) || return false
+    end
+    p.pos += m
+    return true
+end
+
+function _parse_value!(p::_JsonParser)
+    _skip_ws!(p)
+    p.pos <= p.len || throw(ArgumentError("Unexpected end of JSON input"))
+    c = @inbounds p.bytes[p.pos]
+    if c == 0x7b # '{'
+        return _parse_object!(p)
+    elseif c == 0x5b # '['
+        return _parse_array!(p)
+    elseif c == 0x22 # '"'
+        return _parse_string!(p)
+    elseif c == 0x74 # 't'
+        _match_literal!(p, "true") && return true
+        throw(ArgumentError("Invalid literal at byte $(p.pos)"))
+    elseif c == 0x66 # 'f'
+        _match_literal!(p, "false") && return false
+        throw(ArgumentError("Invalid literal at byte $(p.pos)"))
+    elseif c == 0x6e # 'n'
+        _match_literal!(p, "null") && return nothing
+        throw(ArgumentError("Invalid literal at byte $(p.pos)"))
+    elseif c == 0x2d || (0x30 <= c <= 0x39)
+        return _parse_number!(p)
+    else
+        throw(ArgumentError("Unexpected character '$(Char(c))' at byte $(p.pos)"))
+    end
+end
+
+"""
+    parse_json(str::AbstractString)
+
+Zero-dependency RFC 8259 JSON parser returning `Dict{String, Any}`,
+`Vector{Any}`, `String`, `Int64`, `Float64`, `Bool`, or `nothing`.
+"""
+function parse_json(str::AbstractString)
+    p = _JsonParser(str)
+    val = _parse_value!(p)
+    _skip_ws!(p)
+    p.pos == p.len + 1 || throw(ArgumentError("Unexpected trailing content at byte $(p.pos)"))
+    return val
+end
+
+# ------------------------------------------------------------------------------
+# Spec extraction helpers
+# ------------------------------------------------------------------------------
+_f64(x, default::Float64 = 0.0)::Float64 = x === nothing ? default : Float64(x)
+_int(x, default::Int = 0)::Int = x === nothing ? default : round(Int, Float64(x))
+_bool(x, default::Bool = false)::Bool = x === nothing ? default : Bool(x)
+_str(x, default::String = "")::String = x === nothing ? default : String(x)
+
+function _get_f64(d::AbstractDict, key::String, default::Float64)::Float64
+    v = get(d, key, nothing)
+    v === nothing && return default
+    val = Float64(v)
+    isfinite(val) || throw(ArgumentError("Field '$key' must be finite, got $v"))
+    return val
+end
+
+function _get_int(d::AbstractDict, key::String, default::Int)::Int
+    v = get(d, key, nothing)
+    v === nothing && return default
+    return round(Int, Float64(v))
+end
+
+function _get_bool(d::AbstractDict, key::String, default::Bool)::Bool
+    v = get(d, key, nothing)
+    v === nothing && return default
+    return Bool(v)
+end
+
+function _get_str(d::AbstractDict, key::String, default::String)::String
+    v = get(d, key, nothing)
+    v === nothing && return default
+    return String(v)
+end
+
+function _parse_point2(pt)
+    length(pt) >= 2 || throw(ArgumentError("Expected 2D point [x, y], got $(repr(pt))"))
+    x, y = Float64(pt[1]), Float64(pt[2])
+    (isfinite(x) && isfinite(y)) || throw(ArgumentError("Point coordinates must be finite"))
+    return (x, y)
+end
+
+function _parse_particle_type(root, s::AbstractString)
+    SG = root.SimulationGeometry
+    low = lowercase(strip(s))
+    low == "fluid"    && return SG.Fluid
+    low == "fixed"    && return SG.Fixed
+    low == "moving"   && return SG.Moving
+    low == "floating" && return SG.Floating
+    throw(ArgumentError("Unsupported particle type '$s' (expected Fixed, Fluid, Moving, or Floating)"))
+end
+
+function _resolve_boundary_mode(root, name::AbstractString)
+    SM = root.SimulationMetaDataConfiguration
+    s = strip(name)
+    s == "NoMDBC"                   && return SM.NoMDBC
+    s == "SimpleMDBC"               && return SM.SimpleMDBC
+    s == "UpdatedMDBC"              && return SM.UpdatedMDBC
+    s == "UpdatedMDBCNoPenetration" && return SM.UpdatedMDBCNoPenetration
+    s == "DBCPlus"                  && return SM.DBCPlus
+    s == "DBCPlusImpedance"         && return SM.DBCPlusImpedance
+    s == "UpdatedMDBCWithImpedance" && return SM.UpdatedMDBCWithImpedance
+    throw(ArgumentError("Unsupported boundary mode '$name'"))
+end
+
+function _resolve_shifting_mode(root, name::AbstractString)
+    SM = root.SimulationMetaDataConfiguration
+    s = strip(name)
+    s == "NoShifting"         && return SM.NoShifting
+    s == "PlanarShifting"     && return SM.PlanarShifting
+    s == "ConsistentShifting" && return SM.ConsistentShifting
+    throw(ArgumentError("Unsupported shifting mode '$name'"))
+end
+
+function _resolve_float_type(name::AbstractString)
+    s = strip(name)
+    s == "Float32" && return Float32
+    s == "Float64" && return Float64
+    throw(ArgumentError("Unsupported FloatType '$name' (expected Float32 or Float64)"))
+end
+
+# ------------------------------------------------------------------------------
+# 2. Shape Builder: JSON descriptor -> PolygonDrawing geometry (2D or 3D prism)
+# ------------------------------------------------------------------------------
+function _normalize_polyline_side(side_str::AbstractString, closed::Bool)
+    s = lowercase(strip(side_str))
+    if closed
+        s == "outward" && return (:outline, :outward)
+        s == "inward"  && return (:outline, :inward)
+        (s == "both" || s == "center") && return (:outline, :center)
+        s == "left"    && return (:polyline, :left)
+        s == "right"   && return (:polyline, :right)
+        throw(ArgumentError("Invalid closed polyline side '$side_str'"))
+    else
+        (s == "both" || s == "center") && return (:polyline, :center)
+        s == "left"    && return (:polyline, :left)
+        s == "right"   && return (:polyline, :right)
+        throw(ArgumentError("Invalid polyline side '$side_str' (expected left, right, or both)"))
+    end
+end
+
+"""
+    build_shape_from_spec(shape_dict, dims::Int)
+
+Build a `PolygonDrawing` geometry (`PolyArea` / `Multi` in 2D, or
+`ExtrudedPolygon` via `prism` in 3D) from a JSON shape dictionary.
+"""
+function build_shape_from_spec(shape_dict::AbstractDict, dims::Int)
+    dims in (2, 3) || throw(ArgumentError("dimensions must be 2 or 3, got $dims"))
+    root = _sph_root()
+    PD = root.PolygonDrawing
+    kind = lowercase(_get_str(shape_dict, "kind", ""))
+
+    shape2d = if kind == "rectangle"
+        x = _get_f64(shape_dict, "x", 0.0)
+        y = _get_f64(shape_dict, "y", 0.0)
+        w = _get_f64(shape_dict, "width", 0.0)
+        h = _get_f64(shape_dict, "height", 0.0)
+        angle = _get_f64(shape_dict, "angle", 0.0)
+        centered = _get_bool(shape_dict, "centered", false)
+        PD.rectangle((x, y), w, h; angle = angle, centered = centered)
+    elseif kind == "circle"
+        cx = _get_f64(shape_dict, "cx", 0.0)
+        cy = _get_f64(shape_dict, "cy", 0.0)
+        r  = _get_f64(shape_dict, "radius", 0.0)
+        segs = haskey(shape_dict, "segments") && shape_dict["segments"] !== nothing ?
+               _get_int(shape_dict, "segments", 48) :
+               _get_int(shape_dict, "n", 48)
+        segs >= 3 || throw(ArgumentError("circle segments must be >= 3, got $segs"))
+        PD.circle((cx, cy), r; segments = segs)
+    elseif kind == "regular_polygon"
+        cx = _get_f64(shape_dict, "cx", 0.0)
+        cy = _get_f64(shape_dict, "cy", 0.0)
+        r  = _get_f64(shape_dict, "radius", 0.0)
+        sides = _get_int(shape_dict, "sides", 6)
+        angle = _get_f64(shape_dict, "angle", 0.0)
+        PD.regular_polygon((cx, cy), r, sides; angle = angle)
+    elseif kind == "polygon"
+        raw_verts = get(shape_dict, "vertices", nothing)
+        raw_verts isa AbstractVector || throw(ArgumentError("polygon requires a 'vertices' array"))
+        pts = [_parse_point2(v) for v in raw_verts]
+        PD.polygon(pts)
+    elseif kind == "polyline"
+        raw_pts = get(shape_dict, "points", nothing)
+        raw_pts isa AbstractVector || throw(ArgumentError("polyline requires a 'points' array"))
+        pts = [_parse_point2(v) for v in raw_pts]
+        thick = _get_f64(shape_dict, "thickness", 0.04)
+        closed = _get_bool(shape_dict, "closed", false)
+        side_str = _get_str(shape_dict, "side", closed ? "outward" : "right")
+        mode, side_sym = _normalize_polyline_side(side_str, closed)
+        if mode === :outline
+            PD.outline(pts; thickness = thick, side = side_sym)
+        else
+            PD.polyline(pts; thickness = thick, side = side_sym, closed = closed)
+        end
+    else
+        throw(ArgumentError("Unsupported shape kind '$kind'"))
+    end
+
+    if dims == 3
+        zmin = _get_f64(shape_dict, "zMin", 0.0)
+        zmax = _get_f64(shape_dict, "zMax", 0.4)
+        zmax > zmin || throw(ArgumentError("3D shape '$(_get_str(shape_dict, "name", kind))' requires zMax > zMin (got $zmin .. $zmax)"))
+        return PD.prism(shape2d, zmin, zmax)
+    end
+    return shape2d
+end
+
+# ------------------------------------------------------------------------------
+# Geometric mDBC ghost point & normal computation (2D and 3D)
+# ------------------------------------------------------------------------------
+const _V2 = SVector{2, Float64}
+const _V3 = SVector{3, Float64}
+
+@inline _cross2(a::_V2, b::_V2) = a[1] * b[2] - a[2] * b[1]
+@inline _left_normal2(u::_V2) = _V2(-u[2], u[1])
+
+function _extract_2d_rings(geom)
+    root = _sph_root()
+    PD = root.PolygonDrawing
+    base = geom isa PD.ExtrudedPolygon ? geom.base : geom
+    if base isa PolyArea
+        return PD.normalized_rings(base)
+    elseif base isa Multi
+        out = Vector{Vector{_V2}}()
+        for p in parent(base)
+            append!(out, PD.normalized_rings(p))
+        end
+        return out
+    else
+        return Vector{Vector{_V2}}()
+    end
+end
+
+function _point_in_any_fluid_2d(pt::_V2, fluid_geoms)::Bool
+    isempty(fluid_geoms) && return false
+    mp = Point(pt[1], pt[2])
+    for fg in fluid_geoms
+        g2 = hasproperty(fg, :base) ? fg.base : fg
+        if mp in g2
+            return true
+        end
+    end
+    return false
+end
+
+function _closest_point_on_segments(p::_V2, segs::Vector{Tuple{_V2, _V2, _V2}})
+    best_d2 = Inf
+    best_q = p
+    best_n = _V2(0.0, 1.0)
+    for (a, b, n_unit) in segs
+        ab = b - a
+        ab2 = dot(ab, ab)
+        t = ab2 > 0.0 ? clamp(dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0
+        q = a + t * ab
+        d2 = sum(abs2, p - q)
+        if d2 < best_d2
+            best_d2 = d2
+            best_q = q
+            best_n = n_unit
+        end
+    end
+    return best_q, best_n, sqrt(best_d2)
+end
+
+function _polyline_wetted_segments(shape_dict::AbstractDict)
+    raw_pts = get(shape_dict, "points", Any[])
+    pts = _V2[_V2(Float64(v[1]), Float64(v[2])) for v in raw_pts]
+    closed = _get_bool(shape_dict, "closed", false)
+    side_str = lowercase(_get_str(shape_dict, "side", closed ? "outward" : "right"))
+    n_pts = length(pts)
+    segs = Tuple{_V2, _V2, _V2}[]
+    n_pts < 2 && return segs, false
+
+    # When wall grows on :right of path, cavity is on :left (+left_normal).
+    # When wall grows on :left of path, cavity is on :right (-left_normal).
+    # When closed outline grows :outward, cavity is interior (inward normal).
+    if closed
+        area = 0.0
+        for i in 1:n_pts
+            a, b = pts[i], pts[mod1(i + 1, n_pts)]
+            area += _cross2(a, b)
+        end
+        # CCW ring has interior on left_normal; CW ring has interior on -left_normal
+        ccw_sign = area >= 0.0 ? 1.0 : -1.0
+        if side_str == "outward"
+            sgn = ccw_sign
+        elseif side_str == "inward"
+            sgn = -ccw_sign
+        elseif side_str == "right"
+            sgn = 1.0
+        elseif side_str == "left"
+            sgn = -1.0
+        else
+            return segs, false
+        end
+        for i in 1:n_pts
+            a, b = pts[i], pts[mod1(i + 1, n_pts)]
+            e = b - a
+            el = norm(e)
+            el > 1e-12 || continue
+            push!(segs, (a, b, sgn * _left_normal2(e / el)))
+        end
+        return segs, true
+    else
+        if side_str == "right"
+            sgn = 1.0
+        elseif side_str == "left"
+            sgn = -1.0
+        else
+            return segs, false
+        end
+        for i in 1:(n_pts - 1)
+            a, b = pts[i], pts[i + 1]
+            e = b - a
+            el = norm(e)
+            el > 1e-12 || continue
+            push!(segs, (a, b, sgn * _left_normal2(e / el)))
+        end
+        return segs, true
+    end
+end
+
+function _reflect_2d_with_segs(p::_V2, dx::Float64, segs::Vector{Tuple{_V2, _V2, _V2}})
+    # Check if multiple segments meet near the closest point (concave corner)
+    q, n_best, d_best = _closest_point_on_segments(p, segs)
+    # Accumulate unique normals of segments almost tied at vertex q for sharp corners
+    n_sum = _V2(0.0, 0.0)
+    tied_count = 0
+    tol = 1e-5 * max(dx, 1e-6)
+    for (a, b, n_unit) in segs
+        ab = b - a
+        ab2 = dot(ab, ab)
+        t = ab2 > 0.0 ? clamp(dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0
+        qs = a + t * ab
+        if norm(qs - q) <= tol && abs(norm(p - qs) - d_best) <= tol
+            n_sum = n_sum + n_unit
+            tied_count += 1
+        end
+    end
+    shift_vec = if tied_count >= 2 && norm(n_sum) > 1e-6
+        # At a 90° concave corner with normals (1,0) and (0,1), n_sum = (1,1)
+        # so shifting q by 0.5*dx * n_sum shifts 0.5*dx along BOTH faces!
+        (0.5 * dx) * n_sum
+    else
+        (0.5 * dx) * n_best
+    end
+    q_virt = q + shift_vec
+    g = 2.0 * q_virt - p
+    # Safety: ensure ghost lies on the fluid/cavity side with finite non-zero offset
+    if sum(abs2, g - p) < (0.25 * dx)^2
+        g = p + dx * n_best
+    end
+    return g
+end
+
+function _boundary_shape_segments_2d(shape_dict::AbstractDict, geom, dx::Float64,
+                                     fluid_geoms, domain_lo2::_V2, domain_hi2::_V2)
+    kind = lowercase(_get_str(shape_dict, "kind", ""))
+    if kind == "polyline"
+        segs, ok = _polyline_wetted_segments(shape_dict)
+        ok && !isempty(segs) && return segs
+    end
+
+    # Extract outward-facing edges of the polygon rings (for CCW outer ring,
+    # outward normal is -left_normal; for CW hole ring, outward into hole is -left_normal too!)
+    rings_list = _extract_2d_rings(geom)
+    all_segs = Tuple{_V2, _V2, _V2}[]
+    cavity_segs = Tuple{_V2, _V2, _V2}[]
+    tol_box = 0.25 * dx
+    for ring in rings_list
+        n = length(ring)
+        for i in 1:n
+            a, b = ring[i], ring[mod1(i + 1, n)]
+            e = b - a
+            el = norm(e)
+            el > 1e-12 || continue
+            # normalized_rings makes left_normal point INTO the solid;
+            # so -left_normal points OUT of the solid into fluid/cavity!
+            n_out = -_left_normal2(e / el)
+            push!(all_segs, (a, b, n_out))
+            probe = 0.5 * (a + b) + (0.5 * dx) * n_out
+            in_fluid = _point_in_any_fluid_2d(probe, fluid_geoms)
+            in_box = (domain_lo2[1] + tol_box <= probe[1] <= domain_hi2[1] - tol_box) &&
+                     (domain_lo2[2] + tol_box <= probe[2] <= domain_hi2[2] - tol_box)
+            if in_fluid || in_box
+                push!(cavity_segs, (a, b, n_out))
+            end
+        end
+    end
+    return isempty(cavity_segs) ? all_segs : cavity_segs
+end
+
+function _compute_region_ghosts(shape_dict::AbstractDict, geom, positions::AbstractVector,
+                                dims::Int, dx::Float64, fluid_geoms,
+                                domain_lo::AbstractVector{Float64},
+                                domain_hi::AbstractVector{Float64},
+                                fluid_lo::AbstractVector{Float64} = domain_lo,
+                                fluid_hi::AbstractVector{Float64} = domain_hi)
+    n = length(positions)
+    if dims == 2
+        ghosts = Vector{_V2}(undef, n)
+        n == 0 && return ghosts
+        dom_lo2 = _V2(domain_lo[1], domain_lo[2])
+        dom_hi2 = _V2(domain_hi[1], domain_hi[2])
+        segs = _boundary_shape_segments_2d(shape_dict, geom, dx, fluid_geoms, dom_lo2, dom_hi2)
+        if isempty(segs)
+            for i in 1:n
+                ghosts[i] = _V2(positions[i][1], positions[i][2] + dx)
+            end
+            return ghosts
+        end
+        for i in 1:n
+            p = _V2(Float64(positions[i][1]), Float64(positions[i][2]))
+            ghosts[i] = _reflect_2d_with_segs(p, dx, segs)
+        end
+        return ghosts
+    else
+        # 3D prism: combine 2D lateral reflection with top/bottom z-faces facing cavity
+        ghosts = Vector{_V3}(undef, n)
+        n == 0 && return ghosts
+        dom_lo2 = _V2(domain_lo[1], domain_lo[2])
+        dom_hi2 = _V2(domain_hi[1], domain_hi[2])
+        zmin = _get_f64(shape_dict, "zMin", 0.0)
+        zmax = _get_f64(shape_dict, "zMax", 0.4)
+        kind = lowercase(_get_str(shape_dict, "kind", ""))
+        segs2 = _boundary_shape_segments_2d(shape_dict, geom, dx, fluid_geoms, dom_lo2, dom_hi2)
+
+        # Determine if top face (z = zmax) and/or bottom face (z = zmin) face into the fluid/cavity
+        tol_z = 0.25 * dx
+        fl_z_lo = isfinite(fluid_lo[3]) ? fluid_lo[3] : domain_lo[3]
+        top_exposed = (zmax + 0.5 * dx <= domain_hi[3] + tol_z) && (zmax < domain_hi[3] - tol_z)
+        bot_exposed = (zmin > fl_z_lo + tol_z) && (zmin > domain_lo[3] + tol_z)
+        # Check if this is a floor slab (its top lies at or below the fluid base)
+        is_floor_slab = (kind == "rectangle" || kind == "polygon") && top_exposed && !bot_exposed &&
+                        (zmax <= fl_z_lo + dx + tol_z)
+
+        for i in 1:n
+            p3 = _V3(Float64(positions[i][1]), Float64(positions[i][2]), Float64(positions[i][3]))
+            p2 = _V2(p3[1], p3[2])
+            if is_floor_slab
+                # Floor slab reflects straight up across z = zmax + 0.5*dx
+                g_z = 2.0 * (zmax + 0.5 * dx) - p3[3]
+                if g_z - p3[3] < 0.5 * dx
+                    g_z = p3[3] + dx
+                end
+                ghosts[i] = _V3(p3[1], p3[2], g_z)
+                continue
+            end
+
+            d_top = top_exposed ? max(0.0, zmax - p3[3]) : Inf
+            d_bot = bot_exposed ? max(0.0, p3[3] - zmin) : Inf
+            q2, n2, d_lat = isempty(segs2) ? (p2, _V2(0.0, 1.0), Inf) : _closest_point_on_segments(p2, segs2)
+            d_min = min(d_lat, d_top, d_bot)
+
+            if isfinite(d_lat) && d_lat <= d_min + 1e-6 * dx
+                g2 = _reflect_2d_with_segs(p2, dx, segs2)
+                # Also reflect z if at a horizontal-vertical concave seam (e.g. tank wall below floor)
+                g_z = p3[3]
+                if top_exposed && d_top <= d_min + 1e-6 * dx
+                    g_z = 2.0 * (zmax + 0.5 * dx) - p3[3]
+                elseif p3[3] < fl_z_lo - 0.25 * dx
+                    # Wall extending below floor plane: mirror z upwards across fluid floor too
+                    g_z = 2.0 * (fl_z_lo + 0.5 * dx) - p3[3]
+                end
+                ghosts[i] = _V3(g2[1], g2[2], g_z)
+            elseif isfinite(d_top) && d_top <= d_bot
+                g_z = 2.0 * (zmax + 0.5 * dx) - p3[3]
+                ghosts[i] = _V3(p3[1], p3[2], g_z)
+            elseif isfinite(d_bot)
+                g_z = 2.0 * (zmin - 0.5 * dx) - p3[3]
+                ghosts[i] = _V3(p3[1], p3[2], g_z)
+            else
+                ghosts[i] = _V3(p3[1], p3[2], p3[3] + dx)
+            end
+        end
+        return ghosts
+    end
+end
+
+# ------------------------------------------------------------------------------
+# Common spec -> SPHExampleGPU objects builder
+# ------------------------------------------------------------------------------
+function _build_constants(root, spec::AbstractDict, dims::Int, ::Type{T}) where {T <: AbstractFloat}
+    SC = root.SimulationConstantsConfiguration
+    dx = _get_f64(spec, "dx", 0.02)
+    (isfinite(dx) && dx > 0.0) || throw(ArgumentError("dx must be finite and positive, got $dx"))
+    c = get(spec, "constants", Dict{String, Any}())
+    c isa AbstractDict || (c = Dict{String, Any}())
+    rho0  = _get_f64(c, "rho0", 1000.0)
+    g     = _get_f64(c, "g", 9.81)
+    c0    = _get_f64(c, "c0", 35.0)
+    gamma = _get_f64(c, "gamma", 7.0)
+    cfl   = _get_f64(c, "CFL", 0.2)
+    dphi  = _get_f64(c, "deltaPhi", 0.1)
+    pbg   = _get_f64(c, "backgroundPressure", 0.0)
+    rho0 > 0.0 || throw(ArgumentError("rho0 must be positive"))
+    c0 > 0.0 || throw(ArgumentError("c0 must be positive"))
+    cfl > 0.0 || throw(ArgumentError("CFL must be positive"))
+    return SC.SimulationConstants{T}(dims;
+        dx = T(dx),
+        ρ₀ = T(rho0),
+        g = T(g),
+        c₀ = T(c0),
+        γ = T(gamma),
+        δᵩ = T(dphi),
+        CFL = T(cfl),
+        BackgroundPressure = T(pbg),
+    )
+end
+
+function _build_kernel(root, spec::AbstractDict, dims::Int, ::Type{T}, dx::Float64) where {T <: AbstractFloat}
+    SK = root.SPHKernels
+    kd = get(spec, "kernel", Dict{String, Any}())
+    kd isa AbstractDict || (kd = Dict{String, Any}())
+    ktype = _get_str(kd, "type", "WendlandC2")
+    kernel_obj = if ktype == "WendlandC2"
+        SK.WendlandC2()
+    elseif ktype == "CubicSpline"
+        SK.CubicSpline{T}()
+    else
+        throw(ArgumentError("Unsupported kernel type '$ktype'"))
+    end
+    h_mode = lowercase(_get_str(kd, "hMode", "factor"))
+    if h_mode == "dx"
+        return SK.SPHKernelInstance{dims, T}(kernel_obj; dx = T(dx))
+    elseif h_mode == "explicit" && get(kd, "h", nothing) !== nothing
+        h_val = _get_f64(kd, "h", 1.3 * sqrt(dims) * dx)
+        h_val > 0.0 || throw(ArgumentError("Kernel smoothing length h must be positive"))
+        return SK.SPHKernelInstance{dims, T}(kernel_obj; h = T(h_val))
+    else
+        h_factor = _get_f64(kd, "hFactor", 1.3)
+        h_factor > 0.0 || throw(ArgumentError("Kernel hFactor must be positive"))
+        return SK.SPHKernelInstance{dims, T}(kernel_obj; h = T(h_factor * sqrt(dims) * dx))
+    end
+end
+
+function _build_viscosity(root, spec::AbstractDict)
+    SV = root.SPHViscosityModels
+    vd = get(spec, "viscosity", Dict{String, Any}())
+    vd isa AbstractDict || (vd = Dict{String, Any}())
+    vtype = _get_str(vd, "type", "ArtificialViscosity")
+    if vtype == "ArtificialViscosity"
+        alpha = _get_f64(vd, "alpha", 0.02)
+        bf = _get_f64(vd, "boundaryFactor", 1.0)
+        return SV.ArtificialViscosity(α = alpha, boundary_factor = bf)
+    elseif vtype == "Laminar"
+        return SV.Laminar(ν₀ = _get_f64(vd, "nu0", 1e-6))
+    elseif vtype == "LaminarSPS"
+        return SV.LaminarSPS(
+            ν₀ = _get_f64(vd, "nu0", 1e-6),
+            SmagorinskyConstant = _get_f64(vd, "smagorinsky", 0.12),
+            BlinConstant = _get_f64(vd, "blin", 0.0066),
+        )
+    elseif vtype == "ZeroViscosity"
+        return SV.ZeroViscosity()
+    else
+        throw(ArgumentError("Unsupported viscosity model '$vtype'"))
+    end
+end
+
+function _build_density_diffusion(root, spec::AbstractDict)
+    DD = root.SPHDensityDiffusionModels
+    dd = get(spec, "densityDiffusion", Dict{String, Any}())
+    dtype = dd isa AbstractDict ? _get_str(dd, "type", "LinearDensityDiffusion") : String(dd)
+    dtype == "LinearDensityDiffusion"            && return DD.LinearDensityDiffusion()
+    dtype == "ZeroGravityLinearDensityDiffusion" && return DD.ZeroGravityLinearDensityDiffusion()
+    dtype == "ComplexDensityDiffusion"           && return DD.ComplexDensityDiffusion()
+    dtype == "FourtakasDensityDiffusion"         && return DD.FourtakasDensityDiffusion()
+    dtype == "AntuonoDensityDiffusion"           && return DD.AntuonoDensityDiffusion()
+    dtype == "ZeroDensityDiffusion"              && return DD.ZeroDensityDiffusion()
+    throw(ArgumentError("Unsupported density diffusion model '$dtype'"))
+end
+
+function _build_time_stepping(root, spec::AbstractDict)
+    SM = root.SimulationMetaDataConfiguration
+    ts = _get_str(spec, "timeStepping", "SymplecticTimeStepping")
+    ts == "SymplecticTimeStepping"     && return SM.SymplecticTimeStepping()
+    ts == "SingleNeighborTimeStepping" && return SM.SingleNeighborTimeStepping()
+    ts == "RK4TimeStepping"            && return SM.RK4TimeStepping()
+    ts == "DualSPHysicsSymplectic"     && return SM.DualSPHysicsSymplectic()
+    throw(ArgumentError("Unsupported time stepping mode '$ts'"))
+end
+
+function _build_measurements(root, spec::AbstractDict, dims::Int)
+    MEAS = root.SPHMeasurements
+    raw_probes = get(spec, "probes", Any[])
+    (raw_probes isa AbstractVector && !isempty(raw_probes)) || return nothing
+    p_probes = MEAS.MeasurementProbe[]
+    v_probes = MEAS.MeasurementProbe[]
+    w_probes = MEAS.WaterColumnProbe[]
+    for (idx, pr) in enumerate(raw_probes)
+        pr isa AbstractDict || continue
+        name = _get_str(pr, "name", "Probe_$idx")
+        ptype = lowercase(_get_str(pr, "probeType", "pressure"))
+        x = _get_f64(pr, "x", 0.0)
+        y = _get_f64(pr, "y", 0.0)
+        loc = dims == 2 ? (x, y) : (x, y, _get_f64(pr, "z", 0.0))
+        if ptype == "pressure"
+            push!(p_probes, MEAS.MeasurementProbe(name, loc))
+        elseif ptype == "velocity"
+            push!(v_probes, MEAS.MeasurementProbe(name, loc))
+        elseif ptype == "water_column"
+            rad = get(pr, "radius", nothing)
+            push!(w_probes, MEAS.WaterColumnProbe(name, loc; radius = rad === nothing ? nothing : Float64(rad)))
+        else
+            throw(ArgumentError("Unsupported probeType '$ptype'"))
+        end
+    end
+    (isempty(p_probes) && isempty(v_probes) && isempty(w_probes)) && return nothing
+    return MEAS.MeasurementConfig(
+        pressure_probes = p_probes,
+        velocity_probes = v_probes,
+        water_column_probes = w_probes,
+    )
+end
+
+function _estimate_lattice_count(PG, regions, dx::Float64, dims::Int)::Int64
+    lo = fill(Inf, dims)
+    hi = fill(-Inf, dims)
+    for r in regions
+        blo, bhi = PG.geometry_bounds(r.geometry)
+        growth = max(-r.offset, 0.0)
+        for d in 1:dims
+            lo[d] = min(lo[d], blo[d] - growth)
+            hi[d] = max(hi[d], bhi[d] + growth)
+        end
+    end
+    total = Int64(1)
+    for d in 1:dims
+        span = max(0.0, ceil(hi[d] / dx) * dx - floor(lo[d] / dx) * dx)
+        cnt = Int64(round(Int64, span / dx) + 1)
+        if cnt > 0 && total > div(typemax(Int64), max(cnt, Int64(1)))
+            return typemax(Int64)
+        end
+        total *= max(cnt, Int64(1))
+    end
+    return total
+end
+
+function _estimate_vram_bytes(total_n::Int, bound_n::Int, dims::Int, ::Type{T},
+                              double_pos::Bool, bmode_str::String, shift_str::String,
+                              ts_str::String, H::Float64, r_sub::Int,
+                              dom_lo::Vector{Float64}, dom_hi::Vector{Float64})::Int64 where {T}
+    total_n == 0 && return Int64(0)
+    S = sizeof(T)
+    posS = double_pos ? 8 : S
+    # Position (state + scratch + predictor), Velocity/Density/Acc (state + scratch + predictor), metadata
+    per_particle = (dims * posS * 2) +
+                   ((2 * dims + 1) * S * 2) +
+                   ((dims + 1) * S) +
+                   (double_pos ? 16 : 0) +
+                   24
+    if shift_str != "NoShifting"
+        per_particle += 2 * dims * S
+    end
+    if ts_str == "RK4TimeStepping"
+        per_particle += (dims + 2) * S
+    end
+    bytes = Int64(total_n) * Int64(per_particle)
+    if bmode_str != "NoMDBC" && bound_n > 0
+        bytes += Int64(bound_n) * Int64(dims * posS + dims * S + 16)
+    end
+    # Estimate uniform grid cell table
+    cell_edge = max(H / max(1, r_sub), 1e-6)
+    ncells = Int64(1)
+    for d in 1:dims
+        span = max(dom_hi[d] - dom_lo[d], cell_edge) + 2.0 * H
+        ncells *= clamp(Int64(ceil(span / cell_edge)), Int64(1), Int64(4096))
+    end
+    bytes += min(ncells, Int64(50_000_000)) * Int64(8)
+    return bytes
+end
+
+function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool = true)
+    root = _sph_root()
+    PG = root.ParticleGenerator
+    SG = root.SimulationGeometry
+    dims = _get_int(spec, "dimensions", 2)
+    dims in (2, 3) || throw(ArgumentError("dimensions must be 2 or 3, got $dims"))
+    dx = _get_f64(spec, "dx", 0.02)
+    (isfinite(dx) && dx > 0.0) || throw(ArgumentError("dx must be finite and positive, got $dx"))
+
+    raw_shapes = get(spec, "shapes", Any[])
+    raw_shapes isa AbstractVector || throw(ArgumentError("'shapes' must be an array"))
+
+    shapes_specs = Dict{String, Any}[]
+    geoms = Any[]
+    regions = PG.ParticleRegion[]
+    warnings = String[]
+
+    for (idx, s) in enumerate(raw_shapes)
+        s isa AbstractDict || throw(ArgumentError("Shape #$idx must be an object"))
+        sd = Dict{String, Any}(string(k) => v for (k, v) in s)
+        name = _get_str(sd, "name", "Region_$idx")
+        ptype = _parse_particle_type(root, _get_str(sd, "type", "Fixed"))
+        geom = build_shape_from_spec(sd, dims)
+        inc_surf = _get_bool(sd, "includeSurface", ptype != SG.Fluid)
+        offset = _get_f64(sd, "offset", 0.0)
+        samp_str = lowercase(_get_str(sd, "sampling", "lattice"))
+        sampling = samp_str == "conforming" ? :conforming : :lattice
+        if sampling === :conforming && dims == 3
+            push!(warnings, "Region '$name': conforming sampling is 2D-only; falling back to lattice in 3D.")
+            sampling = :lattice
+        end
+        layers_raw = get(sd, "layers", nothing)
+        layers = (sampling === :conforming && layers_raw !== nothing) ? _int(layers_raw, 1) : nothing
+        push!(shapes_specs, sd)
+        push!(geoms, geom)
+        push!(regions, PG.ParticleRegion(name, geom, ptype;
+            include_surface = inc_surf, offset = offset, sampling = sampling, layers = layers))
+    end
+
+    if isempty(regions)
+        return (; dims, dx, shapes_specs, geoms, regions, sampled = Any[], warnings, lattice_estimate = Int64(0))
+    end
+
+    lattice_est = _estimate_lattice_count(PG, regions, dx, dims)
+    if enforce_preview_budget && lattice_est > MAX_PREVIEW_LATTICE_NODES
+        throw(ArgumentError(
+            "Estimated lattice has $(lattice_est) nodes (limit $(MAX_PREVIEW_LATTICE_NODES) for interactive preview). " *
+            "Increase dx or reduce domain extent."
+        ))
+    elseif lattice_est > 500_000
+        push!(warnings, "Large lattice (~$(lattice_est) nodes); preview striding active.")
+    end
+
+    sampled = PG.sample_particles(regions, dx)
+    return (; dims, dx, shapes_specs, geoms, regions, sampled, warnings, lattice_estimate = lattice_est)
+end
+
+# ------------------------------------------------------------------------------
+# 3. Discretization Engine
+# ------------------------------------------------------------------------------
+"""
+    discretize_builder_case(spec::Dict)
+
+Discretize a GUI case specification using `PolygonDrawing` + `ParticleGenerator`,
+compute hydrostatic densities/pressures and optional mDBC ghost nodes, and
+return a JSON-serializable summary and strided preview arrays.
+"""
+function discretize_builder_case(spec::AbstractDict)
+    root = _sph_root()
+    PG = root.ParticleGenerator
+    SG = root.SimulationGeometry
+    SE = root.SimulationEquations
+
+    res = _sample_spec_regions(spec; enforce_preview_budget = true)
+    (; dims, dx, shapes_specs, geoms, sampled, warnings) = res
+    T = _resolve_float_type(_get_str(spec, "floatType", "Float32"))
+    sim_constants = _build_constants(root, spec, dims, Float64)
+    sim_kernel = _build_kernel(root, spec, dims, Float64, dx)
+    bmode_str = _get_str(spec, "boundaryMode", "NoMDBC")
+    _resolve_boundary_mode(root, bmode_str) # validate
+    shift_str = _get_str(spec, "shiftingMode", "NoShifting")
+    ts_str = _get_str(spec, "timeStepping", "SymplecticTimeStepping")
+    gpu_cfg = get(spec, "gpu", Dict{String, Any}())
+    gpu_cfg isa AbstractDict || (gpu_cfg = Dict{String, Any}())
+    double_pos = _get_bool(gpu_cfg, "doublePosition", false)
+    r_sub = max(1, _get_int(gpu_cfg, "cellSubdivision", 1))
+
+    if isempty(sampled)
+        return Dict{String, Any}(
+            "dimensions" => dims,
+            "dx" => dx,
+            "totalParticles" => 0,
+            "stride" => 1,
+            "previewCount" => 0,
+            "typeCounts" => Dict("Fluid" => 0, "Fixed" => 0, "Moving" => 0, "Floating" => 0),
+            "regionSummaries" => Any[],
+            "bounds" => Dict("min" => zeros(dims), "max" => dims == 2 ? [4.0, 3.0] : [4.0, 3.0, 1.0]),
+            "estimatedVramBytes" => 0,
+            "recommendedC0" => 20.0,
+            "warnings" => warnings,
+            "particles" => Dict(
+                "x" => Float64[], "y" => Float64[], "z" => Float64[],
+                "type" => Int[], "group" => Int[], "rho" => Float64[], "pressure" => Float64[],
+            ),
+            "ghosts" => Dict("px" => Float64[], "py" => Float64[], "pz" => Float64[],
+                             "gx" => Float64[], "gy" => Float64[], "gz" => Float64[]),
+        )
+    end
+
+    # Collect bounds & fluid height
+    dom_lo = fill(Inf, dims)
+    dom_hi = fill(-Inf, dims)
+    fl_lo  = fill(Inf, dims)
+    fl_hi  = fill(-Inf, dims)
+    fluid_lo_v = Inf
+    fluid_hi_v = -Inf
+    fluid_geoms = Any[]
+    total_n = 0
+    bound_n = 0
+    type_counts = Dict{String, Int}("Fluid" => 0, "Fixed" => 0, "Moving" => 0, "Floating" => 0)
+
+    for (idx, reg) in enumerate(sampled)
+        pts = reg.positions
+        cnt = length(pts)
+        total_n += cnt
+        tname = string(reg.type)
+        type_counts[tname] = get(type_counts, tname, 0) + cnt
+        if reg.type == SG.Fluid
+            push!(fluid_geoms, geoms[idx])
+            for p in pts
+                v = Float64(last(p))
+                v < fluid_lo_v && (fluid_lo_v = v)
+                v > fluid_hi_v && (fluid_hi_v = v)
+                for d in 1:dims
+                    c = Float64(p[d])
+                    c < fl_lo[d] && (fl_lo[d] = c)
+                    c > fl_hi[d] && (fl_hi[d] = c)
+                end
+            end
+        else
+            bound_n += cnt
+        end
+        for p in pts
+            for d in 1:dims
+                c = Float64(p[d])
+                c < dom_lo[d] && (dom_lo[d] = c)
+                c > dom_hi[d] && (dom_hi[d] = c)
+            end
+        end
+    end
+
+    if total_n == 0
+        dom_lo = zeros(dims)
+        dom_hi = dims == 2 ? [4.0, 3.0] : [4.0, 3.0, 1.0]
+        push!(warnings, "All regions produced 0 particles at dx = $dx. Check shape sizes and spacing.")
+    end
+
+    # Compute densities, pressures, and optional mDBC ghosts per region
+    stride = total_n > MAX_PREVIEW_PARTICLES ? cld(total_n, MAX_PREVIEW_PARTICLES) : 1
+    ghost_stride = bound_n > MAX_PREVIEW_GHOSTS ? cld(bound_n, MAX_PREVIEW_GHOSTS) : 1
+
+    px_out = Float64[]; py_out = Float64[]; pz_out = Float64[]
+    ty_out = Int[]; gr_out = Int[]; rho_out = Float64[]; pr_out = Float64[]
+    g_px = Float64[]; g_py = Float64[]; g_pz = Float64[]
+    g_gx = Float64[]; g_gy = Float64[]; g_gz = Float64[]
+    region_summaries = Dict{String, Any}[]
+
+    rho0 = Float64(sim_constants.ρ₀)
+    c0   = Float64(sim_constants.c₀)
+    inv_rho0 = inv(rho0)
+    pbg  = Float64(sim_constants.BackgroundPressure)
+    use_mdbc = bmode_str != "NoMDBC"
+
+    global_idx = 0
+    ghost_global_idx = 0
+
+    for (idx, reg) in enumerate(sampled)
+        sd = shapes_specs[idx]
+        pts = reg.positions
+        cnt = length(pts)
+        gm = _get_int(sd, "groupMarker", idx)
+        id_str = _get_str(sd, "id", "region_$idx")
+
+        push!(region_summaries, Dict{String, Any}(
+            "id" => id_str,
+            "name" => reg.name,
+            "type" => string(reg.type),
+            "groupMarker" => gm,
+            "count" => cnt,
+        ))
+        cnt == 0 && continue
+
+        use_hydro = _get_bool(sd, "hydrostatic", reg.type == SG.Fluid && sim_constants.g > 0.0)
+        wl_raw = get(sd, "waterLevel", nothing)
+        densities = if use_hydro && sim_constants.g > 0.0
+            if wl_raw !== nothing && wl_raw != ""
+                PG.hydrostatic_density(pts, sim_constants; water_level = Float64(wl_raw))
+            else
+                PG.hydrostatic_density(pts, sim_constants)
+            end
+        else
+            fill(rho0, cnt)
+        end
+
+        tcode = Int(UInt8(reg.type))
+        for k in 1:cnt
+            global_idx += 1
+            if (global_idx - 1) % stride == 0
+                p = pts[k]
+                ρ = Float64(densities[k])
+                P = Float64(SE.EquationOfStateGamma7(ρ, c0, rho0, inv_rho0, pbg))
+                push!(px_out, Float64(p[1]))
+                push!(py_out, Float64(p[2]))
+                push!(pz_out, dims == 3 ? Float64(p[3]) : 0.0)
+                push!(ty_out, tcode)
+                push!(gr_out, gm)
+                push!(rho_out, ρ)
+                push!(pr_out, P)
+            end
+        end
+
+        if use_mdbc && reg.type != SG.Fluid
+            ghosts = _compute_region_ghosts(sd, geoms[idx], pts, dims, dx, fluid_geoms, dom_lo, dom_hi, fl_lo, fl_hi)
+            for k in 1:cnt
+                ghost_global_idx += 1
+                if (ghost_global_idx - 1) % ghost_stride == 0
+                    p = pts[k]
+                    g = ghosts[k]
+                    push!(g_px, Float64(p[1]))
+                    push!(g_py, Float64(p[2]))
+                    push!(g_pz, dims == 3 ? Float64(p[3]) : 0.0)
+                    push!(g_gx, Float64(g[1]))
+                    push!(g_gy, Float64(g[2]))
+                    push!(g_gz, dims == 3 ? Float64(g[3]) : 0.0)
+                end
+            end
+        end
+    end
+
+    water_depth = isfinite(fluid_hi_v) && isfinite(fluid_lo_v) ? max(0.0, fluid_hi_v - fluid_lo_v) : 0.0
+    recommended_c0 = if sim_constants.g > 0.0 && water_depth > 0.0
+        round(max(16.0 * sqrt(sim_constants.g * water_depth), 10.0); digits = 2)
+    else
+        20.0
+    end
+    if type_counts["Fluid"] == 0 && total_n > 0
+        push!(warnings, "No Fluid particles generated — add a Fluid region before running.")
+    end
+    if sim_constants.g > 0.0 && water_depth > 0.0 && c0 < 10.0 * sqrt(sim_constants.g * water_depth)
+        push!(warnings, "c₀ = $(round(c0; digits=1)) m/s may be too low for water depth $(round(water_depth; digits=2)) m (recommended ≥ $(recommended_c0) m/s).")
+    end
+
+    est_vram = _estimate_vram_bytes(total_n, bound_n, dims, T, double_pos, bmode_str,
+                                    shift_str, ts_str, Float64(sim_kernel.H), r_sub, dom_lo, dom_hi)
+
+    return Dict{String, Any}(
+        "dimensions" => dims,
+        "dx" => dx,
+        "h" => Float64(sim_kernel.h),
+        "H" => Float64(sim_kernel.H),
+        "totalParticles" => total_n,
+        "stride" => stride,
+        "previewCount" => length(px_out),
+        "typeCounts" => type_counts,
+        "regionSummaries" => region_summaries,
+        "bounds" => Dict("min" => dom_lo, "max" => dom_hi),
+        "estimatedVramBytes" => est_vram,
+        "recommendedC0" => recommended_c0,
+        "warnings" => warnings,
+        "particles" => Dict(
+            "x" => px_out, "y" => py_out, "z" => pz_out,
+            "type" => ty_out, "group" => gr_out, "rho" => rho_out, "pressure" => pr_out,
+        ),
+        "ghosts" => Dict(
+            "px" => g_px, "py" => g_py, "pz" => g_pz,
+            "gx" => g_gx, "gy" => g_gy, "gz" => g_gz,
+        ),
+    )
+end
+
+# ------------------------------------------------------------------------------
+# 4. Validation-Case Script Generator
+# ------------------------------------------------------------------------------
+function _fmt_num(x::Real)::String
+    f = Float64(x)
+    if isinteger(f) && abs(f) < 1e9
+        return @sprintf("%.1f", f)
+    end
+    return repr(round(f; sigdigits = 10))
+end
+
+function _fmt_pt2(p)::String
+    return "($(_fmt_num(p[1])), $(_fmt_num(p[2])))"
+end
+
+function _sanitize_ident(s::AbstractString, fallback::String)::String
+    cleaned = replace(strip(s), r"[^A-Za-z0-9_]" => "_")
+    isempty(cleaned) && return fallback
+    isdigit(first(cleaned)) && (cleaned = "_" * cleaned)
+    return cleaned
+end
+
+function _shape_expr_julia(sd::AbstractDict, dims::Int)::String
+    kind = lowercase(_get_str(sd, "kind", ""))
+    expr2d = if kind == "rectangle"
+        x = _get_f64(sd, "x", 0.0)
+        y = _get_f64(sd, "y", 0.0)
+        w = _get_f64(sd, "width", 1.0)
+        h = _get_f64(sd, "height", 1.0)
+        angle = _get_f64(sd, "angle", 0.0)
+        centered = _get_bool(sd, "centered", false)
+        kw = String[]
+        abs(angle) > 1e-12 && push!(kw, "angle = $(_fmt_num(angle))")
+        centered && push!(kw, "centered = true")
+        kw_str = isempty(kw) ? "" : "; " * join(kw, ", ")
+        "rectangle(($(_fmt_num(x)), $(_fmt_num(y))), $(_fmt_num(w)), $(_fmt_num(h))$kw_str)"
+    elseif kind == "circle"
+        cx = _get_f64(sd, "cx", 0.0)
+        cy = _get_f64(sd, "cy", 0.0)
+        r  = _get_f64(sd, "radius", 0.2)
+        segs = haskey(sd, "segments") && sd["segments"] !== nothing ?
+               _get_int(sd, "segments", 64) : _get_int(sd, "n", 64)
+        "circle(($(_fmt_num(cx)), $(_fmt_num(cy))), $(_fmt_num(r)); segments = $segs)"
+    elseif kind == "regular_polygon"
+        cx = _get_f64(sd, "cx", 0.0)
+        cy = _get_f64(sd, "cy", 0.0)
+        r  = _get_f64(sd, "radius", 0.2)
+        sides = _get_int(sd, "sides", 6)
+        angle = _get_f64(sd, "angle", 0.0)
+        kw_str = abs(angle) > 1e-12 ? "; angle = $(_fmt_num(angle))" : ""
+        "regular_polygon(($(_fmt_num(cx)), $(_fmt_num(cy))), $(_fmt_num(r)), $sides$kw_str)"
+    elseif kind == "polygon"
+        pts = get(sd, "vertices", Any[])
+        pts_str = join([_fmt_pt2(p) for p in pts], ", ")
+        "polygon([$pts_str])"
+    elseif kind == "polyline"
+        pts = get(sd, "points", Any[])
+        pts_str = join([_fmt_pt2(p) for p in pts], ", ")
+        thick = _get_f64(sd, "thickness", 0.04)
+        closed = _get_bool(sd, "closed", false)
+        side_str = _get_str(sd, "side", closed ? "outward" : "right")
+        mode, side_sym = _normalize_polyline_side(side_str, closed)
+        if mode === :outline
+            "outline([$pts_str]; thickness = $(_fmt_num(thick)), side = :$side_sym)"
+        else
+            cl_str = closed ? ", closed = true" : ""
+            "polyline([$pts_str]; thickness = $(_fmt_num(thick)), side = :$side_sym$cl_str)"
+        end
+    else
+        throw(ArgumentError("Unsupported shape kind '$kind'"))
+    end
+
+    if dims == 3
+        zmin = _get_f64(sd, "zMin", 0.0)
+        zmax = _get_f64(sd, "zMax", 0.4)
+        return "prism($expr2d, $(_fmt_num(zmin)), $(_fmt_num(zmax)))"
+    end
+    return expr2d
+end
+
+"""
+    generate_case_script(spec::Dict) -> String
+
+Generate a self-contained, directly runnable Julia script formatted in the
+exact `SPHExampleGPU` validation-case layout (`using SPHExampleGPU`, `let ... end`).
+"""
+function generate_case_script(spec::AbstractDict)::String
+    dims = _get_int(spec, "dimensions", 2)
+    ft_str = _get_str(spec, "floatType", "Float32")
+    _resolve_float_type(ft_str)
+    sim_name = _get_str(spec, "simulationName", "CustomSPHCase")
+    safe_file = _sanitize_ident(sim_name, "CustomSPHCase")
+    dx = _get_f64(spec, "dx", 0.02)
+    sim_time = _get_f64(spec, "simulationTime", 2.0)
+    out_times = _get_f64(spec, "outputTimes", 0.02)
+    save_loc = _get_str(spec, "saveLocation", "")
+
+    c = get(spec, "constants", Dict{String, Any}())
+    c isa AbstractDict || (c = Dict{String, Any}())
+    rho0  = _get_f64(c, "rho0", 1000.0)
+    g     = _get_f64(c, "g", 9.81)
+    c0    = _get_f64(c, "c0", 35.0)
+    gamma = _get_f64(c, "gamma", 7.0)
+    cfl   = _get_f64(c, "CFL", 0.2)
+    dphi  = _get_f64(c, "deltaPhi", 0.1)
+    pbg   = _get_f64(c, "backgroundPressure", 0.0)
+
+    kd = get(spec, "kernel", Dict{String, Any}())
+    kd isa AbstractDict || (kd = Dict{String, Any}())
+    ktype = _get_str(kd, "type", "WendlandC2")
+    kctor = ktype == "CubicSpline" ? "CubicSpline{FloatType}()" : "WendlandC2()"
+    h_mode = lowercase(_get_str(kd, "hMode", "factor"))
+    h_expr = if h_mode == "dx"
+        "dx = SimConstants.dx"
+    elseif h_mode == "explicit" && get(kd, "h", nothing) !== nothing
+        "h = FloatType($(_fmt_num(_get_f64(kd, "h", 1.3 * sqrt(dims) * dx))))"
+    else
+        "h = FloatType($(_fmt_num(_get_f64(kd, "hFactor", 1.3))) * sqrt($dims) * dx)"
+    end
+
+    bmode_str = _get_str(spec, "boundaryMode", "NoMDBC")
+    shift_str = _get_str(spec, "shiftingMode", "NoShifting")
+    ts_str    = _get_str(spec, "timeStepping", "SymplecticTimeStepping")
+
+    vd = get(spec, "viscosity", Dict{String, Any}())
+    vd isa AbstractDict || (vd = Dict{String, Any}())
+    vtype = _get_str(vd, "type", "ArtificialViscosity")
+    visc_expr = if vtype == "ArtificialViscosity"
+        bf = _get_f64(vd, "boundaryFactor", 1.0)
+        bf_kw = abs(bf - 1.0) > 1e-12 ? "; boundary_factor = $(_fmt_num(bf))" : ""
+        "ArtificialViscosity(α = $(_fmt_num(_get_f64(vd, "alpha", 0.02)))$bf_kw)"
+    elseif vtype == "Laminar"
+        "Laminar(ν₀ = $(_fmt_num(_get_f64(vd, "nu0", 1e-6))))"
+    elseif vtype == "LaminarSPS"
+        "LaminarSPS(ν₀ = $(_fmt_num(_get_f64(vd, "nu0", 1e-6))); SmagorinskyConstant = $(_fmt_num(_get_f64(vd, "smagorinsky", 0.12))), BlinConstant = $(_fmt_num(_get_f64(vd, "blin", 0.0066))))"
+    else
+        "ZeroViscosity()"
+    end
+
+    dd = get(spec, "densityDiffusion", Dict{String, Any}())
+    dtype = dd isa AbstractDict ? _get_str(dd, "type", "LinearDensityDiffusion") : String(dd)
+
+    gpu_cfg = get(spec, "gpu", Dict{String, Any}())
+    gpu_cfg isa AbstractDict || (gpu_cfg = Dict{String, Any}())
+    r_sub   = max(1, _get_int(gpu_cfg, "cellSubdivision", 1))
+    rx_sub  = max(1, _get_int(gpu_cfg, "xCellSubdivision", 4))
+    use_gr  = _get_bool(gpu_cfg, "useGraph", true)
+    dbl_pos = _get_bool(gpu_cfg, "doublePosition", false)
+    orig_sh = _get_bool(gpu_cfg, "originShift", true)
+    tic     = _get_bool(gpu_cfg, "tensileInstabilityControl", false)
+    s_vtk   = _get_bool(gpu_cfg, "exportSingleVTKHDF", true)
+    g_cells = _get_bool(gpu_cfg, "exportGridCells", false)
+    raw_out = get(gpu_cfg, "outputVariables", ["Velocity", "Pressure", "Density", "Type", "GroupMarker"])
+    out_vars = String[string(v) for v in raw_out]
+    if bmode_str == "NoMDBC"
+        filter!(v -> v != "GhostPoints" && v != "GhostNormals", out_vars)
+    end
+    isempty(out_vars) && (out_vars = ["Velocity", "Pressure", "Type"])
+
+    raw_shapes = get(spec, "shapes", Any[])
+    raw_probes = get(spec, "probes", Any[])
+
+    io = IOBuffer()
+    println(io, "# $(sim_name) ($(dims)D SPH simulation generated by SPHExampleGPU Case Builder).")
+    println(io, "# Requires an NVIDIA GPU with CUDA.")
+    println(io, "#")
+    println(io, "# Run from the repository root with:")
+    println(io, "#     julia --project=gpu_version $(safe_file).jl")
+    println(io, "using SPHExampleGPU")
+    println(io)
+    println(io, "let")
+    println(io, "    SVector = SPHExampleGPU.SVector")
+    println(io, "    StructArray = SPHExampleGPU.StructArray")
+    println(io)
+    println(io, "    Dimensions = $(dims)")
+    println(io, "    FloatType = $(ft_str)")
+    println(io)
+    println(io, "    dx = $(_fmt_num(dx))                   # Particle spacing [m]")
+    println(io, "    duration = $(_fmt_num(sim_time))             # Simulation duration [s]")
+    println(io, "    boundary_mode = $(bmode_str)  # NoMDBC, SimpleMDBC, UpdatedMDBC, or DBCPlus")
+    println(io, "    open_paraview = false")
+    println(io, "    open_live_viewer = true")
+    println(io)
+    println(io, "    SimConstants = SimulationConstants{FloatType}(Dimensions;")
+    println(io, "        dx = dx,")
+    println(io, "        ρ₀ = $(_fmt_num(rho0)),")
+    println(io, "        g = $(_fmt_num(g)),")
+    println(io, "        c₀ = $(_fmt_num(c0)),")
+    if abs(gamma - 7.0) > 1e-12
+        println(io, "        γ = $(_fmt_num(gamma)),")
+    end
+    println(io, "        δᵩ = $(_fmt_num(dphi)),")
+    println(io, "        CFL = $(_fmt_num(cfl)),")
+    if abs(pbg) > 1e-12
+        println(io, "        BackgroundPressure = $(_fmt_num(pbg)),")
+    end
+    println(io, "    )")
+    println(io)
+    println(io, "    SimKernel = SPHKernelInstance{Dimensions, FloatType}(")
+    println(io, "        $(kctor);")
+    println(io, "        $(h_expr),")
+    println(io, "    )")
+    println(io)
+
+    # Geometry & ParticleRegions
+    println(io, "    # Geometry definitions (PolygonDrawing) and particle sampling (ParticleGenerator)")
+    shape_vars = String[]
+    region_names = String[]
+    for (idx, s) in enumerate(raw_shapes)
+        sd = Dict{String, Any}(string(k) => v for (k, v) in s)
+        rname = _get_str(sd, "name", "Region_$idx")
+        var = "shape_$(idx)_$(_sanitize_ident(rname, "r$idx"))"
+        push!(shape_vars, var)
+        push!(region_names, rname)
+        println(io, "    $(var) = $(_shape_expr_julia(sd, dims))")
+    end
+    println(io)
+    println(io, "    regions = [")
+    for (idx, s) in enumerate(raw_shapes)
+        sd = Dict{String, Any}(string(k) => v for (k, v) in s)
+        rname = region_names[idx]
+        ptype_str = _get_str(sd, "type", "Fixed")
+        inc_surf = _get_bool(sd, "includeSurface", lowercase(ptype_str) != "fluid")
+        offset = _get_f64(sd, "offset", 0.0)
+        samp = lowercase(_get_str(sd, "sampling", "lattice"))
+        if samp == "conforming" && dims == 3
+            samp = "lattice"
+        end
+        kw = String[]
+        push!(kw, "include_surface = $(inc_surf)")
+        abs(offset) > 1e-12 && push!(kw, "offset = $(_fmt_num(offset))")
+        samp == "conforming" && push!(kw, "sampling = :conforming")
+        println(io, "        ParticleRegion($(repr(rname)), $(shape_vars[idx]), $(ptype_str); $(join(kw, ", "))),")
+    end
+    println(io, "    ]")
+    println(io, "    sampled = sample_particles(regions, dx)")
+    println(io)
+
+    # Emit mDBC ghost helper when boundary_mode !== NoMDBC
+    if bmode_str != "NoMDBC"
+        println(io, "    # Compute mDBC ghost nodes reflected across the nearest fluid-facing surface")
+        println(io, "    function _builder_ghost_nodes(positions, box_lo, box_hi, dx)")
+        if dims == 2
+            println(io, "        return map(positions) do p")
+            println(io, "            q = SVector(clamp(p[1], box_lo[1], box_hi[1]), clamp(p[2], box_lo[2], box_hi[2]))")
+            println(io, "            d = q - p")
+            println(io, "            dn = hypot(d[1], d[2])")
+            println(io, "            n_dir = dn > 1e-9 * dx ? d / dn : SVector(0.0, 1.0)")
+            println(io, "            g = 2 * (q + (0.5 * dx) * n_dir) - p")
+            println(io, "            hypot(g[1] - p[1], g[2] - p[2]) < 0.25 * dx ? p + dx * n_dir : g")
+            println(io, "        end")
+        else
+            println(io, "        return map(positions) do p")
+            println(io, "            q = SVector(clamp(p[1], box_lo[1], box_hi[1]), clamp(p[2], box_lo[2], box_hi[2]), clamp(p[3], box_lo[3], box_hi[3]))")
+            println(io, "            d = q - p")
+            println(io, "            dn = sqrt(d[1]^2 + d[2]^2 + d[3]^2)")
+            println(io, "            n_dir = dn > 1e-9 * dx ? d / dn : SVector(0.0, 0.0, 1.0)")
+            println(io, "            g = 2 * (q + (0.5 * dx) * n_dir) - p")
+            println(io, "            sqrt((g[1]-p[1])^2 + (g[2]-p[2])^2 + (g[3]-p[3])^2) < 0.25 * dx ? p + dx * n_dir : g")
+            println(io, "        end")
+        end
+        println(io, "    end")
+        println(io, "    fluid_positions = reduce(vcat, (r.positions for r in sampled if r.type == Fluid); init = SVector{Dimensions, Float64}[])")
+        println(io, "    fluid_lo = isempty(fluid_positions) ? zero(SVector{Dimensions, Float64}) : reduce((a, b) -> min.(a, b), fluid_positions)")
+        println(io, "    fluid_hi = isempty(fluid_positions) ? zero(SVector{Dimensions, Float64}) : reduce((a, b) -> max.(a, b), fluid_positions)")
+        println(io)
+    end
+
+    # Construct SPHGeometry list
+    geom_vars = String[]
+    for (idx, s) in enumerate(raw_shapes)
+        sd = Dict{String, Any}(string(k) => v for (k, v) in s)
+        rname = region_names[idx]
+        gvar = "geom_$(idx)_$(_sanitize_ident(rname, "g$idx"))"
+        push!(geom_vars, gvar)
+        ptype_str = _get_str(sd, "type", "Fixed")
+        gm = _get_int(sd, "groupMarker", idx)
+        use_hydro = _get_bool(sd, "hydrostatic", lowercase(ptype_str) == "fluid" && g > 0.0)
+        wl_raw = get(sd, "waterLevel", nothing)
+
+        dens_expr = if use_hydro && g > 0.0
+            if wl_raw !== nothing && wl_raw != ""
+                "hydrostatic_density(sampled[$idx].positions, SimConstants; water_level = $(_fmt_num(Float64(wl_raw))))"
+            else
+                "hydrostatic_density(sampled[$idx].positions, SimConstants)"
+            end
+        else
+            "fill(SimConstants.ρ₀, length(sampled[$idx].positions))"
+        end
+
+        motion_kw = ""
+        if lowercase(ptype_str) == "moving"
+            md = get(sd, "motion", Dict{String, Any}())
+            md isa AbstractDict || (md = Dict{String, Any}())
+            vel = _get_f64(md, "velocity", 1.0)
+            st  = _get_f64(md, "startTime", 0.0)
+            dur = _get_f64(md, "duration", sim_time)
+            dx_dir = _get_f64(md, "dirX", 1.0)
+            dy_dir = _get_f64(md, "dirY", 0.0)
+            dz_dir = _get_f64(md, "dirZ", 0.0)
+            mv_pts = _get_bool(md, "moveParticles", true)
+            dir_vec = dims == 2 ?
+                "SVector{2, FloatType}(FloatType($(_fmt_num(dx_dir))), FloatType($(_fmt_num(dy_dir))))" :
+                "SVector{3, FloatType}(FloatType($(_fmt_num(dx_dir))), FloatType($(_fmt_num(dy_dir))), FloatType($(_fmt_num(dz_dir))))"
+            motion_kw = "\n        Motion = MotionDetails{Dimensions, FloatType}(Velocity = FloatType($(_fmt_num(vel))), StartTime = FloatType($(_fmt_num(st))), Duration = FloatType($(_fmt_num(dur))), Direction = $(dir_vec), MoveParticles = $(mv_pts)),"
+        end
+
+        float_kw = ""
+        if lowercase(ptype_str) == "floating"
+            fd = get(sd, "floating", Dict{String, Any}())
+            fd isa AbstractDict || (fd = Dict{String, Any}())
+            rw = _get_f64(fd, "relativeWeight", 0.8)
+            pt = _get_f64(fd, "pauseTime", 0.0)
+            float_kw = "\n        Floating = FloatingDetails{FloatType}(RelativeWeight = FloatType($(_fmt_num(rw))), PauseTime = FloatType($(_fmt_num(pt)))),"
+        end
+
+        if bmode_str != "NoMDBC" && lowercase(ptype_str) != "fluid"
+            println(io, "    ghosts_$(idx) = _builder_ghost_nodes(sampled[$idx].positions, fluid_lo, fluid_hi, dx)")
+            println(io, "    $(gvar) = SPHGeometry{Dimensions, FloatType}(")
+            println(io, "        Particles = StructArray((;")
+            println(io, "            Position = sampled[$idx].positions,")
+            println(io, "            Density = FloatType.($(dens_expr)),")
+            println(io, "            GhostPoints = ghosts_$(idx),")
+            println(io, "            GhostNormals = SVector{Dimensions, FloatType}.(ghosts_$(idx) .- sampled[$idx].positions),")
+            println(io, "        )),")
+            println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
+            println(io, "    )")
+        else
+            println(io, "    $(gvar) = SPHGeometry{Dimensions, FloatType}(sampled[$idx].positions;")
+            println(io, "        Density = $(dens_expr),")
+            println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
+            println(io, "    )")
+        end
+    end
+    println(io, "    SimulationGeometry = [$(join(geom_vars, ", "))]")
+    println(io)
+
+    # Measurement probes
+    p_lines = String[]; v_lines = String[]; w_lines = String[]
+    for (idx, pr) in enumerate(raw_probes)
+        pr isa AbstractDict || continue
+        pname = _get_str(pr, "name", "Probe_$idx")
+        ptype = lowercase(_get_str(pr, "probeType", "pressure"))
+        x = _get_f64(pr, "x", 0.0)
+        y = _get_f64(pr, "y", 0.0)
+        loc_str = dims == 2 ? "($(_fmt_num(x)), $(_fmt_num(y)))" : "($(_fmt_num(x)), $(_fmt_num(y)), $(_fmt_num(_get_f64(pr, "z", 0.0))))"
+        if ptype == "pressure"
+            push!(p_lines, "            MeasurementProbe($(repr(pname)), $(loc_str)),")
+        elseif ptype == "velocity"
+            push!(v_lines, "            MeasurementProbe($(repr(pname)), $(loc_str)),")
+        elseif ptype == "water_column"
+            rad = get(pr, "radius", nothing)
+            rad_kw = rad === nothing ? "" : "; radius = $(_fmt_num(Float64(rad)))"
+            push!(w_lines, "            WaterColumnProbe($(repr(pname)), $(loc_str)$(rad_kw)),")
+        end
+    end
+    has_meas = !isempty(p_lines) || !isempty(v_lines) || !isempty(w_lines)
+    if has_meas
+        println(io, "    SimMeasurements = MeasurementConfig(")
+        if !isempty(p_lines)
+            println(io, "        pressure_probes = [")
+            foreach(l -> println(io, l), p_lines)
+            println(io, "        ],")
+        end
+        if !isempty(v_lines)
+            println(io, "        velocity_probes = [")
+            foreach(l -> println(io, l), v_lines)
+            println(io, "        ],")
+        end
+        if !isempty(w_lines)
+            println(io, "        water_column_probes = [")
+            foreach(l -> println(io, l), w_lines)
+            println(io, "        ],")
+        end
+        println(io, "    )")
+        println(io)
+    end
+
+    save_expr = isempty(strip(save_loc)) ?
+        "joinpath(@__DIR__, \"runs\", \"$(safe_file)_\$(nameof(boundary_mode))_dx\$(dx)\")" :
+        repr(strip(save_loc))
+    out_vars_str = "[" * join([repr(v) for v in out_vars], ", ") * "]"
+
+    println(io, "    SimMetaData = SimulationMetaData{")
+    println(io, "        Dimensions,")
+    println(io, "        FloatType,")
+    println(io, "        $(shift_str),")
+    println(io, "        NoKernelOutput,")
+    println(io, "        boundary_mode,")
+    println(io, "        StoreLog,")
+    println(io, "    }(")
+    println(io, "        SimulationName = $(repr(sim_name)),")
+    println(io, "        SaveLocation = $(save_expr),")
+    println(io, "        SimulationTime = duration,")
+    println(io, "        OutputTimes = $(_fmt_num(out_times)),")
+    println(io, "        OutputVariables = $(out_vars_str),")
+    println(io, "        GPUCellSubdivision = $(r_sub),")
+    println(io, "        GPUXCellSubdivision = $(rx_sub),")
+    println(io, "        GPUUseGraph = $(use_gr),")
+    println(io, "        GPUDoublePosition = $(dbl_pos),")
+    println(io, "        GPUOriginShift = $(orig_sh),")
+    println(io, "        GPUTensileInstabilityControl = $(tic),")
+    println(io, "        ExportSingleVTKHDF = $(s_vtk),")
+    println(io, "        ExportGridCells = $(g_cells),")
+    println(io, "        VisualizeInParaview = open_paraview,")
+    println(io, "        OpenLogFile = false,")
+    println(io, "    )")
+    println(io)
+    println(io, "    SimViscosity = $(visc_expr)")
+    println(io, "    SimDensityDiffusion = $(dtype)()")
+    println(io, "    SimTimeStepping = $(ts_str)()")
+    println(io)
+    println(io, "    mkpath(SimMetaData.SaveLocation)")
+    println(io, "    CleanUpSimulationFolder(SimMetaData.SaveLocation)")
+    println(io)
+    println(io, "    SimLogger = SimulationLogger(SimMetaData.SaveLocation)")
+    println(io, "    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)")
+    println(io, "    SimLiveViewer = open_live_viewer ? LiveViewer(; title = $(repr(sim_name)), open_browser = true) : nothing")
+    println(io)
+    println(io, "    try")
+    println(io, "        RunSimulation(")
+    println(io, "            SimGeometry = SimulationGeometry,")
+    println(io, "            SimMetaData = SimMetaData,")
+    println(io, "            SimConstants = SimConstants,")
+    println(io, "            SimLogger = SimLogger,")
+    println(io, "            SimParticles = SimParticles,")
+    println(io, "            SimKernel = SimKernel,")
+    println(io, "            SimViscosity = SimViscosity,")
+    println(io, "            SimDensityDiffusion = SimDensityDiffusion,")
+    println(io, "            SimTimeStepping = SimTimeStepping,")
+    if has_meas
+        println(io, "            SimMeasurements = SimMeasurements,")
+    end
+    println(io, "            SimLiveViewer = SimLiveViewer,")
+    println(io, "        )")
+    println(io, "    finally")
+    println(io, "        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)")
+    println(io, "    end")
+    println(io)
+    println(io, "    return SimParticles")
+    println(io, "end")
+    return String(take!(io))
+end
+
+# ------------------------------------------------------------------------------
+# 5. Live Run Launcher (direct in-memory GPU launch wired into LiveViewer)
+# ------------------------------------------------------------------------------
+mutable struct BuilderRunState
+    lock::ReentrantLock
+    running::Threads.Atomic{Bool}
+    simulationName::String
+    lastError::Union{Nothing, String}
+    saveLocation::String
+    startedAt::String
+    particleCount::Int
+    task::Union{Nothing, Task}
+end
+
+const BUILDER_RUN_STATE = BuilderRunState(
+    ReentrantLock(),
+    Threads.Atomic{Bool}(false),
+    "",
+    nothing,
+    "",
+    "",
+    0,
+    nothing,
+)
+
+function builder_run_status()
+    return lock(BUILDER_RUN_STATE.lock) do
+        Dict{String, Any}(
+            "running" => BUILDER_RUN_STATE.running[],
+            "simulationName" => BUILDER_RUN_STATE.simulationName,
+            "lastError" => BUILDER_RUN_STATE.lastError,
+            "saveLocation" => BUILDER_RUN_STATE.saveLocation,
+            "startedAt" => BUILDER_RUN_STATE.startedAt,
+            "particleCount" => BUILDER_RUN_STATE.particleCount,
+        )
+    end
+end
+
+function _build_simulation_objects(spec::AbstractDict)
+    root = _sph_root()
+    PG = root.ParticleGenerator
+    SG = root.SimulationGeometry
+    SM = root.SimulationMetaDataConfiguration
+
+    res = _sample_spec_regions(spec; enforce_preview_budget = false)
+    (; dims, dx, shapes_specs, geoms, sampled) = res
+    isempty(sampled) && throw(ArgumentError("Cannot launch simulation with zero shapes."))
+
+    T = _resolve_float_type(_get_str(spec, "floatType", "Float32"))
+    sim_name = _get_str(spec, "simulationName", "CustomSPHCase")
+    sim_time = _get_f64(spec, "simulationTime", 2.0)
+    out_times = _get_f64(spec, "outputTimes", 0.02)
+    (isfinite(sim_time) && sim_time > 0.0) || throw(ArgumentError("simulationTime must be positive"))
+    (isfinite(out_times) && out_times > 0.0) || throw(ArgumentError("outputTimes must be positive"))
+
+    sim_constants = _build_constants(root, spec, dims, T)
+    sim_constants_f64 = _build_constants(root, spec, dims, Float64)
+    sim_kernel = _build_kernel(root, spec, dims, T, dx)
+    bmode_str = _get_str(spec, "boundaryMode", "NoMDBC")
+    BMode = _resolve_boundary_mode(root, bmode_str)
+    SMode = _resolve_shifting_mode(root, _get_str(spec, "shiftingMode", "NoShifting"))
+    sim_visc = _build_viscosity(root, spec)
+    sim_dd   = _build_density_diffusion(root, spec)
+    sim_ts   = _build_time_stepping(root, spec)
+    sim_meas = _build_measurements(root, spec, dims)
+
+    # Bounds and fluid geometries for mDBC ghost computation
+    dom_lo = fill(Inf, dims)
+    dom_hi = fill(-Inf, dims)
+    fl_lo  = fill(Inf, dims)
+    fl_hi  = fill(-Inf, dims)
+    fluid_geoms = Any[]
+    total_n = 0
+    fluid_n = 0
+    for (idx, reg) in enumerate(sampled)
+        pts = reg.positions
+        total_n += length(pts)
+        if reg.type == SG.Fluid
+            fluid_n += length(pts)
+            push!(fluid_geoms, geoms[idx])
+            for p in pts
+                for d in 1:dims
+                    v = Float64(p[d])
+                    v < fl_lo[d] && (fl_lo[d] = v)
+                    v > fl_hi[d] && (fl_hi[d] = v)
+                end
+            end
+        end
+        for p in pts
+            for d in 1:dims
+                v = Float64(p[d])
+                v < dom_lo[d] && (dom_lo[d] = v)
+                v > dom_hi[d] && (dom_hi[d] = v)
+            end
+        end
+    end
+    total_n > 0 || throw(ArgumentError("Discretization produced 0 particles."))
+    fluid_n > 0 || throw(ArgumentError("Simulation requires at least one Fluid particle."))
+
+    use_mdbc = BMode !== SM.NoMDBC
+    sim_geometries = SG.SPHGeometry{dims, T}[]
+
+    for (idx, reg) in enumerate(sampled)
+        pts = reg.positions
+        isempty(pts) && continue
+        sd = shapes_specs[idx]
+        gm = _get_int(sd, "groupMarker", idx)
+        use_hydro = _get_bool(sd, "hydrostatic", reg.type == SG.Fluid && sim_constants_f64.g > 0.0)
+        wl_raw = get(sd, "waterLevel", nothing)
+
+        densities = if use_hydro && sim_constants_f64.g > 0.0
+            raw_d = (wl_raw !== nothing && wl_raw != "") ?
+                PG.hydrostatic_density(pts, sim_constants_f64; water_level = Float64(wl_raw)) :
+                PG.hydrostatic_density(pts, sim_constants_f64)
+            T.(raw_d)
+        else
+            fill(T(sim_constants.ρ₀), length(pts))
+        end
+
+        motion_obj = nothing
+        if reg.type == SG.Moving
+            md = get(sd, "motion", Dict{String, Any}())
+            md isa AbstractDict || (md = Dict{String, Any}())
+            dir = dims == 2 ?
+                SVector{2, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0))) :
+                SVector{3, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0)), T(_get_f64(md, "dirZ", 0.0)))
+            motion_obj = SG.MotionDetails{dims, T}(
+                Velocity = T(_get_f64(md, "velocity", 1.0)),
+                StartTime = T(_get_f64(md, "startTime", 0.0)),
+                Duration = T(_get_f64(md, "duration", sim_time)),
+                Direction = dir,
+                MoveParticles = _get_bool(md, "moveParticles", true),
+            )
+        end
+
+        floating_obj = nothing
+        if reg.type == SG.Floating
+            fd = get(sd, "floating", Dict{String, Any}())
+            fd isa AbstractDict || (fd = Dict{String, Any}())
+            floating_obj = SG.FloatingDetails{T}(
+                RelativeWeight = T(_get_f64(fd, "relativeWeight", 0.8)),
+                PauseTime = T(_get_f64(fd, "pauseTime", 0.0)),
+            )
+        end
+
+        if use_mdbc && reg.type != SG.Fluid
+            ghosts = _compute_region_ghosts(sd, geoms[idx], pts, dims, dx, fluid_geoms, dom_lo, dom_hi, fl_lo, fl_hi)
+            gnormals = SVector{dims, T}.(ghosts .- pts)
+            sa = StructArray((;
+                Position = pts,
+                Density = densities,
+                GhostPoints = ghosts,
+                GhostNormals = gnormals,
+            ))
+            push!(sim_geometries, SG.SPHGeometry{dims, T}(;
+                Particles = sa,
+                GroupMarker = gm,
+                Type = reg.type,
+                Motion = motion_obj,
+                Floating = floating_obj,
+            ))
+        else
+            push!(sim_geometries, SG.SPHGeometry{dims, T}(pts;
+                Density = densities,
+                GroupMarker = gm,
+                Type = reg.type,
+                Motion = motion_obj,
+                Floating = floating_obj,
+            ))
+        end
+    end
+
+    req_save = strip(_get_str(spec, "saveLocation", ""))
+    save_dir = isempty(req_save) ?
+        joinpath(mktempdir(; prefix = "sph_builder_", cleanup = false), _sanitize_ident(sim_name, "Case")) :
+        String(req_save)
+
+    gpu_cfg = get(spec, "gpu", Dict{String, Any}())
+    gpu_cfg isa AbstractDict || (gpu_cfg = Dict{String, Any}())
+    raw_out = get(gpu_cfg, "outputVariables", ["Velocity", "Pressure", "Density", "Type", "GroupMarker"])
+    out_vars = String[string(v) for v in raw_out]
+    if !use_mdbc
+        filter!(v -> v != "GhostPoints" && v != "GhostNormals", out_vars)
+    end
+    isempty(out_vars) && (out_vars = ["Velocity", "Pressure", "Type"])
+
+    sim_meta = SM.SimulationMetaData{dims, T, SMode, SM.NoKernelOutput, BMode, SM.StoreLog}(
+        SimulationName = sim_name,
+        SaveLocation = save_dir,
+        SimulationTime = sim_time,
+        OutputTimes = out_times,
+        OutputVariables = out_vars,
+        GPUCellSubdivision = max(1, _get_int(gpu_cfg, "cellSubdivision", 1)),
+        GPUXCellSubdivision = max(1, _get_int(gpu_cfg, "xCellSubdivision", 4)),
+        GPUUseGraph = _get_bool(gpu_cfg, "useGraph", true),
+        GPUDoublePosition = _get_bool(gpu_cfg, "doublePosition", false),
+        GPUOriginShift = _get_bool(gpu_cfg, "originShift", true),
+        GPUTensileInstabilityControl = _get_bool(gpu_cfg, "tensileInstabilityControl", false),
+        ExportSingleVTKHDF = _get_bool(gpu_cfg, "exportSingleVTKHDF", true),
+        ExportGridCells = _get_bool(gpu_cfg, "exportGridCells", false),
+        VisualizeInParaview = false,
+        OpenLogFile = false,
+    )
+
+    return (;
+        sim_name, save_dir, total_n,
+        sim_geometries, sim_meta, sim_constants, sim_kernel,
+        sim_visc, sim_dd, sim_ts, sim_meas,
+    )
+end
+
+"""
+    run_builder_case!(viewer, spec::Dict)
+
+Validate and build the SPH case from `spec` in memory and launch
+`RunSimulation(...; SimLiveViewer = viewer)` asynchronously on the GPU.
+Guarded against concurrent runs by `BUILDER_RUN_STATE`.
+"""
+function run_builder_case!(viewer, spec::AbstractDict)
+    root = _sph_root()
+    SL = root.SimulationLoggerConfiguration
+    PP = root.PreProcess
+    AF = root.AuxiliaryFunctions
+    CL = root.SPHCellList
+
+    # Validate & build objects synchronously before flipping state so errors return clean 400
+    built = _build_simulation_objects(spec)
+
+    lock(BUILDER_RUN_STATE.lock) do
+        if BUILDER_RUN_STATE.running[]
+            throw(ArgumentError("A simulation ('$(BUILDER_RUN_STATE.simulationName)') is already running. Wait for it to finish before launching another."))
+        end
+        BUILDER_RUN_STATE.running[] = true
+        BUILDER_RUN_STATE.simulationName = built.sim_name
+        BUILDER_RUN_STATE.lastError = nothing
+        BUILDER_RUN_STATE.saveLocation = built.save_dir
+        BUILDER_RUN_STATE.startedAt = string(Dates.now())
+        BUILDER_RUN_STATE.particleCount = built.total_n
+    end
+
+    mkpath(built.save_dir)
+    AF.CleanUpSimulationFolder(built.save_dir)
+    sim_logger = SL.SimulationLogger(built.save_dir)
+    sim_particles = PP.AllocateDataStructures(built.sim_geometries, built.sim_meta)
+
+    t = Threads.@spawn begin
+        try
+            kwargs = Dict{Symbol, Any}(
+                :SimGeometry => built.sim_geometries,
+                :SimMetaData => built.sim_meta,
+                :SimConstants => built.sim_constants,
+                :SimLogger => sim_logger,
+                :SimParticles => sim_particles,
+                :SimKernel => built.sim_kernel,
+                :SimViscosity => built.sim_visc,
+                :SimDensityDiffusion => built.sim_dd,
+                :SimTimeStepping => built.sim_ts,
+                :SimLiveViewer => viewer,
+            )
+            if built.sim_meas !== nothing
+                kwargs[:SimMeasurements] = built.sim_meas
+            end
+            CL.RunSimulation(; kwargs...)
+        catch err
+            msg = sprint(showerror, err)
+            @error "CaseBuilder live simulation failed" simulation = built.sim_name exception = (err, catch_backtrace())
+            lock(BUILDER_RUN_STATE.lock) do
+                BUILDER_RUN_STATE.lastError = msg
+            end
+        finally
+            try
+                isopen(sim_logger.LoggerIo) && close(sim_logger.LoggerIo)
+            catch
+            end
+            lock(BUILDER_RUN_STATE.lock) do
+                BUILDER_RUN_STATE.running[] = false
+            end
+        end
+    end
+
+    lock(BUILDER_RUN_STATE.lock) do
+        BUILDER_RUN_STATE.task = t
+    end
+
+    pm = parentmodule(@__MODULE__)
+    viewer_url = (viewer !== nothing && isdefined(pm, :live_viewer_url)) ? pm.live_viewer_url(viewer) : "/"
+    return Dict{String, Any}(
+        "started" => true,
+        "simulationName" => built.sim_name,
+        "particleCount" => built.total_n,
+        "saveLocation" => built.save_dir,
+        "viewerUrl" => viewer_url,
+    )
+end
+
+# ------------------------------------------------------------------------------
+# 6. Starter Case Templates (7 ready-to-edit presets)
+# ------------------------------------------------------------------------------
+function _base_gpu_cfg(; double_pos = false, tic = false, r_sub = 1, rx_sub = 4, grid_cells = false)
+    return Dict{String, Any}(
+        "cellSubdivision" => r_sub,
+        "xCellSubdivision" => rx_sub,
+        "useGraph" => true,
+        "doublePosition" => double_pos,
+        "originShift" => true,
+        "tensileInstabilityControl" => tic,
+        "exportSingleVTKHDF" => true,
+        "exportGridCells" => grid_cells,
+        "outputVariables" => ["Velocity", "Pressure", "Density", "Type", "GroupMarker"],
+    )
+end
+
+function _base_constants(; rho0 = 1000.0, g = 9.81, c0 = 35.0, gamma = 7.0,
+                           cfl = 0.2, delta_phi = 0.1, p_bg = 0.0)
+    return Dict{String, Any}(
+        "rho0" => rho0,
+        "g" => g,
+        "c0" => c0,
+        "gamma" => gamma,
+        "CFL" => cfl,
+        "deltaPhi" => delta_phi,
+        "backgroundPressure" => p_bg,
+    )
+end
+
+"""
+    builder_templates() -> Vector{Dict{String, Any}}
+
+Return starter case presets for the GUI Case Builder.
+"""
+function builder_templates()
+    return Dict{String, Any}[
+        # 1. 2D Dam Break (mDBC)
+        Dict{String, Any}(
+            "id" => "dam_break_2d",
+            "title" => "2D Dam Break (mDBC)",
+            "description" => "Classic 2D dam break in an open tank with hydrostatic water column, SimpleMDBC walls, and impact/wave probes.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "DamBreak2D",
+                "dimensions" => 2,
+                "floatType" => "Float32",
+                "dx" => 0.02,
+                "simulationTime" => 1.6,
+                "outputTimes" => 0.01,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 35.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+                "boundaryMode" => "SimpleMDBC",
+                "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SymplecticTimeStepping",
+                "gpu" => _base_gpu_cfg(),
+                "shapes" => Any[
+                    Dict{String, Any}(
+                        "id" => "tank", "name" => "Tank", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polyline",
+                        "points" => Any[[0.0, 1.0], [0.0, 0.0], [1.6, 0.0], [1.6, 1.0]],
+                        "thickness" => 0.06, "side" => "right", "closed" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "water", "name" => "WaterColumn", "type" => "Fluid", "groupMarker" => 2,
+                        "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 0.6, "height" => 0.3,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => 0.3,
+                    ),
+                ],
+                "probes" => Any[
+                    Dict{String, Any}("id" => "p1", "name" => "P1_Wall", "probeType" => "pressure", "x" => 1.56, "y" => 0.06, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "h1", "name" => "H1_Mid", "probeType" => "water_column", "x" => 0.9, "y" => 0.0, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "h2", "name" => "H2_Far", "probeType" => "water_column", "x" => 1.3, "y" => 0.0, "z" => 0.0, "radius" => nothing),
+                ],
+            ),
+        ),
+
+        # 2. 2D Still Wedge Tank
+        Dict{String, Any}(
+            "id" => "still_wedge_2d",
+            "title" => "2D Still Wedge Tank",
+            "description" => "Hydrostatic still tank with a central 45° triangular wedge obstacle, UpdatedMDBC, and pressure sensors.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "StillWedge2D",
+                "dimensions" => 2,
+                "floatType" => "Float32",
+                "dx" => 0.02,
+                "simulationTime" => 2.0,
+                "outputTimes" => 0.02,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 42.5, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.2, "h" => nothing),
+                "boundaryMode" => "UpdatedMDBC",
+                "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.01, "boundaryFactor" => 1.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SymplecticTimeStepping",
+                "gpu" => _base_gpu_cfg(),
+                "shapes" => Any[
+                    Dict{String, Any}(
+                        "id" => "tank", "name" => "Tank", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polyline",
+                        "points" => Any[[0.0, 0.7], [0.0, 0.0], [2.2, 0.0], [2.2, 0.7]],
+                        "thickness" => 0.06, "side" => "right", "closed" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "wedge", "name" => "Wedge", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polygon",
+                        "vertices" => Any[[0.84, 0.0], [1.36, 0.0], [1.10, 0.26]],
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "water", "name" => "Water", "type" => "Fluid", "groupMarker" => 2,
+                        "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 2.2, "height" => 0.5,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => 0.5,
+                    ),
+                ],
+                "probes" => Any[
+                    Dict{String, Any}("id" => "p_floor", "name" => "P_Floor", "probeType" => "pressure", "x" => 0.45, "y" => 0.04, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "p_wedge", "name" => "P_Apex", "probeType" => "pressure", "x" => 1.10, "y" => 0.30, "z" => 0.0, "radius" => nothing),
+                ],
+            ),
+        ),
+
+        # 3. 2D Sloped Beach Wave Flume
+        Dict{String, Any}(
+            "id" => "wave_tank_2d",
+            "title" => "2D Sloped Beach Wave Flume",
+            "description" => "Wave flume with a moving piston wavemaker, 1:4 sloping beach, and three wave elevation gauges.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "WaveTank2D",
+                "dimensions" => 2,
+                "floatType" => "Float32",
+                "dx" => 0.02,
+                "simulationTime" => 4.0,
+                "outputTimes" => 0.02,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 30.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.2, "h" => nothing),
+                "boundaryMode" => "NoMDBC",
+                "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 0.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SymplecticTimeStepping",
+                "gpu" => _base_gpu_cfg(),
+                "shapes" => Any[
+                    Dict{String, Any}(
+                        "id" => "flume", "name" => "FlumeBeach", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polyline",
+                        "points" => Any[[0.0, 0.9], [0.0, 0.0], [3.0, 0.0], [5.0, 0.55], [5.0, 0.9]],
+                        "thickness" => 0.06, "side" => "right", "closed" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "piston", "name" => "Piston", "type" => "Moving", "groupMarker" => 3,
+                        "kind" => "rectangle", "x" => 0.14, "y" => 0.02, "width" => 0.06, "height" => 0.80,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                        "motion" => Dict{String, Any}(
+                            "velocity" => 0.45, "startTime" => 0.2, "duration" => 1.2,
+                            "dirX" => 1.0, "dirY" => 0.0, "dirZ" => 0.0, "moveParticles" => true,
+                        ),
+                    ),
+                    Dict{String, Any}(
+                        "id" => "water", "name" => "Water", "type" => "Fluid", "groupMarker" => 2,
+                        "kind" => "polygon",
+                        "vertices" => Any[[0.20, 0.0], [3.0, 0.0], [4.45, 0.40], [0.20, 0.40]],
+                        "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => 0.40,
+                    ),
+                ],
+                "probes" => Any[
+                    Dict{String, Any}("id" => "wg1", "name" => "WG1", "probeType" => "water_column", "x" => 1.2, "y" => 0.0, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "wg2", "name" => "WG2", "probeType" => "water_column", "x" => 2.4, "y" => 0.0, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "wg3", "name" => "WG3", "probeType" => "water_column", "x" => 3.6, "y" => 0.16, "z" => 0.0, "radius" => nothing),
+                ],
+            ),
+        ),
+
+        # 4. 2D Floating Cylinder (conforming)
+        Dict{String, Any}(
+            "id" => "floating_cylinder_2d",
+            "title" => "2D Floating Cylinder",
+            "description" => "Conforming-sampled buoyant cylinder half-submerged in a 2D tank with LaminarSPS viscosity.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "FloatingCylinder2D",
+                "dimensions" => 2,
+                "floatType" => "Float32",
+                "dx" => 0.025,
+                "simulationTime" => 4.0,
+                "outputTimes" => 0.02,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 35.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.2, "h" => nothing),
+                "boundaryMode" => "NoMDBC",
+                "viscosity" => Dict{String, Any}("type" => "LaminarSPS", "alpha" => 0.01, "boundaryFactor" => 1.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SingleNeighborTimeStepping",
+                "gpu" => _base_gpu_cfg(),
+                "shapes" => Any[
+                    Dict{String, Any}(
+                        "id" => "cyl", "name" => "Cylinder", "type" => "Floating", "groupMarker" => 3,
+                        "kind" => "circle", "cx" => 1.5, "cy" => 1.2, "radius" => 0.25, "n" => 64,
+                        "sampling" => "conforming", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                        "floating" => Dict{String, Any}("relativeWeight" => 0.65, "pauseTime" => 0.3),
+                    ),
+                    Dict{String, Any}(
+                        "id" => "tank", "name" => "Tank", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polyline",
+                        "points" => Any[[0.0, 1.8], [0.0, 0.0], [3.0, 0.0], [3.0, 1.8]],
+                        "thickness" => 0.075, "side" => "right", "closed" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "water", "name" => "Water", "type" => "Fluid", "groupMarker" => 2,
+                        "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 3.0, "height" => 1.2,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => true, "waterLevel" => 1.2,
+                    ),
+                ],
+                "probes" => Any[
+                    Dict{String, Any}("id" => "wg_l", "name" => "WG_Left", "probeType" => "water_column", "x" => 0.6, "y" => 0.0, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "wg_r", "name" => "WG_Right", "probeType" => "water_column", "x" => 2.4, "y" => 0.0, "z" => 0.0, "radius" => nothing),
+                ],
+            ),
+        ),
+
+        # 5. 2D Lid-Driven Cavity
+        Dict{String, Any}(
+            "id" => "lid_driven_cavity_2d",
+            "title" => "2D Lid-Driven Cavity (Re=100)",
+            "description" => "Zero-gravity Re=100 cavity with velocity-only moving lid, SimpleMDBC, ConsistentShifting, RK4, and centerline velocity probes.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "LidDrivenCavity2D",
+                "dimensions" => 2,
+                "floatType" => "Float32",
+                "dx" => 0.02,
+                "simulationTime" => 10.0,
+                "outputTimes" => 0.05,
+                "saveLocation" => "",
+                "constants" => _base_constants(; rho0 = 1000.0, g = 0.0, c0 = 10.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+                "boundaryMode" => "SimpleMDBC",
+                "viscosity" => Dict{String, Any}("type" => "Laminar", "alpha" => 0.01, "boundaryFactor" => 1.0, "nu0" => 0.01, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "ZeroGravityLinearDensityDiffusion"),
+                "shiftingMode" => "ConsistentShifting",
+                "timeStepping" => "RK4TimeStepping",
+                "gpu" => _base_gpu_cfg(; double_pos = true, tic = true),
+                "shapes" => Any[
+                    Dict{String, Any}(
+                        "id" => "walls", "name" => "Walls", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polyline",
+                        "points" => Any[[0.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0]],
+                        "thickness" => 0.06, "side" => "right", "closed" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "lid", "name" => "MovingLid", "type" => "Moving", "groupMarker" => 2,
+                        "kind" => "polyline",
+                        "points" => Any[[-0.06, 1.0], [1.06, 1.0]],
+                        "thickness" => 0.06, "side" => "left", "closed" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                        "motion" => Dict{String, Any}(
+                            "velocity" => 1.0, "startTime" => 0.0, "duration" => 10.0,
+                            "dirX" => 1.0, "dirY" => 0.0, "dirZ" => 0.0, "moveParticles" => false,
+                        ),
+                    ),
+                    Dict{String, Any}(
+                        "id" => "fluid", "name" => "CavityFluid", "type" => "Fluid", "groupMarker" => 3,
+                        "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 1.0, "height" => 1.0,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.4, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                ],
+                "probes" => Any[
+                    Dict{String, Any}("id" => "u_top", "name" => "U_Top", "probeType" => "velocity", "x" => 0.5, "y" => 0.85, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "u_mid", "name" => "U_Center", "probeType" => "velocity", "x" => 0.5, "y" => 0.5, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "u_bot", "name" => "U_Bottom", "probeType" => "velocity", "x" => 0.5, "y" => 0.15, "z" => 0.0, "radius" => nothing),
+                ],
+            ),
+        ),
+
+        # 6. 3D Dam Break with Box Obstacle
+        Dict{String, Any}(
+            "id" => "dam_break_3d",
+            "title" => "3D Dam Break with Obstacle",
+            "description" => "3D prism-extruded dam break impacting a box obstacle (MARIN-inspired), UpdatedMDBC, and impact/height probes.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "DamBreak3DObstacle",
+                "dimensions" => 3,
+                "floatType" => "Float32",
+                "dx" => 0.04,
+                "simulationTime" => 2.0,
+                "outputTimes" => 0.02,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 35.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+                "boundaryMode" => "UpdatedMDBC",
+                "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.01, "boundaryFactor" => 0.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SymplecticTimeStepping",
+                "gpu" => _base_gpu_cfg(; r_sub = 1, rx_sub = 4),
+                "shapes" => Any[
+                    Dict{String, Any}(
+                        "id" => "walls", "name" => "TankWalls", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polyline",
+                        "points" => Any[[0.0, 0.0], [1.6, 0.0], [1.6, 0.6], [0.0, 0.6]],
+                        "thickness" => 0.08, "side" => "outward", "closed" => true,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => -0.08, "zMax" => 0.60, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "floor", "name" => "TankFloor", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "rectangle", "x" => -0.08, "y" => -0.08, "width" => 1.76, "height" => 0.76,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => -0.08, "zMax" => 0.0, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "obstacle", "name" => "BoxObstacle", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "rectangle", "x" => 1.08, "y" => 0.18, "width" => 0.16, "height" => 0.24,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.16, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "water", "name" => "WaterBlock", "type" => "Fluid", "groupMarker" => 2,
+                        "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 0.60, "height" => 0.60,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.36, "hydrostatic" => true, "waterLevel" => 0.36,
+                    ),
+                ],
+                "probes" => Any[
+                    Dict{String, Any}("id" => "p1", "name" => "P1_Impact", "probeType" => "pressure", "x" => 1.04, "y" => 0.30, "z" => 0.04, "radius" => nothing),
+                    Dict{String, Any}("id" => "h1", "name" => "H1_Channel", "probeType" => "water_column", "x" => 0.90, "y" => 0.30, "z" => 0.0, "radius" => nothing),
+                    Dict{String, Any}("id" => "h2", "name" => "H2_Reservoir", "probeType" => "water_column", "x" => 0.30, "y" => 0.30, "z" => 0.0, "radius" => nothing),
+                ],
+            ),
+        ),
+
+        # 7. Blank 2D Canvas
+        Dict{String, Any}(
+            "id" => "blank_2d",
+            "title" => "Blank 2D Canvas (4m × 3m)",
+            "description" => "Clean empty 4 m × 3 m coordinate grid ready to draw custom SPH geometry from scratch.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "CustomCase2D",
+                "dimensions" => 2,
+                "floatType" => "Float32",
+                "dx" => 0.02,
+                "simulationTime" => 2.0,
+                "outputTimes" => 0.02,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 35.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.3, "h" => nothing),
+                "boundaryMode" => "NoMDBC",
+                "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SymplecticTimeStepping",
+                "gpu" => _base_gpu_cfg(),
+                "shapes" => Any[],
+                "probes" => Any[],
+            ),
+        ),
+    ]
+end
+
+# ------------------------------------------------------------------------------
+# 7. HTTP Request Handler for `/api/builder/*`
+# ------------------------------------------------------------------------------
+function _send_http(sock, status::String, content_type::String, body::String)
+    pm = parentmodule(@__MODULE__)
+    if isdefined(pm, :_http_response) && sock isa Sockets.TCPSocket
+        return pm._http_response(sock, status, content_type, body)
+    end
+    bytes = Vector{UInt8}(codeunits(body))
+    header = "HTTP/1.1 $(status)\r\n" *
+             "Content-Type: $(content_type)\r\n" *
+             "Content-Length: $(length(bytes))\r\n" *
+             "Cache-Control: no-cache, no-store, must-revalidate\r\n" *
+             "Access-Control-Allow-Origin: *\r\n" *
+             "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" *
+             "Access-Control-Allow-Headers: Content-Type\r\n" *
+             "Connection: close\r\n\r\n"
+    write(sock, header)
+    isempty(bytes) || write(sock, bytes)
+    return nothing
+end
+
+function _send_json(sock, status::String, payload)
+    _send_http(sock, status, "application/json; charset=utf-8", _encode_json(payload))
+end
+
+function _parse_body_dict(body::AbstractVector{UInt8})::Dict{String, Any}
+    isempty(body) && throw(ArgumentError("Request body is empty"))
+    parsed = parse_json(String(body))
+    parsed isa Dict{String, Any} || throw(ArgumentError("JSON body must be an object"))
+    return parsed
+end
+
+"""
+    handle_builder_request!(v, method, target, headers, body::AbstractVector{UInt8}, sock) -> Bool
+
+Handle `/api/builder/*` HTTP requests. Returns `true` if handled, `false` if
+`target` is not a builder API route. Never throws uncaught exceptions out to
+the LiveViewer accept task.
+"""
+function handle_builder_request!(v, method::AbstractString, target::AbstractString,
+                                 headers::AbstractDict, body::AbstractVector{UInt8}, sock)::Bool
+    path_only = first(split(String(target), '?'))
+    startswith(path_only, "/api/builder/") || return false
+
+    if method == "OPTIONS"
+        _send_http(sock, "204 No Content", "text/plain; charset=utf-8", "")
+        return true
+    end
+
+    try
+        if path_only == "/api/builder/templates" && method == "GET"
+            _send_json(sock, "200 OK", Dict{String, Any}("templates" => builder_templates()))
+        elseif path_only == "/api/builder/status" && method == "GET"
+            _send_json(sock, "200 OK", builder_run_status())
+        elseif path_only == "/api/builder/discretize" && method == "POST"
+            spec = _parse_body_dict(body)
+            result = discretize_builder_case(spec)
+            _send_json(sock, "200 OK", result)
+        elseif path_only == "/api/builder/export_script" && method == "POST"
+            spec = _parse_body_dict(body)
+            script = generate_case_script(spec)
+            sim_name = _sanitize_ident(_get_str(spec, "simulationName", "CustomSPHCase"), "CustomSPHCase")
+            _send_json(sock, "200 OK", Dict{String, Any}(
+                "filename" => "$(sim_name).jl",
+                "script" => script,
+            ))
+        elseif path_only == "/api/builder/run" && method == "POST"
+            spec = _parse_body_dict(body)
+            res = run_builder_case!(v, spec)
+            _send_json(sock, "200 OK", res)
+        else
+            _send_json(sock, "404 Not Found", Dict{String, Any}(
+                "error" => "Unknown builder route: $(method) $(path_only)",
+            ))
+        end
+    catch err
+        msg = sprint(showerror, err)
+        _send_json(sock, "400 Bad Request", Dict{String, Any}("error" => msg))
+    end
+    return true
+end
+
+end # module CaseBuilder
+
+# Re-export clean builder symbols into enclosing module (`LiveViewerModule`)
+using .CaseBuilder: parse_json,
+                    build_shape_from_spec,
+                    discretize_builder_case,
+                    generate_case_script,
+                    run_builder_case!,
+                    builder_templates,
+                    handle_builder_request!,
+                    BUILDER_RUN_STATE
+
+if @isdefined(BUILDER_REQUEST_HANDLER)
+    BUILDER_REQUEST_HANDLER[] = handle_builder_request!
+end

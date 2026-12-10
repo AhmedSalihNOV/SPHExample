@@ -1,32 +1,32 @@
-# GPU version of the DualSPHysics 2D falling cylinder (examples/main/11_Floating,
-# CaseFloatingSphereVal2D). Requires an NVIDIA GPU with CUDA.
+# 2D falling floating cylinder (DualSPHysics CaseFloatingSphereVal2D) on the GPU.
+# Particles are generated in this file, then the GPU solver runs.
+# Requires an NVIDIA GPU with CUDA.
+#
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/FloatingCylinder2d.jl
 #
 # A floating cylinder of radius 1 m and relative weight 1.2 starts half
 # submerged in a 10 m wide, 14 m deep tank. It is held still for the first
-# second (DualSPHysics `FtPause`) while the water settles, then sinks. The
-# periodic sides of the DualSPHysics case are fixed walls here.
-#
-# Particles are generated in this file, then the GPU solver runs.
-# Including or running this file starts the simulation:
-#     julia --project=gpu_version gpu_version/example/FloatingCylinder2d.jl
-#
-# Besides the particle output, `<SimulationName>_Floating.csv` in the save
-# location holds the centre, velocity, angle and angular velocity of the
-# cylinder at every output time. The DualSPHysics validation data (Fekken 2004,
-# Moyo and Greenhow 2000) give the sinking distance and velocity against
-# t* = (t - 1 s) sqrt(g / R) for t* <= 8.
+# second (`PauseTime = 1.0`) while the water settles, then sinks. Besides the
+# particle output, `<SimulationName>_Floating.csv` holds the centre, velocity,
+# angle and angular velocity of the cylinder at every output time.
 using SPHExampleGPU
 using StaticArrays: SVector
 using Meshes
 using StructArrays
 
-function run_floating_cylinder_2d()
+function run_floating_cylinder_2d(;
+    open_paraview::Bool = true,
+    open_live_viewer::Bool = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+)
     Dimensions = 2
     FloatType = Float32
+
     dx = 0.025
+    duration = 8.5
 
     # coefsound = 30 and hswl = 0.8 of the DualSPHysics case: c₀ = 30 sqrt(g hswl)
-    SimConstantsFloating = SimulationConstants{FloatType}(
+    SimConstants = SimulationConstants{FloatType}(
         dx = dx,
         ρ₀ = 1000,
         g = 9.81,
@@ -35,64 +35,56 @@ function run_floating_cylinder_2d()
         CFL = 0.2,
     )
 
-    input_dir =
-        normpath(joinpath(@__DIR__, "..", "input", "floating_cylinder_2d_generated"))
+    # DualSPHysics coefh = 1.2: h = 1.2 sqrt(2) dx in 2D, kernel support 2h.
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        h = FloatType(1.2 * sqrt(2) * dx),
+    )
+
+    input_dir = normpath(joinpath(@__DIR__, "..", "input", "floating_cylinder_2d_generated"))
     csv(name) = joinpath(input_dir, "FloatingCylinder2D_Dp$(dx)_$(name).csv")
 
-    # Sample particles here; the generator script supplies shape definitions.
     polygons = floating_cylinder_2d_shapes(; dx)
     regions = [
         ParticleRegion("Cylinder", polygons.cylinder, Floating; sampling = :conforming),
         ParticleRegion("Bound", polygons.tank, Fixed),
         ParticleRegion("Fluid", polygons.water, Fluid),
     ]
-    sampled = sample_particles(regions, SimConstantsFloating.dx)
+    sampled = sample_particles(regions, SimConstants.dx)
     positions(name) = only(r.positions for r in sampled if r.name == name)
     water_level = maximum(last, positions("Fluid"))
 
     FixedBoundary = SPHGeometry{Dimensions, FloatType}(
         Particles = StructArray((
             Position = positions("Bound"),
-            Density = hydrostatic_density(
-                positions("Bound"),
-                SimConstantsFloating;
-                water_level,
-            ),
+            Density = hydrostatic_density(positions("Bound"), SimConstants; water_level),
         )),
-        # CSVFile     = csv("Bound"),
+        # CSVFile = csv("Bound"),
         GroupMarker = 1,
         Type = Fixed,
     )
     Water = SPHGeometry{Dimensions, FloatType}(
         Particles = StructArray((
             Position = positions("Fluid"),
-            Density = hydrostatic_density(
-                positions("Fluid"),
-                SimConstantsFloating;
-                water_level,
-            ),
+            Density = hydrostatic_density(positions("Fluid"), SimConstants; water_level),
         )),
-        # CSVFile     = csv("Fluid"),
+        # CSVFile = csv("Fluid"),
         GroupMarker = 2,
         Type = Fluid,
     )
     Cylinder = SPHGeometry{Dimensions, FloatType}(
         Particles = StructArray((
             Position = positions("Cylinder"),
-            Density = hydrostatic_density(
-                positions("Cylinder"),
-                SimConstantsFloating;
-                water_level,
-            ),
+            Density = hydrostatic_density(positions("Cylinder"), SimConstants; water_level),
         )),
-        # CSVFile     = csv("Cylinder"),
+        # CSVFile = csv("Cylinder"),
         GroupMarker = 3,
         Type = Floating,
         Floating = FloatingDetails{FloatType}(RelativeWeight = 1.2, PauseTime = 1.0),
     )
     SimulationGeometry = [FixedBoundary, Water, Cylinder]
 
-    SimMetaDataFloating = SimulationMetaData{
+    SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         NoShifting,
@@ -102,9 +94,9 @@ function run_floating_cylinder_2d()
     }(
         SimulationName = "FloatingCylinder2D",
         SaveLocation = "C:/TestSimulations/FloatingCylinder2D_GPU",
-        SimulationTime = 8.5,
+        SimulationTime = duration,
         OutputTimes = 0.02,
-        VisualizeInParaview = true,
+        VisualizeInParaview = open_paraview,
         ExportSingleVTKHDF = true,
         ExportGridCells = true,
         OpenLogFile = true,
@@ -113,29 +105,36 @@ function run_floating_cylinder_2d()
         # Cache inverse density per particle (4 extra device bytes with Float32).
         GPUCacheInteractionFields = true,
     )
-    mkpath(SimMetaDataFloating.SaveLocation)
 
-    SimLogger = SimulationLogger(SimMetaDataFloating.SaveLocation)
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaDataFloating)
-    CleanUpSimulationFolder(SimMetaDataFloating.SaveLocation)
+    SimViscosity = LaminarSPS(ν₀ = 1e-6)
+    SimDensityDiffusion = LinearDensityDiffusion()
 
-    # DualSPHysics coefh = 1.2: h = 1.2 sqrt(2) dx in 2D, kernel support 2h.
-    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
-        WendlandC2();
-        h = FloatType(1.2 * sqrt(2) * dx),
-    )
+    mkpath(SimMetaData.SaveLocation)
+    CleanUpSimulationFolder(SimMetaData.SaveLocation)
 
-    RunSimulation(
-        SimGeometry = SimulationGeometry,
-        SimMetaData = SimMetaDataFloating,
-        SimConstants = SimConstantsFloating,
-        SimKernel = SimKernel,
-        SimLogger = SimLogger,
-        SimParticles = SimParticles,
-        SimViscosity = LaminarSPS(ν₀ = 1e-6),
-        SimDensityDiffusion = LinearDensityDiffusion(),
-        SimTimeStepping = SingleNeighborTimeStepping(),
-    )
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    return try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimKernel = SimKernel,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SingleNeighborTimeStepping(),
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
 end
 
 """

@@ -20,6 +20,7 @@ let
     dx = 0.0125
     boundary_mode = UpdatedMDBC # NoMDBC, SimpleMDBC, UpdatedMDBC, or UpdatedMDBCNoPenetration
     open_paraview = true        # Open 2D section + synchronized heave chart in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     releases = Dict(
         "float1_down" => (title = "Float 1, -74 mm release", file = "Fl1-0p074.txt", radius = 0.15, corner = 0.15, height = 0.29, draft = 0.187, cog = 0.090, offset = -0.074),
@@ -164,6 +165,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -177,9 +179,13 @@ let
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = SymplecticTimeStepping(),
             SimDamping = SimDamping,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Write the synchronized ParaView heave comparison state (or particle-only state if reference data is absent).

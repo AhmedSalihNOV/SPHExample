@@ -1,10 +1,10 @@
-# DualSPHysics main/06_Wavemaker: sinusoidal piston and a sloping beach.
-# Running or including this file starts the case. Requires an NVIDIA GPU.
-# From the repository root:
-#   julia --project=gpu_version -t 2,0 gpu_version/example/Wavemaker/Wavemaker.jl [output_dir] [dx] [duration] [images|queries]
-# From gpu_version/:
-#   julia --project=. -t 2,0 example/Wavemaker/Wavemaker.jl
-# For a customized run, include WavemakerSetup.jl and call run_wavemaker(...).
+# DualSPHysics main/06_Wavemaker: 3D sinusoidal piston wavemaker and sloping beach on the GPU.
+# Requires an NVIDIA GPU with CUDA.
+#
+# Run from the repository root with:
+#     julia --project=gpu_version gpu_version/example/Wavemaker/Wavemaker.jl [output_dir] [dx] [duration] [images|queries]
+#
+# For a customized run, include `gpu_version/example/Wavemaker/WavemakerSetup.jl` and call `run_wavemaker(...)`.
 include(joinpath(@__DIR__, "WavemakerSetup.jl"))
 
 # Julia/VS Code includes use the case defaults, independent of the arguments

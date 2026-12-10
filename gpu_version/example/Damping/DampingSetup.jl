@@ -322,30 +322,46 @@ function damping_case20(; variant = :plane_mdbc, dx = nothing, duration = nothin
         measurements, motion, dimension, variant, dx)
 end
 
-function run_damping_case20(; kwargs...)
+function run_damping_case20(;
+    open_live_viewer::Bool = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+    kwargs...,
+)
     case = damping_case20(; kwargs...)
     (; metadata) = case
+
     mkpath(metadata.SaveLocation)
-    particles = AllocateDataStructures(case.geometry, metadata)
-    logger = SimulationLogger(metadata.SaveLocation)
     CleanUpSimulationFolder(metadata.SaveLocation)
     SavePolygonVTKHDF(
         joinpath(metadata.SaveLocation, metadata.SimulationName * "_Geometry.vtkhdf"),
         case.shapes,
     )
-    simulation = RunSimulation(
-        SimGeometry = case.geometry,
-        SimMetaData = metadata,
-        SimConstants = case.constants,
-        SimKernel = case.kernel,
-        SimLogger = logger,
-        SimParticles = particles,
-        SimViscosity = case.viscosity,
-        SimDensityDiffusion = LinearDensityDiffusion(),
-        SimTimeStepping = SymplecticTimeStepping(),
-        SimDamping = case.damping,
-        SimMotion = case.motion,
-        SimMeasurements = case.measurements,
-    )
-    return (; case, simulation, particles)
+
+    SimLogger = SimulationLogger(metadata.SaveLocation)
+    SimParticles = AllocateDataStructures(case.geometry, metadata)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = metadata.SimulationName) : nothing
+
+    simulation = try
+        RunSimulation(
+            SimGeometry = case.geometry,
+            SimMetaData = metadata,
+            SimConstants = case.constants,
+            SimKernel = case.kernel,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimViscosity = case.viscosity,
+            SimDensityDiffusion = LinearDensityDiffusion(),
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimDamping = case.damping,
+            SimMotion = case.motion,
+            SimMeasurements = case.measurements,
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
+
+    return (; case, simulation, particles = SimParticles)
 end

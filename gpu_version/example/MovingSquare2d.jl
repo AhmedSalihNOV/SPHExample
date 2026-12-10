@@ -1,7 +1,8 @@
-# GPU version of example/MovingSquare2d.jl. Requires an NVIDIA GPU with CUDA.
-#
+# 2D moving square in a closed fluid domain on the GPU.
 # Particles are generated in this file, then the GPU solver runs.
-# Including or running this file starts the simulation:
+# Requires an NVIDIA GPU with CUDA.
+#
+# Run from the repository root with:
 #     julia --project=gpu_version gpu_version/example/MovingSquare2d.jl
 #
 # FloatType = Float32 is usually 2-4x faster than Float64 on consumer and
@@ -12,13 +13,18 @@ using SPHExampleGPU
 using Meshes
 using StructArrays
 
-function run_moving_square_2d()
+function run_moving_square_2d(;
+    open_paraview::Bool = true,
+    open_live_viewer::Bool = get(ENV, "SPH_LIVE_VIEWER", "false") == "true",
+)
     Dimensions = 2
     FloatType = Float32
 
-    # ViscoBoundFactor should be 1, but need to understand how to implement it
-    SimConstantsMovingSquare = SimulationConstants{FloatType}(
-        dx = 0.02,
+    dx = 0.02
+    duration = 2.5
+
+    SimConstants = SimulationConstants{FloatType}(
+        dx = dx,
         c₀ = 28,
         δᵩ = 0.1,
         g = 0,
@@ -26,7 +32,52 @@ function run_moving_square_2d()
         CFL = 0.2,
     )
 
-    SimMetaDataMovingSquare = SimulationMetaData{
+    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
+        WendlandC2();
+        dx = SimConstants.dx,
+        k = FloatType(sqrt(2)),
+    )
+
+    moving_square_input_dir = normpath(joinpath(@__DIR__, "..", "input", "moving_square_2d_generated"))
+
+    polygons = moving_square_2d_polygons()
+    regions = [
+        ParticleRegion("Fixed", polygons.tank, Fixed),
+        ParticleRegion("Square", polygons.square, Moving),
+        ParticleRegion("Fluid", polygons.water, Fluid),
+    ]
+    sampled = sample_particles(regions, SimConstants.dx)
+    positions(name) = only(r.positions for r in sampled if r.name == name)
+
+    FixedBoundary = SPHGeometry{Dimensions, FloatType}(
+        Particles = particle_struct_array(positions("Fixed"), SimConstants.ρ₀),
+        # CSVFile = joinpath(moving_square_input_dir, "MovingSquare2D_Dp$(SimConstants.dx)_Fixed.csv"),
+        GroupMarker = 1,
+        Type = Fixed,
+        Motion = nothing,
+    )
+    Water = SPHGeometry{Dimensions, FloatType}(
+        Particles = particle_struct_array(positions("Fluid"), SimConstants.ρ₀),
+        # CSVFile = joinpath(moving_square_input_dir, "MovingSquare2D_Dp$(SimConstants.dx)_Fluid.csv"),
+        GroupMarker = 2,
+        Type = Fluid,
+        Motion = nothing,
+    )
+    MovingSquare = SPHGeometry{Dimensions, FloatType}(
+        Particles = particle_struct_array(positions("Square"), SimConstants.ρ₀),
+        # CSVFile = joinpath(moving_square_input_dir, "MovingSquare2D_Dp$(SimConstants.dx)_Square.csv"),
+        GroupMarker = 3,
+        Type = Moving,
+        Motion = MotionDetails{Dimensions, FloatType}(
+            Velocity = 2.8,
+            StartTime = 0.0,
+            Duration = 3.0,
+            Direction = SVector{Dimensions, FloatType}(1.0, 0.0),
+        ),
+    )
+    SimulationGeometry = [FixedBoundary, Water, MovingSquare]
+
+    SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
         PlanarShifting,
@@ -36,97 +87,51 @@ function run_moving_square_2d()
     }(
         SimulationName = "MovingSquare2D",
         SaveLocation = "C:/TestSimulations/MovingSquare2D_GPU",
-        SimulationTime = 2.5,
+        SimulationTime = duration,
         OutputTimes = 0.01,
-        VisualizeInParaview = true,
+        VisualizeInParaview = open_paraview,
         ExportSingleVTKHDF = true,
         OpenLogFile = true,
     )
-    moving_square_input_dir =
-        normpath(joinpath(@__DIR__, "..", "input", "moving_square_2d_generated"))
 
-    # Sample particles here; the generator script supplies shape definitions.
-    polygons = moving_square_2d_polygons()
-    regions = [
-        ParticleRegion("Fixed", polygons.tank, Fixed),
-        ParticleRegion("Square", polygons.square, Moving),
-        ParticleRegion("Fluid", polygons.water, Fluid),
-    ]
-    sampled = sample_particles(regions, SimConstantsMovingSquare.dx)
-    positions(name) = only(r.positions for r in sampled if r.name == name)
+    SimViscosity = LaminarSPS(ν₀ = 1e-6)
+    SimDensityDiffusion = ZeroGravityLinearDensityDiffusion()
 
-    FixedBoundary = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(positions("Fixed"), SimConstantsMovingSquare.ρ₀),
-        # CSVFile     = joinpath(moving_square_input_dir,
-        # "MovingSquare2D_Dp$(SimConstantsMovingSquare.dx)_Fixed.csv"),
-        GroupMarker = 1,
-        Type = Fixed,
-        Motion = nothing,
-    )
+    mkpath(SimMetaData.SaveLocation)
+    CleanUpSimulationFolder(SimMetaData.SaveLocation)
 
-    Water = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(positions("Fluid"), SimConstantsMovingSquare.ρ₀),
-        # CSVFile     = joinpath(moving_square_input_dir,
-        # "MovingSquare2D_Dp$(SimConstantsMovingSquare.dx)_Fluid.csv"),
-        GroupMarker = 2,
-        Type = Fluid,
-        Motion = nothing,
-    )
-
-    MovingSquare = SPHGeometry{Dimensions, FloatType}(
-        Particles = particle_struct_array(positions("Square"), SimConstantsMovingSquare.ρ₀),
-        # CSVFile     = joinpath(moving_square_input_dir,
-        # "MovingSquare2D_Dp$(SimConstantsMovingSquare.dx)_Square.csv"),
-        GroupMarker = 3,
-        Type = Moving,
-        Motion = MotionDetails{Dimensions, FloatType}(
-            Velocity = 2.8,
-            StartTime = 0.0,
-            Duration = 3.0,
-            Direction = SVector{Dimensions, FloatType}(1.0, 0.0),  # 2D direction vector with Float64 type
-        ),
-    )
-
-    SimulationGeometry = [FixedBoundary; Water; MovingSquare]
-
-    # Collect SPHGeometry instances into a vector
-    SimulationGeometry = [FixedBoundary, Water, MovingSquare]
-    # If save directory is not already made, make it
-    if !isdir(SimMetaDataMovingSquare.SaveLocation)
-        mkpath(SimMetaDataMovingSquare.SaveLocation)
-    end
-
-    SimLogger = SimulationLogger(SimMetaDataMovingSquare.SaveLocation)
-    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaDataMovingSquare)
-
-    SimKernel = SPHKernelInstance{Dimensions, FloatType}(
-        WendlandC2();
-        dx = SimConstantsMovingSquare.dx,
-        k = FloatType(sqrt(2)),
-    )
-
-    CleanUpSimulationFolder(SimMetaDataMovingSquare.SaveLocation)
-
-    motion_preview = joinpath(SimMetaDataMovingSquare.SaveLocation, "MovingSquare2D_Motion.vtkhdf")
+    motion_preview = joinpath(SimMetaData.SaveLocation, "MovingSquare2D_Motion.vtkhdf")
     SavePolygonMotionSequence(
         motion_preview,
         (; polygons.tank, polygons.square);
         motions = (; square = MovingSquare.Motion),
         times = 0.0:0.1:3.0,
     )
-    OpenParaviewFile(motion_preview)
+    open_paraview && OpenParaviewFile(motion_preview)
 
-    RunSimulation(
-        SimGeometry = SimulationGeometry,
-        SimMetaData = SimMetaDataMovingSquare,
-        SimConstants = SimConstantsMovingSquare,
-        SimLogger = SimLogger,
-        SimParticles = SimParticles,
-        SimKernel = SimKernel,
-        SimViscosity = LaminarSPS(ν₀ = 1e-6),
-        SimDensityDiffusion = ZeroGravityLinearDensityDiffusion(),
-        SimTimeStepping = SymplecticTimeStepping(),
-    )
+    SimLogger = SimulationLogger(SimMetaData.SaveLocation)
+    SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
+
+    return try
+        RunSimulation(
+            SimGeometry = SimulationGeometry,
+            SimMetaData = SimMetaData,
+            SimConstants = SimConstants,
+            SimLogger = SimLogger,
+            SimParticles = SimParticles,
+            SimKernel = SimKernel,
+            SimViscosity = SimViscosity,
+            SimDensityDiffusion = SimDensityDiffusion,
+            SimTimeStepping = SymplecticTimeStepping(),
+            SimLiveViewer = SimLiveViewer,
+        )
+    finally
+        isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
+    end
 end
 
 """

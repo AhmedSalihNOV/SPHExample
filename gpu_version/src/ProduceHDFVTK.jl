@@ -2370,6 +2370,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         floating_root::Any
         floating_markers::Any
         file_handles::Any
+        on_measurement_sample::Any
     end
 
     @inline _vtk_particle_filename(s::VTKOutputState, iter) = "$(s.particle_savepath)_$(lpad(iter, 6, "0")).vtkhdf"
@@ -2581,8 +2582,11 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                 fw.pending == fw.capacity && flush_frames!(fw)
             end
         end
-        s.measurement_writer === nothing ||
+        if s.measurement_writer !== nothing
             append_measurements!(s.measurement_writer, time, SimParticles)
+            s.on_measurement_sample === nothing ||
+                s.on_measurement_sample(Float64(time), s.measurement_writer)
+        end
         s.damping_writer === nothing ||
             append_damping_frame!(s.damping_writer, time)
         s.floating_root === nothing ||
@@ -2659,6 +2663,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             variable_count::Bool = false,
             @nospecialize(floating_state = nothing),
             @nospecialize(floating_markers = Int[]),
+            @nospecialize(on_measurement_sample = nothing),
         )
         measurement_plan = if measurements === nothing ||
                               !has_measurements(measurements)
@@ -2836,7 +2841,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             composite_output, has_host_pressure, has_floating, boundary_mode, c₀, ρ₀, p_bg,
             particle_savepath, grid_savepath, pos_buf, vec_bufs, type_buf, press_buf,
             frame_writer, grid_writer, measurement_writer, damping_writer, damping_geometry,
-            floating_root, floating_markers, file_handles,
+            floating_root, floating_markers, file_handles, on_measurement_sample,
         )
 
         # Return interface functions and handles
@@ -2844,6 +2849,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             save_particles = _SaveParticlesFn(state),
             stage_particles = _StageParticlesFn(state),
             frame_writer = frame_writer,
+            measurement_writer = measurement_writer,
             save_grid = _SaveGridFn(state),
             close_files = _CloseFilesFn(state),
             file_handles = file_handles,  # For advanced access if needed

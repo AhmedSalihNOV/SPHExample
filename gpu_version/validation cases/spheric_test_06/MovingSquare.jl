@@ -18,6 +18,7 @@ let
     dx = 0.025               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     boundary_mode = UpdatedMDBC    # NoMDBC, SimpleMDBC, or UpdatedMDBC
     open_paraview = true      # Open particles + drag comparison charts in ParaView
+    open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
     tank_size = SVector(10.0, 5.0)
     body_center = SVector(1.5, 2.5)
@@ -132,6 +133,7 @@ let
 
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
+    SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
     try
         RunSimulation(
@@ -145,9 +147,13 @@ let
             SimDensityDiffusion = SimDensityDiffusion,
             SimTimeStepping = RK4TimeStepping(),
             SimMotion = SquareMotion,
+            SimLiveViewer = SimLiveViewer,
         )
     finally
         isopen(SimLogger.LoggerIo) && close(SimLogger.LoggerIo)
+        if SimLiveViewer !== nothing && !isinteractive() && !(stdin isa Base.TTY)
+            close(SimLiveViewer)
+        end
     end
 
     # Compute pressure & viscous drag histories from MovingSquare.vtkhdf for ParaView comparison.

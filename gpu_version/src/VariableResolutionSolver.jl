@@ -12,6 +12,7 @@ using ..DampingZones: prepare_damping
 using ..ProduceHDFVTK: SetupVTKOutput
 using ..SPHMeasurements: has_measurements
 using ..OpenExternalPrograms: AutoOpenParaview, AutoOpenLogFile
+using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, publish_telemetry!, end_simulation!
 
 function fine_resolution_parameters(config,constants::SimulationConstants{T},kernel::SPHKernelInstance{K,D}) where {T,K,D}
     ratio = config.region.ratio
@@ -367,7 +368,7 @@ end
 
 function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
         SimViscosity,SimDensityDiffusion,SimTimeStepping,ParticleNormalsPath,SimMeasurements,SimExternalForces,
-        SimDamping,SimRotation,SimMotion,ParaviewPressureRange,SimStateSampling=nothing)
+        SimDamping,SimRotation,SimMotion,ParaviewPressureRange,SimStateSampling=nothing,SimLiveViewer=nothing)
     meta,config = SimMetaData,SimMetaData.VariableResolution
     D = length(eltype(SimParticles.Position))
     T = eltype(SimParticles.Density)
@@ -375,7 +376,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
         SimMeasurements,SimExternalForces,SimRotation,SimMotion)
     config.child === nothing || return run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,SimKernel,SimLogger,SimParticles,
         SimViscosity,SimDensityDiffusion,SimTimeStepping,ParticleNormalsPath,SimMeasurements,SimExternalForces,
-        SimDamping,SimRotation,SimMotion,ParaviewPressureRange)
+        SimDamping,SimRotation,SimMotion,ParaviewPressureRange,SimLiveViewer)
     fine_constants,fine_kernel = fine_resolution_parameters(config,SimConstants,SimKernel)
     limits = resolution_limits(config.region,Float64(SimKernel.h),Float64(fine_kernel.h))
     attachment_config = D == 3 ? fixed_resolution_attachment_config(config,SimGeometry,limits,SimKernel) :
@@ -421,7 +422,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
     host_springs = nothing
     host_spring_starts = nothing
     host_nbodies = 0
-    local state,coarse,fine,domains,frame
+    local state,coarse,fine,domains,frame,vr_gpu_buffers
     history_path = joinpath(meta.SaveLocation,meta.SimulationName*"_History.csv")
     store_log = typeof(meta).parameters[6] === StoreLog
     try
@@ -504,17 +505,28 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                     put!(free_slots,slot)
                 end
             end
+            vr_gpu_buffers = (;
+                particles=(coarse.particles,fine.particles,coarse.predictor.particles,fine.predictor.particles),
+                support=(coarse.support,fine.support,coarse.predictor.support,fine.predictor.support),
+                cells=(coarse.cells,fine.cells,coarse.predictor.cells,fine.predictor.cells),
+                auxiliary=(coarse,fine,state.f,state.i),
+            )
             if store_log
                 log_effective_configuration(SimLogger,state.configuration;phase="variable-resolution startup")
                 LOGGER.InitializeLogger(SimLogger,SimConstants,meta,SimKernel,SimViscosity,SimDensityDiffusion,
                     [coarse_geometry;config.fine_geometry],SimParticles;
-                    gpu_buffers=(;particles=(coarse.particles,fine.particles,coarse.predictor.particles,fine.predictor.particles),
-                        support=(coarse.support,fine.support,coarse.predictor.support,fine.predictor.support),
-                        cells=(coarse.cells,fine.cells,coarse.predictor.cells,fine.predictor.cells),
-                        auxiliary=(coarse,fine,state.f,state.i)))
+                    gpu_buffers=vr_gpu_buffers)
                 log_line(SimLogger,"Variable resolution: ratio=$(config.region.ratio), coarse/fine spacing=$(SimConstants.dx)/$(fine_constants.dx)")
                 config.follow === nothing || log_line(SimLogger,"Refinement follows body GroupMarker=$(config.follow); fine-domain body forces and GPU rigid transforms")
                 log_line(SimLogger,"Resolution pool capacities (coarse/fine): $(length(coarse.particles))/$(length(fine.particles)); includes dormant creation reserves")
+            end
+            if SimLiveViewer !== nothing
+                begin_simulation!(SimLiveViewer, [coarse_geometry;config.fine_geometry], meta, SimConstants, SimKernel,
+                    frame, SimViscosity, SimDensityDiffusion, SimTimeStepping;
+                    configuration=state.configuration, gpu_buffers=vr_gpu_buffers,
+                    damping, paraview_pressure_range=ParaviewPressureRange,
+                    initial_floating=body, floating_markers=body === nothing ? Int[] : Int[body_marker],
+                    output_vars=output.variable_names)
             end
             CUDA.synchronize()
         end
@@ -525,7 +537,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                 orientation...,body.load_force[1]...,torque...),','))
             flush(floating_history)
         end
-        function write_frame_data!(counter, t, iter, events, cur_snapshots, body, write_body_flag; replace_frame::Bool=true)
+        function write_frame_data!(counter, t, iter, events, cur_snapshots, body, write_body_flag; replace_frame::Bool=true, dt::Float64=Float64(meta.CurrentTimeStep))
             started = time_ns()
             all(e -> e[4] == 0,events) || error("Non-finite variable-resolution particle state at t=$t")
             if replace_frame
@@ -533,10 +545,28 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             end
             latest_snapshots[] = cur_snapshots
             output.save_particles(counter,t;body_state=body)
+            grid_cells = nothing
             if meta.ExportGridCells
                 cells = occupied_cells_host(frame.Position,SimKernel.H⁻¹)
                 output.save_grid(counter,cells,frame,t)
                 latest_grid_cells[] = length(cells)
+                grid_cells = cells
+            end
+            if SimLiveViewer !== nothing && counter > 1
+                wall_t = LOGGER.elapsed_wall_time(SimLogger)
+                publish_host_frame!(SimLiveViewer, frame;
+                    frame_index=counter, iteration=iter, sim_time=Float64(t),
+                    dt=dt, wall_time=wall_t, grid_cells=grid_cells)
+                exec_path = state.graph_batches > 0 ? (state.direct_batches > 0 ? :mixed : :cuda_graph) : :direct
+                publish_telemetry!(SimLiveViewer;
+                    frame=counter, iteration=iter, sim_time=Float64(t),
+                    dt=dt, wall_time=wall_t,
+                    cell_list_rebuilds=coarse.cells.nrebuilds+fine.cells.nrebuilds+coarse.predictor.cells.nrebuilds+fine.predictor.cells.nrebuilds,
+                    grid_dims=Tuple(coarse.cells.grid.dims),
+                    frozen_particles=coarse.cells.frozen_total+fine.cells.frozen_total,
+                    readbacks=state.readbacks, captured_graphs=length(state.graphs),
+                    execution_path=exec_path, floating_state=body,
+                    floating_markers=body === nothing ? Int[] : Int[body_marker])
             end
             counts = map(s -> count(==(Fluid),s.Type),cur_snapshots)
             mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1;init=0.0)
@@ -603,7 +633,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                                 cur_snaps = map((ds, d) -> snapshot_from_staging(ds, d, h_limits;
                                     include_buffers=config.include_buffers, scheme), slot.domains, domains)
                                 body_snap = _staged_body_copy(slot.body)
-                                write_frame_data!(job.counter, job.time, job.iteration, events, cur_snaps, body_snap, job.write_body)
+                                write_frame_data!(job.counter, job.time, job.iteration, events, cur_snaps, body_snap, job.write_body; dt=job.dt)
                             finally
                                 isopen(free_slots) && put!(free_slots, slot)
                             end
@@ -639,7 +669,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                         store_log && LogStep(SimLogger,meta,timer)
                         meta.StepsTakenForLastOutput = meta.Iteration
                         write_body_flag = isempty(sample_times) || meta.TotalTime in sample_times
-                        put!(jobs,(; kind=:frame, slot, counter=frames, time=meta.TotalTime, iteration=meta.Iteration, write_body=write_body_flag))
+                        put!(jobs,(; kind=:frame, slot, counter=frames, time=meta.TotalTime, iteration=meta.Iteration, dt=Float64(meta.CurrentTimeStep), write_body=write_body_flag))
                     end
                 else
                     write_frame_sync!()
@@ -747,5 +777,12 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             dormant_slots=(coarse.cells.frozen_total,fine.cells.frozen_total),
             events=map(d -> Array(d.events),domains),history_path))
     AutoOpenParaview(meta,SimConstants,meta.OutputVariables;pressure_range=ParaviewPressureRange,show_damping=!isempty(damping))
-    return SimulationResult(final_state,performance,diagnostics,status == "finished" ? :completed : :interrupted,configuration)
+    result = SimulationResult(final_state,performance,diagnostics,status == "finished" ? :completed : :interrupted,configuration)
+    if SimLiveViewer !== nothing
+        end_simulation!(SimLiveViewer, status == "finished" ? "completed" : status,
+            SimParticles, performance, diagnostics, configuration, vr_gpu_buffers, nothing;
+            final_time=Float64(meta.TotalTime), final_iteration=Int(meta.Iteration),
+            final_dt=Float64(meta.CurrentTimeStep), final_frame=Int(frames))
+    end
+    return result
 end

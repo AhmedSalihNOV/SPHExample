@@ -37,6 +37,11 @@
       </div>
 
       <div class="topbar-right">
+        <button id="btnOpenVtkhdf" class="btn btn-vtk" title="Open or upload a .vtkhdf result file for full playback">Open .vtkhdf</button>
+        <button id="btnMeasurements" class="btn btn-ghost" title="Toggle Measurement Points & Graphs Drawer (M)">
+          Measurements <span id="measCountBadge" class="count-badge hidden">0</span>
+        </button>
+        <a href="/builder.html" class="btn btn-accent" title="Open SPHExampleGPU Case Builder GUI">Case Builder</a>
         <div class="adapter-badge" id="adapterBadge" title="Active WebGPU graphics adapter">
           <span class="adapter-label">WebGPU</span>
           <span id="adapterName" class="mono">Initializing…</span>
@@ -145,6 +150,7 @@
               <label class="check-row"><input id="chkShowFloor" type="checkbox" checked /><span>Reference grid</span></label>
               <label class="check-row"><input id="chkShowDamping" type="checkbox" checked /><span>Damping / Flow zones</span></label>
               <label class="check-row"><input id="chkShowFloating" type="checkbox" checked /><span>Floating centers &amp; forces</span></label>
+              <label class="check-row"><input id="chkShowMeasurements" type="checkbox" checked /><span>Measurement points</span></label>
               <label class="check-row"><input id="chkShowCells" type="checkbox" /><span>Live SPH occupied cells</span></label>
             </div>
             <label class="check-row">
@@ -167,6 +173,37 @@
                 <input id="sldClipZMin" type="range" min="0" max="1" step="0.01" value="0" />
                 <input id="sldClipZMax" type="range" min="0" max="1" step="0.01" value="1" />
               </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>SPH Kernel Probe</h3>
+            <button id="btnClearPins" class="btn-mini" title="Remove all pinned probes">Clear Pins</button>
+          </div>
+          <div class="field-grid">
+            <label class="check-row">
+              <input id="chkProbeEnable" type="checkbox" />
+              <span>Enable Kernel Probe <span class="muted">(K)</span></span>
+            </label>
+            <label class="check-row">
+              <input id="chkProbeFluidOnly" type="checkbox" checked />
+              <span>Fluid particles only</span>
+            </label>
+            <label id="probeDepthRow" class="ctrl-row">
+              <span>3D Pick</span>
+              <select id="selProbeDepth3D">
+                <option value="surface" selected>Particle Surface</option>
+                <option value="target">Camera Plane</option>
+                <option value="slice-x">Slice X Mid</option>
+                <option value="slice-y">Slice Y Mid</option>
+                <option value="slice-z">Slice Z Mid</option>
+              </select>
+            </label>
+            <div class="probe-sidebar-meta mono muted">
+              <span id="lblPinCount">0 pinned</span>
+              <span>Click / Shift+Click to pin</span>
             </div>
           </div>
         </section>
@@ -217,66 +254,140 @@
         </section>
       </aside>
 
-      <!-- Center Viewport: WebGPU Canvas + Floating Camera HUD + Colorbar + Timeline -->
-      <section class="viewport-wrap">
-        <canvas id="gpuCanvas"></canvas>
+      <!-- Center Column: WebGPU Viewport + Resizable Measurements Drawer -->
+      <div class="center-column">
+        <section class="viewport-wrap">
+          <canvas id="gpuCanvas"></canvas>
+          <canvas id="overlayCanvas"></canvas>
 
-        <!-- WebGPU Error / Empty Overlay -->
-        <div id="viewportBanner" class="viewport-banner hidden">
-          <div class="banner-card">
-            <h2 id="bannerTitle">Initializing WebGPU…</h2>
-            <p id="bannerText">Connecting to SPHExampleGPU live server.</p>
-          </div>
-        </div>
-
-        <!-- Floating Top HUD Row (never overlaps on narrow viewports) -->
-        <div class="hud-top-row">
-          <div class="hud-toolbar">
-            <button id="btnCamFit" class="hud-btn" title="Fit domain (F)">Fit</button>
-            <button id="btnCamFront" class="hud-btn" title="Front view (X-Z)">Front</button>
-            <button id="btnCamSide" class="hud-btn" title="Side view (Y-Z)">Side</button>
-            <button id="btnCamTop" class="hud-btn" title="Top view (X-Y)">Top</button>
-            <button id="btnCamIso" class="hud-btn" title="Isometric 3D view">Iso</button>
-          </div>
-
-          <div class="hud-stats mono">
-            <span id="hudParticles">0 pts</span>
-            <span class="sep">·</span>
-            <span id="hudRenderMs">0.0 ms GPU</span>
-            <span class="sep">·</span>
-            <span id="hudLatency">-- ms WS</span>
-            <span class="sep">·</span>
-            <span id="hudDropped">0 skipped</span>
-          </div>
-        </div>
-
-        <!-- Colorbar Legend (Bottom-Right of Viewport) -->
-        <div id="colorbarWrap" class="colorbar-card">
-          <div class="colorbar-title" id="cbTitle">Speed ‖v‖ (m/s)</div>
-          <div class="colorbar-body">
-            <canvas id="cbCanvas" width="16" height="148"></canvas>
-            <div class="colorbar-ticks mono">
-              <span id="cbMax">3.00</span>
-              <span id="cbMid">1.50</span>
-              <span id="cbMin">0.00</span>
+          <!-- WebGPU Error / Empty Overlay -->
+          <div id="viewportBanner" class="viewport-banner hidden">
+            <div class="banner-card">
+              <h2 id="bannerTitle">Initializing WebGPU…</h2>
+              <p id="bannerText">Connecting to SPHExampleGPU live server.</p>
             </div>
           </div>
-        </div>
 
-        <!-- Hint Pill (Bottom-Left above timeline) -->
-        <div class="hud-hint" id="hudHint">
-          LMB: Orbit (3D) / Pan (2D) · RMB / Shift+Drag: Pan · Wheel: Zoom · Space: Live/Pause · F: Fit
-        </div>
+          <!-- Floating Top HUD Row (never overlaps on narrow viewports) -->
+          <div class="hud-top-row">
+            <div class="hud-toolbar">
+              <button id="btnCamFit" class="hud-btn" title="Fit domain (F)">Fit</button>
+              <button id="btnCamFront" class="hud-btn" title="Front view (X-Z)">Front</button>
+              <button id="btnCamSide" class="hud-btn" title="Side view (Y-Z)">Side</button>
+              <button id="btnCamTop" class="hud-btn" title="Top view (X-Y)">Top</button>
+              <button id="btnCamIso" class="hud-btn" title="Isometric 3D view">Iso</button>
+              <span class="hud-divider"></span>
+              <button id="btnProbeToggle" class="hud-btn hud-btn-probe" title="Toggle Physical SPH Kernel Mouse Probe (K)">Probe (K)</button>
+            </div>
 
-        <!-- Bottom Live / Scrub Ring-Buffer Timeline -->
-        <div class="timeline-bar">
-          <button id="btnLiveFollow" class="btn btn-live active" title="Follow incoming live frames (Space)">● LIVE</button>
-          <button id="btnStepPrev" class="btn-icon" title="Previous buffered frame">◀</button>
-          <button id="btnStepNext" class="btn-icon" title="Next buffered frame">▶</button>
-          <input id="sldTimeline" type="range" min="0" max="0" value="0" />
-          <span id="lblTimeline" class="mono timeline-label">Frame 0 / 0</span>
-        </div>
-      </section>
+            <div class="hud-stats mono">
+              <span id="hudParticles">0 pts</span>
+              <span class="sep">·</span>
+              <span id="hudRenderMs">0.0 ms GPU</span>
+              <span class="sep">·</span>
+              <span id="hudLatency">-- ms WS</span>
+              <span class="sep">·</span>
+              <span id="hudDropped">0 skipped</span>
+            </div>
+          </div>
+
+          <!-- Physical SPH Kernel Probe Readout Card (Top-Left below camera toolbar) -->
+          <div id="probeCard" class="probe-card hidden">
+            <div id="probeHoverBody"></div>
+            <div id="probePinsBody" class="probe-pins hidden"></div>
+          </div>
+
+          <!-- Colorbar Legend (Bottom-Right of Viewport) -->
+          <div id="colorbarWrap" class="colorbar-card">
+            <div class="colorbar-title" id="cbTitle">Speed ‖v‖ (m/s)</div>
+            <div class="colorbar-body">
+              <canvas id="cbCanvas" width="16" height="148"></canvas>
+              <div class="colorbar-ticks mono">
+                <span id="cbMax">3.00</span>
+                <span id="cbMid">1.50</span>
+                <span id="cbMin">0.00</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Hint Pill (Bottom-Left above timeline) -->
+          <div class="hud-hint" id="hudHint">
+            LMB: Orbit (3D) / Pan (2D) · RMB / Shift+Drag: Pan · Wheel: Zoom · K: Kernel Probe · Space: Play/Live · F: Fit
+          </div>
+
+          <!-- Bottom Live / Scrub Ring-Buffer Timeline -->
+          <div id="liveTimelineBar" class="timeline-bar">
+            <button id="btnLiveFollow" class="btn btn-live active" title="Follow incoming live frames (Space)">● LIVE</button>
+            <button id="btnStepPrev" class="btn-icon" title="Previous buffered frame">◀</button>
+            <button id="btnStepNext" class="btn-icon" title="Next buffered frame">▶</button>
+            <input id="sldTimeline" type="range" min="0" max="0" value="0" />
+            <span id="lblTimeline" class="mono timeline-label">Frame 0 / 0</span>
+          </div>
+
+          <!-- Bottom Full-Result VTKHDF VCR Playback Timeline -->
+          <div id="vtkTimelineBar" class="timeline-bar timeline-vtk hidden">
+            <span class="pill pill-vtk">● VTKHDF</span>
+            <button id="btnBackToLive" class="btn btn-back-live" title="Close VTKHDF session and return to Live WebSocket stream">Back to Live</button>
+            <button id="btnVtkPlay" class="btn-icon btn-play" title="Play / Pause (Space)">▶</button>
+            <button id="btnVtkPrev" class="btn-icon" title="Previous frame (←)">◀</button>
+            <button id="btnVtkNext" class="btn-icon" title="Next frame (→)">▶</button>
+            <button id="btnVtkLoop" class="btn-icon active" title="Toggle loop playback">↻</button>
+            <select id="selVtkSpeed" class="vtk-speed-sel" title="Playback speed">
+              <option value="0.25">0.25×</option>
+              <option value="0.5">0.5×</option>
+              <option value="1" selected>1×</option>
+              <option value="2">2×</option>
+              <option value="4">4×</option>
+              <option value="max">Max</option>
+            </select>
+            <input id="sldVtkTimeline" type="range" min="0" max="0" value="0" />
+            <span id="vtkLoadSpinner" class="vtk-spinner hidden" title="Fetching frame…"></span>
+            <span id="lblVtkTimeline" class="mono timeline-label">Frame 0 / 0</span>
+          </div>
+        </section>
+
+        <!-- Collapsible / Resizable Full-Simulation Measurements Graph Drawer -->
+        <section id="measurementsDrawer" class="measurements-drawer hidden">
+          <div id="measResizeHandle" class="meas-resize-handle" title="Drag to resize measurements graph"></div>
+          <div class="meas-header">
+            <div class="meas-tabs">
+              <button class="meas-tab active" data-meas-cat="pressure">Pressure <span class="cat-cnt"></span></button>
+              <button class="meas-tab" data-meas-cat="velocity">Velocity <span class="cat-cnt"></span></button>
+              <button class="meas-tab" data-meas-cat="waterColumn">Water Column <span class="cat-cnt"></span></button>
+              <button class="meas-tab" data-meas-cat="freeSurface">Free Surface <span class="cat-cnt"></span></button>
+            </div>
+            <div class="meas-actions">
+              <label id="measVelCompWrap" class="meas-subsel hidden">
+                <span>Comp</span>
+                <select id="selMeasVelComp">
+                  <option value="mag" selected>‖v‖</option>
+                  <option value="vx">Vx</option>
+                  <option value="vy">Vy</option>
+                  <option value="vz">Vz</option>
+                </select>
+              </label>
+              <label id="measFsModeWrap" class="meas-subsel hidden">
+                <span>View</span>
+                <select id="selMeasFsMode">
+                  <option value="profile" selected>Spatial Profile</option>
+                  <option value="timeseries">Time Series</option>
+                </select>
+              </label>
+              <button id="btnMeasAll" class="btn-mini">All</button>
+              <button id="btnMeasNone" class="btn-mini">None</button>
+              <button id="btnMeasCsv" class="btn-mini" title="Export full history to CSV">Export CSV</button>
+              <button id="btnMeasExpand" class="btn-mini" title="Toggle taller chart height">Expand</button>
+              <button id="btnMeasClose" class="btn-mini" title="Close Measurements drawer">×</button>
+            </div>
+          </div>
+          <div id="measChips" class="meas-chips"></div>
+          <div class="meas-chart-wrap">
+            <canvas id="measChartCanvas"></canvas>
+            <div id="measTooltip" class="meas-tooltip hidden"></div>
+          </div>
+          <div id="measStatsRow" class="meas-stats-row"></div>
+        </section>
+      </div>
 
       <!-- Right Panel: Live KPIs, Sparklines, Floating Bodies & Metadata Inspector -->
       <aside id="rightPanel" class="sidebar sidebar-right">
@@ -367,6 +478,67 @@
       </aside>
     </main>
   </div>
+
+  <!-- Open .vtkhdf Modal Dialog -->
+  <div id="vtkhdfModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="vtkModalTitle">
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h2 id="vtkModalTitle">Open .vtkhdf Result File</h2>
+          <p class="modal-sub">Upload a file, browse local workspace outputs, or open any path for full-result WebGPU playback.</p>
+        </div>
+        <button id="btnVtkModalClose" class="btn-icon" title="Close">×</button>
+      </div>
+
+      <div class="vtk-tabs">
+        <button class="vtk-tab active" data-vtk-tab="upload">Upload File</button>
+        <button class="vtk-tab" data-vtk-tab="local">Local Workspace</button>
+        <button class="vtk-tab" data-vtk-tab="path">Open Path</button>
+      </div>
+
+      <div id="vtkTab-upload" class="vtk-tab-panel active">
+        <div id="vtkDropZone" class="vtk-dropzone">
+          <div class="vtk-drop-icon">⬇</div>
+          <div class="vtk-drop-title">Drop a <code>.vtkhdf</code> file here or click to browse</div>
+          <div class="vtk-drop-sub">Streams directly to the LiveViewer server with full frame scrubbing &amp; measurements</div>
+          <input id="inpVtkFile" type="file" accept=".vtkhdf,.h5,.hdf5" class="hidden" />
+        </div>
+        <div id="vtkUploadProgress" class="vtk-progress hidden">
+          <div class="progress-track"><div id="vtkUploadBar" class="progress-fill" style="width: 0%"></div></div>
+          <div id="vtkUploadLabel" class="mono vtk-progress-label">0%</div>
+        </div>
+      </div>
+
+      <div id="vtkTab-local" class="vtk-tab-panel">
+        <div class="vtk-local-toolbar">
+          <input id="inpVtkSearch" type="text" class="text-input" placeholder="Filter by filename, case, or folder…" />
+          <span id="vtkLocalCount" class="mono muted">0 files</span>
+          <button id="btnVtkRefresh" class="btn-mini">Refresh</button>
+        </div>
+        <div id="vtkLocalList" class="vtk-local-list"></div>
+      </div>
+
+      <div id="vtkTab-path" class="vtk-tab-panel">
+        <label class="vtk-path-label">Local filesystem path to <code>.vtkhdf</code> file:</label>
+        <div class="vtk-path-row">
+          <input id="inpVtkPath" type="text" class="text-input mono" placeholder="C:\git\SPHExample\gpu_version\output\...\Result.vtkhdf" />
+          <button id="btnVtkOpenPath" class="btn btn-accent">Open</button>
+        </div>
+      </div>
+
+      <div id="vtkModalStatus" class="vtk-status hidden"></div>
+    </div>
+  </div>
+
+  <!-- Full-Window Drag-and-Drop Overlay -->
+  <div id="globalDropOverlay" class="global-drop-overlay hidden">
+    <div class="global-drop-card">
+      <div class="vtk-drop-icon">⬇</div>
+      <h2>Drop <code>.vtkhdf</code> file to open in WebGPU Player</h2>
+      <p>Supports full multi-frame playback, SPH kernel probing, floating bodies &amp; measurement graphs.</p>
+    </div>
+  </div>
+
   <script type="module" src="/app.js"></script>
 </body>
 </html>

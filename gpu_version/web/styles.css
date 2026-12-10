@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0b1019;
   --bg-panel: #111826;
   --bg-card: #161f30;
@@ -384,6 +385,18 @@ select {
 }
 select:focus, input[type="number"]:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-dim);
+}
+
+input[type="number"]::-webkit-inner-spin-button,
+input[type="number"]::-webkit-outer-spin-button {
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+input[type="number"]:hover::-webkit-inner-spin-button,
+input[type="number"]:focus::-webkit-inner-spin-button {
+  opacity: 1;
 }
 
 .range-pair {

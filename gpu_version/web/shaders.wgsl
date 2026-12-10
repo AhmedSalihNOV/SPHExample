@@ -469,19 +469,20 @@ fn vs_grid_cell(
         );
         offset = cubeLines[vid] * h;
     } else {
-        // 4 edges = 8 vertices of unit square in XY plane
+        // 4 edges = 8 vertices of unit square in XY plane, slightly above 2D particle layers
         var sqLines = array<vec3<f32>, 8>(
             vec3<f32>(-1.0, -1.0, 0.0), vec3<f32>( 1.0, -1.0, 0.0),
             vec3<f32>( 1.0, -1.0, 0.0), vec3<f32>( 1.0,  1.0, 0.0),
             vec3<f32>( 1.0,  1.0, 0.0), vec3<f32>(-1.0,  1.0, 0.0),
             vec3<f32>(-1.0,  1.0, 0.0), vec3<f32>(-1.0, -1.0, 0.0),
         );
-        offset = sqLines[vid % 8u] * h;
+        let z2d = 0.01 * max(u.renderParams.x, 1e-4);
+        offset = sqLines[vid % 8u] * h + vec3<f32>(0.0, 0.0, z2d);
     }
 
     var out: LineVSOut;
     out.clipPos = u.viewProj * vec4<f32>(center + offset, 1.0);
-    out.color = vec4<f32>(0.22, 0.74, 0.96, 0.28);
+    out.color = vec4<f32>(0.22, 0.74, 0.96, select(0.55, 0.28, is3D));
     return out;
 }
 

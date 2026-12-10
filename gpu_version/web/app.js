@@ -708,6 +708,21 @@ class WebGPURenderer {
     }
   }
 
+  uploadGridCells(float32Centers, count) {
+    if (!this.ready) return;
+    this.gridCellCount = count || 0;
+    if (this.gridCellCount > 0) {
+      this._ensureGridCellCapacity(this.gridCellCount);
+      this.device.queue.writeBuffer(
+        this.gridCellBuffer,
+        0,
+        float32Centers,
+        0,
+        this.gridCellCount * 4
+      );
+    }
+  }
+
   uploadLines(float32Verts) {
     if (!this.ready) return;
     const vcount = Math.floor(float32Verts.length / 7);
@@ -1825,8 +1840,75 @@ function parseBinaryFrame(arrayBuffer) {
   };
 }
 
+function mapFloorCell(x, invEdge) {
+  const u = Math.trunc(Math.abs(x) * invEdge + 0.5);
+  return x < 0 ? -u : (x > 0 ? u : 0);
+}
+
+function computeOccupiedCellsFromFrame(frame, cellEdge) {
+  if (!frame || frame.particleCount <= 0 || !(cellEdge > 0)) {
+    return { data: new Float32Array(0), count: 0 };
+  }
+  if (frame._clientGridCells && frame._clientGridCells.cellEdge === cellEdge) {
+    return frame._clientGridCells;
+  }
+  const MAX_CELLS = 60000;
+  const invEdge = 1.0 / cellEdge;
+  const is3D = frame.dimensions === 3;
+  const f32 = new Float32Array(frame.buffer, SPHV_HEADER_BYTES, frame.particleCount * 8);
+  const seen = new Set();
+  const centers = [];
+  for (let i = 0; i < frame.particleCount; i++) {
+    const base = i * 8;
+    const px = f32[base];
+    const py = f32[base + 1];
+    const pz = is3D ? f32[base + 2] : 0;
+    if (!Number.isFinite(px) || !Number.isFinite(py) || (is3D && !Number.isFinite(pz))) continue;
+    const cx = mapFloorCell(px, invEdge);
+    const cy = mapFloorCell(py, invEdge);
+    const cz = is3D ? mapFloorCell(pz, invEdge) : 0;
+    const key = is3D ? `${cx},${cy},${cz}` : `${cx},${cy}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      centers.push(cx * cellEdge, cy * cellEdge, cz * cellEdge, 0);
+      if (seen.size >= MAX_CELLS) break;
+    }
+  }
+  const result = { cellEdge, data: new Float32Array(centers), count: seen.size };
+  frame._clientGridCells = result;
+  return result;
+}
+
+function updateHudParticlesText(frame, displayCellCount) {
+  if (!frame) return;
+  const strideNote = frame.stride > 1 ? ` (1/${frame.stride} of ${frame.totalParticles.toLocaleString()})` : "";
+  const cellNote = displayCellCount > 0 ? ` · ${displayCellCount.toLocaleString()} cells` : "";
+  $("hudParticles").textContent = `${frame.particleCount.toLocaleString()} pts${strideNote}${cellNote}`;
+}
+
+function syncGridCellsForCurrentFrame(frame = appState.frames[appState.currentIndex]) {
+  if (!frame) return;
+  if (!appState.showCells) {
+    updateHudParticlesText(frame, frame.gridCellCount);
+    return;
+  }
+  if (frame.gridCellCount > 0) {
+    updateHudParticlesText(frame, frame.gridCellCount);
+    return;
+  }
+  const cellEdge = frame.cellEdge > 0
+    ? frame.cellEdge
+    : (appState.simInit ? appState.simInit.cellEdge : 0);
+  if (cellEdge > 0) {
+    const res = computeOccupiedCellsFromFrame(frame, cellEdge);
+    renderer.uploadGridCells(res.data, res.count);
+    updateHudParticlesText(frame, res.count);
+  }
+}
+
 function applyFrameToViewport(frame, pushSparklines = false) {
   renderer.uploadFrame(frame);
+  syncGridCellsForCurrentFrame(frame);
 
   // Update bounding box subtly if simulation expands
   if (frame.particleCount > 0) {
@@ -1858,9 +1940,8 @@ function applyFrameToViewport(frame, pushSparklines = false) {
     }
   }
 
-  const strideNote = frame.stride > 1 ? ` (1/${frame.stride} of ${frame.totalParticles.toLocaleString()})` : "";
-  const cellNote = frame.gridCellCount > 0 ? ` · ${frame.gridCellCount.toLocaleString()} cells` : "";
-  $("hudParticles").textContent = `${frame.particleCount.toLocaleString()} pts${strideNote}${cellNote}`;
+  const displayCells = appState.showCells ? renderer.gridCellCount : frame.gridCellCount;
+  updateHudParticlesText(frame, displayCells);
 
   // Sync measurements cursor & kernel probe readouts
   measurementsPanel.setCurrentTime(frame.simTime);
@@ -2302,6 +2383,7 @@ function bindUI() {
   $("chkShowCells").addEventListener("change", (e) => {
     appState.showCells = e.target.checked;
     sendServerConfig();
+    syncGridCellsForCurrentFrame();
     requestRender();
   });
 
@@ -2566,6 +2648,7 @@ function bindUI() {
       appState.showCells = !appState.showCells;
       $("chkShowCells").checked = appState.showCells;
       sendServerConfig();
+      syncGridCellsForCurrentFrame();
       requestRender();
     } else if (e.key === "p" || e.key === "P") {
       appState.pendingScreenshot = true;

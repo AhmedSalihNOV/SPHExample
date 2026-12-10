@@ -2212,26 +2212,27 @@ end
     # Optional occupied grid cells (only computed & packed if a client requested grid!)
     D = v.sim_dimensions
     grid_cells = nothing
-    if v.grid_client_count[] > 0 && dl.grid_due
+    if v.grid_client_count[] > 0
+        inv_cell_scale = export_scale !== nothing ? export_scale : (v.sim_cell_edge > 0.0f0 ? 1.0 / Float64(v.sim_cell_edge) : nothing)
         if D == 2
             scratch = v.grid_scratch_2d
-            if dl.grid_gpu_used && gpu_occupied_cells_valid(dl.grid_header, dl.grid_linear)
+            if dl.grid_due && dl.grid_gpu_used && gpu_occupied_cells_valid(dl.grid_header, dl.grid_linear)
                 grid_cells = decode_occupied_cells!(scratch, dl.grid_linear, Int(dl.grid_header[1]),
                     dl.grid_box_origin, dl.grid_box_dims)
-            elseif !isempty(dl.grid_fallback)
+            elseif dl.grid_due && !isempty(dl.grid_fallback)
                 grid_cells = dl.grid_fallback
-            elseif export_scale !== nothing
-                grid_cells = occupied_cells_host(positions, export_scale, scratch, v.grid_seen_2d; origin = dl.origin)
+            elseif inv_cell_scale !== nothing
+                grid_cells = occupied_cells_host(positions, inv_cell_scale, scratch, v.grid_seen_2d; origin = dl.origin)
             end
         elseif D == 3
             scratch = v.grid_scratch_3d
-            if dl.grid_gpu_used && gpu_occupied_cells_valid(dl.grid_header, dl.grid_linear)
+            if dl.grid_due && dl.grid_gpu_used && gpu_occupied_cells_valid(dl.grid_header, dl.grid_linear)
                 grid_cells = decode_occupied_cells!(scratch, dl.grid_linear, Int(dl.grid_header[1]),
                     dl.grid_box_origin, dl.grid_box_dims)
-            elseif !isempty(dl.grid_fallback)
+            elseif dl.grid_due && !isempty(dl.grid_fallback)
                 grid_cells = dl.grid_fallback
-            elseif export_scale !== nothing
-                grid_cells = occupied_cells_host(positions, export_scale, scratch, v.grid_seen_3d; origin = dl.origin)
+            elseif inv_cell_scale !== nothing
+                grid_cells = occupied_cells_host(positions, inv_cell_scale, scratch, v.grid_seen_3d; origin = dl.origin)
             end
         end
     end
@@ -2313,6 +2314,15 @@ end
     max_p = v.effective_max_particles[]
     stride = (max_p > 0 && total_n > max_p) ? cld(total_n, max_p) : 1
     out_n = total_n == 0 ? 0 : cld(total_n, stride)
+
+    if grid_cells === nothing && v.grid_client_count[] > 0 && v.sim_cell_edge > 0.0f0
+        inv_cell_scale = 1.0 / Float64(v.sim_cell_edge)
+        if D == 2
+            grid_cells = occupied_cells_host(positions, inv_cell_scale, v.grid_scratch_2d, v.grid_seen_2d)
+        elseif D == 3
+            grid_cells = occupied_cells_host(positions, inv_cell_scale, v.grid_scratch_3d, v.grid_seen_3d)
+        end
+    end
 
     use_grid = grid_cells !== nothing && !isempty(grid_cells) && (force || v.grid_client_count[] > 0)
     est_grid_count = use_grid ? min(length(grid_cells), MAX_GRID_CELLS_LIVE) : 0

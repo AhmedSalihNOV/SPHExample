@@ -970,11 +970,37 @@ input[type="range"] {
 .script-code-wrap pre {
   font-family: var(--font-mono);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.55;
   color: #dbeafe;
   white-space: pre;
   tab-size: 4;
+  counter-reset: jl-line;
 }
+.script-code-wrap pre .jl-line {
+  display: inline-block;
+  min-width: 100%;
+  counter-increment: jl-line;
+}
+.script-code-wrap pre .jl-line::before {
+  content: counter(jl-line);
+  display: inline-block;
+  width: 3.2ch;
+  margin-right: 1.6ch;
+  text-align: right;
+  color: #475569;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.jl-comment { color: #64748b; font-style: italic; }
+.jl-keyword { color: #c084fc; font-weight: 600; }
+.jl-const   { color: #fb923c; }
+.jl-string  { color: #86efac; }
+.jl-symbol  { color: #f472b6; }
+.jl-number  { color: #fbbf24; }
+.jl-type    { color: #38bdf8; }
+.jl-fn      { color: #60a5fa; }
+.jl-macro   { color: #facc15; }
+.jl-op      { color: #94a3b8; }
 
 .modal-footer {
   padding: 8px 14px;

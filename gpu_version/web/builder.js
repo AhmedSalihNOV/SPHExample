@@ -2813,32 +2813,183 @@
       </div>
     ` : "";
 
-    const mot = s.motion || { velocity: 0.5, startTime: 0, duration: 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true };
+    const optVal = (v) => (v === null || v === undefined || v === "" ? "" : v);
+    const mot = s.motion || { mode: "linear", velocity: 0.5, startTime: 0, duration: 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true };
+    const mMode = (mot.mode || "linear").toLowerCase();
+    const mTransMode = (mot.translationMode || "none").toLowerCase();
+    const mRotMode = (mot.rotationMode || "none").toLowerCase();
+    const mCenter = Array.isArray(mot.center) ? mot.center : [0, 0, 0];
+    const mAxis = Array.isArray(mot.axis) ? mot.axis : [0, 0, 1];
+    const mTVel = Array.isArray(mot.transVelocity) ? mot.transVelocity : [0.5, 0, 0];
+    const mTAcc = Array.isArray(mot.transAcceleration) ? mot.transAcceleration : [0, 0, 0];
+    const mTAmp = Array.isArray(mot.transAmplitude) ? mot.transAmplitude : [0.1, 0, 0];
     const motionHtml = s.type === "Moving" ? `
       <div class="sub-card">
-        <div class="sub-card-title">Prescribed MotionDetails</div>
-        <div class="grid-3">
-          <label class="mini-field"><span>Vel (m/s)</span><input id="shMVel" type="number" step="0.05" value="${mot.velocity}" /></label>
-          <label class="mini-field"><span>Start (s)</span><input id="shMStart" type="number" step="0.1" value="${mot.startTime}" /></label>
-          <label class="mini-field"><span>Dur (s)</span><input id="shMDur" type="number" step="0.1" value="${mot.duration}" /></label>
-        </div>
-        <div class="${is3D ? "grid-3" : "grid-2"}">
-          <label class="mini-field"><span>Dir X</span><input id="shMDx" type="number" step="0.1" value="${mot.dirX}" /></label>
-          <label class="mini-field"><span>Dir Y</span><input id="shMDy" type="number" step="0.1" value="${mot.dirY}" /></label>
-          ${is3D ? `<label class="mini-field"><span>Dir Z</span><input id="shMDz" type="number" step="0.1" value="${mot.dirZ ?? 0}" /></label>` : ""}
-        </div>
-        <label class="check-row"><input id="shMMove" type="checkbox" ${mot.moveParticles !== false ? "checked" : ""} /><span>MoveParticles (uncheck for velocity-only lid)</span></label>
+        <div class="sub-card-title">Moving Body Control</div>
+        <label class="ctrl-row"><span>Mode</span>
+          <select id="shMMode">
+            <option value="linear" ${mMode !== "prescribed" ? "selected" : ""}>Linear (MotionDetails)</option>
+            <option value="prescribed" ${mMode === "prescribed" ? "selected" : ""}>Prescribed (Trans + Rot)</option>
+          </select>
+        </label>
+        ${mMode !== "prescribed" ? `
+          <div class="grid-3">
+            <label class="mini-field"><span>Vel (m/s)</span><input id="shMVel" type="number" step="0.05" value="${mot.velocity ?? 0.5}" /></label>
+            <label class="mini-field"><span>Start (s)</span><input id="shMStart" type="number" step="0.1" value="${mot.startTime ?? 0}" /></label>
+            <label class="mini-field"><span>Dur (s)</span><input id="shMDur" type="number" step="0.1" value="${mot.duration ?? 2}" /></label>
+          </div>
+          <div class="${is3D ? "grid-3" : "grid-2"}">
+            <label class="mini-field"><span>Dir X</span><input id="shMDx" type="number" step="0.1" value="${mot.dirX ?? 1}" /></label>
+            <label class="mini-field"><span>Dir Y</span><input id="shMDy" type="number" step="0.1" value="${mot.dirY ?? 0}" /></label>
+            ${is3D ? `<label class="mini-field"><span>Dir Z</span><input id="shMDz" type="number" step="0.1" value="${mot.dirZ ?? 0}" /></label>` : ""}
+          </div>
+          <label class="check-row"><input id="shMMove" type="checkbox" ${mot.moveParticles !== false ? "checked" : ""} /><span>MoveParticles (uncheck for velocity-only lid)</span></label>
+        ` : `
+          <div class="grid-2">
+            <label class="mini-field"><span>Start (s)</span><input id="shMStart" type="number" step="0.1" min="0" value="${mot.startTime ?? 0}" /></label>
+            <label class="mini-field"><span>Duration (s)</span><input id="shMDur" type="number" step="0.1" min="0.001" value="${mot.duration ?? (Number(state.spec.simulationTime) || 2)}" /></label>
+          </div>
+          <div class="${is3D ? "grid-3" : "grid-2"}">
+            <label class="mini-field"><span>Center X</span><input id="shMCx" type="number" step="0.05" value="${mCenter[0] ?? 0}" /></label>
+            <label class="mini-field"><span>Center Y</span><input id="shMCy" type="number" step="0.05" value="${mCenter[1] ?? 0}" /></label>
+            ${is3D ? `<label class="mini-field"><span>Center Z</span><input id="shMCz" type="number" step="0.05" value="${mCenter[2] ?? 0}" /></label>` : ""}
+          </div>
+          ${is3D ? `
+          <div class="grid-3">
+            <label class="mini-field"><span>Axis X</span><input id="shMAx" type="number" step="0.1" value="${mAxis[0] ?? 0}" /></label>
+            <label class="mini-field"><span>Axis Y</span><input id="shMAy" type="number" step="0.1" value="${mAxis[1] ?? 0}" /></label>
+            <label class="mini-field"><span>Axis Z</span><input id="shMAz" type="number" step="0.1" value="${mAxis[2] ?? 1}" /></label>
+          </div>` : ""}
+          <label class="ctrl-row"><span>Translation</span>
+            <select id="shMTMode">
+              <option value="none" ${mTransMode === "none" ? "selected" : ""}>None</option>
+              <option value="linear" ${mTransMode === "linear" ? "selected" : ""}>Linear (vel / acc)</option>
+              <option value="sinusoidal" ${mTransMode === "sinusoidal" ? "selected" : ""}>Sinusoidal</option>
+            </select>
+          </label>
+          ${mTransMode === "linear" ? `
+            <div class="${is3D ? "grid-3" : "grid-2"}">
+              <label class="mini-field"><span>Vx (m/s)</span><input id="shMTVx" type="number" step="0.05" value="${mTVel[0] ?? 0.5}" /></label>
+              <label class="mini-field"><span>Vy (m/s)</span><input id="shMTVy" type="number" step="0.05" value="${mTVel[1] ?? 0}" /></label>
+              ${is3D ? `<label class="mini-field"><span>Vz (m/s)</span><input id="shMTVz" type="number" step="0.05" value="${mTVel[2] ?? 0}" /></label>` : ""}
+            </div>
+            <div class="${is3D ? "grid-3" : "grid-2"}">
+              <label class="mini-field"><span>Ax (m/s²)</span><input id="shMTAx" type="number" step="0.05" value="${mTAcc[0] ?? 0}" /></label>
+              <label class="mini-field"><span>Ay (m/s²)</span><input id="shMTAy" type="number" step="0.05" value="${mTAcc[1] ?? 0}" /></label>
+              ${is3D ? `<label class="mini-field"><span>Az (m/s²)</span><input id="shMTAz" type="number" step="0.05" value="${mTAcc[2] ?? 0}" /></label>` : ""}
+            </div>
+          ` : mTransMode === "sinusoidal" ? `
+            <div class="${is3D ? "grid-3" : "grid-2"}">
+              <label class="mini-field"><span>Amp X (m)</span><input id="shMTSAx" type="number" step="0.01" value="${mTAmp[0] ?? 0.1}" /></label>
+              <label class="mini-field"><span>Amp Y (m)</span><input id="shMTSAy" type="number" step="0.01" value="${mTAmp[1] ?? 0}" /></label>
+              ${is3D ? `<label class="mini-field"><span>Amp Z (m)</span><input id="shMTSAz" type="number" step="0.01" value="${mTAmp[2] ?? 0}" /></label>` : ""}
+            </div>
+            <div class="grid-2">
+              <label class="mini-field"><span>Freq (Hz)</span><input id="shMTFreq" type="number" step="0.05" min="0" value="${mot.transFrequency ?? 0.5}" /></label>
+              <label class="mini-field"><span>Phase (rad)</span><input id="shMTPhase" type="number" step="0.1" value="${mot.transPhase ?? 0}" /></label>
+            </div>
+          ` : ""}
+          <label class="ctrl-row"><span>Rotation</span>
+            <select id="shMRMode">
+              <option value="none" ${mRotMode === "none" ? "selected" : ""}>None</option>
+              <option value="linear" ${mRotMode === "linear" ? "selected" : ""}>Linear (ω / α)</option>
+              <option value="sinusoidal" ${mRotMode === "sinusoidal" ? "selected" : ""}>Sinusoidal</option>
+            </select>
+          </label>
+          ${mRotMode === "linear" ? `
+            <div class="grid-2">
+              <label class="mini-field"><span>ω (rad/s)</span><input id="shMROmega" type="number" step="0.1" value="${mot.rotOmega ?? 1.0}" /></label>
+              <label class="mini-field"><span>α (rad/s²)</span><input id="shMRAlpha" type="number" step="0.1" value="${mot.rotAlpha ?? 0}" /></label>
+            </div>
+          ` : mRotMode === "sinusoidal" ? `
+            <div class="grid-3">
+              <label class="mini-field"><span>Amp (rad)</span><input id="shMRAmp" type="number" step="0.05" value="${mot.rotAmplitude ?? 0.3}" /></label>
+              <label class="mini-field"><span>Freq (Hz)</span><input id="shMRFreq" type="number" step="0.05" min="0" value="${mot.rotFrequency ?? 0.5}" /></label>
+              <label class="mini-field"><span>Phase (rad)</span><input id="shMRPhase" type="number" step="0.1" value="${mot.rotPhase ?? 0}" /></label>
+            </div>
+          ` : ""}
+        `}
       </div>
     ` : "";
 
     const flt = s.floating || { relativeWeight: 0.7, pauseTime: 0 };
+    const fCMode = (flt.constraintMode || "free").toLowerCase();
+    const fInitV = Array.isArray(flt.initialVelocity) ? flt.initialVelocity : [null, null, null];
+    const fCenter = Array.isArray(flt.center) ? flt.center : [null, null, null];
+    const fInertia = Array.isArray(flt.inertia) ? flt.inertia : [flt.inertia ?? null, null, null];
+    const fTLocks = Array.isArray(flt.translationLocks) ? flt.translationLocks : [false, false, false];
+    const fRLocks = Array.isArray(flt.rotationLocks) ? flt.rotationLocks : [false, false, false];
+    const fPVel = Array.isArray(flt.prescribedVelocity) ? flt.prescribedVelocity : [null, null, null];
+    const fPOmega = Array.isArray(flt.prescribedOmega) ? flt.prescribedOmega : [null, null, null];
+    const fHPt = Array.isArray(flt.hingePoint) ? flt.hingePoint : [0, 0, 0];
+    const fHAx = Array.isArray(flt.hingeAxis) ? flt.hingeAxis : [0, 0, 1];
+    const rotAxes = is3D ? ["Rx", "Ry", "Rz"] : ["Rz"];
+    const transAxes = is3D ? ["X", "Y", "Z"] : ["X", "Y"];
     const floatHtml = s.type === "Floating" ? `
       <div class="sub-card">
         <div class="sub-card-title">FloatingDetails (Rigid Body)</div>
-        <div class="grid-2">
-          <label class="mini-field"><span>RelativeWeight (ρ/ρ₀)</span><input id="shFRw" type="number" step="0.05" min="0.05" value="${flt.relativeWeight}" /></label>
-          <label class="mini-field"><span>PauseTime (s)</span><input id="shFPause" type="number" step="0.1" min="0" value="${flt.pauseTime}" /></label>
+        <div class="grid-3">
+          <label class="mini-field"><span>RelWeight (ρ/ρ₀)</span><input id="shFRw" type="number" step="0.05" min="0.01" value="${flt.relativeWeight ?? 0.7}" /></label>
+          <label class="mini-field"><span>Pause (s)</span><input id="shFPause" type="number" step="0.1" min="0" value="${flt.pauseTime ?? 0}" /></label>
+          <label class="mini-field"><span>Int. Mass</span><input id="shFIMass" type="number" step="any" min="0" placeholder="auto" value="${optVal(flt.interactionMass)}" /></label>
         </div>
+        <div class="sub-card-title" style="margin-top:6px;">Initial Velocity (m/s, blank = 0)</div>
+        <div class="${is3D ? "grid-3" : "grid-2"}">
+          <label class="mini-field"><span>Vx</span><input id="shFVx" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[0])}" /></label>
+          <label class="mini-field"><span>Vy</span><input id="shFVy" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[1])}" /></label>
+          ${is3D ? `<label class="mini-field"><span>Vz</span><input id="shFVz" type="number" step="0.05" placeholder="0" value="${optVal(fInitV[2])}" /></label>` : ""}
+        </div>
+        <div class="sub-card-title" style="margin-top:6px;">Center of Mass Override (m, blank = auto)</div>
+        <div class="${is3D ? "grid-3" : "grid-2"}">
+          <label class="mini-field"><span>Cx</span><input id="shFCx" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[0])}" /></label>
+          <label class="mini-field"><span>Cy</span><input id="shFCy" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[1])}" /></label>
+          ${is3D ? `<label class="mini-field"><span>Cz</span><input id="shFCz" type="number" step="0.05" placeholder="auto" value="${optVal(fCenter[2])}" /></label>` : ""}
+        </div>
+        <div class="sub-card-title" style="margin-top:6px;">Inertia Override (blank = auto)</div>
+        ${is3D ? `
+        <div class="grid-3">
+          <label class="mini-field"><span>Ixx</span><input id="shFIx" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[0])}" /></label>
+          <label class="mini-field"><span>Iyy</span><input id="shFIy" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[1])}" /></label>
+          <label class="mini-field"><span>Izz</span><input id="shFIz" type="number" step="any" min="0" placeholder="auto" value="${optVal(fInertia[2])}" /></label>
+        </div>` : `
+        <label class="ctrl-row"><span>Inertia I</span><input id="shFI2d" type="number" step="any" min="0" placeholder="auto" value="${optVal(Array.isArray(flt.inertia) ? flt.inertia[0] : flt.inertia)}" /></label>`}
+        <div class="sub-card-title" style="margin-top:6px;">DOF Constraints</div>
+        <label class="ctrl-row"><span>Mode</span>
+          <select id="shFCMode">
+            <option value="free" ${fCMode === "free" ? "selected" : ""}>Free (all DOFs)</option>
+            <option value="components" ${fCMode === "components" ? "selected" : ""}>Lock / Prescribe DOFs</option>
+            <option value="hinge" ${fCMode === "hinge" ? "selected" : ""}>Hinge Pivot</option>
+          </select>
+        </label>
+        ${fCMode === "components" ? `
+          <div class="sub-card-title" style="margin-top:4px;">Translation DOFs</div>
+          ${transAxes.map((ax, i) => `
+            <div class="grid-2" style="align-items:center; margin-bottom:2px;">
+              <label class="check-row"><input id="shFTLock${i}" type="checkbox" ${fTLocks[i] ? "checked" : ""} /><span>Lock ${ax}</span></label>
+              <label class="mini-field"><span>Prescr. V${ax}</span><input id="shFTVel${i}" type="number" step="0.05" placeholder="free" ${fTLocks[i] ? "disabled" : ""} value="${fTLocks[i] ? "" : optVal(fPVel[i])}" /></label>
+            </div>
+          `).join("")}
+          <div class="sub-card-title" style="margin-top:4px;">Rotation DOFs</div>
+          ${rotAxes.map((ax, i) => `
+            <div class="grid-2" style="align-items:center; margin-bottom:2px;">
+              <label class="check-row"><input id="shFRLock${i}" type="checkbox" ${fRLocks[i] ? "checked" : ""} /><span>Lock ${ax}</span></label>
+              <label class="mini-field"><span>Prescr. ω (${ax})</span><input id="shFROm${i}" type="number" step="0.05" placeholder="free" ${fRLocks[i] ? "disabled" : ""} value="${fRLocks[i] ? "" : optVal(fPOmega[i])}" /></label>
+            </div>
+          `).join("")}
+        ` : fCMode === "hinge" ? `
+          <div class="${is3D ? "grid-3" : "grid-2"}">
+            <label class="mini-field"><span>Pivot X</span><input id="shFHPx" type="number" step="0.05" value="${fHPt[0] ?? 0}" /></label>
+            <label class="mini-field"><span>Pivot Y</span><input id="shFHPy" type="number" step="0.05" value="${fHPt[1] ?? 0}" /></label>
+            ${is3D ? `<label class="mini-field"><span>Pivot Z</span><input id="shFHPz" type="number" step="0.05" value="${fHPt[2] ?? 0}" /></label>` : ""}
+          </div>
+          ${is3D ? `
+          <div class="grid-3">
+            <label class="mini-field"><span>Axis X</span><input id="shFHAx" type="number" step="0.1" value="${fHAx[0] ?? 0}" /></label>
+            <label class="mini-field"><span>Axis Y</span><input id="shFHAy" type="number" step="0.1" value="${fHAx[1] ?? 0}" /></label>
+            <label class="mini-field"><span>Axis Z</span><input id="shFHAz" type="number" step="0.1" value="${fHAx[2] ?? 1}" /></label>
+          </div>` : ""}
+          <label class="ctrl-row"><span>Hinge ω (rad/s)</span><input id="shFHVel" type="number" step="0.05" placeholder="free" value="${optVal(flt.hingeVelocity)}" /></label>
+        ` : ""}
       </div>
     ` : "";
 
@@ -2951,7 +3102,10 @@
     bind("shHydro", (e) => { s.hydrostatic = e.checked; });
     bind("shWL", (e) => { s.waterLevel = e.value === "" ? null : Number(e.value); });
 
-    const ensureMot = () => { if (!s.motion) s.motion = { velocity: 0.5, startTime: 0, duration: 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true }; return s.motion; };
+    const parseOptNum = (v) => (v === "" || v === null || v === undefined ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
+    const ensureMot = () => { if (!s.motion) s.motion = { mode: "linear", velocity: 0.5, startTime: 0, duration: Number(state.spec.simulationTime) || 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true }; return s.motion; };
+    const ensureMotArr = (key, def) => { const m = ensureMot(); if (!Array.isArray(m[key])) m[key] = def.slice(); return m[key]; };
+    bind("shMMode", (e) => { ensureMot().mode = e.value; }, true);
     bind("shMVel", (e) => { ensureMot().velocity = Number(e.value) || 0; });
     bind("shMStart", (e) => { ensureMot().startTime = Math.max(0, Number(e.value) || 0); });
     bind("shMDur", (e) => { ensureMot().duration = Math.max(0, Number(e.value) || 0); });
@@ -2959,10 +3113,68 @@
     bind("shMDy", (e) => { ensureMot().dirY = Number(e.value) || 0; });
     bind("shMDz", (e) => { ensureMot().dirZ = Number(e.value) || 0; });
     bind("shMMove", (e) => { ensureMot().moveParticles = e.checked; });
+    bind("shMCx", (e) => { ensureMotArr("center", [0, 0, 0])[0] = Number(e.value) || 0; });
+    bind("shMCy", (e) => { ensureMotArr("center", [0, 0, 0])[1] = Number(e.value) || 0; });
+    bind("shMCz", (e) => { ensureMotArr("center", [0, 0, 0])[2] = Number(e.value) || 0; });
+    bind("shMAx", (e) => { ensureMotArr("axis", [0, 0, 1])[0] = Number(e.value) || 0; });
+    bind("shMAy", (e) => { ensureMotArr("axis", [0, 0, 1])[1] = Number(e.value) || 0; });
+    bind("shMAz", (e) => { ensureMotArr("axis", [0, 0, 1])[2] = Number(e.value) || 0; });
+    bind("shMTMode", (e) => { ensureMot().translationMode = e.value; }, true);
+    bind("shMTVx", (e) => { ensureMotArr("transVelocity", [0.5, 0, 0])[0] = Number(e.value) || 0; });
+    bind("shMTVy", (e) => { ensureMotArr("transVelocity", [0.5, 0, 0])[1] = Number(e.value) || 0; });
+    bind("shMTVz", (e) => { ensureMotArr("transVelocity", [0.5, 0, 0])[2] = Number(e.value) || 0; });
+    bind("shMTAx", (e) => { ensureMotArr("transAcceleration", [0, 0, 0])[0] = Number(e.value) || 0; });
+    bind("shMTAy", (e) => { ensureMotArr("transAcceleration", [0, 0, 0])[1] = Number(e.value) || 0; });
+    bind("shMTAz", (e) => { ensureMotArr("transAcceleration", [0, 0, 0])[2] = Number(e.value) || 0; });
+    bind("shMTSAx", (e) => { ensureMotArr("transAmplitude", [0.1, 0, 0])[0] = Number(e.value) || 0; });
+    bind("shMTSAy", (e) => { ensureMotArr("transAmplitude", [0.1, 0, 0])[1] = Number(e.value) || 0; });
+    bind("shMTSAz", (e) => { ensureMotArr("transAmplitude", [0.1, 0, 0])[2] = Number(e.value) || 0; });
+    bind("shMTFreq", (e) => { ensureMot().transFrequency = Math.max(0, Number(e.value) || 0); });
+    bind("shMTPhase", (e) => { ensureMot().transPhase = Number(e.value) || 0; });
+    bind("shMRMode", (e) => { ensureMot().rotationMode = e.value; }, true);
+    bind("shMROmega", (e) => { ensureMot().rotOmega = Number(e.value) || 0; });
+    bind("shMRAlpha", (e) => { ensureMot().rotAlpha = Number(e.value) || 0; });
+    bind("shMRAmp", (e) => { ensureMot().rotAmplitude = Number(e.value) || 0; });
+    bind("shMRFreq", (e) => { ensureMot().rotFrequency = Math.max(0, Number(e.value) || 0); });
+    bind("shMRPhase", (e) => { ensureMot().rotPhase = Number(e.value) || 0; });
 
     const ensureFlt = () => { if (!s.floating) s.floating = { relativeWeight: 0.7, pauseTime: 0 }; return s.floating; };
+    const ensureFltArr = (key, def) => { const f = ensureFlt(); if (!Array.isArray(f[key])) f[key] = def.slice(); return f[key]; };
     bind("shFRw", (e) => { ensureFlt().relativeWeight = Math.max(0.01, Number(e.value) || 0.7); });
     bind("shFPause", (e) => { ensureFlt().pauseTime = Math.max(0, Number(e.value) || 0); });
+    bind("shFIMass", (e) => { ensureFlt().interactionMass = parseOptNum(e.value); });
+    bind("shFVx", (e) => { ensureFltArr("initialVelocity", [null, null, null])[0] = parseOptNum(e.value); });
+    bind("shFVy", (e) => { ensureFltArr("initialVelocity", [null, null, null])[1] = parseOptNum(e.value); });
+    bind("shFVz", (e) => { ensureFltArr("initialVelocity", [null, null, null])[2] = parseOptNum(e.value); });
+    bind("shFCx", (e) => { ensureFltArr("center", [null, null, null])[0] = parseOptNum(e.value); });
+    bind("shFCy", (e) => { ensureFltArr("center", [null, null, null])[1] = parseOptNum(e.value); });
+    bind("shFCz", (e) => { ensureFltArr("center", [null, null, null])[2] = parseOptNum(e.value); });
+    bind("shFI2d", (e) => { ensureFlt().inertia = parseOptNum(e.value); });
+    bind("shFIx", (e) => { ensureFltArr("inertia", [null, null, null])[0] = parseOptNum(e.value); });
+    bind("shFIy", (e) => { ensureFltArr("inertia", [null, null, null])[1] = parseOptNum(e.value); });
+    bind("shFIz", (e) => { ensureFltArr("inertia", [null, null, null])[2] = parseOptNum(e.value); });
+    bind("shFCMode", (e) => { ensureFlt().constraintMode = e.value; }, true);
+    for (let i = 0; i < (is3D ? 3 : 2); i++) {
+      bind(`shFTLock${i}`, (e) => {
+        ensureFltArr("translationLocks", [false, false, false])[i] = e.checked;
+        if (e.checked) ensureFltArr("prescribedVelocity", [null, null, null])[i] = null;
+      }, true);
+      bind(`shFTVel${i}`, (e) => { ensureFltArr("prescribedVelocity", [null, null, null])[i] = parseOptNum(e.value); });
+    }
+    for (let i = 0; i < (is3D ? 3 : 1); i++) {
+      bind(`shFRLock${i}`, (e) => {
+        ensureFltArr("rotationLocks", [false, false, false])[i] = e.checked;
+        if (e.checked) ensureFltArr("prescribedOmega", [null, null, null])[i] = null;
+      }, true);
+      bind(`shFROm${i}`, (e) => { ensureFltArr("prescribedOmega", [null, null, null])[i] = parseOptNum(e.value); });
+    }
+    bind("shFHPx", (e) => { ensureFltArr("hingePoint", [0, 0, 0])[0] = Number(e.value) || 0; });
+    bind("shFHPy", (e) => { ensureFltArr("hingePoint", [0, 0, 0])[1] = Number(e.value) || 0; });
+    bind("shFHPz", (e) => { ensureFltArr("hingePoint", [0, 0, 0])[2] = Number(e.value) || 0; });
+    bind("shFHAx", (e) => { ensureFltArr("hingeAxis", [0, 0, 1])[0] = Number(e.value) || 0; });
+    bind("shFHAy", (e) => { ensureFltArr("hingeAxis", [0, 0, 1])[1] = Number(e.value) || 0; });
+    bind("shFHAz", (e) => { ensureFltArr("hingeAxis", [0, 0, 1])[2] = Number(e.value) || 0; });
+    bind("shFHVel", (e) => { ensureFlt().hingeVelocity = parseOptNum(e.value); });
 
     // Vertex table handlers
     const vt = $("vertexTable");
@@ -3403,6 +3615,184 @@
     scheduleDiscretize(true);
   }
 
+  const JULIA_KEYWORDS = new Set([
+    "using", "import", "export", "let", "end", "begin", "if", "else", "elseif",
+    "for", "while", "in", "function", "return", "const", "local", "global",
+    "struct", "mutable", "module", "baremodule", "do", "try", "catch", "finally",
+    "break", "continue", "where", "abstract", "primitive", "type", "macro",
+    "quote", "isa",
+  ]);
+  const JULIA_CONSTANTS = new Set([
+    "true", "false", "nothing", "missing", "Inf", "NaN", "pi", "π",
+  ]);
+  const JL_IDENT_RE = /^[\p{L}_][\p{L}\p{N}_!\u2080-\u209C\u1D62-\u1D6A]*/u;
+  const JL_NUM_RE = /^(?:0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eEfF][+-]?\d+)?)/;
+
+  function highlightJulia(code) {
+    const tokens = [];
+    const n = code.length;
+    let i = 0;
+    let prevNonWs = "";
+
+    const push = (cls, text) => {
+      if (!text) return;
+      if (!cls) {
+        tokens.push(escapeHtml(text));
+        return;
+      }
+      if (text.includes("\n")) {
+        tokens.push(
+          text
+            .split("\n")
+            .map((part) => (part ? `<span class="${cls}">${escapeHtml(part)}</span>` : ""))
+            .join("\n")
+        );
+      } else {
+        tokens.push(`<span class="${cls}">${escapeHtml(text)}</span>`);
+      }
+    };
+
+    while (i < n) {
+      const ch = code[i];
+
+      // Block comment #= ... =# (supports nesting)
+      if (ch === "#" && code[i + 1] === "=") {
+        let j = i + 2;
+        let depth = 1;
+        while (j < n && depth > 0) {
+          if (code[j] === "#" && code[j + 1] === "=") { depth++; j += 2; }
+          else if (code[j] === "=" && code[j + 1] === "#") { depth--; j += 2; }
+          else { j++; }
+        }
+        push("jl-comment", code.slice(i, j));
+        i = j;
+        continue;
+      }
+
+      // Line comment # ...
+      if (ch === "#") {
+        let j = code.indexOf("\n", i);
+        if (j === -1) j = n;
+        push("jl-comment", code.slice(i, j));
+        i = j;
+        continue;
+      }
+
+      // Triple-quoted or regular string
+      if (ch === '"') {
+        const triple = code.startsWith('"""', i);
+        let j = i + (triple ? 3 : 1);
+        while (j < n) {
+          if (code[j] === "\\") { j += 2; continue; }
+          if (triple ? code.startsWith('"""', j) : code[j] === '"') {
+            j += triple ? 3 : 1;
+            break;
+          }
+          j++;
+        }
+        push("jl-string", code.slice(i, j));
+        prevNonWs = '"';
+        i = j;
+        continue;
+      }
+
+      // Character literal (not transpose after identifier/number/closing bracket)
+      if (ch === "'" && !/[A-Za-z0-9_)\]}]/.test(prevNonWs)) {
+        let j = i + 1;
+        if (j < n && code[j] === "\\") j += 2;
+        else j += 1;
+        if (j < n && code[j] === "'") {
+          j++;
+          push("jl-string", code.slice(i, j));
+          prevNonWs = "'";
+          i = j;
+          continue;
+        }
+      }
+
+      // Macro @name
+      if (ch === "@") {
+        const m = JL_IDENT_RE.exec(code.slice(i + 1));
+        if (m) {
+          const text = "@" + m[0];
+          push("jl-macro", text);
+          prevNonWs = text;
+          i += text.length;
+          continue;
+        }
+      }
+
+      // Symbol :name (avoid range operator like 1:10 or a:b)
+      if (ch === ":" && code[i + 1] !== ":" && !/[A-Za-z0-9_)\]}]/.test(prevNonWs)) {
+        const m = JL_IDENT_RE.exec(code.slice(i + 1));
+        if (m) {
+          const text = ":" + m[0];
+          push("jl-symbol", text);
+          prevNonWs = text;
+          i += text.length;
+          continue;
+        }
+      }
+
+      // Numbers
+      if ((ch >= "0" && ch <= "9") || (ch === "." && i + 1 < n && code[i + 1] >= "0" && code[i + 1] <= "9")) {
+        const m = JL_NUM_RE.exec(code.slice(i));
+        if (m) {
+          push("jl-number", m[0]);
+          prevNonWs = m[0];
+          i += m[0].length;
+          continue;
+        }
+      }
+
+      // Identifiers, keywords, constants, types, function calls
+      const idMatch = JL_IDENT_RE.exec(code.slice(i));
+      if (idMatch) {
+        const word = idMatch[0];
+        const nextCh = code[i + word.length] || "";
+        let cls = null;
+        if (JULIA_KEYWORDS.has(word)) {
+          cls = "jl-keyword";
+        } else if (JULIA_CONSTANTS.has(word)) {
+          cls = "jl-const";
+        } else if (/^[A-Z]/.test(word)) {
+          cls = "jl-type";
+        } else if (nextCh === "(") {
+          cls = "jl-fn";
+        }
+        push(cls, word);
+        prevNonWs = word;
+        i += word.length;
+        continue;
+      }
+
+      // Multi-char and single-char operators
+      if ("=<>!+-*/^%&|:".includes(ch)) {
+        let j = i + 1;
+        while (j < n && "=<>!&|:".includes(code[j])) j++;
+        const op = code.slice(i, j);
+        push("jl-op", op);
+        prevNonWs = op;
+        i = j;
+        continue;
+      }
+
+      // Whitespace or other punctuation
+      push(null, ch);
+      if (ch !== " " && ch !== "\t" && ch !== "\r") {
+        prevNonWs = ch === "\n" ? "" : ch;
+      }
+      i++;
+    }
+
+    // Wrap each line so CSS counter-based line numbers align cleanly
+    const html = tokens.join("");
+    return html
+      .split("\n")
+      .map((line) => `<span class="jl-line">${line}</span>`)
+      .join("\n");
+  }
+
   async function openExportScriptModal() {
     try {
       const resp = await fetch("/api/builder/export_script", {
@@ -3418,7 +3808,7 @@
       $("modalScriptTitle").textContent = state.lastScriptFilename;
       $("modalScriptMeta").textContent = `${lineCount} lines · Validation-case layout · Ready for julia --project=gpu_version`;
       $("modalRunCmd").textContent = `julia --project=gpu_version ${state.lastScriptFilename}`;
-      $("scriptCodePre").textContent = state.lastScriptText;
+      $("scriptCodePre").innerHTML = highlightJulia(state.lastScriptText);
       $("scriptModal").classList.remove("hidden");
     } catch (err) {
       showToast(`<strong>Script export failed:</strong> ${escapeHtml(err.message)}`, "error");

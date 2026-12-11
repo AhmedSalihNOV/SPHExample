@@ -43,6 +43,9 @@
         <button id="btnMeasurements" class="btn btn-ghost" title="Toggle Measurement Points & Graphs Drawer (M)">
           Measurements <span id="measCountBadge" class="count-badge hidden">0</span>
         </button>
+        <button id="btnForceDiagram" class="btn btn-ghost" title="Toggle Force Diagram & Contributions Drawer (F)">
+          Force Diagram <span id="forceCountBadge" class="count-badge hidden">0</span>
+        </button>
         <a href="/builder.html" class="btn btn-accent" title="Open SPHExampleGPU Case Builder GUI">Case Builder</a>
         <a href="/help.html" class="btn btn-ghost" title="Open Help &amp; FAQ Guide">Help / FAQ</a>
         <div class="adapter-badge" id="adapterBadge" title="Active WebGPU graphics adapter">
@@ -559,6 +562,59 @@
           </div>
           <div id="measStatsRow" class="meas-stats-row"></div>
         </section>
+
+        <section id="forceDiagramDrawer" class="force-drawer hidden">
+          <div class="force-drawer-header">
+            <div class="force-header-left">
+              <strong>Force Diagram</strong>
+              <select id="selForceObject" class="force-select"></select>
+              <span id="forceObjSummary" class="mono muted" style="font-size:11px;"></span>
+            </div>
+            <div class="force-header-right">
+              <select id="selForcePlane" class="force-select" title="Free-Body Diagram projection plane">
+                <option value="XY" selected>XY Plane</option>
+                <option value="XZ">XZ Plane</option>
+                <option value="YZ">YZ Plane</option>
+                <option value="ISO">3D Iso</option>
+              </select>
+              <select id="selForceChartMode" class="force-select" title="Time-series chart mode">
+                <option value="directions" selected>Chart: Fx / Fy / Fz / |F|</option>
+                <option value="contributions">Chart: Contributions</option>
+              </select>
+              <label class="force-inline-chk"><input id="chkForceShow3D" type="checkbox" checked /><span>3D Arrows</span></label>
+              <label class="force-inline-chk"><input id="chkForceComponents" type="checkbox" checked /><span>X/Y/Z Legs</span></label>
+              <label class="force-inline-chk" title="3D force vector arrow scale">
+                <span>Scale</span>
+                <input id="sldForceScale" type="range" min="0.2" max="4.0" step="0.1" value="1.0" style="width:64px;" />
+                <span id="lblForceScale" class="mono">1.0×</span>
+              </label>
+              <button id="btnForceClose" class="btn-mini" title="Close Force Diagram drawer">×</button>
+            </div>
+          </div>
+          <div id="forceContribToggles" class="force-contrib-row"></div>
+          <div class="force-drawer-grid">
+            <div class="force-pane">
+              <canvas id="fbdCanvas" class="force-canvas"></canvas>
+            </div>
+            <div class="force-pane force-table-pane">
+              <table class="force-table mono">
+                <thead>
+                  <tr>
+                    <th>Contribution</th>
+                    <th class="num">Fx (N)</th>
+                    <th class="num">Fy (N)</th>
+                    <th class="num">Fz (N)</th>
+                    <th class="num">|F| (N)</th>
+                  </tr>
+                </thead>
+                <tbody id="forceTableBody"></tbody>
+              </table>
+            </div>
+            <div class="force-pane">
+              <canvas id="forceChartCanvas" class="force-canvas"></canvas>
+            </div>
+          </div>
+        </section>
       </div>
 
       <!-- Right Panel: Live KPIs, Sparklines, Floating Bodies & Metadata Inspector -->
@@ -619,7 +675,7 @@
 
         <section id="floatingSection" class="panel-section hidden">
           <div class="section-header">
-            <h3>Floating Bodies</h3>
+            <h3>Objects &amp; Forces</h3>
           </div>
           <div id="floatingList" class="floating-list mono"></div>
         </section>

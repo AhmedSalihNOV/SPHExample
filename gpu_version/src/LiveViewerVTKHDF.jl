@@ -769,6 +769,10 @@ function _extract_vtkhdf_floating(root::HDF5.Group)
     vels = (pd !== nothing && haskey(pd, "Velocity")) ? Float64.(read(pd["Velocity"])) : nothing
     forces = (pd !== nothing && haskey(pd, "Force")) ? Float64.(read(pd["Force"])) : nothing
     torques = (pd !== nothing && haskey(pd, "Torque")) ? Float64.(read(pd["Torque"])) : nothing
+    con_forces = (pd !== nothing && haskey(pd, "ConstraintForce")) ? Float64.(read(pd["ConstraintForce"])) : nothing
+    con_torques = (pd !== nothing && haskey(pd, "ConstraintTorque")) ? Float64.(read(pd["ConstraintTorque"])) : nothing
+    grav_forces = (pd !== nothing && haskey(pd, "GravityForce")) ? Float64.(read(pd["GravityForce"])) : nothing
+    tot_forces = (pd !== nothing && haskey(pd, "TotalForce")) ? Float64.(read(pd["TotalForce"])) : nothing
 
     frames = Vector{Any}(undef, nframes)
     markers_out = Int[]
@@ -782,13 +786,26 @@ function _extract_vtkhdf_floating(root::HDF5.Group)
             if f == 1
                 push!(markers_out, gm)
             end
+            load3 = (forces !== nothing && idx <= size(forces, 2)) ? [forces[1, idx], forces[2, idx], forces[3, idx]] : [0.0, 0.0, 0.0]
+            grav3 = (grav_forces !== nothing && idx <= size(grav_forces, 2)) ? [grav_forces[1, idx], grav_forces[2, idx], grav_forces[3, idx]] : [0.0, 0.0, 0.0]
+            con3 = (con_forces !== nothing && idx <= size(con_forces, 2)) ? [con_forces[1, idx], con_forces[2, idx], con_forces[3, idx]] : [0.0, 0.0, 0.0]
+            net3 = (tot_forces !== nothing && idx <= size(tot_forces, 2)) ?
+                [tot_forces[1, idx], tot_forces[2, idx], tot_forces[3, idx]] :
+                [load3[1] + grav3[1] + con3[1], load3[2] + grav3[2] + con3[2], load3[3] + grav3[3] + con3[3]]
+            tq3 = (torques !== nothing && idx <= size(torques, 2)) ? [torques[1, idx], torques[2, idx], torques[3, idx]] : [0.0, 0.0, 0.0]
+            ctq3 = (con_torques !== nothing && idx <= size(con_torques, 2)) ? [con_torques[1, idx], con_torques[2, idx], con_torques[3, idx]] : [0.0, 0.0, 0.0]
+            z3 = [0.0, 0.0, 0.0]
             bodies[b] = (;
+                kind = "Floating",
                 body = (body_ids !== nothing && idx <= length(body_ids)) ? body_ids[idx] : b,
                 groupMarker = gm,
                 center = [pts[1, idx], pts[2, idx], pts[3, idx]],
                 velocity = (vels !== nothing && idx <= size(vels, 2)) ? [vels[1, idx], vels[2, idx], vels[3, idx]] : [0.0, 0.0, 0.0],
-                force = (forces !== nothing && idx <= size(forces, 2)) ? [forces[1, idx], forces[2, idx], forces[3, idx]] : [0.0, 0.0, 0.0],
-                torque = (torques !== nothing && idx <= size(torques, 2)) ? [torques[1, idx], torques[2, idx], torques[3, idx]] : [0.0, 0.0, 0.0],
+                force = load3,
+                netForce = net3,
+                torque = [tq3[1] + ctq3[1], tq3[2] + ctq3[2], tq3[3] + ctq3[3]],
+                contributions = (; fluid = load3, gravity = grav3, spring = z3, constraint = con3),
+                torqueContributions = (; fluid = tq3, spring = z3, constraint = ctq3),
             )
         end
         frames[f] = bodies
@@ -1631,3 +1648,94 @@ function open_vtkhdf_viewer(
     end
     return v
 end
+
+"""
+    AutoOpenLiveViewer(SimMetaData; viewer = nothing, host = "127.0.0.1",
+                       port = nothing, open_browser = nothing,
+                       keep_alive = true, wait_for_exit = true) -> Union{Nothing, LiveViewer}
+
+Automatically open the full simulation's single-file `.vtkhdf` archive in
+`LiveViewer` when `SimMetaData.VisualizeInLiveViewer == true`, so all saved
+frames and physical data points can be inspected after the run completes.
+
+If an active `viewer` (or `default_live_viewer()`) is already running, the
+replay session is attached to that server; otherwise a new `LiveViewer` server
+is started via [`open_vtkhdf_viewer`](@ref). When `port` or `open_browser` is
+`nothing`, `ENV["SPH_LIVE_PORT"]` (default `8088`) and `ENV["SPH_LIVE_OPEN"]`
+(default `true`) are respected.
+
+When run from a non-interactive terminal script (`!isinteractive() && stdin isa Base.TTY`)
+with `wait_for_exit = true` and `keep_alive = true`, an `atexit` hook keeps the
+HTTP server alive until Enter is pressed so the browser can finish loading and
+exploring the simulation.
+"""
+function AutoOpenLiveViewer(
+    SimMetaData::SimulationMetaData;
+    viewer::Union{Nothing, LiveViewer} = nothing,
+    host::AbstractString = "127.0.0.1",
+    port::Union{Nothing, Integer} = nothing,
+    open_browser::Union{Nothing, Bool} = nothing,
+    keep_alive::Bool = true,
+    wait_for_exit::Bool = true,
+)::Union{Nothing, LiveViewer}
+    SimMetaData.VisualizeInLiveViewer || return nothing
+
+    filepath = joinpath(SimMetaData.SaveLocation, "$(SimMetaData.SimulationName).vtkhdf")
+    if !SimMetaData.ExportSingleVTKHDF
+        @warn("VisualizeInLiveViewer = true requires ExportSingleVTKHDF = true; skipping LiveViewer auto-open")
+        return nothing
+    end
+    if !isfile(filepath)
+        @warn("VTKHDF output file not found at $(filepath); skipping LiveViewer auto-open")
+        return nothing
+    end
+
+    eff_port = port !== nothing ? Int(port) : something(tryparse(Int, strip(get(ENV, "SPH_LIVE_PORT", "8088"))), 8088)
+    eff_open = open_browser !== nothing ? open_browser : (lowercase(strip(get(ENV, "SPH_LIVE_OPEN", "true"))) != "false")
+
+    existing = (viewer !== nothing && isopen(viewer)) ? viewer : default_live_viewer()
+    v::LiveViewer = if existing !== nothing && isopen(existing)
+        sess = open_vtkhdf_session!(existing, abspath(filepath); owned_temp = false, display_name = basename(filepath))
+        url = live_viewer_url(existing) * "?vtkhdf=" * sess.id
+        if eff_open
+            existing.browser_opened = true
+            _open_browser_url(url)
+        end
+        println("LiveViewer replay ready: ", url)
+        flush(stdout)
+        existing
+    else
+        started = open_vtkhdf_viewer(
+            filepath;
+            host = host,
+            port = eff_port,
+            open_browser = eff_open,
+            keep_alive = keep_alive,
+            title = SimMetaData.SimulationName,
+        )
+        sid = lock(started.vtkhdf_lock) do
+            isempty(started.vtkhdf_sessions) ? "" : first(keys(started.vtkhdf_sessions))
+        end
+        url = isempty(sid) ? live_viewer_url(started) : live_viewer_url(started) * "?vtkhdf=" * sid
+        println("LiveViewer replay ready: ", url)
+        flush(stdout)
+        started
+    end
+
+    if wait_for_exit && keep_alive && !isinteractive() && stdin isa Base.TTY
+        atexit() do
+            if v.running
+                println("LiveViewer replay active at ", live_viewer_url(v), " — press Enter to close.")
+                flush(stdout)
+                try
+                    readline()
+                catch
+                end
+                stop_live_viewer!(v)
+            end
+        end
+    end
+
+    return v
+end
+

@@ -6,6 +6,7 @@
 import { KernelProbeController, screenToWorldRay, pickWorldPoint3D } from "./kernel_probe.js";
 import { LineProbeController, snapWorldPointToAngle } from "./line_probe.js";
 import { MeasurementsPanel } from "./measurements_panel.js";
+import { ForceDiagramPanel } from "./force_diagram.js";
 import { VtkhdfPlayer } from "./vtkhdf_player.js";
 import { initTunerModal } from "./tuner_modal.js";
 import { CompareController } from "./compare_controller.js";
@@ -1942,25 +1943,12 @@ function buildOverlayLines(state) {
     }
   }
 
-  // 5. Floating bodies (center crosshair + velocity vector)
-  if (state.showFloating && Array.isArray(state.floatingBodies)) {
-    const r = Math.max(maxSpan * 0.035, 1e-6);
-    for (const b of state.floatingBodies) {
-      const [cx, cy, cz] = b.center;
-      const zc = is3D ? cz : Math.max(dx * 0.1, 1e-6);
-      pushLine(arr, cx - r, cy, zc, cx + r, cy, zc, 0.98, 0.45, 0.35, 0.95);
-      pushLine(arr, cx, cy - r, zc, cx, cy + r, zc, 0.98, 0.45, 0.35, 0.95);
-      if (is3D) {
-        pushLine(arr, cx, cy, zc - r, cx, cy, zc + r, 0.98, 0.45, 0.35, 0.95);
-      }
-      const [vx, vy, vz] = b.velocity;
-      const vmag = Math.hypot(vx, vy, is3D ? vz : 0);
-      if (vmag > 1e-4) {
-        const s = Math.min(maxSpan * 0.12, vmag * 0.15) / vmag;
-        pushLine(arr, cx, cy, zc, cx + vx * s, cy + vy * s, zc + (is3D ? vz * s : 0), 0.25, 0.95, 0.62, 0.95);
-      }
-    }
-  }
+  // 5. Floating & Moving object force diagrams (3D/2D arrows + directional projections)
+  forceDiagram.appendOverlayLines(arr, {
+    ...state,
+    maxSpan,
+    dx,
+  });
 
   // 6. Measurement points & free-surface overlays
   measurementsPanel.appendOverlayLines(arr, state);
@@ -2143,6 +2131,10 @@ const lineProbe = new LineProbeController({
 const measurementsPanel = new MeasurementsPanel({
   onOverlayChange: (markLines) => requestRender(markLines),
   onSeekTime: (targetTime) => seekToSimulationTime(targetTime),
+});
+
+const forceDiagram = new ForceDiagramPanel({
+  onOverlayChange: () => requestRender(true),
 });
 
 const vtkhdfPlayer = new VtkhdfPlayer({
@@ -2634,24 +2626,35 @@ function populateMemory(info) {
   renderKV("metaMem", rows);
 }
 
-function updateFloatingUI(floating) {
-  if (Array.isArray(floating) && floating.length > 0) {
-    appState.floatingBodies = floating;
+function updateFloatingUI(floating, moving = null, simTime = null) {
+  const objs = forceDiagram.updateObjects(floating, moving, simTime);
+  if (objs.length > 0) {
+    appState.floatingBodies = objs;
     $("floatingSection").classList.remove("hidden");
     const list = $("floatingList");
     list.innerHTML = "";
-    for (const b of floating) {
+    for (const obj of objs) {
       const div = document.createElement("div");
       div.className = "floating-item";
-      const f = b.force || [0, 0, 0];
-      const v = b.velocity || [0, 0, 0];
-      const c = b.center || [0, 0, 0];
-      const fmag = Math.hypot(f[0] || 0, f[1] || 0, f[2] || 0);
-      const vmag = Math.hypot(v[0] || 0, v[1] || 0, v[2] || 0);
+      const net = obj.contributions.net || [0, 0, 0];
+      const fl = obj.contributions.fluid || [0, 0, 0];
+      const v = obj.velocity || [0, 0, 0];
+      const c = obj.center || [0, 0, 0];
+      const fmag = Math.hypot(net[0], net[1], net[2]);
+      const flmag = Math.hypot(fl[0], fl[1], fl[2]);
+      const vmag = Math.hypot(v[0], v[1], v[2]);
+      const tagCls = obj.kind === "Moving" ? "force-kind-moving" : "force-kind-floating";
       div.innerHTML =
-        `<strong>Body ${b.body} (Grp ${b.groupMarker})</strong><br>` +
+        `<div class="floating-item-head">` +
+        `<strong><span class="force-kind-tag ${tagCls}">${obj.kind}</span> #${obj.body} (Grp ${obj.groupMarker})</strong>` +
+        `<button class="btn-mini btn-fbd-inspect" title="Open Force Diagram for this object">FBD</button>` +
+        `</div>` +
         `Pos: (${c.map((val) => Number(val || 0).toFixed(3)).join(", ")})<br>` +
-        `|v|: ${vmag.toFixed(3)} m/s · |F|: ${fmag.toFixed(2)} N`;
+        `|v|: ${vmag.toFixed(3)} m/s · |F<sub>net</sub>|: ${fmag.toFixed(2)} N<br>` +
+        `F: (${net[0].toFixed(1)}, ${net[1].toFixed(1)}, ${net[2].toFixed(1)}) N · Fluid: ${flmag.toFixed(1)} N`;
+      div.querySelector(".btn-fbd-inspect").addEventListener("click", () => {
+        forceDiagram.focusObject(obj.id);
+      });
       list.appendChild(div);
     }
     if (appState.showFloating) appState.linesDirty = true;
@@ -2697,9 +2700,9 @@ function updateTelemetryUI(t) {
     charts.mps.push(mps);
   }
 
-  // Floating body telemetry
-  if (Array.isArray(t.floating) && t.floating.length > 0) {
-    updateFloatingUI(t.floating);
+  // Floating & Moving object force telemetry
+  if ((Array.isArray(t.floating) && t.floating.length > 0) || (Array.isArray(t.moving) && t.moving.length > 0)) {
+    updateFloatingUI(t.floating, t.moving, t.time);
   }
 }
 
@@ -3964,6 +3967,8 @@ function bindUI() {
       setProbeMode(!kernelProbe.enabled);
     } else if (e.key === "m" || e.key === "M") {
       measurementsPanel.toggleDrawer();
+    } else if (e.key === "d" || e.key === "D") {
+      forceDiagram.toggleDrawer();
     } else if (e.key === "f" || e.key === "F" || e.key === "r" || e.key === "R") {
       camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, aspect(), getCurrentDx());
       requestRender();

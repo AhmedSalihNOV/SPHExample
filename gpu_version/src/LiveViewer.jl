@@ -22,8 +22,8 @@ using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 
 export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_viewer_stats,
        enable_live_viewer!, disable_live_viewer!, default_live_viewer, open_vtkhdf_viewer,
-       launch_case_builder, pause_simulation!, resume_simulation!, is_simulation_paused,
-       wait_if_paused!, set_retain_frames!, clear_retained_frames!,
+       AutoOpenLiveViewer, launch_case_builder, pause_simulation!, resume_simulation!,
+       is_simulation_paused, wait_if_paused!, set_retain_frames!, clear_retained_frames!,
        build_simulation_metadata_json
 
 const MAX_JSON_BODY_BYTES     = 32 * 1024 * 1024 # 32 MiB
@@ -431,7 +431,9 @@ metadata to a browser over WebSockets without stalling the CUDA simulation.
 
 # Keywords
 - `host`: Bind address (default `"127.0.0.1"`).
-- `port`: TCP port (default `8088`; pass `0` to let the OS choose a free port).
+- `port`: Preferred TCP port (default `8088`; pass `0` to let the OS choose a
+  free port). If a positive port is already in use, `LiveViewer` automatically
+  binds to the next available port.
 - `max_fps`: Maximum binary particle frames pushed per second (default `20.0`).
 - `max_particles`: Optional particle preview cap (`0` sends all particles; a
   positive integer applies deterministic uniform striding).
@@ -781,13 +783,40 @@ function _open_browser_url(url::String)
     return nothing
 end
 
+function _is_port_unavailable_error(e)
+    return e isa Base.IOError && (e.code == Base.UV_EADDRINUSE || e.code == Base.UV_EACCES)
+end
+
+function _listen_with_fallback(addr, requested_port::Int; max_attempts::Int = 100)
+    if requested_port == 0
+        return Sockets.listen(addr, 0)
+    end
+    try
+        return Sockets.listen(addr, requested_port)
+    catch e
+        _is_port_unavailable_error(e) || rethrow()
+    end
+    last_port = min(65535, requested_port + max_attempts)
+    for candidate in (requested_port + 1):last_port
+        try
+            return Sockets.listen(addr, candidate)
+        catch e
+            _is_port_unavailable_error(e) || rethrow()
+        end
+    end
+    return Sockets.listen(addr, 0)
+end
+
 function start_live_viewer!(v::LiveViewer)
     v.running[] && return v
     addr = Sockets.getaddrinfo(v.host)
-    server = Sockets.listen(addr, v.requested_port)
+    server = _listen_with_fallback(addr, v.requested_port)
     _, actual_port = Sockets.getsockname(server)
     v.server = server
     v.actual_port = Int(actual_port)
+    if v.requested_port > 0 && v.actual_port != v.requested_port
+        @info "Port $(v.requested_port) is already in use; LiveViewer bound to port $(v.actual_port) instead."
+    end
     v.started_ns = time_ns()
     if !isopen(v.wake_channel)
         v.wake_channel = Channel{Nothing}(1)
@@ -2131,7 +2160,16 @@ end
     return nothing
 end
 
-function _serialize_floating_state(bs, markers, D::Int, origin)
+function _serialize_floating_state(
+    bs,
+    markers,
+    D::Int,
+    origin;
+    masses = nothing,
+    gravity_g::Float64 = 9.81,
+    spring_forces = nothing,
+    spring_torques = nothing,
+)
     bs === nothing && return nothing
     n = length(bs.center)
     n == 0 && return nothing
@@ -2139,41 +2177,238 @@ function _serialize_floating_state(bs, markers, D::Int, origin)
     ox = origin === nothing ? 0.0 : Float64(origin[1])
     oy = origin === nothing ? 0.0 : Float64(origin[2])
     oz = (origin === nothing || D < 3) ? 0.0 : Float64(origin[3])
+    has_grav = hasproperty(bs, :gravity_force)
+    has_con  = hasproperty(bs, :constraint_force)
+    has_ctq  = hasproperty(bs, :constraint_torque)
     for b in 1:n
         c = bs.center[b]
         vel = bs.velocity[b]
         f = bs.load_force[b]
         center3 = [Float64(c[1]) + ox, Float64(c[2]) + oy, D == 3 ? Float64(c[3]) + oz : 0.0]
         vel3 = [Float64(vel[1]), Float64(vel[2]), D == 3 ? Float64(vel[3]) : 0.0]
-        force3 = [Float64(f[1]), Float64(f[2]), D == 3 ? Float64(f[3]) : 0.0]
+        load3 = [Float64(f[1]), Float64(f[2]), D == 3 ? Float64(f[3]) : 0.0]
+
+        # Spring contribution (if provided by caller)
+        spr3 = if spring_forces !== nothing && b <= length(spring_forces)
+            sf = spring_forces[b]
+            [Float64(sf[1]), Float64(sf[2]), length(sf) >= 3 ? Float64(sf[3]) : 0.0]
+        else
+            [0.0, 0.0, 0.0]
+        end
+
+        # Fluid / SPH hydrodynamic contribution = load_force - spring_force
+        fluid3 = [load3[1] - spr3[1], load3[2] - spr3[2], load3[3] - spr3[3]]
+
+        # Gravity contribution
+        mass_b = (masses !== nothing && b <= length(masses)) ? Float64(masses[b]) : NaN
+        grav3 = if has_grav && b <= length(bs.gravity_force)
+            gf = bs.gravity_force[b]
+            [Float64(gf[1]), Float64(gf[2]), D == 3 ? Float64(gf[3]) : 0.0]
+        elseif isfinite(mass_b) && mass_b > 0.0
+            D == 2 ? [0.0, -mass_b * gravity_g, 0.0] : [0.0, 0.0, -mass_b * gravity_g]
+        else
+            [0.0, 0.0, 0.0]
+        end
+
+        # Constraint / contact reaction contribution
+        con3 = if has_con && b <= length(bs.constraint_force)
+            cf = bs.constraint_force[b]
+            [Float64(cf[1]), Float64(cf[2]), D == 3 ? Float64(cf[3]) : 0.0]
+        else
+            [0.0, 0.0, 0.0]
+        end
+
+        net3 = [
+            fluid3[1] + grav3[1] + spr3[1] + con3[1],
+            fluid3[2] + grav3[2] + spr3[2] + con3[2],
+            fluid3[3] + grav3[3] + spr3[3] + con3[3],
+        ]
+
+        # Torque breakdown
+        load_tq3 = if D == 2
+            [0.0, 0.0, Float64(bs.load_torque[b])]
+        else
+            tq = bs.load_torque[b]
+            [Float64(tq[1]), Float64(tq[2]), Float64(tq[3])]
+        end
+        spr_tq3 = if spring_torques !== nothing && b <= length(spring_torques)
+            st = spring_torques[b]
+            [Float64(st[1]), Float64(st[2]), length(st) >= 3 ? Float64(st[3]) : 0.0]
+        else
+            [0.0, 0.0, 0.0]
+        end
+        fluid_tq3 = [load_tq3[1] - spr_tq3[1], load_tq3[2] - spr_tq3[2], load_tq3[3] - spr_tq3[3]]
+        con_tq3 = if has_ctq && b <= length(bs.constraint_torque)
+            ct = bs.constraint_torque[b]
+            D == 2 ? [0.0, 0.0, Float64(ct)] : [Float64(ct[1]), Float64(ct[2]), Float64(ct[3])]
+        else
+            [0.0, 0.0, 0.0]
+        end
+        net_tq3 = [
+            fluid_tq3[1] + spr_tq3[1] + con_tq3[1],
+            fluid_tq3[2] + spr_tq3[2] + con_tq3[2],
+            fluid_tq3[3] + spr_tq3[3] + con_tq3[3],
+        ]
+
+        contributions = (; fluid = fluid3, gravity = grav3, spring = spr3, constraint = con3)
+        torque_contributions = (; fluid = fluid_tq3, spring = spr_tq3, constraint = con_tq3)
+
         if D == 2
             bodies[b] = (;
+                kind = "Floating",
                 body = b,
                 groupMarker = b <= length(markers) ? Int(markers[b]) : b,
+                mass = isfinite(mass_b) ? mass_b : nothing,
                 center = center3,
                 velocity = vel3,
                 angle = Float64(bs.angle[b]),
                 omega = [0.0, 0.0, Float64(bs.omega[b])],
-                force = force3,
-                torque = [0.0, 0.0, Float64(bs.load_torque[b])],
+                force = load3,
+                netForce = net3,
+                torque = net_tq3,
+                contributions = contributions,
+                torqueContributions = torque_contributions,
             )
         else
             om = bs.omega[b]
-            tq = bs.load_torque[b]
             q = bs.orientation[b]
             bodies[b] = (;
+                kind = "Floating",
                 body = b,
                 groupMarker = b <= length(markers) ? Int(markers[b]) : b,
+                mass = isfinite(mass_b) ? mass_b : nothing,
                 center = center3,
                 velocity = vel3,
                 orientation = [Float64(q[1]), Float64(q[2]), Float64(q[3]), Float64(q[4])],
                 omega = [Float64(om[1]), Float64(om[2]), Float64(om[3])],
-                force = force3,
-                torque = [Float64(tq[1]), Float64(tq[2]), Float64(tq[3])],
+                force = load3,
+                netForce = net3,
+                torque = net_tq3,
+                contributions = contributions,
+                torqueContributions = torque_contributions,
             )
         end
     end
     return bodies
+end
+
+function compute_moving_forces(@nospecialize(dl), m0::Float64, D::Int, origin)
+    dl === nothing && return nothing
+    fields = dl.fields::Vector{Symbol}
+    buffers = dl.buffers::AbstractVector
+    pos_idx = _find_field_idx(fields, :Position)
+    typ_idx = _find_field_idx(fields, :Type)
+    grp_idx = _find_field_idx(fields, :GroupMarker)
+    acc_idx = _find_field_idx(fields, :Acceleration)
+    (pos_idx > 0 && typ_idx > 0 && grp_idx > 0 && acc_idx > 0) || return nothing
+
+    positions = buffers[pos_idx]
+    types     = buffers[typ_idx]
+    groups    = buffers[grp_idx]
+    accs      = buffers[acc_idx]
+    n = length(positions)
+    (n > 0 && length(accs) >= n) || return nothing
+
+    vel_idx = _find_field_idx(fields, :Velocity)
+    velocities = (vel_idx > 0 && length(buffers[vel_idx]) >= n) ? buffers[vel_idx] : nothing
+
+    ox = origin === nothing ? 0.0 : Float64(origin[1])
+    oy = origin === nothing ? 0.0 : Float64(origin[2])
+    oz = (origin === nothing || D < 3) ? 0.0 : Float64(origin[3])
+
+    # Accumulate per GroupMarker: (count, sx, sy, sz, svx, svy, svz, fx, fy, fz)
+    counts = Dict{Int, Int}()
+    pos_sum = Dict{Int, NTuple{3, Float64}}()
+    vel_sum = Dict{Int, NTuple{3, Float64}}()
+    frc_sum = Dict{Int, NTuple{3, Float64}}()
+
+    @inbounds for i in 1:n
+        types[i] === Moving || continue
+        g = Int(groups[i])
+        p = positions[i]
+        px = Float64(p[1]) + ox
+        py = Float64(p[2]) + oy
+        pz = D == 3 ? Float64(p[3]) + oz : 0.0
+        a = accs[i]
+        fx = m0 * Float64(a[1])
+        fy = m0 * Float64(a[2])
+        fz = D == 3 ? m0 * Float64(a[3]) : 0.0
+        vx = 0.0; vy = 0.0; vz = 0.0
+        if velocities !== nothing
+            v = velocities[i]
+            vx = Float64(v[1]); vy = Float64(v[2]); vz = D == 3 ? Float64(v[3]) : 0.0
+        end
+        if haskey(counts, g)
+            counts[g] += 1
+            ps = pos_sum[g]; pos_sum[g] = (ps[1] + px, ps[2] + py, ps[3] + pz)
+            vs = vel_sum[g]; vel_sum[g] = (vs[1] + vx, vs[2] + vy, vs[3] + vz)
+            fs = frc_sum[g]; frc_sum[g] = (fs[1] + fx, fs[2] + fy, fs[3] + fz)
+        else
+            counts[g] = 1
+            pos_sum[g] = (px, py, pz)
+            vel_sum[g] = (vx, vy, vz)
+            frc_sum[g] = (fx, fy, fz)
+        end
+    end
+
+    isempty(counts) && return nothing
+
+    # Second pass for torque about each Moving group's geometric center
+    centers = Dict{Int, NTuple{3, Float64}}()
+    trq_sum = Dict{Int, NTuple{3, Float64}}()
+    for (g, cnt) in counts
+        ps = pos_sum[g]
+        inv_c = 1.0 / cnt
+        centers[g] = (ps[1] * inv_c, ps[2] * inv_c, ps[3] * inv_c)
+        trq_sum[g] = (0.0, 0.0, 0.0)
+    end
+    @inbounds for i in 1:n
+        types[i] === Moving || continue
+        g = Int(groups[i])
+        c = centers[g]
+        p = positions[i]
+        rx = (Float64(p[1]) + ox) - c[1]
+        ry = (Float64(p[2]) + oy) - c[2]
+        rz = (D == 3 ? Float64(p[3]) + oz : 0.0) - c[3]
+        a = accs[i]
+        fx = m0 * Float64(a[1])
+        fy = m0 * Float64(a[2])
+        fz = D == 3 ? m0 * Float64(a[3]) : 0.0
+        tx = ry * fz - rz * fy
+        ty = rz * fx - rx * fz
+        tz = rx * fy - ry * fx
+        ts = trq_sum[g]
+        trq_sum[g] = (ts[1] + tx, ts[2] + ty, ts[3] + tz)
+    end
+
+    sorted_groups = sort!(collect(keys(counts)))
+    out = Vector{Any}(undef, length(sorted_groups))
+    for (idx, g) in enumerate(sorted_groups)
+        cnt = counts[g]
+        inv_c = 1.0 / cnt
+        c = centers[g]
+        vs = vel_sum[g]
+        fs = frc_sum[g]
+        ts = trq_sum[g]
+        fluid3 = [fs[1], fs[2], fs[3]]
+        tq3 = [ts[1], ts[2], ts[3]]
+        z3 = [0.0, 0.0, 0.0]
+        out[idx] = (;
+            kind = "Moving",
+            body = idx,
+            groupMarker = g,
+            particleCount = cnt,
+            mass = cnt * m0,
+            center = [c[1], c[2], c[3]],
+            velocity = [vs[1] * inv_c, vs[2] * inv_c, vs[3] * inv_c],
+            force = fluid3,
+            netForce = fluid3,
+            torque = tq3,
+            contributions = (; fluid = fluid3, gravity = z3, spring = z3, constraint = z3),
+            torqueContributions = (; fluid = tq3, spring = z3, constraint = z3),
+        )
+    end
+    return out
 end
 
 function _device_info_snapshot(gpu_buffers, output_memory; query_vram::Bool = false)
@@ -2799,6 +3034,11 @@ end
     execution_path::Symbol = :unknown,
     floating_state = nothing,
     floating_markers::Vector{Int} = Int[],
+    floating_masses = nothing,
+    gravity_g::Float64 = 9.81,
+    spring_forces = nothing,
+    spring_torques = nothing,
+    moving_forces = nothing,
     origin = nothing,
     force::Bool = false,
 )
@@ -2854,7 +3094,12 @@ end
         executionPath = string(execution_path),
         droppedFrames = v.frames_dropped[],
         publishedFrames = v.frames_published[],
-        floating = _serialize_floating_state(floating_state, floating_markers, v.sim_dimensions, origin),
+        floating = _serialize_floating_state(
+            floating_state, floating_markers, v.sim_dimensions, origin;
+            masses = floating_masses, gravity_g = gravity_g,
+            spring_forces = spring_forces, spring_torques = spring_torques,
+        ),
+        moving = moving_forces,
     )
     telem_json = to_json(telem)
     lock(v.msg_lock) do

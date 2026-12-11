@@ -56,7 +56,7 @@ using ..OpenBoundaries
 using ..SimulationRestart: RestartCheckpoint, load_restart_checkpoint, prepare_restart!
 using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_download_frame!, publish_telemetry!,
                           publish_measurement_sample!, end_simulation!, resolve_live_viewer,
-                          wait_if_paused!, build_simulation_metadata_json
+                          wait_if_paused!, build_simulation_metadata_json, AutoOpenLiveViewer, compute_moving_forces
 using ..Constraints: RigidBodyDynamics
 using ..SimulationResults: SimulationResult
 
@@ -4250,6 +4250,36 @@ end
     cl = os.cl
     exec_path = st.graph_batches > 0 ? (st.direct_batches > 0 ? :mixed : :cuda_graph) :
         (st.direct_batches > 0 ? :direct : :not_run)
+    flt = os.floating
+    flt_masses = flt !== nothing ? Array(flt.mass) : nothing
+    spr_forces = nothing
+    spr_torques = nothing
+    if flt !== nothing && hasproperty(flt, :springs) && !isempty(flt.springs)
+        try
+            nb = Int(flt.nbodies)
+            sf = [zeros(Float64, 3) for _ in 1:nb]
+            stq = [zeros(Float64, 3) for _ in 1:nb]
+            for sp in floating_spring_state(flt)
+                b = Int(sp.body)
+                if 1 <= b <= nb
+                    f = sp.force
+                    sf[b][1] += Float64(f[1]); sf[b][2] += Float64(f[2])
+                    length(f) >= 3 && (sf[b][3] += Float64(f[3]))
+                    t = sp.torque
+                    if t isa Number
+                        stq[b][3] += Float64(t)
+                    else
+                        stq[b][1] += Float64(t[1]); stq[b][2] += Float64(t[2])
+                        length(t) >= 3 && (stq[b][3] += Float64(t[3]))
+                    end
+                end
+            end
+            spr_forces = sf
+            spr_torques = stq
+        catch
+        end
+    end
+    moving_forces = compute_moving_forces(dl, Float64(os.SimConstants.m₀), os.Dimensions, dl.origin)
     publish_telemetry!(lv;
         frame = job.counter,
         iteration = job.iteration,
@@ -4264,6 +4294,11 @@ end
         execution_path = exec_path,
         floating_state = dl.floating,
         floating_markers = os.floating_markers,
+        floating_masses = flt_masses,
+        gravity_g = Float64(os.SimConstants.g),
+        spring_forces = spr_forces,
+        spring_torques = spr_torques,
+        moving_forces = moving_forces,
         origin = dl.origin)
     return nothing
 end
@@ -4382,6 +4417,7 @@ function _run_finalize_output!(os::_RunOutputState, status::String, exit_finaliz
     AutoOpenParaview(SimMetaData, os.SimConstants, os.output.variable_names;
         pressure_range = os.paraview_pressure_range,
         show_damping = !isempty(os.damping))
+    AutoOpenLiveViewer(SimMetaData; viewer = os.live_viewer)
 
     if os.StoreLogOutput
         log_effective_configuration(SimLogger, configuration_snapshot(state); phase = "final", to_console = false)
@@ -5061,7 +5097,10 @@ end
     # are included in device-to-host staging downloads without altering the
     # OutputVariables written to VTKHDF. Zero-viewer runs keep download_fields untouched.
     if SimLiveViewer !== nothing
-        live_extras = Symbol[f for f in (:Velocity, :Density, :Type, :GroupMarker)
+        want_live = any(==(Moving), SimParticles.Type) ?
+            (:Velocity, :Density, :Type, :GroupMarker, :Acceleration) :
+            (:Velocity, :Density, :Type, :GroupMarker)
+        live_extras = Symbol[f for f in want_live
                              if hasproperty(gpu, f) && !isempty(getproperty(gpu, f))]
         download_fields = Tuple(unique(vcat(collect(download_fields), live_extras)))
     end

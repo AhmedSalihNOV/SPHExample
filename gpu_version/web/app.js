@@ -2135,6 +2135,7 @@ const measurementsPanel = new MeasurementsPanel({
 
 const forceDiagram = new ForceDiagramPanel({
   onOverlayChange: () => requestRender(true),
+  onSeekTime: (targetTime) => seekToSimulationTime(targetTime),
 });
 
 const vtkhdfPlayer = new VtkhdfPlayer({

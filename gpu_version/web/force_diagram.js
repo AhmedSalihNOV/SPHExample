@@ -133,8 +133,9 @@ function normalizeObject(raw, defaultKind) {
 }
 
 export class ForceDiagramPanel {
-  constructor({ onOverlayChange }) {
+  constructor({ onOverlayChange, onSeekTime }) {
     this.onOverlayChange = onOverlayChange || (() => {});
+    this.onSeekTime = onSeekTime || (() => {});
     this.drawerOpen = false;
     this.objects = [];
     this.selectedId = null;
@@ -163,6 +164,7 @@ export class ForceDiagramPanel {
     this.btnToggle = document.getElementById("btnForceDiagram");
     this.badge = document.getElementById("forceCountBadge");
     this.drawer = document.getElementById("forceDiagramDrawer");
+    this.btnExportCsv = document.getElementById("btnForceExportCsv");
     this.btnClose = document.getElementById("btnForceClose");
     this.objSelect = document.getElementById("selForceObject");
     this.planeSelect = document.getElementById("selForcePlane");
@@ -179,6 +181,9 @@ export class ForceDiagramPanel {
 
     if (this.btnToggle) {
       this.btnToggle.addEventListener("click", () => this.toggleDrawer());
+    }
+    if (this.btnExportCsv) {
+      this.btnExportCsv.addEventListener("click", () => this.exportCSV());
     }
     if (this.btnClose) {
       this.btnClose.addEventListener("click", () => this.toggleDrawer(false));
@@ -239,8 +244,9 @@ export class ForceDiagramPanel {
       }
     }
 
-    // Chart hover crosshair
+    // Chart hover crosshair & click-to-seek
     if (this.chartCanvas) {
+      this.chartCanvas.style.cursor = "crosshair";
       this.chartCanvas.addEventListener("mousemove", (e) => {
         const rect = this.chartCanvas.getBoundingClientRect();
         this._hoverFrac = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
@@ -249,6 +255,18 @@ export class ForceDiagramPanel {
       this.chartCanvas.addEventListener("mouseleave", () => {
         this._hoverFrac = null;
         this.renderChart();
+      });
+      this.chartCanvas.addEventListener("click", (e) => {
+        const obj = this._getSelected();
+        const hist = obj ? this.history.get(obj.id) : null;
+        if (!hist || hist.times.length < 2) return;
+        const rect = this.chartCanvas.getBoundingClientRect();
+        const padL = 46, padR = 10;
+        const pw = Math.max(10, rect.width - padL - padR);
+        const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - padL) / pw));
+        const tMin = hist.times[0];
+        const tMax = hist.times[hist.times.length - 1];
+        this.onSeekTime(tMin + frac * (tMax - tMin));
       });
     }
 
@@ -823,5 +841,43 @@ export class ForceDiagramPanel {
     }
 
     ctx.restore();
+  }
+
+  exportCSV() {
+    const obj = this._getSelected();
+    const hist = obj ? this.history.get(obj.id) : null;
+    if (!obj || !hist || hist.times.length === 0) return;
+
+    const header = [
+      "time_s",
+      "net_fx", "net_fy", "net_fz", "net_mag",
+      "fluid_fx", "fluid_fy", "fluid_fz", "fluid_mag",
+      "gravity_fx", "gravity_fy", "gravity_fz", "gravity_mag",
+      "spring_fx", "spring_fy", "spring_fz", "spring_mag",
+      "constraint_fx", "constraint_fy", "constraint_fz", "constraint_mag",
+    ].join(",");
+
+    const lines = [header];
+    const fmtVec = (v) => `${v[0]},${v[1]},${v[2]},${norm3(v)}`;
+    for (let i = 0; i < hist.times.length; i++) {
+      lines.push([
+        hist.times[i],
+        fmtVec(hist.net[i]),
+        fmtVec(hist.fluid[i]),
+        fmtVec(hist.gravity[i]),
+        fmtVec(hist.spring[i]),
+        fmtVec(hist.constraint[i]),
+      ].join(","));
+    }
+
+    const blob = new Blob([lines.join("\n") + "\n"], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `forces_${obj.kind.toLowerCase()}_grp${obj.groupMarker}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   }
 }

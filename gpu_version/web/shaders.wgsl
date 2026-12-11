@@ -508,6 +508,68 @@ fn fs_particle(in: ParticleVSOut) -> ParticleFSOut {
     return out;
 }
 
+// Hardware Early-Z sphere fragment shader (no @builtin(frag_depth) -> Hi-Z rejects occluded particles)
+@fragment
+fn fs_particle_fast(in: ParticleVSOut) -> @location(0) vec4<f32> {
+    let r2 = dot(in.localUV, in.localUV);
+    if (r2 > 1.0) {
+        discard;
+    }
+
+    let opts = u.flags.w;
+    let is3D = (opts & 1u) != 0u;
+    let shaded2D = (opts & 4u) != 0u;
+    let ghostWalls = (opts & 8u) != 0u;
+
+    if (ghostWalls && in.ptype == 2u) {
+        let thresh = bayer4(in.clipPos.xy);
+        if (thresh > u.renderParams.w) {
+            discard;
+        }
+    }
+
+    let nz = sqrt(max(0.0, 1.0 - r2));
+    let normal = vec3<f32>(in.localUV.x, in.localUV.y, nz);
+    var litColor = in.color;
+
+    if (is3D) {
+        let keyDir = u.lightParams.xyz;
+        const fillDir = vec3<f32>(-0.61858957, -0.30929479, 0.72168784);
+        let ndlKey = max(dot(normal, keyDir), 0.0);
+        let ndlFill = max(dot(normal, fillDir), 0.0);
+        let hemi = 0.5 + 0.5 * normal.y;
+
+        let ambient = mix(0.24, 0.38, hemi) * u.lightParams.w;
+        let diffuse = 0.68 * ndlKey + 0.22 * ndlFill;
+
+        const halfVec = vec3<f32>(0.23073818, 0.34061350, 0.91146128);
+        let ndh = max(dot(normal, halfVec), 0.0);
+        let s2 = ndh * ndh;
+        let s4 = s2 * s2;
+        let s8 = s4 * s4;
+        let s16 = s8 * s8;
+        let specBase = select(s16 * s2, s16 * s16 * s8 * s2, in.ptype == 1u);
+        let specStrength = select(0.06, 0.24, in.ptype == 1u);
+        let spec = specBase * specStrength;
+
+        let omz = 1.0 - nz;
+        let rim = omz * omz * sqrt(omz) * select(0.05, 0.14, in.ptype == 1u);
+
+        litColor = in.color * (ambient + diffuse) + vec3<f32>(spec + rim * 0.55);
+    } else if (shaded2D) {
+        const keyDir2D = vec3<f32>(0.34965070, 0.54945110, 0.75924152);
+        let ndl = max(dot(normal, keyDir2D), 0.0);
+        let shade = 0.52 + 0.48 * ndl;
+        let rimDark = mix(0.86, 1.0, smoothstep(0.0, 0.35, nz));
+        litColor = in.color * shade * rimDark;
+    } else {
+        let edgeFactor = smoothstep(0.0, 0.22, nz);
+        litColor = in.color * mix(0.78, 1.0, edgeFactor);
+    }
+
+    return vec4<f32>(clamp(litColor, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
 // -----------------------------------------------------------------------------
 // 2. Wireframe Line Pipeline (domain bbox, floor grid, axes, damping, floating)
 // -----------------------------------------------------------------------------

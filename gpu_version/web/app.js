@@ -2664,7 +2664,13 @@ function bindUI() {
           return;
         }
         if (hit.type === "segment") {
-          lineProbe.selectLine(hit.lineId);
+          dragMode = "line-probe-edit";
+          lineStartWorld = hit.worldPos;
+          linePlaneNormal = computeDragPlaneNormal(hit.worldPos);
+          lineSnapRefWorld = [...hit.worldPos];
+          lineProbe.startLineDrag(hit.lineId, hit.worldPos, frame, appState.simInit);
+          canvas.style.cursor = "grabbing";
+          return;
         }
       }
     }
@@ -2697,7 +2703,7 @@ function bindUI() {
       const hit = hitTestLineProbeFromEvent(e.clientX, e.clientY);
       lineProbe.setHoverTarget(hit);
       if (hit) {
-        canvas.style.cursor = hit.type === "point" ? "grab" : hit.type === "midpoint" ? "copy" : "pointer";
+        canvas.style.cursor = hit.type === "point" ? "grab" : hit.type === "midpoint" ? "copy" : "move";
       } else {
         canvas.style.cursor = "";
       }

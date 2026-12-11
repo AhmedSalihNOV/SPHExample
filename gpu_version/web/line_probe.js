@@ -478,6 +478,24 @@ export class LineProbeController {
     return true;
   }
 
+  startLineDrag(lineId, anchorWorldPos, frame, simInit) {
+    const line = this.getLineById(lineId);
+    if (!line || line.points.length === 0) return false;
+    this.selectedLineId = lineId;
+    this.dragging = true;
+    this.dragTarget = {
+      type: "translate",
+      lineId,
+      anchor: [anchorWorldPos[0] || 0, anchorWorldPos[1] || 0, anchorWorldPos[2] || 0],
+      initialPoints: line.points.map((p) => [p[0] || 0, p[1] || 0, p[2] || 0]),
+    };
+    this._lastFrame = frame || this._lastFrame;
+    this._lastSimInit = simInit || this._lastSimInit;
+    this._syncToolbar();
+    this.onChange();
+    return true;
+  }
+
   insertPoint(lineId, insertIndex, worldPos, frame, simInit, startDrag = false) {
     const line = this.getLineById(lineId);
     if (!line) return -1;
@@ -520,9 +538,17 @@ export class LineProbeController {
     if (!this.dragging || !this.dragTarget) return;
     const line = this.getLineById(this.dragTarget.lineId);
     if (!line) return;
-    const idx = this.dragTarget.pointIndex;
-    if (idx < 0 || idx >= line.points.length) return;
-    line.points[idx] = [worldPos[0] || 0, worldPos[1] || 0, worldPos[2] || 0];
+    if (this.dragTarget.type === "translate") {
+      const anchor = this.dragTarget.anchor;
+      const dx = (worldPos[0] || 0) - anchor[0];
+      const dy = (worldPos[1] || 0) - anchor[1];
+      const dz = (worldPos[2] || 0) - anchor[2];
+      line.points = this.dragTarget.initialPoints.map((p) => [p[0] + dx, p[1] + dy, p[2] + dz]);
+    } else {
+      const idx = this.dragTarget.pointIndex;
+      if (idx < 0 || idx >= line.points.length) return;
+      line.points[idx] = [worldPos[0] || 0, worldPos[1] || 0, worldPos[2] || 0];
+    }
     this._lastFrame = frame || this._lastFrame;
     this._lastSimInit = simInit || this._lastSimInit;
     if (this._lastFrame) {

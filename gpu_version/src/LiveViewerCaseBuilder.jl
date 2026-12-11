@@ -2718,7 +2718,76 @@ function builder_templates()
             ),
         ),
 
-        # 9. Blank 3D Canvas
+        # 9. 3D Dam Break with STL Boat Hull
+        Dict{String, Any}(
+            "id" => "stl_hull_3d",
+            "title" => "3D Dam Break with STL Boat Hull",
+            "description" => "3D dam break impacting a pre-loaded *.STL boat hull (principal_hull.stl) discretized directly into particles.",
+            "spec" => Dict{String, Any}(
+                "simulationName" => "STLHullDamBreak3D",
+                "dimensions" => 3,
+                "floatType" => "Float32",
+                "dx" => 0.03,
+                "simulationTime" => 2.0,
+                "outputTimes" => 0.02,
+                "saveLocation" => "",
+                "constants" => _base_constants(; c0 = 30.0, cfl = 0.2),
+                "kernel" => Dict{String, Any}("type" => "WendlandC2", "hMode" => "factor", "hFactor" => 1.2, "h" => nothing),
+                "boundaryMode" => "NoMDBC",
+                "viscosity" => Dict{String, Any}("type" => "ArtificialViscosity", "alpha" => 0.02, "boundaryFactor" => 1.0, "nu0" => 1e-6, "smagorinsky" => 0.12, "blin" => 0.0066),
+                "densityDiffusion" => Dict{String, Any}("type" => "LinearDensityDiffusion"),
+                "shiftingMode" => "NoShifting",
+                "timeStepping" => "SymplecticTimeStepping",
+                "gpu" => _base_gpu_cfg(),
+                "shapes" => Any[
+                    Dict{String, Any}(
+                        "id" => "floor_stl3d", "name" => "TankFloor", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "rectangle", "x" => -0.06, "y" => -0.06, "width" => 2.32, "height" => 0.92,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => -0.06, "zMax" => 0.0, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "walls_stl3d", "name" => "TankWalls", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "polyline",
+                        "points" => Any[[0.0, 0.0], [2.2, 0.0], [2.2, 0.8], [0.0, 0.8]],
+                        "thickness" => 0.06, "side" => "outward", "closed" => true,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.7, "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "hull_stl3d", "name" => "BoatHullSTL", "type" => "Fixed", "groupMarker" => 1,
+                        "kind" => "stl",
+                        "path" => normpath(joinpath(@__DIR__, "..", "example", "data", "current_hull", "principal_hull.stl")),
+                        "scale" => 1.0,
+                        "tx" => 1.35, "ty" => 0.40, "tz" => 0.08,
+                        "rx" => 0.0, "ry" => 0.0, "rz" => 0.0,
+                        "checkClosed" => true,
+                        "sampling" => "lattice", "includeSurface" => true, "offset" => 0.0,
+                        "layers" => nothing, "iterations" => 30,
+                        "triangleCount" => 2478,
+                        "stlBounds" => Dict{String, Any}(
+                            "min" => Any[-0.509424, -0.127808, 0.022770],
+                            "max" => Any[0.540039, 0.127808, 0.173844],
+                        ),
+                        "hydrostatic" => false, "waterLevel" => nothing,
+                    ),
+                    Dict{String, Any}(
+                        "id" => "water_stl3d", "name" => "WaterColumn", "type" => "Fluid", "groupMarker" => 2,
+                        "kind" => "rectangle", "x" => 0.0, "y" => 0.0, "width" => 0.65, "height" => 0.8,
+                        "angle" => 0.0, "centered" => false,
+                        "sampling" => "lattice", "includeSurface" => false, "offset" => 0.0,
+                        "zMin" => 0.0, "zMax" => 0.45, "hydrostatic" => true, "waterLevel" => 0.45,
+                    ),
+                ],
+                "probes" => Any[
+                    Dict{String, Any}("id" => "p_bow", "name" => "P_Bow", "probeType" => "pressure", "x" => 0.82, "y" => 0.40, "z" => 0.14, "radius" => nothing),
+                    Dict{String, Any}("id" => "h_mid", "name" => "H_Mid", "probeType" => "water_column", "x" => 0.75, "y" => 0.40, "z" => 0.0, "radius" => nothing),
+                ],
+            ),
+        ),
+
+        # 10. Blank 3D Canvas
         Dict{String, Any}(
             "id" => "blank_3d",
             "title" => "Blank 3D Canvas (2m × 1m × 0.8m)",

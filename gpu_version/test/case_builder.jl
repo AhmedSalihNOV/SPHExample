@@ -145,14 +145,16 @@ end
         templates = CB.builder_templates()
         ids = [t["id"] for t in templates]
         for expected in ("dam_break_2d", "still_wedge_2d", "wave_tank_2d",
-                         "floating_cylinder_2d", "lid_driven_cavity_2d", "dam_break_3d", "blank_2d")
+                         "floating_cylinder_2d", "lid_driven_cavity_2d", "dam_break_3d",
+                         "stl_hull_3d", "blank_2d")
             @test expected in ids
         end
 
         by_id = Dict(t["id"] => t["spec"] for t in templates)
 
         for id in ("dam_break_2d", "still_wedge_2d", "wave_tank_2d",
-                   "floating_cylinder_2d", "lid_driven_cavity_2d", "dam_break_3d")
+                   "floating_cylinder_2d", "lid_driven_cavity_2d", "dam_break_3d",
+                   "stl_hull_3d")
             spec = by_id[id]
             res = CB.discretize_builder_case(spec)
             @test res["totalParticles"] > 0

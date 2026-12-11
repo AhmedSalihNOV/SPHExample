@@ -26,6 +26,7 @@ export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_
 
 const MAX_JSON_BODY_BYTES     = 32 * 1024 * 1024 # 32 MiB
 const BUILDER_REQUEST_HANDLER = Ref{Any}(nothing)
+const TUNER_REQUEST_HANDLER   = Ref{Any}(nothing)
 
 abstract type AbstractVTKHDFSession end
 
@@ -530,6 +531,7 @@ mutable struct LiveViewer
     sim_start_ns::UInt64
     last_step_iteration::Int
     last_step_wall_ns::UInt64
+    last_sim_context::Any
 end
 
 function LiveViewer(;
@@ -575,6 +577,7 @@ function LiveViewer(;
         Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0),
         Threads.Atomic{Int}(0), Threads.Atomic{Int64}(0),
         false, 3, 0.0f0, 0.0, 0.0, 0, time_ns(), 0, time_ns(),
+        nothing,
     )
     auto_start && start_live_viewer!(viewer)
     return viewer
@@ -1103,6 +1106,28 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
             handler = BUILDER_REQUEST_HANDLER[]
             if handler === nothing
                 _http_json_error(sock, "501 Not Implemented", "Case builder handler is not registered")
+                return nothing
+            end
+            body_status, body_bytes = if method in ("POST", "PUT", "PATCH", "DELETE")
+                _read_http_body(sock, headers, MAX_JSON_BODY_BYTES)
+            else
+                (:ok, UInt8[])
+            end
+            if body_status === :too_large
+                _http_json_error(sock, "413 Payload Too Large", "Request body exceeds 32 MiB limit")
+                return nothing
+            elseif body_status !== :ok
+                _http_json_error(sock, "400 Bad Request", "Invalid request body")
+                return nothing
+            end
+            Base.invokelatest(handler, v, String(method), target, headers, body_bytes, sock)
+            return nothing
+        end
+
+        if startswith(path_only, "/api/tune")
+            handler = TUNER_REQUEST_HANDLER[]
+            if handler === nothing
+                _http_json_error(sock, "501 Not Implemented", "Auto-tuner handler is not registered")
                 return nothing
             end
             body_status, body_bytes = if method in ("POST", "PUT", "PATCH", "DELETE")
@@ -1958,6 +1983,15 @@ end
     v.last_step_wall_ns = v.sim_start_ns
     v.last_frame_ns[] = UInt64(0)
     v.last_telemetry_ns[] = UInt64(0)
+    v.last_sim_context = (;
+        SimGeometry,
+        SimMetaData,
+        SimConstants,
+        SimKernel,
+        SimViscosity,
+        SimDensityDiffusion,
+        SimTimeStepping,
+    )
 
     # Pre-allocate triple-buffer slots for zero per-frame allocations during the run
     base_bytes = SPHV_HEADER_BYTES + n * sizeof(LiveParticleRecord)

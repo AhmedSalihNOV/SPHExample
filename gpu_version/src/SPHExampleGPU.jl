@@ -49,6 +49,7 @@ module SPHExampleGPU
         "SimulationReports.jl",
         "LiveViewer.jl",
         "SPHCellList.jl",
+        "Tuner.jl",
         "ParticleGenerator.jl",
         "VariableResolution.jl",
         "CustomPrettyPrinting.jl",
@@ -179,10 +180,15 @@ module SPHExampleGPU
            enable_live_viewer!, disable_live_viewer!, default_live_viewer, open_vtkhdf_viewer,
            launch_case_builder
 
+    using .TunerModule
+    export TuneMode, TuneForSpeed, TuneForPrecision,
+           TuneCandidate, TuneParameterDiff, TuneResult,
+           auto_tune, tune_result_to_dict
+
     using .PolygonDrawing
     export polygon, triangle, rectangle, square, regular_polygon, circle, arc,
            line, polyline, outline, offset_polygon,
-           translate, rotate, mirror,
+           translate, rotate, scale, mirror,
            ExtrudedPolygon, PolygonSurface, prism
 
     using .ParticleGenerator

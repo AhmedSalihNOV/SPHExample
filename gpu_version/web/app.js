@@ -15,7 +15,7 @@ const SPHV_MAGIC = 0x53504856;
 const SPHV_HEADER_BYTES = 96;
 const PARTICLE_STRIDE = 32;
 const GRID_CELL_STRIDE = 16;
-const UNIFORM_BYTES = 304;
+const UNIFORM_BYTES = 336;
 const MAX_RING_BYTES = 160 * 1024 * 1024; // Cap browser frame ring buffer to 160 MiB
 const MAX_RING_FRAMES = 90;
 
@@ -477,6 +477,10 @@ class WebGPURenderer {
     this.particlePipeline = null;
     this.linePipeline = null;
     this.gridCellPipeline = null;
+    this.vectorPipeline = null;
+    this.pathlineBuffer = null;
+    this.pathlineVertexCount = 0;
+    this.pathlineCapacity = 0;
 
     this.particleBindGroup = null;
     this.particleBindGroupB = null;
@@ -583,7 +587,7 @@ class WebGPURenderer {
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
-        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX | GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
       ],
     });
     this.cullBGL = device.createBindGroupLayout({
@@ -723,6 +727,29 @@ class WebGPURenderer {
       fragment: {
         module,
         entryPoint: "fs_grid_cell",
+        targets: [{
+          format: this.format,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+          },
+        }],
+      },
+      primitive: { topology: "line-list" },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: false,
+        depthCompare: "less-equal",
+      },
+      multisample: { count: sc },
+    });
+
+    this.vectorPipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.particleBGL] }),
+      vertex: { module, entryPoint: "vs_vector" },
+      fragment: {
+        module,
+        entryPoint: "fs_vector",
         targets: [{
           format: this.format,
           blend: {
@@ -1183,6 +1210,22 @@ class WebGPURenderer {
     this.device.queue.writeBuffer(this.lineBuffer, 0, float32Verts, 0, vcount * 7);
   }
 
+  uploadPathlines(float32Verts) {
+    if (!this.ready) return;
+    const vcount = Math.floor(float32Verts.length / 7);
+    this.pathlineVertexCount = vcount;
+    if (vcount === 0) return;
+    if (vcount > this.pathlineCapacity || !this.pathlineBuffer) {
+      if (this.pathlineBuffer) this.pathlineBuffer.destroy();
+      this.pathlineCapacity = Math.max(vcount, Math.ceil(this.pathlineCapacity * 1.5), 4096);
+      this.pathlineBuffer = this.device.createBuffer({
+        size: this.pathlineCapacity * 7 * 4,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+    }
+    this.device.queue.writeBuffer(this.pathlineBuffer, 0, float32Verts, 0, vcount * 7);
+  }
+
   _ensureAttachments() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const w = Math.max(1, Math.floor(this.canvas.clientWidth * dpr));
@@ -1260,6 +1303,18 @@ class WebGPURenderer {
     f32[73] = 0.62057480;
     f32[74] = 0.66061188;
     f32[75] = 1.0;
+
+    // extraParams (offset 304 -> f32[76..79])
+    f32[76] = params.vectorScale ?? 0.045;
+    f32[77] = params.isoMin ?? 0.0;
+    f32[78] = params.isoMax ?? 1.0;
+    f32[79] = params.foamThreshold ?? 0.45;
+
+    // extraFlags (offset 320 -> u32[80..83])
+    u32[80] = (params.shadingMode ?? 0) >>> 0;
+    u32[81] = Math.max(1, params.vectorStride ?? 24) >>> 0;
+    u32[82] = (params.isoFilterMode ?? 0) >>> 0;
+    u32[83] = (params.vectorColorMode ?? 1) >>> 0;
   }
 
   renderCompare(camera, paramsA, paramsB, showGridCells, compareMode, swipePos, captureCallback = null) {
@@ -1454,6 +1509,18 @@ class WebGPURenderer {
     f32[74] = 0.66061188;
     f32[75] = 1.0;
 
+    // extraParams (offset 304 -> f32[76..79])
+    f32[76] = params.vectorScale ?? 0.045;
+    f32[77] = params.isoMin ?? 0.0;
+    f32[78] = params.isoMax ?? 1.0;
+    f32[79] = params.foamThreshold ?? 0.45;
+
+    // extraFlags (offset 320 -> u32[80..83])
+    u32[80] = (params.shadingMode ?? 0) >>> 0;
+    u32[81] = Math.max(1, params.vectorStride ?? 24) >>> 0;
+    u32[82] = (params.isoFilterMode ?? 0) >>> 0;
+    u32[83] = (params.vectorColorMode ?? 1) >>> 0;
+
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
 
     if (this.particleCount > 0) {
@@ -1530,6 +1597,25 @@ class WebGPURenderer {
       pass.setBindGroup(0, this.gridBindGroup);
       const vertsPerCell = camera.is3D ? 24 : 8;
       pass.draw(vertsPerCell, this.gridCellCount, 0, 0);
+    }
+
+    // 4. GPU-instanced velocity vector arrows
+    if (params.showVectors && this.particleCount > 0 && this.vectorPipeline) {
+      const stride = Math.max(1, params.vectorStride || 24);
+      const arrowInstances = Math.ceil(this.particleCount / stride);
+      if (arrowInstances > 0) {
+        pass.setPipeline(this.vectorPipeline);
+        pass.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
+        pass.draw(6, arrowInstances, 0, 0);
+      }
+    }
+
+    // 5. Lagrangian particle pathlines / motion trails
+    if (params.showPathlines && this.pathlineVertexCount > 0 && this.pathlineBuffer) {
+      pass.setPipeline(this.linePipeline);
+      pass.setBindGroup(0, this.lineBindGroup);
+      pass.setVertexBuffer(0, this.pathlineBuffer);
+      pass.draw(this.pathlineVertexCount, 1, 0, 0);
     }
 
     pass.end();
@@ -2186,6 +2272,9 @@ function renderTick(ts) {
   if (appState.neutralWalls) optionBits |= 32;
 
   const curFrame = getActiveFrame();
+  if (typeof updateVisualStudioOnFrame === "function") {
+    updateVisualStudioOnFrame(curFrame);
+  }
   const cellEdge = curFrame && curFrame.cellEdge > 0
     ? curFrame.cellEdge
     : (appState.simInit ? appState.simInit.cellEdge : 0);
@@ -2228,6 +2317,16 @@ function renderTick(ts) {
     colorField: appState.colorField,
     colormapId: appState.colormapId,
     optionBits,
+    shadingMode: appState.shadingMode || 0,
+    foamThreshold: appState.foamThreshold ?? 0.45,
+    showVectors: Boolean(appState.showVectors),
+    vectorStride: appState.vectorStride || 24,
+    vectorScale: appState.vectorScale ?? 0.045,
+    vectorColorMode: appState.vectorColorMode ?? 1,
+    showPathlines: Boolean(appState.showPathlines),
+    isoFilterMode: appState.isoFilterMode || 0,
+    isoMin: appState.isoMin ?? 0.0,
+    isoMax: appState.isoMax ?? 1.0,
   };
 
   if (compareController.active) {
@@ -3904,6 +4003,410 @@ function bindUI() {
   // Resize observer so WebGPU viewport stays crisp on window or panel resize
   const ro = new ResizeObserver(() => requestRender());
   ro.observe(canvas);
+
+  bindStudioUI();
+}
+
+// -----------------------------------------------------------------------------
+// Visual Studio Features (Vector Arrows, Water+Foam, Pathlines, Turntable/Video, Histogram+Iso-Band)
+// -----------------------------------------------------------------------------
+const studioState = {
+  lastFrameRef: null,
+  lastFieldKey: "",
+  trailLength: 24,
+  maxTrails: 420,
+  trailSamples: [], // array of { pid, history: [[x,y,z,spd], ...] }
+  turntableActive: false,
+  turntableSpeed: 0.45,
+  turntableLastTs: 0,
+  camAnim: null, // { startTs, dur, fromTheta, fromPhi, toTheta, toPhi }
+  mediaRecorder: null,
+  recordedChunks: [],
+  recStartTs: 0,
+  recTimerId: null,
+};
+
+function clearPathlines() {
+  studioState.trailSamples = [];
+  studioState.lastFrameRef = null;
+  if (renderer && renderer.ready) {
+    renderer.uploadPathlines(new Float32Array(0));
+  }
+  requestRender();
+}
+
+function updatePathlinesForFrame(frame) {
+  if (!appState.showPathlines || !frame || !frame.buffer || frame.nParticles <= 0) {
+    if (renderer && renderer.pathlineVertexCount > 0 && !appState.showPathlines) {
+      renderer.uploadPathlines(new Float32Array(0));
+    }
+    return;
+  }
+  const f32 = new Float32Array(frame.buffer);
+  const u32 = new Uint32Array(frame.buffer);
+  const n = frame.nParticles;
+  const is3D = appState.dimensions === 3;
+
+  // Initialize deterministic fluid particle sample indices
+  if (studioState.trailSamples.length === 0) {
+    const fluidIndices = [];
+    for (let i = 0; i < n; i++) {
+      if ((u32[i * 8 + 7] & 0xff) === 1) fluidIndices.push(i);
+    }
+    if (fluidIndices.length === 0) return;
+    const step = Math.max(1, Math.floor(fluidIndices.length / studioState.maxTrails));
+    for (let k = 0; k < fluidIndices.length && studioState.trailSamples.length < studioState.maxTrails; k += step) {
+      studioState.trailSamples.push({ pid: fluidIndices[k], history: [] });
+    }
+  }
+
+  const maxLen = studioState.trailLength;
+  const z2d = 0.015 * Math.max(getCurrentDx(), 1e-4);
+  let totalSegs = 0;
+
+  for (let s = 0; s < studioState.trailSamples.length; s++) {
+    const tr = studioState.trailSamples[s];
+    if (tr.pid >= n) continue;
+    const base = tr.pid * 8;
+    if ((u32[base + 7] & 0xff) !== 1) continue;
+    const px = f32[base + 0], py = f32[base + 1], pz = is3D ? f32[base + 2] : z2d;
+    const spd = Math.hypot(f32[base + 4], f32[base + 5], is3D ? f32[base + 6] : 0);
+    // Avoid huge jump across periodic boundaries
+    if (tr.history.length > 0) {
+      const prev = tr.history[tr.history.length - 1];
+      const jump = Math.hypot(px - prev[0], py - prev[1], pz - prev[2]);
+      const span = Math.hypot(
+        appState.domainMax[0] - appState.domainMin[0],
+        appState.domainMax[1] - appState.domainMin[1],
+        is3D ? (appState.domainMax[2] - appState.domainMin[2]) : 0
+      );
+      if (jump > span * 0.25) {
+        tr.history.length = 0;
+      }
+    }
+    tr.history.push([px, py, pz, spd]);
+    if (tr.history.length > maxLen) tr.history.shift();
+    if (tr.history.length > 1) totalSegs += tr.history.length - 1;
+  }
+
+  if (totalSegs === 0) return;
+  const verts = new Float32Array(totalSegs * 2 * 7);
+  let ptr = 0;
+  const minV = appState.minVal;
+  const denom = Math.max(appState.maxVal - minV, 1e-6);
+
+  for (let s = 0; s < studioState.trailSamples.length; s++) {
+    const hist = studioState.trailSamples[s].history;
+    const L = hist.length;
+    if (L < 2) continue;
+    for (let k = 0; k < L - 1; k++) {
+      const a = hist[k], b = hist[k + 1];
+      const alphaA = 0.08 + 0.85 * (k / (L - 1));
+      const alphaB = 0.08 + 0.85 * ((k + 1) / (L - 1));
+      const tA = Math.max(0, Math.min(1, (a[3] - minV) / denom));
+      const tB = Math.max(0, Math.min(1, (b[3] - minV) / denom));
+      // Cyan -> Gold -> White speed ribbon
+      const rA = 0.15 + 0.85 * tA, gA = 0.72 + 0.24 * (1 - Math.abs(tA - 0.5)), bA = 1.0 - 0.55 * tA;
+      const rB = 0.15 + 0.85 * tB, gB = 0.72 + 0.24 * (1 - Math.abs(tB - 0.5)), bB = 1.0 - 0.55 * tB;
+      verts[ptr++] = a[0]; verts[ptr++] = a[1]; verts[ptr++] = a[2];
+      verts[ptr++] = rA;   verts[ptr++] = gA;   verts[ptr++] = bA;   verts[ptr++] = alphaA;
+      verts[ptr++] = b[0]; verts[ptr++] = b[1]; verts[ptr++] = b[2];
+      verts[ptr++] = rB;   verts[ptr++] = gB;   verts[ptr++] = bB;   verts[ptr++] = alphaB;
+    }
+  }
+  renderer.uploadPathlines(verts);
+}
+
+function updateFieldHistogram(frame) {
+  const cvs = $("fieldHistogramCanvas");
+  if (!cvs) return;
+  const ctx = cvs.getContext("2d");
+  const W = cvs.width, H = cvs.height;
+  ctx.clearRect(0, 0, W, H);
+  if (!frame || !frame.buffer || frame.nParticles <= 0) return;
+
+  const bins = 32;
+  const counts = new Uint32Array(bins);
+  const f32 = new Float32Array(frame.buffer);
+  const u32 = new Uint32Array(frame.buffer);
+  const n = frame.nParticles;
+  const step = Math.max(1, Math.floor(n / 12000));
+  const cf = appState.colorField;
+  const is3D = appState.dimensions === 3;
+  const c = appState.simInit ? appState.simInit.constants : null;
+  const rho0 = c ? c.rho0 : 1000.0;
+  const c0 = c ? c.c0 : 40.0;
+  const gamma = c ? c.gamma : 7.0;
+  const pBg = c ? c.backgroundPressure : 0.0;
+  const minV = appState.minVal;
+  const denom = Math.max(appState.maxVal - minV, 1e-12);
+  const accF32 = frame.accBuffer ? new Float32Array(frame.accBuffer) : null;
+
+  let maxCount = 1;
+  for (let i = 0; i < n; i += step) {
+    const base = i * 8;
+    if ((u32[base + 7] & 0xff) !== 1) continue;
+    let val = 0;
+    if (cf === 0) val = Math.hypot(f32[base + 4], f32[base + 5], f32[base + 6]);
+    else if (cf === 1) {
+      const ratio = Math.max(f32[base + 3] / Math.max(rho0, 1e-6), 0.01);
+      val = (c0 * c0 * rho0 / gamma) * (Math.pow(ratio, gamma) - 1.0) + pBg;
+    } else if (cf === 2) val = f32[base + 3];
+    else if (cf === 3) val = f32[base + 4];
+    else if (cf === 4) val = f32[base + 5];
+    else if (cf === 5) val = f32[base + 6];
+    else if (cf === 6) val = is3D ? f32[base + 2] : f32[base + 1];
+    else if (cf === 9) val = accF32 ? accF32[i] : 0;
+    const t = Math.max(0, Math.min(0.9999, (val - minV) / denom));
+    const b = Math.floor(t * bins);
+    counts[b]++;
+    if (counts[b] > maxCount) maxCount = counts[b];
+  }
+
+  const isoOn = (appState.isoFilterMode || 0) > 0;
+  const isoMin = appState.isoMin ?? 0;
+  const isoMax = appState.isoMax ?? 1;
+  const barW = W / bins;
+
+  for (let b = 0; b < bins; b++) {
+    const t = (b + 0.5) / bins;
+    const frac = Math.sqrt(counts[b] / maxCount); // sqrt scale for readable tails
+    const bh = Math.max(1, frac * (H - 6));
+    const inBand = !isoOn || (t >= isoMin && t <= isoMax);
+    const [r, g, bl] = sampleColormapJS(appState.colormapId, t);
+    ctx.fillStyle = inBand
+      ? `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(bl * 255)}, 0.92)`
+      : `rgba(100, 116, 139, 0.25)`;
+    ctx.fillRect(b * barW + 0.5, H - bh, Math.max(1, barW - 1.2), bh);
+  }
+
+  if (isoOn) {
+    ctx.strokeStyle = "rgba(56, 189, 248, 0.9)";
+    ctx.lineWidth = 1.5;
+    const x0 = isoMin * W, x1 = isoMax * W;
+    ctx.strokeRect(x0, 1, Math.max(2, x1 - x0), H - 2);
+  }
+}
+
+function updateVisualStudioOnFrame(curFrame) {
+  const fieldKey = `${appState.colorField}_${appState.colormapId}_${appState.minVal.toFixed(3)}_${appState.maxVal.toFixed(3)}_${appState.isoFilterMode}_${(appState.isoMin ?? 0).toFixed(2)}_${(appState.isoMax ?? 1).toFixed(2)}`;
+  const frameChanged = curFrame !== studioState.lastFrameRef;
+  if (frameChanged) {
+    studioState.lastFrameRef = curFrame;
+    updatePathlinesForFrame(curFrame);
+  }
+  if (frameChanged || fieldKey !== studioState.lastFieldKey) {
+    studioState.lastFieldKey = fieldKey;
+    updateFieldHistogram(curFrame);
+  }
+}
+
+function startCameraPreset(preset) {
+  if (!camera.is3D) return;
+  const presets = {
+    iso:   { theta: 0.72, phi: 0.48 },
+    front: { theta: 0.0,  phi: 0.14 },
+    side:  { theta: Math.PI * 0.5, phi: 0.16 },
+    top:   { theta: 0.0,  phi: 1.48 },
+  };
+  const target = presets[preset];
+  if (!target) return;
+  studioState.camAnim = {
+    startTs: performance.now(),
+    dur: 420,
+    fromTheta: camera.theta,
+    fromPhi: camera.phi,
+    toTheta: target.theta,
+    toPhi: target.phi,
+  };
+  requestAnimationFrame(stepCameraStudioLoop);
+}
+
+function stepCameraStudioLoop(ts) {
+  let keepGoing = false;
+  if (studioState.camAnim) {
+    const a = studioState.camAnim;
+    const p = Math.min(1, (ts - a.startTs) / a.dur);
+    const e = 1 - Math.pow(1 - p, 3);
+    camera.theta = a.fromTheta + (a.toTheta - a.fromTheta) * e;
+    camera.phi = a.fromPhi + (a.toPhi - a.fromPhi) * e;
+    requestRender();
+    if (p < 1) keepGoing = true;
+    else studioState.camAnim = null;
+  }
+  if (studioState.turntableActive && camera.is3D) {
+    const dt = studioState.turntableLastTs ? Math.min(0.1, (ts - studioState.turntableLastTs) / 1000) : 0.016;
+    studioState.turntableLastTs = ts;
+    camera.theta += studioState.turntableSpeed * dt;
+    requestRender();
+    keepGoing = true;
+  } else {
+    studioState.turntableLastTs = 0;
+  }
+  if (keepGoing) requestAnimationFrame(stepCameraStudioLoop);
+}
+
+function toggleVideoRecording() {
+  const btn = $("btnRecordVideo");
+  const badge = $("recStatusBadge");
+  if (studioState.mediaRecorder && studioState.mediaRecorder.state === "recording") {
+    studioState.mediaRecorder.stop();
+    if (studioState.recTimerId) { clearInterval(studioState.recTimerId); studioState.recTimerId = null; }
+    if (btn) { btn.textContent = "● Record"; btn.classList.remove("active"); }
+    if (badge) badge.textContent = "";
+    return;
+  }
+  const canvas = $("gpuCanvas");
+  if (!canvas || typeof canvas.captureStream !== "function" || typeof MediaRecorder === "undefined") {
+    showBanner("Video Recording Unavailable", "Your browser does not support canvas.captureStream() / MediaRecorder.");
+    return;
+  }
+  const stream = canvas.captureStream(30);
+  const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9")
+    ? "video/webm;codecs=vp9"
+    : "video/webm";
+  const mr = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8_000_000 });
+  studioState.recordedChunks = [];
+  mr.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) studioState.recordedChunks.push(ev.data); };
+  mr.onstop = () => {
+    const blob = new Blob(studioState.recordedChunks, { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const name = (appState.simInit && appState.simInit.simulationName) || "sph_render";
+    a.download = `${name}_capture.webm`;
+    a.href = url;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+  studioState.mediaRecorder = mr;
+  studioState.recStartTs = performance.now();
+  mr.start(250);
+  if (btn) { btn.textContent = "■ Stop Rec"; btn.classList.add("active"); }
+  studioState.recTimerId = setInterval(() => {
+    const sec = Math.floor((performance.now() - studioState.recStartTs) / 1000);
+    const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+    const ss = String(sec % 60).padStart(2, "0");
+    if (badge) badge.textContent = `REC ${mm}:${ss}`;
+  }, 500);
+}
+
+function bindStudioUI() {
+  // Defaults on appState
+  appState.shadingMode = 0;
+  appState.foamThreshold = 0.45;
+  appState.showVectors = false;
+  appState.vectorStride = 24;
+  appState.vectorScale = 0.045;
+  appState.vectorColorMode = 1;
+  appState.showPathlines = false;
+  appState.isoFilterMode = 0;
+  appState.isoMin = 0.0;
+  appState.isoMax = 1.0;
+
+  const selShading = $("selShadingMode");
+  const foamRow = $("foamThresholdRow");
+  if (selShading) {
+    selShading.addEventListener("change", (e) => {
+      appState.shadingMode = Number(e.target.value) || 0;
+      if (foamRow) foamRow.classList.toggle("hidden", appState.shadingMode !== 1);
+      requestRender();
+    });
+  }
+  const sldFoam = $("sldFoamThreshold");
+  if (sldFoam) {
+    sldFoam.addEventListener("input", (e) => {
+      appState.foamThreshold = Number(e.target.value);
+      const lbl = $("lblFoamThreshold");
+      if (lbl) lbl.textContent = appState.foamThreshold.toFixed(2);
+      requestRender();
+    });
+  }
+
+  const chkVec = $("chkShowVectors");
+  const vecBox = $("vectorControls");
+  if (chkVec) {
+    chkVec.addEventListener("change", (e) => {
+      appState.showVectors = e.target.checked;
+      if (vecBox) vecBox.classList.toggle("hidden", !appState.showVectors);
+      requestRender();
+    });
+  }
+  const selStride = $("selVectorStride");
+  if (selStride) selStride.addEventListener("change", (e) => { appState.vectorStride = Number(e.target.value) || 24; requestRender(); });
+  const sldVecScale = $("sldVectorScale");
+  if (sldVecScale) {
+    sldVecScale.addEventListener("input", (e) => {
+      appState.vectorScale = Number(e.target.value);
+      const lbl = $("lblVectorScale");
+      if (lbl) lbl.textContent = appState.vectorScale.toFixed(3);
+      requestRender();
+    });
+  }
+  const selVecCol = $("selVectorColor");
+  if (selVecCol) selVecCol.addEventListener("change", (e) => { appState.vectorColorMode = Number(e.target.value); requestRender(); });
+
+  const chkPath = $("chkShowPathlines");
+  const pathBox = $("pathlineControls");
+  if (chkPath) {
+    chkPath.addEventListener("change", (e) => {
+      appState.showPathlines = e.target.checked;
+      if (pathBox) pathBox.classList.toggle("hidden", !appState.showPathlines);
+      if (!appState.showPathlines) clearPathlines();
+      else { updatePathlinesForFrame(getActiveFrame()); requestRender(); }
+    });
+  }
+  const sldTrail = $("sldTrailLength");
+  if (sldTrail) {
+    sldTrail.addEventListener("input", (e) => {
+      studioState.trailLength = Number(e.target.value) || 24;
+      const lbl = $("lblTrailLength");
+      if (lbl) lbl.textContent = `${studioState.trailLength} frames`;
+    });
+  }
+  const btnClrTrail = $("btnClearTrails");
+  if (btnClrTrail) btnClrTrail.addEventListener("click", clearPathlines);
+
+  const selIso = $("selIsoFilter");
+  const sldIsoMin = $("sldIsoMin");
+  const sldIsoMax = $("sldIsoMax");
+  const syncIso = () => {
+    let mn = sldIsoMin ? Number(sldIsoMin.value) : 0;
+    let mx = sldIsoMax ? Number(sldIsoMax.value) : 1;
+    if (mn > mx) { const tmp = mn; mn = mx; mx = tmp; }
+    appState.isoMin = mn;
+    appState.isoMax = mx;
+    const lbl = $("lblIsoRange");
+    if (lbl) lbl.textContent = `${Math.round(mn * 100)}%–${Math.round(mx * 100)}%`;
+    studioState.lastFieldKey = "";
+    requestRender();
+  };
+  if (selIso) selIso.addEventListener("change", (e) => { appState.isoFilterMode = Number(e.target.value) || 0; syncIso(); });
+  if (sldIsoMin) sldIsoMin.addEventListener("input", syncIso);
+  if (sldIsoMax) sldIsoMax.addEventListener("input", syncIso);
+
+  const chkTurn = $("chkTurntable");
+  if (chkTurn) {
+    chkTurn.addEventListener("change", (e) => {
+      studioState.turntableActive = e.target.checked;
+      if (studioState.turntableActive) requestAnimationFrame(stepCameraStudioLoop);
+    });
+  }
+  const sldTurn = $("sldTurntableSpeed");
+  if (sldTurn) {
+    sldTurn.addEventListener("input", (e) => {
+      studioState.turntableSpeed = Number(e.target.value);
+      const lbl = $("lblTurntableSpeed");
+      if (lbl) lbl.textContent = `${studioState.turntableSpeed.toFixed(2)} rad/s`;
+    });
+  }
+  if ($("btnCamIso"))   $("btnCamIso").addEventListener("click", () => startCameraPreset("iso"));
+  if ($("btnCamFront")) $("btnCamFront").addEventListener("click", () => startCameraPreset("front"));
+  if ($("btnCamSide"))  $("btnCamSide").addEventListener("click", () => startCameraPreset("side"));
+  if ($("btnCamTop"))   $("btnCamTop").addEventListener("click", () => startCameraPreset("top"));
+  if ($("btnRecordVideo")) $("btnRecordVideo").addEventListener("click", toggleVideoRecording);
+
+  // Expose studio controls on debug hook
+  window.__sphStudio = { studioState, startCameraPreset, toggleVideoRecording, clearPathlines, updateFieldHistogram };
 }
 
 // -----------------------------------------------------------------------------

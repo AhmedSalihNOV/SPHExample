@@ -50,6 +50,7 @@
           <span id="adapterName" class="mono">Initializing…</span>
         </div>
         <button id="btnScreenshot" class="btn btn-ghost" title="Save PNG screenshot (P)">Snapshot</button>
+        <button id="btnRecordVideo" class="btn btn-ghost" title="Record WebM video of the WebGPU canvas">● Record</button>
         <button id="btnToggleLeft" class="btn btn-ghost active" title="Toggle Controls Panel">Controls</button>
         <button id="btnToggleRight" class="btn btn-ghost active" title="Toggle Telemetry & Metadata">Telemetry</button>
       </div>
@@ -109,6 +110,23 @@
               <input id="chkNeutralWalls" type="checkbox" checked />
               <span>Keep Fixed walls neutral slate</span>
             </label>
+            <div class="histogram-box">
+              <div class="slider-top"><span class="mini-label">Fluid Field Histogram</span><span id="lblIsoRange" class="mono muted">0%–100%</span></div>
+              <canvas id="fieldHistogramCanvas" width="240" height="52" style="width:100%; height:52px; border-radius:6px; background:rgba(15,23,42,0.55); display:block;"></canvas>
+              <label class="ctrl-row" style="margin-top:4px;">
+                <span>Iso-Band</span>
+                <select id="selIsoFilter">
+                  <option value="0" selected>Off (All fluid)</option>
+                  <option value="1">Isolate Band</option>
+                  <option value="2">Ghost Outside</option>
+                </select>
+              </label>
+              <div id="isoBandControls" class="slice-axis" style="margin-top:2px;">
+                <span class="mono muted" style="font-size:10px;">Band</span>
+                <input id="sldIsoMin" type="range" min="0" max="1" step="0.01" value="0" />
+                <input id="sldIsoMax" type="range" min="0" max="1" step="0.01" value="1" />
+              </div>
+            </div>
           </div>
         </section>
 
@@ -138,6 +156,18 @@
                 <option value="1">1x Fast (Max FPS)</option>
               </select>
             </label>
+            <label class="ctrl-row" title="Fluid surface shading preset">
+              <span>Shading</span>
+              <select id="selShadingMode">
+                <option value="0" selected>Scientific Studio</option>
+                <option value="1">Glossy Water + Foam</option>
+                <option value="2">X-Ray / Translucent</option>
+              </select>
+            </label>
+            <label id="foamThresholdRow" class="slider-row hidden">
+              <div class="slider-top"><span>Foam threshold</span><span id="lblFoamThreshold" class="mono">0.45</span></div>
+              <input id="sldFoamThreshold" type="range" min="0.10" max="0.95" step="0.02" value="0.45" />
+            </label>
             <div class="type-toggles">
               <label class="type-chip"><input id="chkType1" type="checkbox" checked /><i class="swatch sw-fluid"></i>Fluid</label>
               <label class="type-chip"><input id="chkType2" type="checkbox" checked /><i class="swatch sw-fixed"></i>Fixed</label>
@@ -165,6 +195,38 @@
               <label class="check-row"><input id="chkShowFloating" type="checkbox" checked /><span>Floating centers &amp; forces</span></label>
               <label class="check-row"><input id="chkShowMeasurements" type="checkbox" checked /><span>Measurement points</span></label>
               <label class="check-row"><input id="chkShowCells" type="checkbox" /><span>Live SPH occupied cells</span></label>
+              <label class="check-row"><input id="chkShowVectors" type="checkbox" /><span>Velocity vector arrows</span></label>
+              <label class="check-row"><input id="chkShowPathlines" type="checkbox" /><span>Lagrangian pathlines (trails)</span></label>
+            </div>
+            <div id="vectorControls" class="field-grid hidden" style="padding:6px 8px; border-radius:6px; background:rgba(15,23,42,0.45);">
+              <label class="ctrl-row">
+                <span>Arrow stride</span>
+                <select id="selVectorStride">
+                  <option value="4">Every 4th</option>
+                  <option value="12">Every 12th</option>
+                  <option value="24" selected>Every 24th</option>
+                  <option value="48">Every 48th</option>
+                  <option value="96">Every 96th</option>
+                </select>
+              </label>
+              <label class="slider-row">
+                <div class="slider-top"><span>Arrow scale</span><span id="lblVectorScale" class="mono">0.045</span></div>
+                <input id="sldVectorScale" type="range" min="0.005" max="0.20" step="0.005" value="0.045" />
+              </label>
+              <label class="ctrl-row">
+                <span>Arrow color</span>
+                <select id="selVectorColor">
+                  <option value="1" selected>Cyan → White</option>
+                  <option value="0">Active Colormap</option>
+                </select>
+              </label>
+            </div>
+            <div id="pathlineControls" class="field-grid hidden" style="padding:6px 8px; border-radius:6px; background:rgba(15,23,42,0.45);">
+              <label class="slider-row">
+                <div class="slider-top"><span>Trail length</span><span id="lblTrailLength" class="mono">24 frames</span></div>
+                <input id="sldTrailLength" type="range" min="6" max="48" step="2" value="24" />
+              </label>
+              <button id="btnClearTrails" class="btn-mini" style="justify-self:start;">Clear Trails</button>
             </div>
             <label class="check-row">
               <input id="chkSliceEnable" type="checkbox" />
@@ -217,6 +279,29 @@
             <div class="probe-sidebar-meta mono muted">
               <span id="lblPinCount">0 pinned</span>
               <span>Shift+Click: pin · Shift+Drag: line</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <div class="section-header">
+            <h3>Camera &amp; Capture Studio</h3>
+            <span id="recStatusBadge" class="mono muted" style="font-size:10px;"></span>
+          </div>
+          <div class="field-grid">
+            <label class="check-row">
+              <input id="chkTurntable" type="checkbox" />
+              <span>Auto-orbit turntable (3D)</span>
+            </label>
+            <label class="slider-row">
+              <div class="slider-top"><span>Orbit speed</span><span id="lblTurntableSpeed" class="mono">0.45 rad/s</span></div>
+              <input id="sldTurntableSpeed" type="range" min="-1.5" max="1.5" step="0.05" value="0.45" />
+            </label>
+            <div style="display:grid; grid-template-columns:repeat(4,1fr); gap:4px;">
+              <button id="btnCamIso" class="btn-mini" title="Smooth isometric 3D view">Iso</button>
+              <button id="btnCamFront" class="btn-mini" title="Smooth front view">Front</button>
+              <button id="btnCamSide" class="btn-mini" title="Smooth side view">Side</button>
+              <button id="btnCamTop" class="btn-mini" title="Smooth top view">Top</button>
             </div>
           </div>
         </section>

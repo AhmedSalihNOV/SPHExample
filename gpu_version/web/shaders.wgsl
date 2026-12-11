@@ -32,6 +32,10 @@ struct Uniforms {
     flags: vec4<u32>,          // 272..288
     // xyz = view-space key light direction, w = ambientBoost
     lightParams: vec4<f32>,    // 288..304
+    // x = vectorScale, y = isoMin (0..1), z = isoMax (0..1), w = foamThreshold (0..1)
+    extraParams: vec4<f32>,    // 304..320
+    // x = shadingMode (0=Studio, 1=Water+Foam, 2=X-Ray), y = vectorStride, z = isoFilterMode (0=Off, 1=Isolate, 2=Ghost), w = vectorColorMode (0=Colormap, 1=Cyan/White)
+    extraFlags: vec4<u32>,     // 320..336
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -189,6 +193,20 @@ fn compute_pressure(rho: f32, ptype: u32, cloned_wall: bool) -> f32 {
     return p + p_bg;
 }
 
+fn eval_particle_field(p: Particle, pid: u32, ptype: u32, colorField: u32, is3D: bool, clonedWallP: bool) -> f32 {
+    switch (colorField) {
+        case 0u: { return length(p.vel); }
+        case 1u: { return compute_pressure(p.rho, ptype, clonedWallP); }
+        case 2u: { return p.rho; }
+        case 3u: { return p.vel.x; }
+        case 4u: { return p.vel.y; }
+        case 5u: { return p.vel.z; }
+        case 6u: { return select(p.pos.y, p.pos.z, is3D); }
+        case 9u: { return select(0.0, particleAcc[pid], pid < arrayLength(&particleAcc)); }
+        default: { return length(p.vel); }
+    }
+}
+
 // 4x4 Bayer threshold matrix for smooth MSAA screen-door ghost walls
 fn bayer4(px: vec2<f32>) -> f32 {
     let x = u32(px.x) & 3u;
@@ -258,6 +276,18 @@ fn cs_cull_particles(
             }
         }
 
+        // Iso-Band Isolate mode: cull out-of-band fluid particles on GPU
+        let isoMode = u.extraFlags.z;
+        if (visible && isoMode == 1u && ptype == 1u && u.flags.y != 7u && u.flags.y != 8u) {
+            let clonedWallP = (opts & 2u) != 0u;
+            let val = eval_particle_field(p, idx, ptype, u.flags.y, is3D, clonedWallP);
+            let denom = max(u.colorParams.y - u.colorParams.x, 1e-12);
+            let tNorm = clamp((val - u.colorParams.x) / denom, 0.0, 1.0);
+            if (tNorm < u.extraParams.y || tNorm > u.extraParams.z) {
+                visible = false;
+            }
+        }
+
         if (visible) {
             var r = u.renderParams.x;
             if (ptype == 2u) {
@@ -319,6 +349,7 @@ struct ParticleVSOut {
     @location(2) @interpolate(flat) color: vec3<f32>,
     @location(3) @interpolate(flat) radius: f32,
     @location(4) @interpolate(flat) ptype: u32,
+    @location(5) @interpolate(flat) fxData: vec2<f32>, // x = foam (0..1), y = isoGhosted (0 or 1)
 };
 
 @vertex
@@ -359,6 +390,12 @@ fn vs_particle(
 
     // Evaluate color directly on GPU
     var col = vec3<f32>(0.2, 0.7, 0.95);
+    var tField = 0.0;
+    let shadingMode = u.extraFlags.x;
+    let isoMode = u.extraFlags.z;
+    var isoGhosted = 0.0;
+    var foamAmount = 0.0;
+
     if (colorField == 7u) {
         col = categorical_type_color(ptype);
     } else if (colorField == 8u) {
@@ -366,21 +403,32 @@ fn vs_particle(
     } else if (neutralWalls && isFixedWall) {
         col = vec3<f32>(0.36, 0.43, 0.52);
     } else {
-        var val = 0.0;
-        switch (colorField) {
-            case 0u: { val = length(p.vel); }
-            case 1u: { val = compute_pressure(p.rho, ptype, clonedWallP); }
-            case 2u: { val = p.rho; }
-            case 3u: { val = p.vel.x; }
-            case 4u: { val = p.vel.y; }
-            case 5u: { val = p.vel.z; }
-            case 6u: { val = select(p.pos.y, p.pos.z, is3D); }
-            case 9u: { val = select(0.0, particleAcc[pid], pid < arrayLength(&particleAcc)); }
-            default: { val = length(p.vel); }
-        }
+        let val = eval_particle_field(p, pid, ptype, colorField, is3D, clonedWallP);
         let denom = max(u.colorParams.y - u.colorParams.x, 1e-12);
-        let t = (val - u.colorParams.x) / denom;
-        col = sample_colormap(cmapId, t);
+        tField = clamp((val - u.colorParams.x) / denom, 0.0, 1.0);
+        col = sample_colormap(cmapId, tField);
+        if (isoMode == 2u && ptype == 1u) {
+            if (tField < u.extraParams.y || tField > u.extraParams.z) {
+                isoGhosted = 1.0;
+            }
+        }
+    }
+
+    // Compute whitewater foam factor for Glossy Water + Foam mode (fast splashes & aerated crests)
+    if (shadingMode == 1u && ptype == 1u) {
+        let spd = length(p.vel);
+        let refMax = max(select(u.colorParams.y, 2.5, colorField != 0u), 0.5);
+        let spdNorm = clamp(spd / refMax, 0.0, 1.5);
+        let rho0 = max(u.eosParams.x, 1e-6);
+        let lowRho = clamp((rho0 - p.rho) / max(0.03 * rho0, 1.0), 0.0, 1.0);
+        let foamThresh = clamp(u.extraParams.w, 0.05, 0.98);
+        let spdFoam = smoothstep(foamThresh, min(foamThresh + 0.38, 1.25), spdNorm);
+        foamAmount = clamp(spdFoam * 0.85 + lowRho * 0.45 * smoothstep(0.15, 0.5, spdNorm), 0.0, 1.0);
+        // Deep-to-shallow ocean water palette blended with whitewater foam
+        let deepWater = vec3<f32>(0.02, 0.22, 0.44);
+        let shallowWater = vec3<f32>(0.06, 0.58, 0.76);
+        let waterTint = mix(deepWater, shallowWater, clamp(spdNorm * 0.85 + 0.15, 0.0, 1.0));
+        col = mix(waterTint, vec3<f32>(0.95, 0.98, 1.0), foamAmount);
     }
 
     // Subtle distinct tint for Moving/Floating boundaries when neutralWalls is active
@@ -415,6 +463,7 @@ fn vs_particle(
     out.color = col;
     out.radius = radius;
     out.ptype = ptype;
+    out.fxData = vec2<f32>(foamAmount, isoGhosted);
     return out;
 }
 
@@ -443,6 +492,24 @@ fn fs_particle(in: ParticleVSOut) -> ParticleFSOut {
         }
     }
 
+    // Iso-Band Ghost mode: screen-door dither & dim out-of-band fluid particles
+    if (in.fxData.y > 0.5) {
+        let thresh = bayer4(in.clipPos.xy);
+        if (thresh > 0.16) {
+            discard;
+        }
+    }
+
+    let shadingMode = u.extraFlags.x;
+    // X-Ray mode: subtle screen-door interior transparency on fluid particles
+    if (shadingMode == 2u && in.ptype == 1u) {
+        let thresh = bayer4(in.clipPos.xy);
+        let rimKeep = clamp(0.18 + 0.82 * r2, 0.0, 1.0);
+        if (thresh > rimKeep) {
+            discard;
+        }
+    }
+
     let nz = sqrt(max(0.0, 1.0 - r2));
     let normal = vec3<f32>(in.localUV.x, in.localUV.y, nz);
 
@@ -463,31 +530,64 @@ fn fs_particle(in: ParticleVSOut) -> ParticleFSOut {
         let ndlFill = max(dot(normal, fillDir), 0.0);
         let hemi = 0.5 + 0.5 * normal.y;
 
-        let ambient = mix(0.24, 0.38, hemi) * u.lightParams.w;
-        let diffuse = 0.68 * ndlKey + 0.22 * ndlFill;
+        if (shadingMode == 1u && in.ptype == 1u) {
+            // Glossy Water + Whitewater Foam shading
+            let foam = in.fxData.x;
+            let omz = 1.0 - nz;
+            let fresnel = 0.04 + 0.96 * (omz * omz * omz * omz);
+            let skyRefl = mix(vec3<f32>(0.12, 0.34, 0.54), vec3<f32>(0.72, 0.90, 1.0), clamp(0.5 + 0.5 * normal.y, 0.0, 1.0));
+            const halfSun = vec3<f32>(0.23073818, 0.34061350, 0.91146128);
+            let ndh = max(dot(normal, halfSun), 0.0);
+            let s2 = ndh * ndh;
+            let s4 = s2 * s2;
+            let s8 = s4 * s4;
+            let s32 = s8 * s8 * s8 * s8;
+            let spec = s32 * s32 * mix(0.85, 0.15, foam);
+            let waterLit = in.color * (0.32 + 0.58 * ndlKey + 0.18 * ndlFill);
+            litColor = mix(waterLit, skyRefl, fresnel * (1.0 - foam * 0.75) * 0.58) + vec3<f32>(spec * 1.15);
+            // Boost crispness on aerated foam crests
+            litColor = mix(litColor, vec3<f32>(0.96, 0.99, 1.0) * (0.65 + 0.35 * ndlKey), foam * 0.65);
+        } else if (shadingMode == 2u && in.ptype == 1u) {
+            // Luminous X-Ray Fresnel glow
+            let omz = 1.0 - nz;
+            let glow = 0.22 + 1.15 * (omz * omz);
+            litColor = in.color * glow + vec3<f32>(0.12, 0.22, 0.32) * (omz * omz);
+        } else {
+            let ambient = mix(0.24, 0.38, hemi) * u.lightParams.w;
+            let diffuse = 0.68 * ndlKey + 0.22 * ndlFill;
 
-        // Wet specular on fluid particles; matte on walls (exact ndh^18 / ndh^42 via squaring)
-        const halfVec = vec3<f32>(0.23073818, 0.34061350, 0.91146128);
-        let ndh = max(dot(normal, halfVec), 0.0);
-        let s2 = ndh * ndh;
-        let s4 = s2 * s2;
-        let s8 = s4 * s4;
-        let s16 = s8 * s8;
-        let specBase = select(s16 * s2, s16 * s16 * s8 * s2, in.ptype == 1u);
-        let specStrength = select(0.06, 0.24, in.ptype == 1u);
-        let spec = specBase * specStrength;
+            // Wet specular on fluid particles; matte on walls (exact ndh^18 / ndh^42 via squaring)
+            const halfVec = vec3<f32>(0.23073818, 0.34061350, 0.91146128);
+            let ndh = max(dot(normal, halfVec), 0.0);
+            let s2 = ndh * ndh;
+            let s4 = s2 * s2;
+            let s8 = s4 * s4;
+            let s16 = s8 * s8;
+            let specBase = select(s16 * s2, s16 * s16 * s8 * s2, in.ptype == 1u);
+            let specStrength = select(0.06, 0.24, in.ptype == 1u);
+            let spec = specBase * specStrength;
 
-        // Subtle fresnel edge lift (omz^2.5 without log2/exp2)
-        let omz = 1.0 - nz;
-        let rim = omz * omz * sqrt(omz) * select(0.05, 0.14, in.ptype == 1u);
+            // Subtle fresnel edge lift (omz^2.5 without log2/exp2)
+            let omz = 1.0 - nz;
+            let rim = omz * omz * sqrt(omz) * select(0.05, 0.14, in.ptype == 1u);
 
-        litColor = in.color * (ambient + diffuse) + vec3<f32>(spec + rim * 0.55);
+            litColor = in.color * (ambient + diffuse) + vec3<f32>(spec + rim * 0.55);
+        }
     } else if (shaded2D) {
         const keyDir2D = vec3<f32>(0.34965070, 0.54945110, 0.75924152);
         let ndl = max(dot(normal, keyDir2D), 0.0);
         let shade = 0.52 + 0.48 * ndl;
         let rimDark = mix(0.86, 1.0, smoothstep(0.0, 0.35, nz));
-        litColor = in.color * shade * rimDark;
+        if (shadingMode == 1u && in.ptype == 1u) {
+            let foam = in.fxData.x;
+            let spec = pow(max(dot(normal, keyDir2D), 0.0), 24.0) * (1.0 - foam * 0.7) * 0.55;
+            litColor = in.color * (0.62 + 0.42 * ndl) + vec3<f32>(spec);
+        } else if (shadingMode == 2u && in.ptype == 1u) {
+            let omz = 1.0 - nz;
+            litColor = in.color * (0.35 + 1.1 * omz * omz);
+        } else {
+            litColor = in.color * shade * rimDark;
+        }
         // Slight depth convexity so discs layer nicely (2 FMAs + 1 div)
         let surfZ = in.viewCenterZ + nz * in.radius * 0.25;
         let clipZ = u.projMat[2][2] * surfZ + u.projMat[3][2];
@@ -497,6 +597,10 @@ fn fs_particle(in: ParticleVSOut) -> ParticleFSOut {
         // Flat scientific disc with crisp subtle outline
         let edgeFactor = smoothstep(0.0, 0.22, nz);
         litColor = in.color * mix(0.78, 1.0, edgeFactor);
+    }
+
+    if (in.fxData.y > 0.5) {
+        litColor = mix(litColor, vec3<f32>(0.22, 0.27, 0.35), 0.65);
     }
 
     // Subtle gamma-safe clamp
@@ -725,4 +829,97 @@ fn fs_wall_sdf(in: WallSdfVSOut) -> @location(0) vec4<f32> {
     }
 
     return vec4<f32>(clamp(litColor, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+// -----------------------------------------------------------------------------
+// 5. GPU-Instanced Velocity Vector Arrows (3 line segments = 6 vertices/instance)
+// -----------------------------------------------------------------------------
+@vertex
+fn vs_vector(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32,
+) -> LineVSOut {
+    var out: LineVSOut;
+    let stride = max(u.extraFlags.y, 1u);
+    let pid = iid * stride;
+    let nParticles = arrayLength(&particles);
+    if (pid >= nParticles) {
+        out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+
+    let p = particles[pid];
+    let ptype = p.packedMeta & 0xffu;
+    let opts = u.flags.w;
+    let is3D = (opts & 1u) != 0u;
+    let clipEnabled = (opts & 16u) != 0u;
+
+    if (ptype != 1u) {
+        out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+
+    if (clipEnabled) {
+        if (p.pos.x < u.clipMin.x || p.pos.x > u.clipMax.x ||
+            p.pos.y < u.clipMin.y || p.pos.y > u.clipMax.y ||
+            (is3D && (p.pos.z < u.clipMin.z || p.pos.z > u.clipMax.z))) {
+            out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+            out.color = vec4<f32>(0.0);
+            return out;
+        }
+    }
+
+    let vel = select(vec3<f32>(p.vel.x, p.vel.y, 0.0), p.vel, is3D);
+    let spd = length(vel);
+    if (spd < 1e-4) {
+        out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        out.color = vec4<f32>(0.0);
+        return out;
+    }
+
+    let dir = vel / spd;
+    let arrowLen = spd * max(u.extraParams.x, 1e-4);
+    let basePos = select(vec3<f32>(p.pos.x, p.pos.y, 0.02 * max(u.renderParams.x, 1e-4)), p.pos, is3D);
+    let tipPos = basePos + dir * arrowLen;
+
+    var perp = vec3<f32>(-dir.y, dir.x, 0.0);
+    if (is3D) {
+        let up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(dir.z) > 0.9);
+        perp = normalize(cross(dir, up));
+    }
+    let headBack = tipPos - dir * (arrowLen * 0.28);
+    let finSpan = arrowLen * 0.16;
+    let finL = headBack + perp * finSpan;
+    let finR = headBack - perp * finSpan;
+
+    var pos = basePos;
+    switch (vid) {
+        case 0u: { pos = basePos; }
+        case 1u: { pos = tipPos; }
+        case 2u: { pos = tipPos; }
+        case 3u: { pos = finL; }
+        case 4u: { pos = tipPos; }
+        default: { pos = finR; }
+    }
+
+    let denom = max(u.colorParams.y - u.colorParams.x, 1e-12);
+    let tSpd = clamp((spd - u.colorParams.x) / denom, 0.0, 1.0);
+    var col = vec3<f32>(0.92, 0.98, 1.0);
+    if (u.extraFlags.w == 0u) {
+        col = sample_colormap(u.flags.z, tSpd);
+    } else {
+        col = mix(vec3<f32>(0.22, 0.86, 1.0), vec3<f32>(1.0, 1.0, 1.0), tSpd);
+    }
+    let alpha = select(0.92, 0.55, vid == 0u);
+
+    out.clipPos = u.viewProj * vec4<f32>(pos, 1.0);
+    out.color = vec4<f32>(col, alpha);
+    return out;
+}
+
+@fragment
+fn fs_vector(in: LineVSOut) -> @location(0) vec4<f32> {
+    return in.color;
 }

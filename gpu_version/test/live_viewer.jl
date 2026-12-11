@@ -369,7 +369,8 @@ end
                 # Origin shift (+5, +2) must be unshifted back into world coordinates!
                 @test final_hdr.bmin[1] >= 4.9f0
                 @test final_hdr.bmin[2] >= 1.9f0
-                @test length(last(received_bin)) == 96 + Int(final_hdr.particle_count) * 32 + Int(final_hdr.grid_cell_count) * 16
+                acc_bytes = (final_hdr.field_mask & UInt32(64)) != 0 ? Int(final_hdr.particle_count) * 4 : 0
+                @test length(last(received_bin)) == 96 + Int(final_hdr.particle_count) * 32 + Int(final_hdr.grid_cell_count) * 16 + acc_bytes
             finally
                 close(v)
             end

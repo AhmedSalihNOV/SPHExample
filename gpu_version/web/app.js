@@ -9,6 +9,7 @@ import { MeasurementsPanel } from "./measurements_panel.js";
 import { VtkhdfPlayer } from "./vtkhdf_player.js";
 import { initTunerModal } from "./tuner_modal.js";
 import { CompareController } from "./compare_controller.js";
+import { ZoomInsetController } from "./zoom_inset.js";
 import { extractWallSdfMesh, interpolateWallSdfFields, WALL_SDF_VERTEX_STRIDE_F32 } from "./wall_sdf.js";
 
 const SPHV_MAGIC = 0x53504856;
@@ -717,6 +718,30 @@ class WebGPURenderer {
       multisample: { count: sc },
     });
 
+    const bgClearModule = device.createShaderModule({
+      code: `
+        @vertex fn vs_bg(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+          var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+          return vec4<f32>(pos[vid], 0.999999, 1.0);
+        }
+        @fragment fn fs_bg() -> @location(0) vec4<f32> {
+          return vec4<f32>(0.043, 0.063, 0.098, 1.0);
+        }
+      `,
+    });
+    this.bgClearPipeline = device.createRenderPipeline({
+      layout: "auto",
+      vertex: { module: bgClearModule, entryPoint: "vs_bg" },
+      fragment: { module: bgClearModule, entryPoint: "fs_bg", targets: [{ format: this.format }] },
+      primitive: { topology: "triangle-list" },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: false,
+        depthCompare: "always",
+      },
+      multisample: { count: sc },
+    });
+
     this.gridCellPipeline = device.createRenderPipeline({
       layout: device.createPipelineLayout({ bindGroupLayouts: [this.gridBGL] }),
       vertex: { module, entryPoint: "vs_grid_cell" },
@@ -1400,11 +1425,21 @@ class WebGPURenderer {
     this.lastRenderMs = performance.now() - t0;
   }
 
-  render(camera, params, showGridCells, captureCallback = null) {
+  render(camera, params, showGridCells, captureCallback = null, insetController = null) {
     if (!this.ready) return;
     const t0 = performance.now();
     const { aspect } = this._ensureAttachments();
     const { viewMat, projMat, viewProj } = camera.getMatrices(aspect);
+    const insetSpec = insetController && insetController.enabled
+      ? insetController.getRenderSpec(
+          this.canvas.clientWidth,
+          this.canvas.clientHeight,
+          this.canvas.width,
+          this.canvas.height,
+          viewMat,
+          projMat
+        )
+      : null;
 
     const f32 = this.uniformF32;
     const u32 = this.uniformU32;
@@ -1479,10 +1514,10 @@ class WebGPURenderer {
     const colorAttachment = this.sampleCount > 1
       ? {
           view: this.msaaTexture.createView(),
-          resolveTarget: swapView,
+          resolveTarget: insetSpec ? undefined : swapView,
           clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
           loadOp: "clear",
-          storeOp: "discard",
+          storeOp: insetSpec ? "store" : "discard",
         }
       : {
           view: swapView,
@@ -1534,6 +1569,84 @@ class WebGPURenderer {
 
     pass.end();
     this.device.queue.submit([encoder.finish()]);
+
+    // Optional native WebGPU zoomed mini-viewer inset pass (full DPR + MSAA)
+    if (insetSpec && this.bgClearPipeline) {
+      f32.set(insetSpec.viewMat, 0);
+      f32.set(insetSpec.projMat, 16);
+      f32.set(insetSpec.viewProj, 32);
+      this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
+
+      if (this.particleCount > 0) {
+        this.device.queue.writeBuffer(this.indirectBuffer, 0, this.indirectResetData);
+      }
+
+      const encoder2 = this.device.createCommandEncoder();
+      if (this.particleCount > 0) {
+        const cpass2 = encoder2.beginComputePass();
+        cpass2.setPipeline(this.cullPipeline);
+        cpass2.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
+        cpass2.setBindGroup(1, this.cullBindGroup);
+        cpass2.dispatchWorkgroups(Math.ceil(this.particleCount / 256));
+        cpass2.end();
+      }
+
+      const insetColorAttachment = this.sampleCount > 1
+        ? {
+            view: this.msaaTexture.createView(),
+            resolveTarget: swapView,
+            loadOp: "load",
+            storeOp: "discard",
+          }
+        : {
+            view: swapView,
+            loadOp: "load",
+            storeOp: "store",
+          };
+      const pass2 = encoder2.beginRenderPass({
+        colorAttachments: [insetColorAttachment],
+        depthStencilAttachment: {
+          view: this.depthTexture.createView(),
+          depthClearValue: 1.0,
+          depthLoadOp: "clear",
+          depthStoreOp: "discard",
+        },
+      });
+      pass2.setViewport(insetSpec.vx, insetSpec.vy, insetSpec.vw, insetSpec.vh, 0, 1);
+      pass2.setScissorRect(insetSpec.vx, insetSpec.vy, insetSpec.vw, insetSpec.vh);
+
+      // Clear background inside inset scissor rect only
+      pass2.setPipeline(this.bgClearPipeline);
+      pass2.draw(3, 1, 0, 0);
+
+      if (this.particleCount > 0) {
+        pass2.setPipeline(this.particlePipeline);
+        pass2.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
+        pass2.setBindGroup(1, this.particleCullReadBindGroup);
+        pass2.drawIndirect(this.indirectBuffer, 0);
+      }
+      if (params.showWallSdf && this.wallSdfVertexCount > 0 && this.wallSdfBuffer) {
+        pass2.setPipeline(this.wallSdfPipeline);
+        pass2.setBindGroup(0, this.lineBindGroup);
+        pass2.setVertexBuffer(0, this.wallSdfBuffer);
+        pass2.draw(this.wallSdfVertexCount, 1, 0, 0);
+      }
+      if (this.lineVertexCount > 0) {
+        pass2.setPipeline(this.linePipeline);
+        pass2.setBindGroup(0, this.lineBindGroup);
+        pass2.setVertexBuffer(0, this.lineBuffer);
+        pass2.draw(this.lineVertexCount, 1, 0, 0);
+      }
+      if (showGridCells && this.gridCellCount > 0 && params.cellEdge > 0) {
+        pass2.setPipeline(this.gridCellPipeline);
+        pass2.setBindGroup(0, this.gridBindGroup);
+        const vertsPerCell = camera.is3D ? 24 : 8;
+        pass2.draw(vertsPerCell, this.gridCellCount, 0, 0);
+      }
+
+      pass2.end();
+      this.device.queue.submit([encoder2.finish()]);
+    }
 
     if (captureCallback) {
       try {
@@ -2032,6 +2145,7 @@ const appState = {
 };
 
 const camera = new Camera();
+const zoomInset = new ZoomInsetController();
 const charts = {
   dt: new SparklineChart($("chDt"), "#38bdf8", "rgba(56, 189, 248, 0.14)", 180, true),
   mps: new SparklineChart($("chMps"), "#4ade80", "rgba(74, 222, 128, 0.14)", 180, true),
@@ -2190,16 +2304,10 @@ function renderTick(ts) {
     ? curFrame.cellEdge
     : (appState.simInit ? appState.simInit.cellEdge : 0);
 
-  let captureCb = null;
+  let wantCapture = false;
   if (appState.pendingScreenshot) {
     appState.pendingScreenshot = false;
-    captureCb = (dataUrl) => {
-      const a = document.createElement("a");
-      const name = (appState.simInit && appState.simInit.simulationName) || "sph_live";
-      a.download = `${name}_frame_${curFrame ? curFrame.frameIndex : 0}.png`;
-      a.href = dataUrl;
-      a.click();
-    };
+    wantCapture = true;
   }
 
   const baseParams = {
@@ -2255,7 +2363,7 @@ function renderTick(ts) {
       appState.showCells,
       compareController.mode,
       compareController.swipePos,
-      captureCb
+      null
     );
     const labelA = vtkhdfPlayer.active && vtkhdfPlayer.session
       ? vtkhdfPlayer.session.filename
@@ -2266,11 +2374,32 @@ function renderTick(ts) {
       camera,
       baseParams,
       appState.showCells,
-      captureCb
+      null,
+      zoomInset
     );
   }
 
   renderOverlay2D();
+
+  if (wantCapture) {
+    try {
+      const gpuCanvas = $("gpuCanvas");
+      const overlayCanvas = $("overlayCanvas");
+      const out = document.createElement("canvas");
+      out.width = gpuCanvas.width;
+      out.height = gpuCanvas.height;
+      const octx = out.getContext("2d");
+      octx.drawImage(gpuCanvas, 0, 0);
+      if (overlayCanvas && overlayCanvas.width > 0 && overlayCanvas.height > 0) {
+        octx.drawImage(overlayCanvas, 0, 0, out.width, out.height);
+      }
+      const a = document.createElement("a");
+      const name = (appState.simInit && appState.simInit.simulationName) || "sph_live";
+      a.download = `${name}_frame_${curFrame ? curFrame.frameIndex : 0}.png`;
+      a.href = out.toDataURL("image/png");
+      a.click();
+    } catch {}
+  }
 
   appState.dirty = false;
   appState.lastRenderTimestamp = ts;
@@ -2310,6 +2439,9 @@ function renderOverlay2D() {
     if (hasLineProbe) {
       lineProbe.drawCanvas2D(ctx, viewProj, cssW, cssH);
     }
+  }
+  if (zoomInset.enabled && !compareController.active) {
+    zoomInset.drawCanvas2D(ctx, cssW, cssH);
   }
   ctx.restore();
 }
@@ -3587,6 +3719,59 @@ function bindUI() {
     ];
   }
 
+  // Zoomed Mini-Viewer Inset controls
+  const syncZoomInsetUI = () => {
+    const btn = $("btnZoomInsetToggle");
+    const bar = $("zoomInsetToolbar");
+    const mag = $("lblZoomInsetMag");
+    if (btn) btn.classList.toggle("active", zoomInset.enabled);
+    if (bar) bar.classList.toggle("hidden", !zoomInset.enabled || compareController.active);
+    if (mag) mag.textContent = `${zoomInset.zoom.toFixed(1)}×`;
+  };
+  const setZoomInsetMode = (enabled) => {
+    zoomInset.setEnabled(enabled);
+    syncZoomInsetUI();
+    requestRender();
+  };
+  if ($("btnZoomInsetToggle")) {
+    $("btnZoomInsetToggle").addEventListener("click", () => setZoomInsetMode(!zoomInset.enabled));
+  }
+  if ($("btnZoomInsetClose")) {
+    $("btnZoomInsetClose").addEventListener("click", () => setZoomInsetMode(false));
+  }
+  if ($("btnZoomInsetReset")) {
+    $("btnZoomInsetReset").addEventListener("click", () => {
+      zoomInset.resetLayout();
+      syncZoomInsetUI();
+      requestRender();
+    });
+  }
+  document.querySelectorAll(".zoom-preset-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      zoomInset.setZoom(parseFloat(b.dataset.zoom));
+      syncZoomInsetUI();
+      requestRender();
+    });
+  });
+  if ($("chkZoomInsetCallouts")) {
+    $("chkZoomInsetCallouts").addEventListener("change", (e) => {
+      zoomInset.showCallouts = e.target.checked;
+      requestRender();
+    });
+  }
+  if ($("chkZoomInsetBadge")) {
+    $("chkZoomInsetBadge").addEventListener("change", (e) => {
+      zoomInset.showBadge = e.target.checked;
+      requestRender();
+    });
+  }
+  if ($("selZoomInsetTheme")) {
+    $("selZoomInsetTheme").addEventListener("change", (e) => {
+      zoomInset.themeKey = e.target.value;
+      requestRender();
+    });
+  }
+
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("mousedown", (e) => {
     lastX = downX = e.clientX;
@@ -3595,6 +3780,18 @@ function bindUI() {
     movedPx = 0;
     lineStartWorld = null;
     lineSnapRefWorld = null;
+
+    // Interactive drag/resize of the Zoomed Mini-Viewer Inset & ROI square
+    if (zoomInset.enabled && !compareController.active && e.button === 0 && !e.shiftKey) {
+      const rect = canvas.getBoundingClientRect();
+      const hit = zoomInset.hitTest(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+      if (hit) {
+        dragMode = "zoom-inset";
+        zoomInset.beginDrag(hit, e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+        canvas.style.cursor = hit.cursor;
+        return;
+      }
+    }
 
     // Interactive editing of existing measurement lines (points, midpoint '+' handles, segments)
     if (lineProbe.hasLine() && !e.shiftKey) {
@@ -3693,6 +3890,17 @@ function bindUI() {
   });
   canvas.addEventListener("mousemove", (e) => {
     if (dragMode) return;
+    if (zoomInset.enabled && !compareController.active) {
+      const rect = canvas.getBoundingClientRect();
+      const hit = zoomInset.hitTest(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+      const changed = (hit?.target !== zoomInset.hoverHit?.target) || (hit?.part !== zoomInset.hoverHit?.part);
+      zoomInset.hoverHit = hit;
+      if (changed) renderOverlay2D();
+      if (hit) {
+        canvas.style.cursor = hit.cursor;
+        return;
+      }
+    }
     if (lineProbe.hasLine()) {
       const hit = hitTestLineProbeFromEvent(e.clientX, e.clientY);
       lineProbe.setHoverTarget(hit);
@@ -3732,6 +3940,10 @@ function bindUI() {
     );
   });
   canvas.addEventListener("mouseleave", () => {
+    if (zoomInset.hoverHit) {
+      zoomInset.hoverHit = null;
+      renderOverlay2D();
+    }
     if (lineProbe.hoverTarget) lineProbe.setHoverTarget(null);
     if (!dragMode) canvas.style.cursor = "";
     if (kernelProbe.enabled) kernelProbe.clearHover();
@@ -3743,6 +3955,14 @@ function bindUI() {
     movedPx += Math.hypot(dx, dy);
     lastX = e.clientX;
     lastY = e.clientY;
+    if (dragMode === "zoom-inset") {
+      const rect = canvas.getBoundingClientRect();
+      if (zoomInset.updateDrag(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height)) {
+        syncZoomInsetUI();
+        requestRender();
+      }
+      return;
+    }
     if (dragMode === "line-probe") {
       if (movedPx >= 5 && lineStartWorld) {
         const frame = getActiveFrame();
@@ -3799,6 +4019,12 @@ function bindUI() {
     const prevMode = dragMode;
     const wasClick = dragMode !== null && downButton === 0 && movedPx < 5;
     dragMode = null;
+    if (prevMode === "zoom-inset") {
+      zoomInset.endDrag();
+      canvas.style.cursor = "";
+      requestRender();
+      return;
+    }
     if ((prevMode === "line-probe" || prevMode === "line-probe-edit" || prevMode === "line-probe-card" || prevMode === "line-probe-card-resize") && lineProbe.dragging) {
       lineProbe.endDrag(getActiveFrame(), appState.simInit);
       lineStartWorld = null;
@@ -3826,6 +4052,16 @@ function bindUI() {
   });
   canvas.addEventListener("wheel", (e) => {
     e.preventDefault();
+    if (zoomInset.enabled && !compareController.active) {
+      const rect = canvas.getBoundingClientRect();
+      const hit = zoomInset.hitTest(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+      if (hit) {
+        zoomInset.adjustZoomByWheel(e.deltaY);
+        syncZoomInsetUI();
+        requestRender();
+        return;
+      }
+    }
     camera.zoom(e.deltaY);
     requestRender();
   }, { passive: false });
@@ -3863,6 +4099,8 @@ function bindUI() {
       else { setLiveFollow(false); if (appState.currentFrameIdx < appState.frames.length - 1) displayFrame(appState.currentFrameIdx + 1); }
     } else if (e.key === "k" || e.key === "K") {
       setProbeMode(!kernelProbe.enabled);
+    } else if (e.key === "z" || e.key === "Z") {
+      setZoomInsetMode(!zoomInset.enabled);
     } else if (e.key === "m" || e.key === "M") {
       measurementsPanel.toggleDrawer();
     } else if (e.key === "f" || e.key === "F" || e.key === "r" || e.key === "R") {
@@ -3920,7 +4158,7 @@ async function main() {
     vtkhdfPlayer.attachSessionById(initialVtkSession);
   }
   // Expose lightweight debug hook for automated browser checks
-  window.__sphLiveApp = { appState, renderer, camera, requestRender, kernelProbe, lineProbe, measurementsPanel, vtkhdfPlayer };
+  window.__sphLiveApp = { appState, renderer, camera, requestRender, kernelProbe, lineProbe, measurementsPanel, vtkhdfPlayer, zoomInset };
 }
 
 main();

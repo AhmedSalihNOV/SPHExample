@@ -296,6 +296,7 @@
               <button id="btnCamIso" class="hud-btn" title="Isometric 3D view">Iso</button>
               <span class="hud-divider"></span>
               <button id="btnProbeToggle" class="hud-btn hud-btn-probe" title="Toggle Physical SPH Kernel Mouse Probe (K)">Probe (K)</button>
+              <button id="btnZoomInsetToggle" class="hud-btn hud-btn-inset" title="Toggle Zoomed Mini-Viewer Inset Window (Z)">Zoom Inset (Z)</button>
             </div>
 
             <div class="hud-stats mono">
@@ -368,9 +369,35 @@
             </div>
           </div>
 
+          <!-- Zoomed Mini-Viewer Inset Toolbar (Publication Figure Controls) -->
+          <div id="zoomInsetToolbar" class="zoom-inset-toolbar hidden">
+            <span class="zoom-inset-badge">Mini-Viewer</span>
+            <span id="lblZoomInsetMag" class="mono zoom-inset-mag">3.5×</span>
+            <button class="btn-mini zoom-preset-btn" data-zoom="2" title="Set 2× magnification">2×</button>
+            <button class="btn-mini zoom-preset-btn" data-zoom="3.5" title="Set 3.5× magnification">3.5×</button>
+            <button class="btn-mini zoom-preset-btn" data-zoom="5" title="Set 5× magnification">5×</button>
+            <button class="btn-mini zoom-preset-btn" data-zoom="8" title="Set 8× magnification">8×</button>
+            <label class="zoom-inset-chk" title="Toggle callout leader lines connecting zoomed square to mini-viewer">
+              <input id="chkZoomInsetCallouts" type="checkbox" checked />
+              <span>Lines</span>
+            </label>
+            <label class="zoom-inset-chk" title="Toggle magnification label inside mini-viewer">
+              <input id="chkZoomInsetBadge" type="checkbox" checked />
+              <span>Label</span>
+            </label>
+            <select id="selZoomInsetTheme" title="Border &amp; callout color theme">
+              <option value="cyan" selected>Cyan</option>
+              <option value="white">White</option>
+              <option value="amber">Amber</option>
+              <option value="slate">Dark</option>
+            </select>
+            <button id="btnZoomInsetReset" class="btn-mini" title="Reset mini-viewer position and zoom">Reset</button>
+            <button id="btnZoomInsetClose" class="btn-mini" title="Close Mini-Viewer (Z)">×</button>
+          </div>
+
           <!-- Hint Pill (Bottom-Left above timeline) -->
           <div class="hud-hint" id="hudHint">
-            LMB: Orbit (3D) / Pan (2D) · RMB / Shift+Drag: Pan · Wheel: Zoom · K: Kernel Probe · Space: Play/Live · F: Fit
+            LMB: Orbit (3D) / Pan (2D) · RMB / Shift+Drag: Pan · Wheel: Zoom · K: Kernel Probe · Z: Zoom Inset · Space: Play/Live · F: Fit
           </div>
 
           <!-- Bottom Live / Scrub Ring-Buffer Timeline -->

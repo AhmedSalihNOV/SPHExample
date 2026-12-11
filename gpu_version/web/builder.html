@@ -155,8 +155,10 @@
               <button id="btnQuickTank3D" class="btn-mini btn-accent-mini" title="Create 3D open tank (Floor + 4 Walls)">+ 3D Tank</button>
               <button id="btnQuickWater3D" class="btn-mini" title="Create 3D hydrostatic water box">+ Water Box</button>
               <button id="btnQuickCyl3D" class="btn-mini" title="Create 3D vertical cylinder">+ Cylinder</button>
+              <button id="btnImportStl" class="btn-mini btn-accent-mini" title="Load a *.STL 3D mesh file and discretize it">+ Import .STL</button>
             </div>
           </div>
+          <input id="inpStlFile" type="file" accept=".stl,.STL" style="display:none;" />
 
           <div id="toolHint" class="tool-hint">
             Click shape to select, drag body to move, drag handles to resize. Middle/Right-drag or Space+Drag to pan; Wheel to zoom.
@@ -232,6 +234,7 @@
       <section class="canvas-column">
         <div class="canvas-stage" id="canvasStage">
           <canvas id="gridCanvas"></canvas>
+          <div id="pieMenu" class="pie-menu hidden" role="menu" aria-label="Geometry Operators"></div>
 
           <!-- Floating Canvas Top HUD -->
           <div class="canvas-hud-top">
@@ -511,12 +514,26 @@
           </section>
 
           <section class="panel-section">
-            <div class="section-header"><h3>VTKHDF Output</h3></div>
+            <div class="section-header">
+              <h3>Results &amp; VTKHDF Output</h3>
+            </div>
             <div class="field-grid">
               <label class="check-row"><input id="chkSingleVtk" type="checkbox" checked /><span>ExportSingleVTKHDF</span></label>
               <label class="check-row"><input id="chkExportGrid" type="checkbox" /><span>ExportGridCells</span></label>
+              <label class="check-row" title="Compute and store SPH forces on boundary/wall particles"><input id="chkBoundaryForces" type="checkbox" /><span>GPUBoundaryForces (wall forces)</span></label>
+              <label class="ctrl-row" title="Record limiting timestep criterion & particle ID to CSV every N output intervals (0 disables)">
+                <span>Timestep CSV every N</span>
+                <input id="inpTsDiagEvery" type="number" min="0" step="1" value="0" />
+              </label>
               <div style="margin-top:4px;">
-                <div class="mini-field" style="margin-bottom:5px;"><span>OutputVariables</span></div>
+                <div class="section-header" style="margin-bottom:5px;">
+                  <span style="font-size:11px; color:var(--text-dim);">OutputVariables</span>
+                  <div style="display:flex; gap:4px;">
+                    <button id="btnOutVarDefault" type="button" class="btn-mini" title="Velocity, Density, Pressure, ID, Type, GroupMarker">Default</button>
+                    <button id="btnOutVarSlim" type="button" class="btn-mini" title="Velocity, Pressure, Type (~38% smaller files)">Slim</button>
+                    <button id="btnOutVarAll" type="button" class="btn-mini" title="Select all available output variables">All</button>
+                  </div>
+                </div>
                 <div class="outvar-grid" id="outVarGrid">
                   <label class="check-row"><input type="checkbox" value="Velocity" checked /><span>Velocity</span></label>
                   <label class="check-row"><input type="checkbox" value="Pressure" checked /><span>Pressure</span></label>
@@ -525,9 +542,12 @@
                   <label class="check-row"><input type="checkbox" value="ID" /><span>ID</span></label>
                   <label class="check-row"><input type="checkbox" value="Type" checked /><span>Type</span></label>
                   <label class="check-row"><input type="checkbox" value="GroupMarker" checked /><span>GroupMarker</span></label>
-                  <label class="check-row"><input type="checkbox" value="GhostPoints" /><span>GhostPoints</span></label>
-                  <label class="check-row"><input type="checkbox" value="GhostNormals" /><span>GhostNormals</span></label>
+                  <label class="check-row" title="Automatically enables StoreKernelOutput"><input type="checkbox" value="Kernel" /><span>Kernel</span></label>
+                  <label class="check-row" title="Automatically enables StoreKernelOutput"><input type="checkbox" value="KernelGradient" /><span>KernelGradient</span></label>
+                  <label class="check-row" title="Requires an mDBC boundary mode"><input type="checkbox" value="GhostPoints" /><span>GhostPoints</span></label>
+                  <label class="check-row" title="Requires an mDBC boundary mode"><input type="checkbox" value="GhostNormals" /><span>GhostNormals</span></label>
                 </div>
+                <div id="outVarHint" class="muted" style="font-size:10px; margin-top:4px;"></div>
               </div>
             </div>
           </section>

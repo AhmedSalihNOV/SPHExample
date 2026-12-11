@@ -6,6 +6,7 @@
 
 module CaseBuilder
 
+using Base64
 using Sockets
 using Printf
 using Dates
@@ -510,6 +511,34 @@ function build_shape_from_spec(shape_dict::AbstractDict, dims::Int)
     PD = root.PolygonDrawing
     kind = lowercase(_get_str(shape_dict, "kind", ""))
 
+    if kind == "stl"
+        dims == 3 || throw(ArgumentError("STL geometry requires 3D mode (dimensions = 3)"))
+        STL = root.STLDiscretization
+        path = strip(_get_str(shape_dict, "path", ""))
+        isempty(path) && throw(ArgumentError("STL shape requires a non-empty 'path'"))
+        isfile(path) || throw(ArgumentError("STL file not found: $path"))
+        scale_val = _get_f64(shape_dict, "scale", 1.0)
+        tx = _get_f64(shape_dict, "tx", 0.0)
+        ty = _get_f64(shape_dict, "ty", 0.0)
+        tz = _get_f64(shape_dict, "tz", 0.0)
+        rx = _get_f64(shape_dict, "rx", 0.0)
+        ry = _get_f64(shape_dict, "ry", 0.0)
+        rz = _get_f64(shape_dict, "rz", 0.0)
+        check_closed = _get_bool(shape_dict, "checkClosed", true)
+        has_rot = abs(rx) > 1e-12 || abs(ry) > 1e-12 || abs(rz) > 1e-12
+        mesh = if has_rot
+            m = STL.load_stl(path; scale = scale_val, translation = (0.0, 0.0, 0.0), check_closed = check_closed)
+            abs(rx) > 1e-12 && (m = PD.rotate(m, deg2rad(rx); axis = (1.0, 0.0, 0.0)))
+            abs(ry) > 1e-12 && (m = PD.rotate(m, deg2rad(ry); axis = (0.0, 1.0, 0.0)))
+            abs(rz) > 1e-12 && (m = PD.rotate(m, deg2rad(rz); axis = (0.0, 0.0, 1.0)))
+            (abs(tx) > 1e-12 || abs(ty) > 1e-12 || abs(tz) > 1e-12) && (m = PD.translate(m, (tx, ty, tz)))
+            m
+        else
+            STL.load_stl(path; scale = scale_val, translation = (tx, ty, tz), check_closed = check_closed)
+        end
+        return mesh
+    end
+
     shape2d = if kind == "rectangle"
         x = _get_f64(shape_dict, "x", 0.0)
         y = _get_f64(shape_dict, "y", 0.0)
@@ -833,6 +862,7 @@ function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool =
     shapes_specs = Dict{String, Any}[]
     geoms = Any[]
     regions = PG.ParticleRegion[]
+    packed_stl = Dict{Int, NamedTuple{(:layers, :iterations), Tuple{Union{Nothing, Int}, Int}}}()
     warnings = String[]
 
     for (idx, s) in enumerate(raw_shapes)
@@ -843,14 +873,24 @@ function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool =
         geom = build_shape_from_spec(sd, dims)
         inc_surf = _get_bool(sd, "includeSurface", ptype != SG.Fluid)
         offset = _get_f64(sd, "offset", 0.0)
+        kind = lowercase(_get_str(sd, "kind", ""))
         samp_str = lowercase(_get_str(sd, "sampling", "lattice"))
-        sampling = samp_str == "conforming" ? :conforming : :lattice
-        if sampling === :conforming && dims == 3
-            push!(warnings, "Region '$name': conforming sampling is 2D-only; falling back to lattice in 3D.")
+        if kind == "stl" && (samp_str == "packed" || samp_str == "solid")
+            layers_raw = get(sd, "layers", nothing)
+            stl_layers = (layers_raw === nothing || layers_raw == "") ? nothing : max(1, _int(layers_raw, 1))
+            stl_iters = max(0, _get_int(sd, "iterations", 30))
+            packed_stl[idx] = (; layers = stl_layers, iterations = stl_iters)
             sampling = :lattice
+            layers = nothing
+        else
+            sampling = samp_str == "conforming" ? :conforming : :lattice
+            if sampling === :conforming && dims == 3
+                push!(warnings, "Region '$name': conforming sampling is 2D-only; falling back to lattice in 3D.")
+                sampling = :lattice
+            end
+            layers_raw = get(sd, "layers", nothing)
+            layers = (sampling === :conforming && layers_raw !== nothing) ? _int(layers_raw, 1) : nothing
         end
-        layers_raw = get(sd, "layers", nothing)
-        layers = (sampling === :conforming && layers_raw !== nothing) ? _int(layers_raw, 1) : nothing
         nmode = _parse_normal_mode(sd)
         push!(shapes_specs, sd)
         push!(geoms, geom)
@@ -876,7 +916,22 @@ function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool =
         push!(warnings, "Large lattice (~$(lattice_est) nodes); preview striding active.")
     end
 
-    sampled = PG.sample_particles(regions, dx)
+    if isempty(packed_stl)
+        sampled = PG.sample_particles(regions, dx)
+    else
+        STL = root.STLDiscretization
+        lattice_indices = [i for i in eachindex(regions) if !haskey(packed_stl, i)]
+        lattice_sampled = isempty(lattice_indices) ? Any[] : PG.sample_particles(regions[lattice_indices], dx)
+        sampled = Vector{Any}(undef, length(regions))
+        for (pos, idx) in enumerate(lattice_indices)
+            sampled[idx] = lattice_sampled[pos]
+        end
+        for (idx, cfg) in packed_stl
+            reg = regions[idx]
+            res_solid = STL.sample_solid(geoms[idx], dx; layers = cfg.layers, iterations = cfg.iterations)
+            sampled[idx] = (; name = reg.name, type = reg.type, positions = res_solid.positions)
+        end
+    end
     return (; dims, dx, shapes_specs, geoms, regions, sampled, warnings,
               lattice_estimate = lattice_est, preview_skipped = false)
 end
@@ -1184,6 +1239,35 @@ end
 
 function _shape_expr_julia(sd::AbstractDict, dims::Int)::String
     kind = lowercase(_get_str(sd, "kind", ""))
+    if kind == "stl"
+        path = strip(_get_str(sd, "path", ""))
+        scale_val = _get_f64(sd, "scale", 1.0)
+        tx = _get_f64(sd, "tx", 0.0)
+        ty = _get_f64(sd, "ty", 0.0)
+        tz = _get_f64(sd, "tz", 0.0)
+        rx = _get_f64(sd, "rx", 0.0)
+        ry = _get_f64(sd, "ry", 0.0)
+        rz = _get_f64(sd, "rz", 0.0)
+        check_closed = _get_bool(sd, "checkClosed", true)
+        has_rot = abs(rx) > 1e-12 || abs(ry) > 1e-12 || abs(rz) > 1e-12
+        kw = String[]
+        abs(scale_val - 1.0) > 1e-12 && push!(kw, "scale = $(_fmt_num(scale_val))")
+        if !has_rot && (abs(tx) > 1e-12 || abs(ty) > 1e-12 || abs(tz) > 1e-12)
+            push!(kw, "translation = ($(_fmt_num(tx)), $(_fmt_num(ty)), $(_fmt_num(tz)))")
+        end
+        !check_closed && push!(kw, "check_closed = false")
+        kw_str = isempty(kw) ? "" : "; " * join(kw, ", ")
+        expr = "load_stl($(repr(path))$kw_str)"
+        if has_rot
+            abs(rx) > 1e-12 && (expr = "rotate($expr, deg2rad($(_fmt_num(rx))); axis = (1.0, 0.0, 0.0))")
+            abs(ry) > 1e-12 && (expr = "rotate($expr, deg2rad($(_fmt_num(ry))); axis = (0.0, 1.0, 0.0))")
+            abs(rz) > 1e-12 && (expr = "rotate($expr, deg2rad($(_fmt_num(rz))); axis = (0.0, 0.0, 1.0))")
+            if abs(tx) > 1e-12 || abs(ty) > 1e-12 || abs(tz) > 1e-12
+                expr = "translate($expr, ($(_fmt_num(tx)), $(_fmt_num(ty)), $(_fmt_num(tz))))"
+            end
+        end
+        return expr
+    end
     expr2d = if kind == "rectangle"
         x = _get_f64(sd, "x", 0.0)
         y = _get_f64(sd, "y", 0.0)
@@ -1323,12 +1407,15 @@ function generate_case_script(spec::AbstractDict)::String
     tic     = _get_bool(gpu_cfg, "tensileInstabilityControl", false)
     s_vtk   = _get_bool(gpu_cfg, "exportSingleVTKHDF", true)
     g_cells = _get_bool(gpu_cfg, "exportGridCells", false)
+    b_force = _get_bool(gpu_cfg, "boundaryForces", false)
+    ts_diag = max(0, _get_int(gpu_cfg, "timestepDiagnosticsEvery", 0))
     raw_out = get(gpu_cfg, "outputVariables", ["Velocity", "Pressure", "Density", "Type", "GroupMarker"])
     out_vars = String[string(v) for v in raw_out]
     if bmode_str == "NoMDBC"
         filter!(v -> v != "GhostPoints" && v != "GhostNormals", out_vars)
     end
     isempty(out_vars) && (out_vars = ["Velocity", "Pressure", "Type"])
+    kmode_str = any(v -> v == "Kernel" || v == "KernelGradient", out_vars) ? "StoreKernelOutput" : "NoKernelOutput"
 
     raw_shapes = get(spec, "shapes", Any[])
     raw_probes = get(spec, "probes", Any[])
@@ -1571,7 +1658,7 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "        Dimensions,")
     println(io, "        FloatType,")
     println(io, "        $(shift_str),")
-    println(io, "        NoKernelOutput,")
+    println(io, "        $(kmode_str),")
     println(io, "        boundary_mode,")
     println(io, "        StoreLog,")
     println(io, "    }(")
@@ -1586,6 +1673,12 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "        GPUDoublePosition = $(dbl_pos),")
     println(io, "        GPUOriginShift = $(orig_sh),")
     println(io, "        GPUTensileInstabilityControl = $(tic),")
+    if b_force
+        println(io, "        GPUBoundaryForces = true,")
+    end
+    if ts_diag > 0
+        println(io, "        GPUTimestepDiagnosticsEvery = $(ts_diag),")
+    end
     println(io, "        ExportSingleVTKHDF = $(s_vtk),")
     println(io, "        ExportGridCells = $(g_cells),")
     println(io, "        VisualizeInParaview = open_paraview,")
@@ -2068,8 +2161,9 @@ function _build_simulation_objects(spec::AbstractDict)
         filter!(v -> v != "GhostPoints" && v != "GhostNormals", out_vars)
     end
     isempty(out_vars) && (out_vars = ["Velocity", "Pressure", "Type"])
+    KMode = any(v -> v == "Kernel" || v == "KernelGradient", out_vars) ? SM.StoreKernelOutput : SM.NoKernelOutput
 
-    sim_meta = SM.SimulationMetaData{dims, T, SMode, SM.NoKernelOutput, BMode, SM.StoreLog}(
+    sim_meta = SM.SimulationMetaData{dims, T, SMode, KMode, BMode, SM.StoreLog}(
         SimulationName = sim_name,
         SaveLocation = save_dir,
         SimulationTime = sim_time,
@@ -2081,6 +2175,8 @@ function _build_simulation_objects(spec::AbstractDict)
         GPUDoublePosition = _get_bool(gpu_cfg, "doublePosition", false),
         GPUOriginShift = _get_bool(gpu_cfg, "originShift", true),
         GPUTensileInstabilityControl = _get_bool(gpu_cfg, "tensileInstabilityControl", false),
+        GPUBoundaryForces = _get_bool(gpu_cfg, "boundaryForces", false),
+        GPUTimestepDiagnosticsEvery = max(0, _get_int(gpu_cfg, "timestepDiagnosticsEvery", 0)),
         ExportSingleVTKHDF = _get_bool(gpu_cfg, "exportSingleVTKHDF", true),
         ExportGridCells = _get_bool(gpu_cfg, "exportGridCells", false),
         VisualizeInParaview = false,
@@ -2690,6 +2786,56 @@ Handle `/api/builder/*` HTTP requests. Returns `true` if handled, `false` if
 `target` is not a builder API route. Never throws uncaught exceptions out to
 the LiveViewer accept task.
 """
+function _handle_upload_stl(payload::AbstractDict)
+    root = _sph_root()
+    STL = root.STLDiscretization
+    content_b64 = _get_str(payload, "contentBase64", "")
+    raw_path = strip(_get_str(payload, "path", ""))
+    filename = strip(_get_str(payload, "filename", ""))
+
+    stl_path = if !isempty(content_b64)
+        bytes = Base64.base64decode(content_b64)
+        isempty(bytes) && throw(ArgumentError("Uploaded STL file is empty"))
+        upload_dir = joinpath(tempdir(), "sphexample_builder_stl")
+        mkpath(upload_dir)
+        base = isempty(filename) ? "uploaded.stl" : basename(filename)
+        stem, ext = splitext(base)
+        safe_stem = _sanitize_ident(stem, "mesh")
+        safe_ext = isempty(ext) ? ".stl" : ext
+        dest = joinpath(upload_dir, "$(safe_stem)_$(bytes2hex(reinterpret(UInt8, [hash(bytes)]))[1:8])$(safe_ext)")
+        write(dest, bytes)
+        dest
+    elseif !isempty(raw_path)
+        isfile(raw_path) || throw(ArgumentError("STL file not found: $raw_path"))
+        abspath(raw_path)
+    else
+        throw(ArgumentError("Provide either 'contentBase64' or 'path'"))
+    end
+
+    closed = true
+    warning_msg = ""
+    mesh = try
+        STL.load_stl(stl_path; check_closed = true)
+    catch err
+        closed = false
+        warning_msg = sprint(showerror, err)
+        STL.load_stl(stl_path; check_closed = false)
+    end
+    lo = mesh.nodes[1].lower
+    hi = mesh.nodes[1].upper
+    return Dict{String, Any}(
+        "path" => stl_path,
+        "filename" => isempty(filename) ? basename(stl_path) : basename(filename),
+        "triangleCount" => length(mesh.faces),
+        "bounds" => Dict{String, Any}(
+            "min" => Float64[lo[1], lo[2], lo[3]],
+            "max" => Float64[hi[1], hi[2], hi[3]],
+        ),
+        "closed" => closed,
+        "warning" => warning_msg,
+    )
+end
+
 function handle_builder_request!(v, method::AbstractString, target::AbstractString,
                                  headers::AbstractDict, body::AbstractVector{UInt8}, sock)::Bool
     path_only = first(split(String(target), '?'))
@@ -2708,6 +2854,10 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
         elseif path_only == "/api/builder/discretize" && method == "POST"
             spec = _parse_body_dict(body)
             result = discretize_builder_case(spec)
+            _send_json(sock, "200 OK", result)
+        elseif path_only == "/api/builder/upload_stl" && method == "POST"
+            payload = _parse_body_dict(body)
+            result = _handle_upload_stl(payload)
             _send_json(sock, "200 OK", result)
         elseif path_only == "/api/builder/export_script" && method == "POST"
             spec = _parse_body_dict(body)

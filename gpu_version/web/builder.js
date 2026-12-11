@@ -175,6 +175,8 @@
         doublePosition: false,
         originShift: true,
         tensileInstabilityControl: false,
+        boundaryForces: false,
+        timestepDiagnosticsEvery: 0,
         exportSingleVTKHDF: true,
         exportGridCells: false,
         outputVariables: ["Velocity", "Pressure", "Density", "Type", "GroupMarker"],
@@ -459,6 +461,15 @@
   // 2D Geometry & Mitred Polyline Wall Preview Helpers
   // ---------------------------------------------------------------------------
   function shapePreviewRings(s) {
+    if (s.kind === "stl") {
+      const b = s.stlBounds || { min: [0, 0, 0], max: [0.2, 0.2, 0.2] };
+      const sc = Number(s.scale) || 1.0;
+      const tx = Number(s.tx) || 0.0;
+      const ty = Number(s.ty) || 0.0;
+      const x0 = b.min[0] * sc + tx, x1 = b.max[0] * sc + tx;
+      const y0 = b.min[1] * sc + ty, y1 = b.max[1] * sc + ty;
+      return [[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]];
+    }
     if (s.kind === "rectangle") {
       const x = Number(s.x) || 0;
       const y = Number(s.y) || 0;
@@ -2180,6 +2191,18 @@
         if (pt[1] < minY) minY = pt[1];
         if (pt[1] > maxY) maxY = pt[1];
       }
+    }
+    if (s.kind === "stl") {
+      const b = s.stlBounds || { min: [0, 0, 0], max: [0.2, 0.2, 0.2] };
+      const sc = Number(s.scale) || 1.0;
+      const tx = Number(s.tx) || 0.0;
+      const ty = Number(s.ty) || 0.0;
+      const tz = Number(s.tz) || 0.0;
+      return {
+        minX: b.min[0] * sc + tx, maxX: b.max[0] * sc + tx,
+        minY: b.min[1] * sc + ty, maxY: b.max[1] * sc + ty,
+        zMin: b.min[2] * sc + tz, zMax: b.max[2] * sc + tz,
+      };
     }
     if (!Number.isFinite(minX)) { minX = 0; maxX = 0.2; minY = 0; maxY = 0.2; }
     const zMin = Number(s.zMin ?? 0);
@@ -3941,9 +3964,42 @@
           <div class="vertex-table" id="vertexTable">${rows}</div>
         </div>
       `;
+    } else if (s.kind === "stl") {
+      const triInfo = s.triangleCount ? `${s.triangleCount.toLocaleString()} tris` : "STL mesh";
+      const isPacked = s.sampling === "packed";
+      geomHtml = `
+        <div class="sub-card">
+          <div class="section-header" style="margin:0 0 6px;">
+            <h3>STL Mesh (${triInfo})</h3>
+            <button id="btnBrowseStlRow" class="btn-mini">Browse .STL…</button>
+          </div>
+          <label class="ctrl-row"><span>File Path</span><input id="shStlPath" type="text" value="${escapeHtml(s.path || "")}" placeholder="path/to/mesh.stl" /></label>
+          <div class="grid-2" style="margin-top:4px;">
+            <label class="mini-field"><span>Scale</span><input id="shStlScale" type="number" step="0.01" min="1e-6" value="${s.scale ?? 1.0}" /></label>
+            <label class="check-row" style="align-self:end; padding-bottom:4px;"><input id="shStlClosed" type="checkbox" ${s.checkClosed !== false ? "checked" : ""} /><span>Check closed</span></label>
+          </div>
+          <div class="sub-card-title" style="margin-top:6px;">Translation (m)</div>
+          <div class="grid-3">
+            <label class="mini-field"><span>tx</span><input id="shStlTx" type="number" step="0.02" value="${s.tx ?? 0}" /></label>
+            <label class="mini-field"><span>ty</span><input id="shStlTy" type="number" step="0.02" value="${s.ty ?? 0}" /></label>
+            <label class="mini-field"><span>tz</span><input id="shStlTz" type="number" step="0.02" value="${s.tz ?? 0}" /></label>
+          </div>
+          <div class="sub-card-title" style="margin-top:6px;">Rotation (deg)</div>
+          <div class="grid-3">
+            <label class="mini-field"><span>rx</span><input id="shStlRx" type="number" step="5" value="${s.rx ?? 0}" /></label>
+            <label class="mini-field"><span>ry</span><input id="shStlRy" type="number" step="5" value="${s.ry ?? 0}" /></label>
+            <label class="mini-field"><span>rz</span><input id="shStlRz" type="number" step="5" value="${s.rz ?? 0}" /></label>
+          </div>
+          ${isPacked ? `
+          <div class="grid-2" style="margin-top:6px;">
+            <label class="mini-field"><span>Layers (opt)</span><input id="shStlLayers" type="number" min="1" step="1" placeholder="solid" value="${s.layers ?? ""}" /></label>
+            <label class="mini-field"><span>Relax iters</span><input id="shStlIters" type="number" min="0" step="5" value="${s.iterations ?? 30}" /></label>
+          </div>` : ""}
+        </div>
+      `;
     }
 
-    const zHtml = is3D ? `
+    const zHtml = (is3D && s.kind !== "stl") ? `
       <div class="sub-card">
         <div class="sub-card-title">3D Prism Extrusion (Z Vertical)</div>
         <div class="grid-2">
@@ -4179,9 +4235,11 @@
         </div>
         <div class="grid-2">
           <label class="mini-field"><span>Sampling</span>
-            <select id="shSamp" ${is3D ? "disabled" : ""}>
-              <option value="lattice" ${s.sampling !== "conforming" ? "selected" : ""}>lattice</option>
-              <option value="conforming" ${s.sampling === "conforming" ? "selected" : ""}>conforming (2D)</option>
+            <select id="shSamp" ${(is3D && s.kind !== "stl") ? "disabled" : ""}>
+              <option value="lattice" ${(s.sampling !== "conforming" && s.sampling !== "packed") ? "selected" : ""}>lattice</option>
+              ${s.kind === "stl"
+                ? `<option value="packed" ${s.sampling === "packed" ? "selected" : ""}>packed (sample_solid)</option>`
+                : `<option value="conforming" ${s.sampling === "conforming" ? "selected" : ""}>conforming (2D)</option>`}
             </select>
           </label>
           <label class="mini-field"><span>Offset (m)</span><input id="shOff" type="number" step="0.005" value="${s.offset ?? 0}" /></label>
@@ -4300,6 +4358,25 @@
     const parseOptNum = (v) => (v === "" || v === null || v === undefined ? null : (Number.isFinite(Number(v)) ? Number(v) : null));
     const ensureMot = () => { if (!s.motion) s.motion = { mode: "linear", velocity: 0.5, startTime: 0, duration: Number(state.spec.simulationTime) || 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true }; return s.motion; };
     const ensureMotArr = (key, def) => { const m = ensureMot(); if (!Array.isArray(m[key])) m[key] = def.slice(); return m[key]; };
+    bind("shStlPath", (e) => { s.path = e.value.trim(); });
+    bind("shStlScale", (e) => { s.scale = Math.max(1e-6, Number(e.value) || 1.0); });
+    bind("shStlClosed", (e) => { s.checkClosed = e.checked; });
+    bind("shStlTx", (e) => { s.tx = Number(e.value) || 0; });
+    bind("shStlTy", (e) => { s.ty = Number(e.value) || 0; });
+    bind("shStlTz", (e) => { s.tz = Number(e.value) || 0; });
+    bind("shStlRx", (e) => { s.rx = Number(e.value) || 0; });
+    bind("shStlRy", (e) => { s.ry = Number(e.value) || 0; });
+    bind("shStlRz", (e) => { s.rz = Number(e.value) || 0; });
+    bind("shStlLayers", (e) => { s.layers = e.value === "" ? null : Math.max(1, Math.round(Number(e.value))); });
+    bind("shStlIters", (e) => { s.iterations = Math.max(0, Math.round(Number(e.value) || 0)); });
+    const btnBrowseStlRow = $("btnBrowseStlRow");
+    if (btnBrowseStlRow) {
+      btnBrowseStlRow.addEventListener("click", () => {
+        state.stlReplaceTargetId = s.id;
+        $("inpStlFile").click();
+      });
+    }
+
     bind("shMMode", (e) => { ensureMot().mode = e.value; }, true);
     bind("shMVel", (e) => { ensureMot().velocity = Number(e.value) || 0; });
     bind("shMStart", (e) => { ensureMot().startTime = Math.max(0, Number(e.value) || 0); });
@@ -4558,6 +4635,8 @@
     $("chkDoublePos").checked = Boolean(g.doublePosition);
     $("chkOriginShift").checked = g.originShift !== false;
     $("chkTIC").checked = Boolean(g.tensileInstabilityControl);
+    $("chkBoundaryForces").checked = Boolean(g.boundaryForces);
+    $("inpTsDiagEvery").value = Math.max(0, Math.round(Number(g.timestepDiagnosticsEvery) || 0));
     $("chkSingleVtk").checked = g.exportSingleVTKHDF !== false;
     $("chkExportGrid").checked = Boolean(g.exportGridCells);
 
@@ -4565,6 +4644,7 @@
     $("outVarGrid").querySelectorAll("input[type='checkbox']").forEach((cb) => {
       cb.checked = activeVars.has(cb.value);
     });
+    updateOutputVariablesUI();
 
     updateDxStepTooltips();
     updateSnapStatus();
@@ -4637,6 +4717,26 @@
     $("viscArtificialFields").classList.toggle("hidden", vtype !== "ArtificialViscosity");
     $("viscLaminarFields").classList.toggle("hidden", vtype !== "Laminar" && vtype !== "LaminarSPS");
     $("viscSpsExtra").classList.toggle("hidden", vtype !== "LaminarSPS");
+  }
+
+  function updateOutputVariablesUI() {
+    const isNoMdbc = (state.spec.boundaryMode || "NoMDBC") === "NoMDBC";
+    let kernelOut = false;
+    $("outVarGrid").querySelectorAll("input[type='checkbox']").forEach((cb) => {
+      const isGhost = cb.value === "GhostPoints" || cb.value === "GhostNormals";
+      if (isGhost) {
+        cb.disabled = isNoMdbc;
+        if (cb.parentElement) cb.parentElement.style.opacity = isNoMdbc ? "0.45" : "";
+      }
+      if ((cb.value === "Kernel" || cb.value === "KernelGradient") && cb.checked) {
+        kernelOut = true;
+      }
+    });
+    const hints = [];
+    if (kernelOut) hints.push("StoreKernelOutput enabled for Kernel / KernelGradient.");
+    if (isNoMdbc) hints.push("GhostPoints / GhostNormals require an mDBC boundary mode.");
+    const hintEl = $("outVarHint");
+    if (hintEl) hintEl.textContent = hints.join(" ");
   }
 
   function bindRightSidebarEvents() {
@@ -4715,7 +4815,7 @@
     wire("selHMode", (e) => { state.spec.kernel.hMode = e.value; updateKernelFieldsVisibility(); }, true);
     wire("inpHFactor", (e) => { state.spec.kernel.hFactor = Math.max(0.5, Number(e.value) || 1.3); }, true);
     wire("inpHExplicit", (e) => { state.spec.kernel.h = Math.max(0.001, Number(e.value) || 0.036); }, true);
-    wire("selBoundaryMode", (e) => { state.spec.boundaryMode = e.value; }, true);
+    wire("selBoundaryMode", (e) => { state.spec.boundaryMode = e.value; updateOutputVariablesUI(); }, true);
 
     wire("selViscosity", (e) => { state.spec.viscosity.type = e.value; updateViscosityFieldsVisibility(); }, false);
     wire("inpViscAlpha", (e) => { state.spec.viscosity.alpha = Math.max(0, Number(e.value) || 0); }, false);
@@ -4733,15 +4833,43 @@
     wire("chkDoublePos", (e) => { state.spec.gpu.doublePosition = e.checked; }, true);
     wire("chkOriginShift", (e) => { state.spec.gpu.originShift = e.checked; }, false);
     wire("chkTIC", (e) => { state.spec.gpu.tensileInstabilityControl = e.checked; }, false);
+    wire("chkBoundaryForces", (e) => { state.spec.gpu.boundaryForces = e.checked; }, false);
+    wire("inpTsDiagEvery", (e) => { state.spec.gpu.timestepDiagnosticsEvery = Math.max(0, Math.round(Number(e.value) || 0)); }, false);
     wire("chkSingleVtk", (e) => { state.spec.gpu.exportSingleVTKHDF = e.checked; }, false);
     wire("chkExportGrid", (e) => { state.spec.gpu.exportGridCells = e.checked; }, false);
 
-    $("outVarGrid").querySelectorAll("input[type='checkbox']").forEach((cb) => {
-      cb.addEventListener("change", () => {
-        const selected = [];
-        $("outVarGrid").querySelectorAll("input[type='checkbox']:checked").forEach((c) => selected.push(c.value));
-        state.spec.gpu.outputVariables = selected;
+    function syncOutputVariablesFromCheckboxes() {
+      const selected = [];
+      $("outVarGrid").querySelectorAll("input[type='checkbox']:checked").forEach((c) => {
+        if (!c.disabled) selected.push(c.value);
       });
+      state.spec.gpu.outputVariables = selected;
+      updateOutputVariablesUI();
+    }
+
+    function applyOutputVariablePreset(vars) {
+      const set = new Set(vars);
+      $("outVarGrid").querySelectorAll("input[type='checkbox']").forEach((cb) => {
+        cb.checked = !cb.disabled && set.has(cb.value);
+      });
+      syncOutputVariablesFromCheckboxes();
+    }
+
+    $("outVarGrid").querySelectorAll("input[type='checkbox']").forEach((cb) => {
+      cb.addEventListener("change", syncOutputVariablesFromCheckboxes);
+    });
+    $("btnOutVarDefault").addEventListener("click", () => {
+      applyOutputVariablePreset(["Velocity", "Density", "Pressure", "ID", "Type", "GroupMarker"]);
+    });
+    $("btnOutVarSlim").addEventListener("click", () => {
+      applyOutputVariablePreset(["Velocity", "Pressure", "Type"]);
+    });
+    $("btnOutVarAll").addEventListener("click", () => {
+      const all = [];
+      $("outVarGrid").querySelectorAll("input[type='checkbox']").forEach((cb) => {
+        if (!cb.disabled) all.push(cb.value);
+      });
+      applyOutputVariablePreset(all);
     });
 
     $("btnAddProbe").addEventListener("click", () => {
@@ -5436,6 +5564,86 @@
       fitToGeometry();
       refreshAfterGeometryEdit();
     });
+
+    const inpStlFile = $("inpStlFile");
+    const btnImportStl = $("btnImportStl");
+    if (btnImportStl && inpStlFile) {
+      btnImportStl.addEventListener("click", () => {
+        state.stlReplaceTargetId = null;
+        inpStlFile.value = "";
+        inpStlFile.click();
+      });
+      inpStlFile.addEventListener("change", async (ev) => {
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) return;
+        try {
+          const b64 = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const res = String(reader.result || "");
+              const comma = res.indexOf(",");
+              resolve(comma >= 0 ? res.slice(comma + 1) : res);
+            };
+            reader.onerror = () => reject(reader.error || new Error("Failed to read STL file"));
+            reader.readAsDataURL(file);
+          });
+          const resp = await fetch("/api/builder/upload_stl", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ filename: file.name, contentBase64: b64 }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.error || "STL upload failed");
+
+          pushUndo();
+          if (state.spec.dimensions !== 3) {
+            state.spec.dimensions = 3;
+            if ($("selDims")) $("selDims").value = "3";
+            updateDimensionUI();
+          }
+
+          const targetId = state.stlReplaceTargetId;
+          state.stlReplaceTargetId = null;
+          if (targetId) {
+            const existing = state.spec.shapes.find((sh) => sh.id === targetId);
+            if (existing) {
+              existing.path = data.path;
+              existing.stlBounds = data.bounds;
+              existing.triangleCount = data.triangleCount;
+              existing.checkClosed = data.closed !== false;
+            }
+          } else {
+            const type = $("selDrawType").value === "Fluid" ? "Fixed" : $("selDrawType").value;
+            const s = makeNewShapeBase("stl", type);
+            const stem = String(data.filename || "STLMesh").replace(/\.[^.]+$/, "");
+            s.name = stem || `STL_${state.spec.shapes.length + 1}`;
+            s.path = data.path;
+            s.scale = 1.0;
+            s.tx = 0.0; s.ty = 0.0; s.tz = 0.0;
+            s.rx = 0.0; s.ry = 0.0; s.rz = 0.0;
+            s.checkClosed = data.closed !== false;
+            s.sampling = "lattice";
+            s.layers = null;
+            s.iterations = 30;
+            s.stlBounds = data.bounds;
+            s.triangleCount = data.triangleCount;
+            const firstFluidIdx = state.spec.shapes.findIndex((sh) => sh.type === "Fluid");
+            if (type !== "Fluid" && firstFluidIdx >= 0) state.spec.shapes.splice(firstFluidIdx, 0, s);
+            else state.spec.shapes.push(s);
+            state.selection = { kind: "shape", id: s.id };
+          }
+          if (data.warning) {
+            showToast(`STL loaded (${data.triangleCount} tris) with warning: ${data.warning}`, "warn", 5000);
+          } else {
+            showToast(`Loaded ${data.filename} (${data.triangleCount} triangles).`, "success", 3000);
+          }
+          fitToGeometry();
+          refreshAfterGeometryEdit();
+        } catch (err) {
+          showToast(`STL import failed: ${err.message || err}`, "error", 5000);
+        }
+      });
+    }
     $("btnCopyScript").addEventListener("click", async () => {
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {

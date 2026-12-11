@@ -277,6 +277,21 @@ end
         parsed = Meta.parseall(s_custom)
         @test parsed.head == :toplevel
         @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed.args)
+
+        # Verify Kernel/KernelGradient output enables StoreKernelOutput, and diagnostics options emit cleanly
+        res_spec = deepcopy(templates[1]["spec"])
+        res_spec["gpu"]["outputVariables"] = Any["Velocity", "Pressure", "Kernel", "KernelGradient"]
+        res_spec["gpu"]["boundaryForces"] = true
+        res_spec["gpu"]["timestepDiagnosticsEvery"] = 5
+        s_res = CB.generate_case_script(res_spec)
+        @test occursin("StoreKernelOutput,", s_res)
+        @test occursin("\"Kernel\"", s_res)
+        @test occursin("\"KernelGradient\"", s_res)
+        @test occursin("GPUBoundaryForces = true,", s_res)
+        @test occursin("GPUTimestepDiagnosticsEvery = 5,", s_res)
+        parsed_res = Meta.parseall(s_res)
+        @test parsed_res.head == :toplevel
+        @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed_res.args)
     end
 
     @testset "Per-shape mDBC normalMode (both / inward / outward / left / right)" begin
@@ -481,6 +496,161 @@ end
         @test r_bad_dx.handled == true
         @test occursin("400 Bad Request", r_bad_dx.status)
         @test haskey(CB.parse_json(r_bad_dx.body), "error")
+    end
+
+    @testset "STL Geometry Loading & Discretization" begin
+        # Minimal closed ASCII STL box [0, 0.2]^3 (12 outward-oriented triangles)
+        stl_text = """
+solid unit_box
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 0 0.2 0
+      vertex 0.2 0.2 0
+    endloop
+  endfacet
+  facet normal 0 0 -1
+    outer loop
+      vertex 0 0 0
+      vertex 0.2 0.2 0
+      vertex 0.2 0 0
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0.2
+      vertex 0.2 0.2 0.2
+      vertex 0 0.2 0.2
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0.2
+      vertex 0.2 0 0.2
+      vertex 0.2 0.2 0.2
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 0.2 0 0
+      vertex 0.2 0 0.2
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 0 0 0
+      vertex 0.2 0 0.2
+      vertex 0 0 0.2
+    endloop
+  endfacet
+  facet normal 0 1 0
+    outer loop
+      vertex 0 0.2 0
+      vertex 0.2 0.2 0.2
+      vertex 0.2 0.2 0
+    endloop
+  endfacet
+  facet normal 0 1 0
+    outer loop
+      vertex 0 0.2 0
+      vertex 0 0.2 0.2
+      vertex 0.2 0.2 0.2
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0 0.2
+      vertex 0 0.2 0.2
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 0 0 0
+      vertex 0 0.2 0.2
+      vertex 0 0.2 0
+    endloop
+  endfacet
+  facet normal 1 0 0
+    outer loop
+      vertex 0.2 0 0
+      vertex 0.2 0.2 0.2
+      vertex 0.2 0 0.2
+    endloop
+  endfacet
+  facet normal 1 0 0
+    outer loop
+      vertex 0.2 0 0
+      vertex 0.2 0.2 0
+      vertex 0.2 0.2 0.2
+    endloop
+  endfacet
+endsolid unit_box
+"""
+        stl_path = tempname() * ".stl"
+        write(stl_path, stl_text)
+        try
+            # 1. Direct ParticleGenerator integration
+            mesh = SPHExampleGPU.load_stl(stl_path)
+            @test SPHExampleGPU.ParticleGenerator.geometry_dim(mesh) == 3
+            lo, hi = SPHExampleGPU.ParticleGenerator.geometry_bounds(mesh)
+            @test all(isapprox.(lo, (0.0, 0.0, 0.0); atol = 1e-12))
+            @test all(isapprox.(hi, (0.2, 0.2, 0.2); atol = 1e-12))
+            regs = [SPHExampleGPU.ParticleRegion("BoxSTL", mesh, SPHExampleGPU.Fixed)]
+            sampled = SPHExampleGPU.sample_particles(regs, 0.05)
+            @test length(sampled) == 1
+            @test length(sampled[1].positions) > 0
+            ghosts = SPHExampleGPU.generate_mdbc_ghosts(mesh, sampled[1].positions, 0.05)
+            @test length(ghosts.ghost_points) == length(sampled[1].positions)
+
+            # 2. CaseBuilder build_shape_from_spec (2D rejected, 3D succeeds with transforms)
+            stl_sd = Dict{String, Any}(
+                "id" => "stl_box", "name" => "STLBox", "type" => "Fixed", "groupMarker" => 1,
+                "kind" => "stl", "path" => stl_path,
+                "scale" => 1.0, "tx" => 0.1, "ty" => 0.0, "tz" => 0.0,
+                "rx" => 0.0, "ry" => 0.0, "rz" => 0.0,
+                "checkClosed" => true, "sampling" => "lattice",
+            )
+            @test_throws ArgumentError CB.build_shape_from_spec(stl_sd, 2)
+            m3 = CB.build_shape_from_spec(stl_sd, 3)
+            @test m3 isa SPHExampleGPU.TriangleSurface
+
+            # 3. CaseBuilder discretize (lattice + packed) & script export
+            spec_stl = Dict{String, Any}(
+                "simulationName" => "STLBoxCase",
+                "dimensions" => 3,
+                "floatType" => "Float32",
+                "dx" => 0.05,
+                "boundaryMode" => "UpdatedMDBC",
+                "shapes" => Any[stl_sd],
+            )
+            res_lat = CB.discretize_builder_case(spec_stl)
+            @test res_lat["totalParticles"] > 0
+            @test length(res_lat["ghosts"]["px"]) > 0
+
+            spec_packed = deepcopy(spec_stl)
+            spec_packed["shapes"][1]["sampling"] = "packed"
+            spec_packed["shapes"][1]["iterations"] = 5
+            res_pk = CB.discretize_builder_case(spec_packed)
+            @test res_pk["totalParticles"] > 0
+
+            script = CB.generate_case_script(spec_stl)
+            @test occursin("load_stl(", script)
+
+            # 4. HTTP upload endpoint (base64 + local path)
+            b64 = Base64.base64encode(stl_text)
+            r_up = _http_call("POST", "/api/builder/upload_stl",
+                              CB._encode_json(Dict("filename" => "unit_box.stl", "contentBase64" => b64)))
+            @test r_up.handled == true
+            @test occursin("200 OK", r_up.status)
+            up_obj = CB.parse_json(r_up.body)
+            @test up_obj["triangleCount"] == 12
+            @test up_obj["closed"] === true
+            @test isfile(up_obj["path"])
+        finally
+            isfile(stl_path) && rm(stl_path; force = true)
+        end
     end
 
     @testset "In-Memory Simulation Object Assembly & GPU Smoke Run" begin

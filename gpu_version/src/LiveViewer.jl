@@ -1465,6 +1465,8 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
             _handle_vtkhdf_get_session!(v, target, sock)
         elseif path_only == "/api/vtkhdf/frame"
             _handle_vtkhdf_frame!(v, target, sock)
+        elseif path_only == "/api/vtkhdf/stream"
+            _handle_vtkhdf_stream!(v, target, sock)
         else
             _serve_static(v, sock, target)
         end

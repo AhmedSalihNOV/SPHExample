@@ -469,6 +469,11 @@ class WebGPURenderer {
 
     this.lastRenderMs = 0;
     this.ready = false;
+
+    // Dedicated GPU-resident frame pool for front-loaded VTKHDF playback (zero-copy bind-group switching)
+    this.vtkGpuFrames = new Map(); // frameIdx -> { buffer, bindGroup, bytes, particleCount }
+    this.vtkGpuBytes = 0;
+    this.vtkGpuMaxBytes = 2 * 1024 * 1024 * 1024; // 2 GiB default VRAM budget
   }
 
   async init(powerPreference = "low-power") {
@@ -502,10 +507,12 @@ class WebGPURenderer {
       : "WebGPU Adapter";
     this.onAdapterReady(label, info);
 
-    const maxBuf = Math.min(adapter.limits.maxStorageBufferBindingSize || 134217728, 268435456);
+    const maxStorage = Math.min(adapter.limits.maxStorageBufferBindingSize || 134217728, 1073741824);
+    const maxBuffer = Math.min(adapter.limits.maxBufferSize || 268435456, 2147483648);
     const device = await adapter.requestDevice({
       requiredLimits: {
-        maxStorageBufferBindingSize: maxBuf,
+        maxStorageBufferBindingSize: maxStorage,
+        maxBufferSize: maxBuffer,
       },
     });
     device.lost.then((loss) => {
@@ -737,8 +744,71 @@ class WebGPURenderer {
     };
   }
 
+  clearVtkGpuFrames() {
+    for (const entry of this.vtkGpuFrames.values()) {
+      try { entry.buffer.destroy(); } catch {}
+    }
+    this.vtkGpuFrames.clear();
+    this.vtkGpuBytes = 0;
+    this.activeParticleBindGroup = this.particleBindGroup;
+  }
+
+  getVtkGpuStats() {
+    return {
+      frames: this.vtkGpuFrames.size,
+      bytes: this.vtkGpuBytes,
+      maxBytes: this.vtkGpuMaxBytes,
+    };
+  }
+
+  preloadVtkFrame(frameIdx, frame) {
+    if (!this.ready || !frame || !frame.buffer) return false;
+    const bytes = frame.particleCount * PARTICLE_STRIDE;
+    if (bytes <= 0) return true;
+    const existing = this.vtkGpuFrames.get(frameIdx);
+    if (existing) {
+      if (existing.particleCount === frame.particleCount) return true;
+      try { existing.buffer.destroy(); } catch {}
+      this.vtkGpuBytes -= existing.bytes;
+      this.vtkGpuFrames.delete(frameIdx);
+    }
+    if ((this.vtkGpuBytes + bytes) > this.vtkGpuMaxBytes) return false;
+    try {
+      const buf = this.device.createBuffer({
+        size: bytes,
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+      });
+      this.device.queue.writeBuffer(buf, 0, frame.buffer, SPHV_HEADER_BYTES, bytes);
+      const bg = this.device.createBindGroup({
+        layout: this.particleBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.uniformBuffer } },
+          { binding: 1, resource: { buffer: buf } },
+        ],
+      });
+      this.vtkGpuFrames.set(frameIdx, { buffer: buf, bindGroup: bg, bytes, particleCount: frame.particleCount });
+      this.vtkGpuBytes += bytes;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  bindVtkGpuFrame(frameIdx) {
+    const entry = this.vtkGpuFrames.get(frameIdx);
+    if (!entry) return false;
+    this.particleCount = entry.particleCount;
+    this.activeParticleBindGroup = entry.bindGroup;
+    this.gridCellCount = 0;
+    return true;
+  }
+
   uploadFrame(frame) {
     if (!this.ready || !frame) return;
+    if (frame.gpuResident && Number.isInteger(frame.vtkFrameIdx) && this.bindVtkGpuFrame(frame.vtkFrameIdx)) {
+      return;
+    }
+    if (!frame.buffer) return;
     this.particleCount = frame.particleCount;
     let usedGpuCache = false;
     if (this.gpuCacheEnabled && frame.particleCount > 0 && Number.isInteger(frame.frameIndex)) {
@@ -1709,6 +1779,9 @@ const vtkhdfPlayer = new VtkhdfPlayer({
   onSessionOpened: (session) => handleVtkhdfSessionOpened(session),
   onFrameReady: (frame, idx, session) => handleVtkhdfFrameReady(frame, idx, session),
   onExitToLive: () => handleVtkhdfExitToLive(),
+  onPreloadFrame: (idx, frame) => renderer.preloadVtkFrame(idx, frame),
+  onClearGpuPreload: () => renderer.clearVtkGpuFrames(),
+  getGpuPreloadStats: () => renderer.getVtkGpuStats(),
 });
 
 const compareController = new CompareController({
@@ -2353,7 +2426,9 @@ function syncGridCellsForCurrentFrame(frame = (appState.currentFrameIdx >= 0 ? a
 
 function applyFrameToViewport(frame, pushSparklines = false) {
   renderer.uploadFrame(frame);
-  syncGridCellsForCurrentFrame(frame);
+  if (frame.buffer) {
+    syncGridCellsForCurrentFrame(frame);
+  }
 
   // Update bounding box subtly if simulation expands
   if (frame.particleCount > 0) {
@@ -2363,7 +2438,7 @@ function applyFrameToViewport(frame, pushSparklines = false) {
     }
   }
 
-  const stats = computeFluidSampleStats(frame, appState.simInit, appState.colorField);
+  const stats = frame.buffer ? computeFluidSampleStats(frame, appState.simInit, appState.colorField) : null;
   if (stats) {
     if (appState.autoScale && !FIELD_META[appState.colorField]?.categorical) {
       let lo = stats.fieldMin;

@@ -32,12 +32,15 @@ function formatMtime(mtime) {
 }
 
 export class VtkhdfPlayer {
-  constructor({ parseBinaryFrame, getMaxParticles, onSessionOpened, onFrameReady, onExitToLive }) {
+  constructor({ parseBinaryFrame, getMaxParticles, onSessionOpened, onFrameReady, onExitToLive, onPreloadFrame, onClearGpuPreload, getGpuPreloadStats }) {
     this.parseBinaryFrame = parseBinaryFrame;
     this.getMaxParticles = getMaxParticles;
     this.onSessionOpened = onSessionOpened;
     this.onFrameReady = onFrameReady;
     this.onExitToLive = onExitToLive;
+    this.onPreloadFrame = onPreloadFrame;
+    this.onClearGpuPreload = onClearGpuPreload;
+    this.getGpuPreloadStats = getGpuPreloadStats;
 
     this.active = false;
     this.session = null; // { sessionId, filename, frameCount, times, simInit, measurementHistory, floatingFrames }
@@ -54,6 +57,11 @@ export class VtkhdfPlayer {
     this.cache = new Map(); // idx -> { frame, bytes }
     this.cacheBytes = 0;
     this.inFlight = new Map(); // `${sessionId}:${idx}` -> Promise<frame>
+
+    // GPU-resident front-loaded frames (lightweight metadata only; particle bytes live in VRAM)
+    this.gpuMeta = new Map(); // idx -> metadata frame object (gpuResident: true)
+    this.preloading = false;
+    this._preloadAbort = null;
 
     // Modal state
     this.modalOpen = false;
@@ -169,6 +177,19 @@ export class VtkhdfPlayer {
       scrubber.addEventListener("input", (e) => {
         this.pause();
         this.seekFrame(Number(e.target.value));
+      });
+    }
+
+    const btnPreload = document.getElementById("btnVtkPreloadGpu");
+    if (btnPreload) {
+      btnPreload.addEventListener("click", () => {
+        if (this.preloading) {
+          this.cancelPreload();
+        } else if (this.gpuMeta.size > 0) {
+          this.clearGpuPreload();
+        } else {
+          this.preloadToGpu();
+        }
       });
     }
 
@@ -452,6 +473,157 @@ export class VtkhdfPlayer {
     this.cache.clear();
     this.cacheBytes = 0;
     this.inFlight.clear();
+    this.clearGpuPreload();
+  }
+
+  cancelPreload() {
+    if (this._preloadAbort) {
+      try { this._preloadAbort.abort(); } catch {}
+      this._preloadAbort = null;
+    }
+    this.preloading = false;
+    this._syncPreloadButton();
+  }
+
+  clearGpuPreload() {
+    this.cancelPreload();
+    this.gpuMeta.clear();
+    if (typeof this.onClearGpuPreload === "function") {
+      this.onClearGpuPreload();
+    }
+    this._syncPreloadButton();
+  }
+
+  _syncPreloadButton() {
+    const btn = document.getElementById("btnVtkPreloadGpu");
+    if (!btn) return;
+    if (!this.active || !this.session) {
+      btn.textContent = "⚡ Preload GPU";
+      btn.classList.remove("active");
+      return;
+    }
+    const total = this.session.frameCount || 0;
+    const loaded = this.gpuMeta.size;
+    const stats = typeof this.getGpuPreloadStats === "function" ? this.getGpuPreloadStats() : null;
+    const bytesStr = stats ? formatBytes(stats.bytes) : "";
+    if (this.preloading) {
+      btn.textContent = `⏳ ${loaded}/${total}`;
+      btn.classList.add("active");
+      btn.title = `Preloading to GPU VRAM (${loaded}/${total}, ${bytesStr}) — click to cancel`;
+    } else if (loaded > 0) {
+      btn.textContent = `⚡ GPU ${loaded}/${total}`;
+      btn.classList.add("active");
+      btn.title = `${loaded}/${total} frames resident in GPU VRAM (${bytesStr}) — click to free VRAM`;
+    } else {
+      btn.textContent = "⚡ Preload GPU";
+      btn.classList.remove("active");
+      btn.title = "Front-load all VTKHDF frames into GPU VRAM for instant zero-copy playback";
+    }
+  }
+
+  async preloadToGpu() {
+    if (!this.active || !this.session || this.preloading) return;
+    if (typeof this.onPreloadFrame !== "function") return;
+    const sid = this.session.sessionId;
+    const total = this.session.frameCount || 0;
+    if (total === 0) return;
+
+    this.clearGpuPreload();
+    this.preloading = true;
+    const ac = new AbortController();
+    this._preloadAbort = ac;
+    this._syncPreloadButton();
+
+    const maxP = typeof this.getMaxParticles === "function" ? (this.getMaxParticles() || 0) : 0;
+    const url = `/api/vtkhdf/stream?id=${encodeURIComponent(sid)}&maxParticles=${maxP}`;
+
+    try {
+      const resp = await fetch(url, { cache: "no-store", signal: ac.signal });
+      if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+
+      let pending = new Uint8Array(0);
+      let frameIdx = 0;
+
+      const appendBytes = (chunk) => {
+        if (pending.byteLength === 0) {
+          pending = chunk;
+          return;
+        }
+        const merged = new Uint8Array(pending.byteLength + chunk.byteLength);
+        merged.set(pending, 0);
+        merged.set(chunk, pending.byteLength);
+        pending = merged;
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!this.active || !this.session || this.session.sessionId !== sid || ac.signal.aborted) {
+          try { reader.cancel(); } catch {}
+          break;
+        }
+        if (value && value.byteLength > 0) {
+          appendBytes(value);
+        }
+
+        while (pending.byteLength >= 4) {
+          const dv = new DataView(pending.buffer, pending.byteOffset, 4);
+          const frameLen = dv.getUint32(0, true);
+          if (pending.byteLength < 4 + frameLen) break;
+
+          const slice = pending.slice(4, 4 + frameLen);
+          pending = pending.subarray(4 + frameLen);
+
+          const frame = this.parseBinaryFrame(slice.buffer);
+          if (frame) {
+            const ok = this.onPreloadFrame(frameIdx, frame);
+            if (!ok) {
+              // Hit GPU VRAM budget; stop preloading and keep frames loaded so far
+              try { reader.cancel(); } catch {}
+              ac.abort();
+              break;
+            }
+            // Store lightweight metadata only; drop ArrayBuffer so JS RAM stays near zero
+            this.gpuMeta.set(frameIdx, {
+              gpuResident: true,
+              vtkFrameIdx: frameIdx,
+              frameIndex: frame.frameIndex,
+              simTime: frame.simTime,
+              dt: frame.dt,
+              particleCount: frame.particleCount,
+              gridCellCount: 0,
+              dimensions: frame.dimensions,
+              bboxMin: frame.bboxMin,
+              bboxMax: frame.bboxMax,
+              maxSpeed: frame.maxSpeed,
+              fieldMask: frame.fieldMask,
+              flags: frame.flags,
+              buffer: null,
+            });
+            // Evict CPU LRU copy of this frame since it is now in VRAM
+            if (this.cache.has(frameIdx)) {
+              this.cacheBytes -= this.cache.get(frameIdx).bytes;
+              this.cache.delete(frameIdx);
+            }
+          }
+          frameIdx++;
+          if (frameIdx % 4 === 0 || frameIdx === total) {
+            this._syncPreloadButton();
+          }
+        }
+      }
+    } catch (err) {
+      if (err && err.name !== "AbortError") {
+        console.warn("VTKHDF GPU preload stopped:", err);
+      }
+    } finally {
+      if (this._preloadAbort === ac) {
+        this._preloadAbort = null;
+      }
+      this.preloading = false;
+      this._syncPreloadButton();
+    }
   }
 
   invalidateForMaxParticles() {
@@ -599,6 +771,19 @@ export class VtkhdfPlayer {
     const clamped = Math.max(0, Math.min(this.session.frameCount - 1, Math.round(idx)));
     const seq = ++this._seekSeq;
     this.currentIdx = clamped;
+
+    // Instant zero-copy fast path when frame is resident in GPU VRAM
+    const gpuFrame = this.gpuMeta.get(clamped);
+    if (gpuFrame) {
+      this.currentFrame = gpuFrame;
+      this._setLoading(false);
+      this._syncTimelineReadout();
+      if (typeof this.onFrameReady === "function") {
+        this.onFrameReady(gpuFrame, clamped, this.session);
+      }
+      return;
+    }
+
     this._setLoading(true);
     this._syncTimelineReadout();
 
@@ -668,6 +853,10 @@ export class VtkhdfPlayer {
       clearTimeout(this._playTimer);
       this._playTimer = null;
     }
+    if (this._rafId) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
     this._syncPlayButton();
   }
 
@@ -697,6 +886,16 @@ export class VtkhdfPlayer {
         return;
       }
     }
+    if (this.speed === "max" && this.gpuMeta.has(nextIdx)) {
+      this._rafId = requestAnimationFrame(() => {
+        this._rafId = null;
+        if (!this.playing || !this.active || !this.session) return;
+        this.seekFrame(nextIdx);
+        this._scheduleNextPlaybackTick();
+      });
+      return;
+    }
+
     const delayMs = this._computeFrameDelayMs(this.currentIdx, nextIdx);
     const t0 = performance.now();
 

@@ -397,6 +397,7 @@
               <option value="max">Max</option>
             </select>
             <input id="sldVtkTimeline" type="range" min="0" max="0" value="0" />
+            <button id="btnVtkPreloadGpu" class="btn btn-back-live" title="Front-load all VTKHDF frames into GPU VRAM for instant zero-copy playback">⚡ Preload GPU</button>
             <span id="vtkLoadSpinner" class="vtk-spinner hidden" title="Fetching frame…"></span>
             <span id="lblVtkTimeline" class="mono timeline-label">Frame 0 / 0</span>
           </div>

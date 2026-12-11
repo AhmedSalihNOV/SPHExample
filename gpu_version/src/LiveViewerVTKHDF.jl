@@ -1302,6 +1302,52 @@ function _handle_vtkhdf_frame!(v::LiveViewer, target::String, sock::TCPSocket)
     return nothing
 end
 
+function _handle_vtkhdf_stream!(v::LiveViewer, target::String, sock::TCPSocket)
+    q = _parse_query(target)
+    sid = get(q, "id", "")
+    maxp_str = get(q, "maxParticles", "0")
+    start_str = get(q, "start", "0")
+    count_str = get(q, "count", "0")
+    isempty(sid) && return _http_json_error(sock, "400 Bad Request", "Missing query parameter `id`")
+
+    sess = lock(v.vtkhdf_lock) do
+        get(v.vtkhdf_sessions, sid, nothing)
+    end
+    sess === nothing && return _http_json_error(sock, "404 Not Found", "Unknown VTKHDF session: $(sid)")
+
+    start_f = max(0, something(tryparse(Int, start_str), 0))
+    req_count = something(tryparse(Int, count_str), 0)
+    end_f = req_count > 0 ? min(sess.frame_count - 1, start_f + req_count - 1) : (sess.frame_count - 1)
+    max_p = max(0, something(tryparse(Int, maxp_str), 0))
+
+    if start_f > end_f || sess.frame_count == 0
+        _http_response(sock, "200 OK", "application/octet-stream", UInt8[])
+        return nothing
+    end
+
+    hdr = "HTTP/1.1 200 OK\r\n" *
+          "Content-Type: application/octet-stream\r\n" *
+          "Cache-Control: no-store\r\n" *
+          "Connection: close\r\n\r\n"
+    write(sock, hdr)
+
+    len_buf = Vector{UInt8}(undef, 4)
+    try
+        for frame0 in start_f:end_f
+            bin = _pack_vtkhdf_frame_binary(sess, frame0, max_p)
+            len_u32 = htol(UInt32(length(bin)))
+            GC.@preserve len_buf begin
+                unsafe_store!(Ptr{UInt32}(pointer(len_buf)), len_u32)
+            end
+            write(sock, len_buf)
+            write(sock, bin)
+        end
+    catch
+        # Client aborted or disconnected mid-stream
+    end
+    return nothing
+end
+
 function _handle_vtkhdf_get_session!(v::LiveViewer, target::String, sock::TCPSocket)
     q = _parse_query(target)
     sid = get(q, "id", "")

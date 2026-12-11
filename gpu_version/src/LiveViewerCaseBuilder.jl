@@ -538,7 +538,13 @@ function build_shape_from_spec(shape_dict::AbstractDict, dims::Int)
         raw_verts = get(shape_dict, "vertices", nothing)
         raw_verts isa AbstractVector || throw(ArgumentError("polygon requires a 'vertices' array"))
         pts = [_parse_point2(v) for v in raw_verts]
-        PD.polygon(pts)
+        raw_holes = get(shape_dict, "holes", nothing)
+        if raw_holes isa AbstractVector && !isempty(raw_holes)
+            hole_rings = [[_parse_point2(v) for v in h] for h in raw_holes if h isa AbstractVector && length(h) >= 3]
+            isempty(hole_rings) ? PD.polygon(pts) : PD.polygon(pts; holes = hole_rings)
+        else
+            PD.polygon(pts)
+        end
     elseif kind == "polyline"
         raw_pts = get(shape_dict, "points", nothing)
         raw_pts isa AbstractVector || throw(ArgumentError("polyline requires a 'points' array"))
@@ -1208,7 +1214,18 @@ function _shape_expr_julia(sd::AbstractDict, dims::Int)::String
     elseif kind == "polygon"
         pts = get(sd, "vertices", Any[])
         pts_str = join([_fmt_pt2(p) for p in pts], ", ")
-        "polygon([$pts_str])"
+        raw_holes = get(sd, "holes", nothing)
+        if raw_holes isa AbstractVector && !isempty(raw_holes)
+            valid_holes = [h for h in raw_holes if h isa AbstractVector && length(h) >= 3]
+            if !isempty(valid_holes)
+                holes_str = join(["[" * join([_fmt_pt2(p) for p in h], ", ") * "]" for h in valid_holes], ", ")
+                "polygon([$pts_str]; holes = [$holes_str])"
+            else
+                "polygon([$pts_str])"
+            end
+        else
+            "polygon([$pts_str])"
+        end
     elseif kind == "polyline"
         pts = get(sd, "points", Any[])
         pts_str = join([_fmt_pt2(p) for p in pts], ", ")
@@ -2704,6 +2721,27 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
             spec = _parse_body_dict(body)
             res = run_builder_case!(v, spec)
             _send_json(sock, "200 OK", res)
+        elseif path_only == "/api/builder/tune" && method == "POST"
+            payload = _parse_body_dict(body)
+            spec = get(payload, "spec", payload)
+            spec isa AbstractDict || throw(ArgumentError("Expected JSON object with 'spec'"))
+            mode_str = _get_str(payload, "mode", "speed")
+            max_sec = clamp(_get_f64(payload, "maxSeconds", 10.0), 2.0, 15.0)
+            objs = _build_simulation_objects(spec)
+            root = _sph_root()
+            tune_res = root.TunerModule.auto_tune(
+                objs.sim_geometries,
+                objs.sim_meta,
+                objs.sim_constants,
+                objs.sim_kernel,
+                objs.sim_visc,
+                objs.sim_dd,
+                objs.sim_ts;
+                mode = mode_str,
+                max_seconds = max_sec,
+                SimMotion = objs.sim_motion,
+            )
+            _send_json(sock, "200 OK", root.TunerModule.tune_result_to_dict(tune_res))
         else
             _send_json(sock, "404 Not Found", Dict{String, Any}(
                 "error" => "Unknown builder route: $(method) $(path_only)",

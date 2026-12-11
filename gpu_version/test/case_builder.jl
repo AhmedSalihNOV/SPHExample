@@ -119,6 +119,26 @@ end
             "kind" => "polygon", "vertices" => Any[[0, 0], [1, 1], [1, 0], [0, 1]],
         ), 2)
         @test_throws ArgumentError CB.build_shape_from_spec(Dict("kind" => "unknown_shape"), 2)
+
+        # Polygon with cut-out hole: fewer discretized particles than solid polygon & valid Julia script export
+        solid_poly = Dict(
+            "id" => "p_solid", "name" => "Solid", "type" => "Fluid", "groupMarker" => 1,
+            "kind" => "polygon",
+            "vertices" => Any[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        )
+        hole_poly = Dict(
+            "id" => "p_hole", "name" => "WithHole", "type" => "Fluid", "groupMarker" => 1,
+            "kind" => "polygon",
+            "vertices" => Any[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            "holes" => Any[Any[[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]],
+        )
+        sh_hole = CB.build_shape_from_spec(hole_poly, 2)
+        @test sh_hole isa SPHExampleGPU.PolygonDrawing.PolyArea
+        d_solid = CB.discretize_builder_case(Dict("dimensions" => 2, "dx" => 0.05, "shapes" => Any[solid_poly]))
+        d_hole  = CB.discretize_builder_case(Dict("dimensions" => 2, "dx" => 0.05, "shapes" => Any[hole_poly]))
+        @test d_hole["totalParticles"] < d_solid["totalParticles"]
+        script_hole = CB.generate_case_script(Dict("dimensions" => 2, "dx" => 0.05, "shapes" => Any[hole_poly]))
+        @test occursin("holes = [", script_hole)
     end
 
     @testset "Starter Templates Discretization & mDBC Ghosts" begin

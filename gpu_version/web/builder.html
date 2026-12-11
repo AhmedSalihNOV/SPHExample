@@ -34,6 +34,9 @@
         <button id="btnDiscretize" class="btn btn-accent" title="Run exact Julia particle discretization">
           <span>◎ Discretize</span>
         </button>
+        <button id="btnAutoTune" class="btn" title="Auto-tune GPU &amp; solver parameters for Speed or Precision (≤ 10s)">
+          <span>⚡ Auto-Tune</span>
+        </button>
         <button id="btnExportJl" class="btn" title="Generate runnable Julia validation-case script">
           <span>&lt;/&gt; Export .jl</span>
         </button>
@@ -83,7 +86,40 @@
               <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><line x1="12" y1="3" x2="12" y2="7"/><line x1="12" y1="17" x2="12" y2="21"/><line x1="3" y1="12" x2="7" y2="12"/><line x1="17" y1="12" x2="21" y2="12"/></svg>
               <span>Probe</span>
             </button>
+            <button class="tool-btn" data-tool="regular_polygon" title="Click center and drag regular polygon (G)">
+              <span class="tool-kbd">G</span>
+              <svg viewBox="0 0 24 24"><polygon points="12,3 20,7.5 20,16.5 12,21 4,16.5 4,7.5"/></svg>
+              <span>RegPoly</span>
+            </button>
+            <button class="tool-btn" data-tool="arc" title="Click center and drag curved arc wall (A)">
+              <span class="tool-kbd">A</span>
+              <svg viewBox="0 0 24 24"><path d="M5 18 A 10 10 0 0 1 19 6"/></svg>
+              <span>Arc Wall</span>
+            </button>
+            <button class="tool-btn" data-tool="fillet" title="Click a corner vertex (or rectangle) to round/fillet it (L)">
+              <span class="tool-kbd">L</span>
+              <svg viewBox="0 0 24 24"><path d="M5 19 L5 11 A6 6 0 0 1 11 5 L19 5"/></svg>
+              <span>Fillet</span>
+            </button>
+            <button class="tool-btn" data-tool="chamfer" title="Click a corner vertex (or rectangle) to bevel/chamfer it (K)">
+              <span class="tool-kbd">K</span>
+              <svg viewBox="0 0 24 24"><path d="M5 19 L5 11 L11 5 L19 5"/></svg>
+              <span>Chamfer</span>
+            </button>
+            <button class="tool-btn" data-tool="cutout" title="Click-drag a hole/cut-out inside an existing shape (X)">
+              <span class="tool-kbd">X</span>
+              <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="1"/><rect x="8" y="8" width="8" height="8" stroke-dasharray="2 1.5"/></svg>
+              <span>Cut-Out</span>
+            </button>
+            <button class="tool-btn" data-tool="measure" title="Click-drag ruler to measure distance &amp; angle (D)">
+              <span class="tool-kbd">D</span>
+              <svg viewBox="0 0 24 24"><line x1="4" y1="19" x2="20" y2="5"/><line x1="4" y1="15" x2="4" y2="19"/><line x1="4" y1="19" x2="8" y2="19"/><line x1="16" y1="5" x2="20" y2="5"/><line x1="20" y1="5" x2="20" y2="9"/></svg>
+              <span>Measure</span>
+            </button>
           </div>
+
+          <!-- Contextual Tool Options -->
+          <div id="toolOptionsBar" class="tool-options hidden"></div>
 
           <!-- New Shape Defaults -->
           <div class="draw-defaults">
@@ -162,6 +198,10 @@
               <label class="check-row"><input id="chkShowGhosts" type="checkbox" checked /><span>mDBC Ghosts</span></label>
               <label class="check-row"><input id="chkShowProbes" type="checkbox" checked /><span>Probes</span></label>
             </div>
+            <label class="check-row" title="Draw shape geometry prominently on top of dimmed particles">
+              <input id="chkHighlightShapes" type="checkbox" />
+              <span>Highlight shapes over particles</span>
+            </label>
             <label class="slider-row">
               <div class="slider-top"><span>Particle dot size</span><span id="lblDotSize" class="mono">3.0 px</span></div>
               <input id="sldDotSize" type="range" min="1.5" max="8" step="0.5" value="3" />

@@ -322,6 +322,29 @@ html, body {
   margin-bottom: 7px;
 }
 
+.tool-options {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  padding: 6px 7px;
+  margin-bottom: 7px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.geom-ops-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+  margin-top: 5px;
+}
+
+.geom-ops-grid .btn-mini {
+  width: 100%;
+  text-align: center;
+}
+
 .tool-btn {
   display: flex;
   flex-direction: column;

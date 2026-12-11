@@ -8,10 +8,10 @@
   const RULER_BOTTOM = 24;
 
   const TYPE_COLORS = {
-    Fixed:    { fill: "rgba(148, 163, 184, 0.24)", stroke: "#94a3b8", dot: "#94a3b8", code: 2 },
-    Fluid:    { fill: "rgba(56, 189, 248, 0.22)",  stroke: "#38bdf8", dot: "#38bdf8", code: 1 },
-    Moving:   { fill: "rgba(245, 158, 11, 0.24)",  stroke: "#f59e0b", dot: "#f59e0b", code: 3 },
-    Floating: { fill: "rgba(244, 63, 94, 0.25)",   stroke: "#f43f5e", dot: "#f43f5e", code: 4 },
+    Fixed:    { fill: "rgba(148, 163, 184, 0.24)", highlightFill: "rgba(148, 163, 184, 0.46)", stroke: "#94a3b8", dot: "#94a3b8", code: 2 },
+    Fluid:    { fill: "rgba(56, 189, 248, 0.22)",  highlightFill: "rgba(56, 189, 248, 0.44)",  stroke: "#38bdf8", dot: "#38bdf8", code: 1 },
+    Moving:   { fill: "rgba(245, 158, 11, 0.24)",  highlightFill: "rgba(245, 158, 11, 0.48)",  stroke: "#f59e0b", dot: "#f59e0b", code: 3 },
+    Floating: { fill: "rgba(244, 63, 94, 0.25)",   highlightFill: "rgba(244, 63, 94, 0.48)",   stroke: "#f43f5e", dot: "#f43f5e", code: 4 },
   };
   const TYPE_CODE_TO_COLOR = {
     1: "#38bdf8", // Fluid
@@ -102,6 +102,7 @@
     showParticles: true,
     showGhosts: true,
     showProbes: true,
+    highlightShapes: false,
     dotSize: 3.0,
 
     // Interactive drawing / dragging
@@ -113,6 +114,16 @@
     cursorWorld: { x: 0, y: 0 },
     cursorSnapped: { x: 0, y: 0 },
     cursorInCanvas: false,
+
+    // CAD drawing tool options
+    filletRadius: 0.08,
+    filletSegments: 8,
+    chamferDist: 0.08,
+    cutoutKind: "rect", // "rect" | "circle"
+    regPolySides: 6,
+    arcSweepDeg: 90,
+    arcSegments: 24,
+    measureLine: null, // { x0, y0, x1, y1 } | null
 
     // Undo/Redo history
     undoStack: [],
@@ -491,7 +502,14 @@
     }
     if (s.kind === "polygon") {
       const verts = Array.isArray(s.vertices) ? s.vertices : [];
-      return verts.length >= 2 ? [verts] : [];
+      if (verts.length < 2) return [];
+      const rings = [verts];
+      if (Array.isArray(s.holes)) {
+        for (const h of s.holes) {
+          if (Array.isArray(h) && h.length >= 3) rings.push(h);
+        }
+      }
+      return rings;
     }
     if (s.kind === "polyline") {
       return computePolylineWallRings(s.points || [], Number(s.thickness) || 0.04, s.side || "right", Boolean(s.closed));
@@ -693,9 +711,308 @@
       s.cy = roundCoord(s.cy + dy);
     } else if (s.kind === "polygon") {
       s.vertices = s.vertices.map(([x, y]) => [roundCoord(x + dx), roundCoord(y + dy)]);
+      if (Array.isArray(s.holes)) {
+        s.holes = s.holes.map((h) => h.map(([x, y]) => [roundCoord(x + dx), roundCoord(y + dy)]));
+      }
     } else if (s.kind === "polyline") {
       s.points = s.points.map(([x, y]) => [roundCoord(x + dx), roundCoord(y + dy)]);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // CAD Geometry Operations (Fillet, Chamfer, Cut-Out Holes, Mirror, Rotate, Offset)
+  // ---------------------------------------------------------------------------
+  function convertShapeToPolygon(s) {
+    if (s.kind === "polygon") return s;
+    const rings = shapePreviewRings(s);
+    if (!rings.length || rings[0].length < 3) return null;
+    s.kind = "polygon";
+    s.vertices = rings[0].map(([x, y]) => [roundCoord(x), roundCoord(y)]);
+    delete s.x; delete s.y; delete s.width; delete s.height; delete s.centered;
+    delete s.cx; delete s.cy; delete s.radius; delete s.sides; delete s.n; delete s.segments; delete s.angle;
+    return s;
+  }
+
+  function filletPoints(pts, indices, radius, segments, closed) {
+    const n = pts.length;
+    if (n < 3 || radius <= 1e-9) return pts.map((p) => [p[0], p[1]]);
+    const idxSet = new Set(indices);
+    const segs = Math.max(2, Math.min(32, Math.round(segments) || 8));
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const isCorner = closed || (i > 0 && i < n - 1);
+      if (!isCorner || !idxSet.has(i)) {
+        out.push([roundCoord(pts[i][0]), roundCoord(pts[i][1])]);
+        continue;
+      }
+      const pPrev = pts[(i - 1 + n) % n];
+      const pCurr = pts[i];
+      const pNext = pts[(i + 1) % n];
+      const v1x = pPrev[0] - pCurr[0], v1y = pPrev[1] - pCurr[1];
+      const v2x = pNext[0] - pCurr[0], v2y = pNext[1] - pCurr[1];
+      const l1 = Math.hypot(v1x, v1y), l2 = Math.hypot(v2x, v2y);
+      if (l1 < 1e-9 || l2 < 1e-9) {
+        out.push([roundCoord(pCurr[0]), roundCoord(pCurr[1])]);
+        continue;
+      }
+      const u1x = v1x / l1, u1y = v1y / l1;
+      const u2x = v2x / l2, u2y = v2y / l2;
+      const dot = Math.max(-1, Math.min(1, u1x * u2x + u1y * u2y));
+      const angle = Math.acos(dot);
+      if (angle < 1e-3 || Math.PI - angle < 1e-3) {
+        out.push([roundCoord(pCurr[0]), roundCoord(pCurr[1])]);
+        continue;
+      }
+      const half = angle * 0.5;
+      const tanHalf = Math.tan(half);
+      const maxT = 0.45 * Math.min(l1, l2);
+      const t = Math.min(radius / tanHalf, maxT);
+      const rEff = t * tanHalf;
+      const t1x = pCurr[0] + u1x * t, t1y = pCurr[1] + u1y * t;
+      const t2x = pCurr[0] + u2x * t, t2y = pCurr[1] + u2y * t;
+      // Bisector direction
+      let bx = u1x + u2x, by = u1y + u2y;
+      const bl = Math.hypot(bx, by);
+      if (bl < 1e-9) {
+        out.push([roundCoord(pCurr[0]), roundCoord(pCurr[1])]);
+        continue;
+      }
+      bx /= bl; by /= bl;
+      const centerDist = rEff / Math.sin(half);
+      const cx = pCurr[0] + bx * centerDist;
+      const cy = pCurr[1] + by * centerDist;
+      const a1 = Math.atan2(t1y - cy, t1x - cx);
+      const a2 = Math.atan2(t2y - cy, t2x - cx);
+      let da = a2 - a1;
+      while (da > Math.PI) da -= 2 * Math.PI;
+      while (da < -Math.PI) da += 2 * Math.PI;
+      for (let k = 0; k <= segs; k++) {
+        const a = a1 + (da * k) / segs;
+        out.push([roundCoord(cx + rEff * Math.cos(a)), roundCoord(cy + rEff * Math.sin(a))]);
+      }
+    }
+    return out;
+  }
+
+  function chamferPoints(pts, indices, dist, closed) {
+    const n = pts.length;
+    if (n < 3 || dist <= 1e-9) return pts.map((p) => [p[0], p[1]]);
+    const idxSet = new Set(indices);
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const isCorner = closed || (i > 0 && i < n - 1);
+      if (!isCorner || !idxSet.has(i)) {
+        out.push([roundCoord(pts[i][0]), roundCoord(pts[i][1])]);
+        continue;
+      }
+      const pPrev = pts[(i - 1 + n) % n];
+      const pCurr = pts[i];
+      const pNext = pts[(i + 1) % n];
+      const v1x = pPrev[0] - pCurr[0], v1y = pPrev[1] - pCurr[1];
+      const v2x = pNext[0] - pCurr[0], v2y = pNext[1] - pCurr[1];
+      const l1 = Math.hypot(v1x, v1y), l2 = Math.hypot(v2x, v2y);
+      if (l1 < 1e-9 || l2 < 1e-9) {
+        out.push([roundCoord(pCurr[0]), roundCoord(pCurr[1])]);
+        continue;
+      }
+      const d = Math.min(dist, 0.45 * Math.min(l1, l2));
+      out.push([roundCoord(pCurr[0] + (v1x / l1) * d), roundCoord(pCurr[1] + (v1y / l1) * d)]);
+      out.push([roundCoord(pCurr[0] + (v2x / l2) * d), roundCoord(pCurr[1] + (v2y / l2) * d)]);
+    }
+    return out;
+  }
+
+  function applyCornerOpToShape(s, indices, opKind) {
+    if (s.kind === "rectangle" || s.kind === "regular_polygon") {
+      convertShapeToPolygon(s);
+    }
+    if (s.kind === "polygon") {
+      const idxs = indices === "all" ? s.vertices.map((_, i) => i) : indices;
+      s.vertices = opKind === "fillet"
+        ? filletPoints(s.vertices, idxs, state.filletRadius, state.filletSegments, true)
+        : chamferPoints(s.vertices, idxs, state.chamferDist, true);
+      return true;
+    }
+    if (s.kind === "polyline") {
+      const closed = Boolean(s.closed);
+      const idxs = indices === "all" ? s.points.map((_, i) => i) : indices;
+      s.points = opKind === "fillet"
+        ? filletPoints(s.points, idxs, state.filletRadius, state.filletSegments, closed)
+        : chamferPoints(s.points, idxs, state.chamferDist, closed);
+      return true;
+    }
+    return false;
+  }
+
+  function applyCornerOpAtPoint(sx, sy, wx, wy, opKind) {
+    // 1. Check nearest vertex of any polygon, polyline, rectangle, or regular_polygon within 14px
+    let best = null;
+    for (let si = state.spec.shapes.length - 1; si >= 0; si--) {
+      const s = state.spec.shapes[si];
+      let pts = null;
+      let closed = true;
+      if (s.kind === "polygon") pts = s.vertices;
+      else if (s.kind === "polyline") { pts = s.points; closed = Boolean(s.closed); }
+      else if (s.kind === "rectangle" || s.kind === "regular_polygon") {
+        const rings = shapePreviewRings(s);
+        if (rings.length) pts = rings[0];
+      }
+      if (!pts || pts.length < 3) continue;
+      for (let i = 0; i < pts.length; i++) {
+        if (!closed && (i === 0 || i === pts.length - 1)) continue;
+        const p = worldToScreen(pts[i][0], pts[i][1]);
+        const d = Math.hypot(sx - p.x, sy - p.y);
+        if (d <= 16 && (!best || d < best.dist)) {
+          best = { shape: s, idx: i, dist: d };
+        }
+      }
+    }
+    if (best) {
+      pushUndo();
+      applyCornerOpToShape(best.shape, [best.idx], opKind);
+      state.selection = { kind: "shape", id: best.shape.id };
+      refreshAfterGeometryEdit();
+      showToast(`${opKind === "fillet" ? "Filleted" : "Chamfered"} corner #${best.idx + 1} of <b>${escapeHtml(best.shape.name)}</b>.`, "ok", 2200);
+      return true;
+    }
+    // 2. If clicked inside a rectangle/polygon/regular_polygon, fillet/chamfer all its corners
+    const hit = hitTestShape(wx, wy);
+    if (hit && (hit.kind === "rectangle" || hit.kind === "polygon" || hit.kind === "regular_polygon")) {
+      pushUndo();
+      applyCornerOpToShape(hit, "all", opKind);
+      state.selection = { kind: "shape", id: hit.id };
+      refreshAfterGeometryEdit();
+      showToast(`${opKind === "fillet" ? "Filleted" : "Chamfered"} all corners of <b>${escapeHtml(hit.name)}</b>.`, "ok", 2200);
+      return true;
+    }
+    showToast(`Click a corner vertex (or inside a rectangle/polygon) to ${opKind}.`, "info", 2400);
+    return false;
+  }
+
+  function addHoleToShape(targetShape, holeRing) {
+    if (!targetShape || !Array.isArray(holeRing) || holeRing.length < 3) return false;
+    if (targetShape.kind === "polyline") {
+      showToast("Cut-outs cannot be punched into a Polyline Wall (use a Rectangle, Circle, or Polygon).", "warn", 3200);
+      return false;
+    }
+    const rings = shapePreviewRings(targetShape);
+    if (!rings.length) return false;
+    const outer = rings[0];
+    for (const pt of holeRing) {
+      if (!pointInRing(pt[0], pt[1], outer)) {
+        showToast("Cut-out must lie completely inside the target shape.", "warn", 3200);
+        return false;
+      }
+    }
+    pushUndo();
+    if (targetShape.kind !== "polygon") convertShapeToPolygon(targetShape);
+    if (!Array.isArray(targetShape.holes)) targetShape.holes = [];
+    targetShape.holes.push(holeRing.map(([x, y]) => [roundCoord(x), roundCoord(y)]));
+    state.selection = { kind: "shape", id: targetShape.id };
+    refreshAfterGeometryEdit();
+    showToast(`Added cut-out hole #${targetShape.holes.length} to <b>${escapeHtml(targetShape.name)}</b>.`, "ok", 2400);
+    return true;
+  }
+
+  function shapeBBoxCenter(s) {
+    const rings = shapePreviewRings(s);
+    if (!rings.length || !rings[0].length) return [0, 0];
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const [x, y] of rings[0]) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    return [0.5 * (minX + maxX), 0.5 * (minY + maxY)];
+  }
+
+  function mirrorShape(s, axis) {
+    const [cx, cy] = shapeBBoxCenter(s);
+    const flipPt = ([x, y]) => axis === "x"
+      ? [roundCoord(2 * cx - x), roundCoord(y)]
+      : [roundCoord(x), roundCoord(2 * cy - y)];
+    pushUndo();
+    if (s.kind === "rectangle") {
+      s.angle = roundCoord(-(Number(s.angle) || 0));
+    } else if (s.kind === "regular_polygon") {
+      s.angle = roundCoord(-(Number(s.angle) || 0));
+    } else if (s.kind === "polygon") {
+      s.vertices = s.vertices.map(flipPt).reverse();
+      if (Array.isArray(s.holes)) {
+        s.holes = s.holes.map((h) => h.map(flipPt).reverse());
+      }
+    } else if (s.kind === "polyline") {
+      s.points = s.points.map(flipPt);
+      if (s.side === "left") s.side = "right";
+      else if (s.side === "right") s.side = "left";
+    }
+    refreshAfterGeometryEdit();
+  }
+
+  function rotateShape(s, deg) {
+    const rad = (deg * Math.PI) / 180;
+    const [cx, cy] = shapeBBoxCenter(s);
+    const c = Math.cos(rad), sn = Math.sin(rad);
+    const rotPt = ([x, y]) => [
+      roundCoord(cx + c * (x - cx) - sn * (y - cy)),
+      roundCoord(cy + sn * (x - cx) + c * (y - cy)),
+    ];
+    pushUndo();
+    if (s.kind === "rectangle") {
+      s.angle = roundCoord((Number(s.angle) || 0) + rad);
+    } else if (s.kind === "regular_polygon") {
+      s.angle = roundCoord((Number(s.angle) || 0) + rad);
+    } else if (s.kind === "polygon") {
+      s.vertices = s.vertices.map(rotPt);
+      if (Array.isArray(s.holes)) {
+        s.holes = s.holes.map((h) => h.map(rotPt));
+      }
+    } else if (s.kind === "polyline") {
+      s.points = s.points.map(rotPt);
+    }
+    refreshAfterGeometryEdit();
+  }
+
+  function offsetShape(s, dist) {
+    if (Math.abs(dist) < 1e-9) return;
+    pushUndo();
+    if (s.kind === "rectangle") {
+      const nw = Number(s.width) + 2 * dist;
+      const nh = Number(s.height) + 2 * dist;
+      if (nw > 1e-4 && nh > 1e-4) {
+        if (!s.centered) {
+          s.x = roundCoord(Number(s.x) - dist);
+          s.y = roundCoord(Number(s.y) - dist);
+        }
+        s.width = roundCoord(nw);
+        s.height = roundCoord(nh);
+      }
+    } else if (s.kind === "circle" || s.kind === "regular_polygon") {
+      const nr = Number(s.radius) + dist;
+      if (nr > 1e-4) s.radius = roundCoord(nr);
+    } else if (s.kind === "polygon") {
+      const area = signedArea2D(s.vertices);
+      const signedDist = area >= 0 ? -dist : dist;
+      const next = offsetPathJS(s.vertices, signedDist, true);
+      if (next.length >= 3) s.vertices = next.map(([x, y]) => [roundCoord(x), roundCoord(y)]);
+    } else if (s.kind === "polyline") {
+      const nt = Number(s.thickness) + dist;
+      if (nt > 1e-4) s.thickness = roundCoord(nt);
+    }
+    refreshAfterGeometryEdit();
+  }
+
+  function duplicateShape(s) {
+    pushUndo();
+    const clone = deepClone(s);
+    clone.id = makeId(clone.kind);
+    clone.name = `${s.name}_copy`;
+    const step = Math.max(2 * (Number(state.spec.dx) || 0.02), 0.04);
+    translateShape(clone, step, step);
+    state.spec.shapes.push(clone);
+    state.selection = { kind: "shape", id: clone.id };
+    refreshAfterGeometryEdit();
   }
 
   // ---------------------------------------------------------------------------
@@ -819,17 +1136,33 @@
     ctx.lineTo(Math.round(orig.x) + 0.5, plotH);
     ctx.stroke();
 
-    // 2. Shape Outlines & Translucent Fills
-    if (state.showOutlines) {
-      for (const s of state.spec.shapes) {
-        const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
-        drawShape(s, isSel);
+    // 2 & 3. Shape Outlines & Exact Julia Discretized Particles Overlay
+    const drawAllShapes = () => {
+      if (state.showOutlines || state.highlightShapes) {
+        for (const s of state.spec.shapes) {
+          const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
+          drawShape(s, isSel);
+        }
       }
-    }
-
-    // 3. Exact Julia Discretized Particles Overlay
-    if (state.showParticles && state.discretization && state.discretization.particles) {
-      drawDiscretizedParticles(state.discretization.particles);
+    };
+    const drawAllParticles = () => {
+      if (state.showParticles && state.discretization && state.discretization.particles) {
+        if (state.highlightShapes) {
+          ctx.save();
+          ctx.globalAlpha = 0.22;
+          drawDiscretizedParticles(state.discretization.particles);
+          ctx.restore();
+        } else {
+          drawDiscretizedParticles(state.discretization.particles);
+        }
+      }
+    };
+    if (state.highlightShapes) {
+      drawAllParticles();
+      drawAllShapes();
+    } else {
+      drawAllShapes();
+      drawAllParticles();
     }
 
     // 4. mDBC Ghost Points & Normal Vectors
@@ -890,14 +1223,19 @@
       }
       ctx.closePath();
     }
-    ctx.fillStyle = style.fill;
+    ctx.fillStyle = state.highlightShapes ? style.highlightFill : style.fill;
     ctx.fill("evenodd");
     ctx.strokeStyle = isSel ? "#ffffff" : style.stroke;
-    ctx.lineWidth = isSel ? 2.2 : 1.4;
+    ctx.lineWidth = state.highlightShapes ? (isSel ? 2.8 : 2.0) : (isSel ? 2.2 : 1.4);
+    if (state.highlightShapes) {
+      ctx.shadowColor = isSel ? "#ffffff" : style.stroke;
+      ctx.shadowBlur = isSel ? 10 : 4;
+    }
     if (s.type === "Moving") ctx.setLineDash([6, 4]);
     else if (s.type === "Floating") ctx.setLineDash([4, 3]);
     ctx.stroke();
     ctx.setLineDash([]);
+    ctx.shadowBlur = 0;
 
     // Draw polyline spine subtly when selected
     if (isSel && s.kind === "polyline" && Array.isArray(s.points) && s.points.length >= 2) {
@@ -1128,28 +1466,82 @@
   }
 
   function drawDraftOverlay() {
+    // Highlight clickable corner vertices when Fillet or Chamfer tool is active
+    if (state.tool === "fillet" || state.tool === "chamfer") {
+      ctx.save();
+      for (const s of state.spec.shapes) {
+        let pts = null;
+        let closed = true;
+        if (s.kind === "polygon") pts = s.vertices;
+        else if (s.kind === "polyline") { pts = s.points; closed = Boolean(s.closed); }
+        else if (s.kind === "rectangle" || s.kind === "regular_polygon") {
+          const rings = shapePreviewRings(s);
+          if (rings.length) pts = rings[0];
+        }
+        if (!pts || pts.length < 3) continue;
+        for (let i = 0; i < pts.length; i++) {
+          if (!closed && (i === 0 || i === pts.length - 1)) continue;
+          const vp = worldToScreen(pts[i][0], pts[i][1]);
+          ctx.fillStyle = state.tool === "fillet" ? "rgba(56, 189, 248, 0.9)" : "rgba(245, 158, 11, 0.9)";
+          ctx.strokeStyle = "#0b1120";
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(vp.x, vp.y, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Draw persistent measure ruler if present
+    if (state.measureLine && (!state.draft || state.draft.kind !== "measure")) {
+      const m = state.measureLine;
+      const a = worldToScreen(m.x0, m.y0);
+      const b = worldToScreen(m.x1, m.y1);
+      const dx = m.x1 - m.x0, dy = m.y1 - m.y0;
+      const dist = Math.hypot(dx, dy);
+      const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+      ctx.save();
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = "#facc15";
+      ctx.beginPath(); ctx.arc(a.x, a.y, 4, 0, Math.PI * 2); ctx.fill();
+      ctx.beginPath(); ctx.arc(b.x, b.y, 4, 0, Math.PI * 2); ctx.fill();
+      drawCallout((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 18,
+        `L=${dist.toFixed(4)}m  Δx=${dx.toFixed(3)}  Δy=${dy.toFixed(3)}  ${deg.toFixed(1)}°`);
+      ctx.restore();
+    }
+
     const d = state.draft;
     if (!d) return;
     ctx.save();
-    if (d.kind === "rectangle") {
+    if (d.kind === "rectangle" || (d.kind === "cutout" && d.cutoutKind === "rect")) {
       const x0 = Math.min(d.x0, d.x1), y0 = Math.min(d.y0, d.y1);
       const w = Math.abs(d.x1 - d.x0), h = Math.abs(d.y1 - d.y0);
       const a = worldToScreen(x0, y0 + h);
       const b = worldToScreen(x0 + w, y0);
-      ctx.fillStyle = "rgba(56, 189, 248, 0.18)";
-      ctx.strokeStyle = "#38bdf8";
+      const isCut = d.kind === "cutout";
+      ctx.fillStyle = isCut ? "rgba(244, 63, 94, 0.22)" : "rgba(56, 189, 248, 0.18)";
+      ctx.strokeStyle = isCut ? "#f43f5e" : "#38bdf8";
       ctx.lineWidth = 1.8;
       ctx.setLineDash([5, 4]);
       ctx.fillRect(a.x, a.y, b.x - a.x, b.y - a.y);
       ctx.strokeRect(a.x, a.y, b.x - a.x, b.y - a.y);
       ctx.setLineDash([]);
-      drawCallout((a.x + b.x) * 0.5, a.y - 16, `${w.toFixed(3)} × ${h.toFixed(3)} m`);
-    } else if (d.kind === "circle") {
+      drawCallout((a.x + b.x) * 0.5, a.y - 16, `${isCut ? "Cut-Out " : ""}${w.toFixed(3)} × ${h.toFixed(3)} m`);
+    } else if (d.kind === "circle" || (d.kind === "cutout" && d.cutoutKind === "circle")) {
       const r = Math.hypot(d.x1 - d.cx, d.y1 - d.cy);
       const c = worldToScreen(d.cx, d.cy);
       const rp = r * state.cam.scale;
-      ctx.fillStyle = "rgba(56, 189, 248, 0.18)";
-      ctx.strokeStyle = "#38bdf8";
+      const isCut = d.kind === "cutout";
+      ctx.fillStyle = isCut ? "rgba(244, 63, 94, 0.22)" : "rgba(56, 189, 248, 0.18)";
+      ctx.strokeStyle = isCut ? "#f43f5e" : "#38bdf8";
       ctx.lineWidth = 1.8;
       ctx.setLineDash([5, 4]);
       ctx.beginPath();
@@ -1161,7 +1553,76 @@
       ctx.moveTo(c.x, c.y); ctx.lineTo(edge.x, edge.y);
       ctx.stroke();
       ctx.setLineDash([]);
-      drawCallout((c.x + edge.x) * 0.5, (c.y + edge.y) * 0.5 - 16, `r = ${r.toFixed(3)} m`);
+      drawCallout((c.x + edge.x) * 0.5, (c.y + edge.y) * 0.5 - 16, `${isCut ? "Cut-Out " : ""}r = ${r.toFixed(3)} m`);
+    } else if (d.kind === "regular_polygon") {
+      const r = Math.hypot(d.x1 - d.cx, d.y1 - d.cy);
+      const ang0 = Math.atan2(d.y1 - d.cy, d.x1 - d.cx);
+      const sides = Math.max(3, Math.round(state.regPolySides) || 6);
+      ctx.beginPath();
+      for (let i = 0; i < sides; i++) {
+        const a = ang0 + (2 * Math.PI * i) / sides;
+        const p = worldToScreen(d.cx + r * Math.cos(a), d.cy + r * Math.sin(a));
+        if (i === 0) ctx.moveTo(p.x, p.y); else ctx.lineTo(p.x, p.y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = "rgba(56, 189, 248, 0.18)";
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([5, 4]);
+      ctx.fill();
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const c = worldToScreen(d.cx, d.cy);
+      drawCallout(c.x, c.y - 16, `${sides}-gon r = ${r.toFixed(3)} m`);
+    } else if (d.kind === "arc") {
+      const r = Math.hypot(d.x1 - d.cx, d.y1 - d.cy);
+      const ang0 = Math.atan2(d.y1 - d.cy, d.x1 - d.cx);
+      const sweep = ((Number(state.arcSweepDeg) || 90) * Math.PI) / 180;
+      const segs = Math.max(4, Math.round(state.arcSegments) || 24);
+      const pts = [];
+      for (let i = 0; i <= segs; i++) {
+        const a = ang0 + (sweep * i) / segs;
+        pts.push([d.cx + r * Math.cos(a), d.cy + r * Math.sin(a)]);
+      }
+      if (pts.length >= 2 && r > 1e-6) {
+        const thick = 3 * (Number(state.spec.dx) || 0.02);
+        const side = $("selDrawWallSide").value || "right";
+        const rings = computePolylineWallRings(pts, thick, side, false);
+        if (rings.length) {
+          ctx.beginPath();
+          const p0 = worldToScreen(rings[0][0][0], rings[0][0][1]);
+          ctx.moveTo(p0.x, p0.y);
+          for (let i = 1; i < rings[0].length; i++) {
+            const p = worldToScreen(rings[0][i][0], rings[0][i][1]);
+            ctx.lineTo(p.x, p.y);
+          }
+          ctx.closePath();
+          ctx.fillStyle = "rgba(148, 163, 184, 0.28)";
+          ctx.fill();
+          ctx.strokeStyle = "#38bdf8";
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 4]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+      const c = worldToScreen(d.cx, d.cy);
+      drawCallout(c.x, c.y - 16, `Arc r=${r.toFixed(3)}m, ${state.arcSweepDeg}°`);
+    } else if (d.kind === "measure") {
+      const a = worldToScreen(d.x0, d.y0);
+      const b = worldToScreen(d.x1, d.y1);
+      const dx = d.x1 - d.x0, dy = d.y1 - d.y0;
+      const dist = Math.hypot(dx, dy);
+      const deg = (Math.atan2(dy, dx) * 180) / Math.PI;
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      drawCallout((a.x + b.x) * 0.5, (a.y + b.y) * 0.5 - 18,
+        `L=${dist.toFixed(4)}m  Δx=${dx.toFixed(3)}  Δy=${dy.toFixed(3)}  ${deg.toFixed(1)}°`);
     } else if (d.kind === "polygon" || d.kind === "polyline") {
       const pts = d.points.concat([[state.cursorSnapped.x, state.cursorSnapped.y]]);
       if (d.kind === "polyline" && pts.length >= 2) {
@@ -1451,6 +1912,10 @@
           if (!(pMax > pMin)) { pMin = 0; pMax = 1; }
         }
         const r = Math.max(1.2, state.dotSize * 0.72);
+        if (state.highlightShapes) {
+          ctx.save();
+          ctx.globalAlpha = 0.22;
+        }
         for (let i = 0; i < n; i++) {
           const sp = elevWorldToScreen(pane, axisH, hs[i], zs[i]);
           if (sp.x < pane.x + RULER_LEFT - r || sp.x > pane.x + pane.w + r || sp.y < pane.y - r || sp.y > pane.y + plotH + r) continue;
@@ -1461,19 +1926,22 @@
           ctx.fillStyle = col;
           ctx.fillRect(sp.x - r * 0.5, sp.y - r * 0.5, r, r);
         }
+        if (state.highlightShapes) {
+          ctx.restore();
+        }
       }
     }
 
     // Shape Z-boxes
-    if (state.showOutlines) {
+    if (state.showOutlines || state.highlightShapes) {
       for (const s of state.spec.shapes) {
         const r = elevShapeRect(pane, axisH, s);
         const pal = TYPE_COLORS[s.type] || TYPE_COLORS.Fluid;
         const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
-        ctx.fillStyle = pal.fill;
+        ctx.fillStyle = state.highlightShapes ? pal.highlightFill : pal.fill;
         ctx.fillRect(r.x, r.y, r.w, r.h);
         ctx.strokeStyle = isSel ? "#ffffff" : pal.stroke;
-        ctx.lineWidth = isSel ? 2.2 : 1.4;
+        ctx.lineWidth = state.highlightShapes ? (isSel ? 2.8 : 2.0) : (isSel ? 2.2 : 1.4);
         ctx.strokeRect(r.x, r.y, r.w, r.h);
 
         if (r.w > 26 && r.h > 14) {
@@ -1675,8 +2143,9 @@
       }
     }
 
-    // 3. Collect & depth-sort 3D prism faces
-    if (state.showOutlines) {
+    // 3 & 4. 3D Prism Faces & 3D Particles
+    const draw3DShapes = () => {
+      if (!(state.showOutlines || state.highlightShapes)) return;
       const faces = [];
       for (const s of state.spec.shapes) {
         const rings = shapePreviewRings(s);
@@ -1684,6 +2153,9 @@
         const z1 = Number(s.zMax ?? 0.4);
         const pal = TYPE_COLORS[s.type] || TYPE_COLORS.Fluid;
         const isSel = state.selection && state.selection.kind === "shape" && state.selection.id === s.id;
+        const faceFill = state.highlightShapes ? pal.highlightFill : pal.fill;
+        const capLw = state.highlightShapes ? (isSel ? 2.6 : 1.6) : (isSel ? 2.0 : 1.1);
+        const sideLw = state.highlightShapes ? (isSel ? 2.3 : 1.3) : (isSel ? 1.8 : 0.9);
 
         for (const ring of rings) {
           if (ring.length < 3) continue;
@@ -1701,8 +2173,8 @@
           if (!valid) continue;
 
           // Bottom & top caps
-          faces.push({ pts: bot, depth: sumD / (2 * ring.length) + 0.01, fill: pal.fill, stroke: isSel ? "#ffffff" : pal.stroke, lw: isSel ? 2.0 : 1.1 });
-          faces.push({ pts: top, depth: sumD / (2 * ring.length) - 0.01, fill: pal.fill, stroke: isSel ? "#ffffff" : pal.stroke, lw: isSel ? 2.0 : 1.1 });
+          faces.push({ pts: bot, depth: sumD / (2 * ring.length) + 0.01, fill: faceFill, stroke: isSel ? "#ffffff" : pal.stroke, lw: capLw });
+          faces.push({ pts: top, depth: sumD / (2 * ring.length) - 0.01, fill: faceFill, stroke: isSel ? "#ffffff" : pal.stroke, lw: capLw });
 
           // Side quads (subsample very dense circles to keep 60fps crisp)
           const stride = ring.length > 24 ? Math.ceil(ring.length / 24) : 1;
@@ -1710,7 +2182,7 @@
             const j = (i + stride) % ring.length;
             const q = [bot[i], bot[j], top[j], top[i]];
             const qd = 0.25 * (q[0].depth + q[1].depth + q[2].depth + q[3].depth);
-            faces.push({ pts: q, depth: qd, fill: pal.fill, stroke: isSel ? "#ffffff" : pal.stroke, lw: isSel ? 1.8 : 0.9 });
+            faces.push({ pts: q, depth: qd, fill: faceFill, stroke: isSel ? "#ffffff" : pal.stroke, lw: sideLw });
           }
         }
       }
@@ -1726,10 +2198,10 @@
         ctx.lineWidth = f.lw;
         ctx.stroke();
       }
-    }
+    };
 
-    // 4. 3D Particles
-    if (state.showParticles && state.discretization && state.discretization.particles) {
+    const draw3DParticles = () => {
+      if (!(state.showParticles && state.discretization && state.discretization.particles)) return;
       const pts = state.discretization.particles;
       const xs = pts.x, ys = pts.y, zs = pts.z;
       const types = pts.type, groups = pts.group, pressures = pts.pressure;
@@ -1746,6 +2218,10 @@
         }
         const stride = n > 12000 ? Math.ceil(n / 12000) : 1;
         const baseR = Math.max(1.3, state.dotSize * 0.72);
+        if (state.highlightShapes) {
+          ctx.save();
+          ctx.globalAlpha = 0.22;
+        }
         for (let i = 0; i < n; i += stride) {
           const sp = project3D(pane, basis, xs[i], ys[i], zs[i]);
           if (!sp || sp.x < pane.x || sp.x > pane.x + pane.w || sp.y < pane.y || sp.y > pane.y + pane.h) continue;
@@ -1756,7 +2232,18 @@
           ctx.fillStyle = col;
           ctx.fillRect(sp.x - baseR * 0.5, sp.y - baseR * 0.5, baseR, baseR);
         }
+        if (state.highlightShapes) {
+          ctx.restore();
+        }
       }
+    };
+
+    if (state.highlightShapes) {
+      draw3DParticles();
+      draw3DShapes();
+    } else {
+      draw3DShapes();
+      draw3DParticles();
     }
 
     // 5. 3D Probes
@@ -2098,6 +2585,26 @@
       renderProbeList();
       renderInspector();
       renderCanvas();
+    } else if (state.tool === "regular_polygon") {
+      state.draft = { kind: "regular_polygon", cx: sw.x, cy: sw.y, x1: sw.x, y1: sw.y };
+      renderCanvas();
+    } else if (state.tool === "arc") {
+      state.draft = { kind: "arc", cx: sw.x, cy: sw.y, x1: sw.x, y1: sw.y };
+      renderCanvas();
+    } else if (state.tool === "fillet") {
+      applyCornerOpAtPoint(pos.x, pos.y, w.x, w.y, "fillet");
+    } else if (state.tool === "chamfer") {
+      applyCornerOpAtPoint(pos.x, pos.y, w.x, w.y, "chamfer");
+    } else if (state.tool === "cutout") {
+      if (state.cutoutKind === "circle") {
+        state.draft = { kind: "cutout", cutoutKind: "circle", cx: sw.x, cy: sw.y, x1: sw.x, y1: sw.y };
+      } else {
+        state.draft = { kind: "cutout", cutoutKind: "rect", x0: sw.x, y0: sw.y, x1: sw.x, y1: sw.y };
+      }
+      renderCanvas();
+    } else if (state.tool === "measure") {
+      state.draft = { kind: "measure", x0: sw.x, y0: sw.y, x1: sw.x, y1: sw.y };
+      renderCanvas();
     }
   });
 
@@ -2301,7 +2808,14 @@
     }
 
     if (state.draft) {
-      if (state.draft.kind === "rectangle" || state.draft.kind === "circle") {
+      if (
+        state.draft.kind === "rectangle" ||
+        state.draft.kind === "circle" ||
+        state.draft.kind === "regular_polygon" ||
+        state.draft.kind === "arc" ||
+        state.draft.kind === "cutout" ||
+        state.draft.kind === "measure"
+      ) {
         state.draft.x1 = sw.x;
         state.draft.y1 = sw.y;
       }
@@ -2352,7 +2866,15 @@
       return;
     }
 
-    if (state.draft && (state.draft.kind === "rectangle" || state.draft.kind === "circle")) {
+    if (
+      state.draft &&
+      (state.draft.kind === "rectangle" ||
+        state.draft.kind === "circle" ||
+        state.draft.kind === "regular_polygon" ||
+        state.draft.kind === "arc" ||
+        state.draft.kind === "cutout" ||
+        state.draft.kind === "measure")
+    ) {
       const d = state.draft;
       state.draft = null;
       const minSize = Math.max((Number(state.spec.dx) || 0.02) * 0.5, 0.005);
@@ -2390,6 +2912,88 @@
         } else {
           renderCanvas();
         }
+      } else if (d.kind === "regular_polygon") {
+        const r = Math.hypot(d.x1 - d.cx, d.y1 - d.cy);
+        if (r >= minSize) {
+          pushUndo();
+          const s = makeNewShapeBase("regular_polygon");
+          s.cx = roundCoord(d.cx);
+          s.cy = roundCoord(d.cy);
+          s.radius = roundCoord(r);
+          s.sides = Math.max(3, Math.round(state.regPolySides) || 6);
+          s.angle = roundCoord(Math.atan2(d.y1 - d.cy, d.x1 - d.cx));
+          state.spec.shapes.push(s);
+          state.selection = { kind: "shape", id: s.id };
+          refreshAfterGeometryEdit();
+        } else {
+          renderCanvas();
+        }
+      } else if (d.kind === "arc") {
+        const r = Math.hypot(d.x1 - d.cx, d.y1 - d.cy);
+        if (r >= minSize) {
+          pushUndo();
+          const ang0 = Math.atan2(d.y1 - d.cy, d.x1 - d.cx);
+          const sweep = ((Number(state.arcSweepDeg) || 90) * Math.PI) / 180;
+          const segs = Math.max(4, Math.round(state.arcSegments) || 24);
+          const pts = [];
+          for (let i = 0; i <= segs; i++) {
+            const a = ang0 + (sweep * i) / segs;
+            pts.push([roundCoord(d.cx + r * Math.cos(a)), roundCoord(d.cy + r * Math.sin(a))]);
+          }
+          const s = makeNewShapeBase("polyline", "Fixed");
+          s.name = `ArcWall_${state.spec.shapes.length + 1}`;
+          s.points = pts;
+          s.thickness = roundCoord(3 * (Number(state.spec.dx) || 0.02));
+          s.side = $("selDrawWallSide").value || "right";
+          s.closed = false;
+          state.spec.shapes.push(s);
+          state.selection = { kind: "shape", id: s.id };
+          refreshAfterGeometryEdit();
+        } else {
+          renderCanvas();
+        }
+      } else if (d.kind === "cutout") {
+        let holeRing = null;
+        let centerX = 0, centerY = 0;
+        if (d.cutoutKind === "circle") {
+          const r = Math.hypot(d.x1 - d.cx, d.y1 - d.cy);
+          if (r >= minSize) {
+            const segs = 32;
+            holeRing = [];
+            for (let i = 0; i < segs; i++) {
+              const a = (2 * Math.PI * i) / segs;
+              holeRing.push([roundCoord(d.cx + r * Math.cos(a)), roundCoord(d.cy + r * Math.sin(a))]);
+            }
+            centerX = d.cx; centerY = d.cy;
+          }
+        } else {
+          const x0 = Math.min(d.x0, d.x1), y0 = Math.min(d.y0, d.y1);
+          const w = Math.abs(d.x1 - d.x0), h = Math.abs(d.y1 - d.y0);
+          if (w >= minSize && h >= minSize) {
+            holeRing = [
+              [roundCoord(x0), roundCoord(y0)],
+              [roundCoord(x0 + w), roundCoord(y0)],
+              [roundCoord(x0 + w), roundCoord(y0 + h)],
+              [roundCoord(x0), roundCoord(y0 + h)],
+            ];
+            centerX = x0 + 0.5 * w; centerY = y0 + 0.5 * h;
+          }
+        }
+        if (holeRing) {
+          const target = hitTestShape(centerX, centerY);
+          if (target) {
+            addHoleToShape(target, holeRing);
+          } else {
+            showToast("Draw the cut-out inside an existing Rectangle, Circle, or Polygon.", "warn", 3000);
+            renderCanvas();
+          }
+        } else {
+          renderCanvas();
+        }
+      } else if (d.kind === "measure") {
+        const dist = Math.hypot(d.x1 - d.x0, d.y1 - d.y0);
+        state.measureLine = dist > 1e-6 ? { x0: d.x0, y0: d.y0, x1: d.x1, y1: d.y1 } : null;
+        renderCanvas();
       }
     }
   });
@@ -2464,6 +3068,16 @@
       performRedo();
       return;
     }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "d") {
+      if (state.selection && state.selection.kind === "shape") {
+        const s = state.spec.shapes.find((sh) => sh.id === state.selection.id);
+        if (s) {
+          ev.preventDefault();
+          duplicateShape(s);
+        }
+      }
+      return;
+    }
 
     if (ev.code === "Space") {
       state.spaceDown = true;
@@ -2501,6 +3115,12 @@
     else if (k === "w") setTool("polyline");
     else if (k === "c") setTool("circle");
     else if (k === "m") setTool("probe");
+    else if (k === "g") setTool("regular_polygon");
+    else if (k === "a") setTool("arc");
+    else if (k === "l") setTool("fillet");
+    else if (k === "k") setTool("chamfer");
+    else if (k === "x") setTool("cutout");
+    else if (k === "d") setTool("measure");
     else if (k === "f") fitToGeometry();
     else if (Number(state.spec.dimensions) === 3) {
       if (k === "1") setViewMode("xy");
@@ -2522,17 +3142,72 @@
   // Tool Management
   // ---------------------------------------------------------------------------
   const TOOL_META = {
-    select:    { label: "Select (V)",  hint: "Click shape/probe to select, drag body to move, drag handles to resize, double-click polygon/wall edge to insert vertex, Del to delete." },
-    rectangle: { label: "Rect (R)",    hint: "Click and drag on the grid to draw a filled rectangle. Snap step applies to corners." },
-    polygon:   { label: "Polygon (P)", hint: "Click vertices on the grid. Click first green vertex, double-click, or press Enter to close. Backspace removes last vertex, Esc cancels." },
-    polyline:  { label: "Wall (W)",    hint: "Click wall path vertices (live thick wall preview). Double-click or press Enter to finish. Choose Wall Side above (Right / Left / Center)." },
-    circle:    { label: "Circle (C)",  hint: "Click center point on the grid and drag outward to set radius." },
-    probe:     { label: "Probe (M)",   hint: "Click anywhere on the grid to place a Pressure, Velocity, or Water Column measurement probe." },
+    select:          { label: "Select (V)",  hint: "Click shape/probe to select, drag body to move, drag handles to resize, double-click polygon/wall edge to insert vertex, Ctrl+D to duplicate, Del to delete." },
+    rectangle:       { label: "Rect (R)",    hint: "Click and drag on the grid to draw a filled rectangle. Snap step applies to corners." },
+    polygon:         { label: "Polygon (P)", hint: "Click vertices on the grid. Click first green vertex, double-click, or press Enter to close. Backspace removes last vertex, Esc cancels." },
+    polyline:        { label: "Wall (W)",    hint: "Click wall path vertices (live thick wall preview). Double-click or press Enter to finish. Choose Wall Side above (Right / Left / Center)." },
+    circle:          { label: "Circle (C)",  hint: "Click center point on the grid and drag outward to set radius." },
+    probe:           { label: "Probe (M)",   hint: "Click anywhere on the grid to place a Pressure, Velocity, or Water Column measurement probe." },
+    regular_polygon: { label: "RegPoly (G)", hint: "Click center and drag outward to draw a regular N-sided polygon (adjust Sides above)." },
+    arc:             { label: "Arc Wall (A)",hint: "Click center and drag to set radius & start angle for a curved polyline wall (adjust Sweep° & Segments above)." },
+    fillet:          { label: "Fillet (L)",  hint: "Click any highlighted corner vertex to round it with Fillet Radius, or click inside a rectangle/polygon to fillet all corners." },
+    chamfer:         { label: "Chamfer (K)", hint: "Click any highlighted corner vertex to bevel it by Chamfer Distance, or click inside a rectangle/polygon to chamfer all corners." },
+    cutout:          { label: "Cut-Out (X)", hint: "Click and drag inside an existing Rectangle, Circle, or Polygon to punch a hole/cut-out." },
+    measure:         { label: "Measure (D)", hint: "Click and drag anywhere on the grid to measure exact distance L, Δx, Δy, and angle." },
   };
+
+  function renderToolOptions() {
+    const bar = $("toolOptionsBar");
+    if (!bar) return;
+    if (state.tool === "fillet") {
+      bar.classList.remove("hidden");
+      bar.innerHTML = `
+        <label class="mini-field"><span>Fillet R (m)</span><input id="optFilletR" type="number" step="0.01" min="0.002" value="${state.filletRadius}" /></label>
+        <label class="mini-field"><span>Arc Segs</span><input id="optFilletSegs" type="number" step="1" min="2" max="32" value="${state.filletSegments}" /></label>
+      `;
+      $("optFilletR").addEventListener("change", () => { state.filletRadius = Math.max(0.001, Number($("optFilletR").value) || 0.08); });
+      $("optFilletSegs").addEventListener("change", () => { state.filletSegments = Math.max(2, Math.min(32, Math.round(Number($("optFilletSegs").value) || 8))); });
+    } else if (state.tool === "chamfer") {
+      bar.classList.remove("hidden");
+      bar.innerHTML = `
+        <label class="mini-field" style="grid-column: span 2;"><span>Chamfer Distance (m)</span><input id="optChamferD" type="number" step="0.01" min="0.002" value="${state.chamferDist}" /></label>
+      `;
+      $("optChamferD").addEventListener("change", () => { state.chamferDist = Math.max(0.001, Number($("optChamferD").value) || 0.08); });
+    } else if (state.tool === "cutout") {
+      bar.classList.remove("hidden");
+      bar.innerHTML = `
+        <label class="mini-field" style="grid-column: span 2;"><span>Cut-Out Shape</span>
+          <select id="optCutoutKind">
+            <option value="rect" ${state.cutoutKind === "rect" ? "selected" : ""}>Rectangle Hole</option>
+            <option value="circle" ${state.cutoutKind === "circle" ? "selected" : ""}>Circle Hole</option>
+          </select>
+        </label>
+      `;
+      $("optCutoutKind").addEventListener("change", () => { state.cutoutKind = $("optCutoutKind").value; });
+    } else if (state.tool === "regular_polygon") {
+      bar.classList.remove("hidden");
+      bar.innerHTML = `
+        <label class="mini-field" style="grid-column: span 2;"><span>Polygon Sides</span><input id="optRegSides" type="number" step="1" min="3" max="32" value="${state.regPolySides}" /></label>
+      `;
+      $("optRegSides").addEventListener("change", () => { state.regPolySides = Math.max(3, Math.min(32, Math.round(Number($("optRegSides").value) || 6))); });
+    } else if (state.tool === "arc") {
+      bar.classList.remove("hidden");
+      bar.innerHTML = `
+        <label class="mini-field"><span>Sweep (°)</span><input id="optArcSweep" type="number" step="15" min="-360" max="360" value="${state.arcSweepDeg}" /></label>
+        <label class="mini-field"><span>Segments</span><input id="optArcSegs" type="number" step="2" min="4" max="96" value="${state.arcSegments}" /></label>
+      `;
+      $("optArcSweep").addEventListener("change", () => { state.arcSweepDeg = Number($("optArcSweep").value) || 90; });
+      $("optArcSegs").addEventListener("change", () => { state.arcSegments = Math.max(4, Math.min(96, Math.round(Number($("optArcSegs").value) || 24))); });
+    } else {
+      bar.classList.add("hidden");
+      bar.innerHTML = "";
+    }
+  }
 
   function setTool(tool) {
     state.tool = tool;
     state.draft = null;
+    if (tool !== "measure") state.measureLine = null;
     document.querySelectorAll(".tool-btn").forEach((b) => {
       b.classList.toggle("active", b.dataset.tool === tool);
     });
@@ -2540,6 +3215,7 @@
     const meta = TOOL_META[tool] || TOOL_META.select;
     $("activeToolBadge").textContent = meta.label;
     $("toolHint").textContent = meta.hint;
+    renderToolOptions();
     renderCanvas();
   }
 
@@ -3041,6 +3717,29 @@
         </div>
         <label class="check-row"><input id="shIncSurf" type="checkbox" ${s.includeSurface ? "checked" : ""} /><span>includeSurface (own outline nodes)</span></label>
         ${geomHtml}
+        <div class="sub-card">
+          <div class="sub-card-title">Geometry Operations</div>
+          <div class="geom-ops-grid">
+            ${s.kind !== "circle" ? `<button id="btnOpFilletAll" class="btn-mini" title="Round all corners with Fillet R (${state.filletRadius} m)">Fillet All</button>` : ""}
+            ${s.kind !== "circle" ? `<button id="btnOpChamferAll" class="btn-mini" title="Bevel all corners by Chamfer D (${state.chamferDist} m)">Chamfer All</button>` : ""}
+            <button id="btnOpDup" class="btn-mini" title="Duplicate shape (Ctrl+D)">Duplicate</button>
+            <button id="btnOpRotCCW" class="btn-mini" title="Rotate +90° around center">Rotate +90°</button>
+            <button id="btnOpMirrorX" class="btn-mini" title="Mirror horizontally">Mirror H</button>
+            <button id="btnOpMirrorY" class="btn-mini" title="Mirror vertically">Mirror V</button>
+            <button id="btnOpGrow" class="btn-mini" title="Offset outward by +dx">Grow (+dx)</button>
+            <button id="btnOpShrink" class="btn-mini" title="Offset inward by -dx">Shrink (−dx)</button>
+            ${s.kind !== "polygon" && s.kind !== "polyline" ? `<button id="btnOpToPoly" class="btn-mini" style="grid-column: span 2;" title="Convert to editable vertex polygon">Convert to Polygon</button>` : ""}
+          </div>
+          ${s.kind === "polygon" && Array.isArray(s.holes) && s.holes.length > 0 ? `
+            <div class="sub-card-title" style="margin-top:6px;">Cut-Out Holes (${s.holes.length})</div>
+            ${s.holes.map((h, hi) => `
+              <div class="ctrl-row" style="margin-top:2px;">
+                <span class="mono" style="font-size:10px;">Hole #${hi + 1} (${h.length} pts)</span>
+                <button class="act-btn del" data-hdel="${hi}" title="Remove hole">✕</button>
+              </div>
+            `).join("")}
+          ` : ""}
+        </div>
         ${zHtml}
         ${mdbcHtml}
         ${hydroHtml}
@@ -3200,6 +3899,40 @@
     bind("shFHAy", (e) => { ensureFltArr("hingeAxis", [0, 0, 1])[1] = Number(e.value) || 0; });
     bind("shFHAz", (e) => { ensureFltArr("hingeAxis", [0, 0, 1])[2] = Number(e.value) || 0; });
     bind("shFHVel", (e) => { ensureFlt().hingeVelocity = parseOptNum(e.value); });
+
+    // Geometry Operations bindings
+    const opClick = (id, fn) => { const el = $(id); if (el) el.addEventListener("click", fn); };
+    opClick("btnOpFilletAll", () => {
+      pushUndo();
+      applyCornerOpToShape(s, "all", "fillet");
+      refreshAfterGeometryEdit();
+    });
+    opClick("btnOpChamferAll", () => {
+      pushUndo();
+      applyCornerOpToShape(s, "all", "chamfer");
+      refreshAfterGeometryEdit();
+    });
+    opClick("btnOpDup", () => duplicateShape(s));
+    opClick("btnOpRotCCW", () => rotateShape(s, 90));
+    opClick("btnOpMirrorX", () => mirrorShape(s, "x"));
+    opClick("btnOpMirrorY", () => mirrorShape(s, "y"));
+    opClick("btnOpGrow", () => offsetShape(s, Number(state.spec.dx) || 0.02));
+    opClick("btnOpShrink", () => offsetShape(s, -(Number(state.spec.dx) || 0.02)));
+    opClick("btnOpToPoly", () => {
+      pushUndo();
+      convertShapeToPolygon(s);
+      refreshAfterGeometryEdit();
+    });
+    body.querySelectorAll("[data-hdel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const hi = Number(btn.dataset.hdel);
+        if (Array.isArray(s.holes) && hi >= 0 && hi < s.holes.length) {
+          pushUndo();
+          s.holes.splice(hi, 1);
+          refreshAfterGeometryEdit();
+        }
+      });
+    });
 
     // Vertex table handlers
     const vt = $("vertexTable");
@@ -4006,6 +4739,57 @@
     $("btnRunLive").addEventListener("click", launchInLiveViewer);
     $("btnDeleteSelected").addEventListener("click", deleteSelected);
 
+    // Auto-Tune modal (Speed / Precision, <= 10s)
+    let builderTunerPromise = null;
+    $("btnAutoTune").addEventListener("click", async () => {
+      if (!builderTunerPromise) {
+        builderTunerPromise = import("/tuner_modal.js").then(({ initTunerModal }) =>
+          initTunerModal({
+            runTune: async (mode) => {
+              const resp = await fetch("/api/builder/tune", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ spec: state.spec, mode, maxSeconds: 10.0 }),
+              });
+              const data = await resp.json();
+              if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+              return data;
+            },
+            onApply: (res) => {
+              const sug = res?.suggestedParams || {};
+              if (sug.timeStepping) {
+                state.spec.timeStepping = sug.timeStepping;
+                $("selTimeStepping").value = sug.timeStepping;
+              }
+              state.spec.gpu = state.spec.gpu || {};
+              if (sug.GPUCellSubdivision != null) {
+                state.spec.gpu.cellSubdivision = sug.GPUCellSubdivision;
+                $("inpCellSub").value = sug.GPUCellSubdivision;
+              }
+              if (sug.GPUXCellSubdivision != null) {
+                state.spec.gpu.xCellSubdivision = sug.GPUXCellSubdivision;
+                $("inpXCellSub").value = sug.GPUXCellSubdivision;
+              }
+              if (sug.GPUUseGraph != null) {
+                state.spec.gpu.useGraph = !!sug.GPUUseGraph;
+                $("chkUseGraph").checked = !!sug.GPUUseGraph;
+              }
+              if (sug.GPUDoublePosition != null) {
+                state.spec.gpu.doublePosition = !!sug.GPUDoublePosition;
+                $("chkDoublePos").checked = !!sug.GPUDoublePosition;
+              }
+              if (sug.GPUOriginShift != null) {
+                state.spec.gpu.originShift = !!sug.GPUOriginShift;
+                $("chkOriginShift").checked = !!sug.GPUOriginShift;
+              }
+            },
+          })
+        );
+      }
+      const modal = await builderTunerPromise;
+      modal.open();
+    });
+
     // Grid & Preview options
     $("chkSnap").addEventListener("change", (e) => { state.snapEnabled = e.target.checked; updateSnapStatus(); });
     $("selSnapStep").addEventListener("change", (e) => { state.snapMode = e.target.value; updateSnapStatus(); });
@@ -4019,6 +4803,7 @@
     $("chkShowParticles").addEventListener("change", (e) => { state.showParticles = e.target.checked; renderCanvas(); });
     $("chkShowGhosts").addEventListener("change", (e) => { state.showGhosts = e.target.checked; renderCanvas(); });
     $("chkShowProbes").addEventListener("change", (e) => { state.showProbes = e.target.checked; renderCanvas(); });
+    $("chkHighlightShapes").addEventListener("change", (e) => { state.highlightShapes = e.target.checked; renderCanvas(); });
     $("sldDotSize").addEventListener("input", (e) => {
       state.dotSize = Number(e.target.value) || 3;
       $("lblDotSize").textContent = `${state.dotSize.toFixed(1)} px`;

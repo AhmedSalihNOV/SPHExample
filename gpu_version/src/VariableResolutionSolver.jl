@@ -12,7 +12,7 @@ using ..DampingZones: prepare_damping
 using ..ProduceHDFVTK: SetupVTKOutput
 using ..SPHMeasurements: has_measurements
 using ..OpenExternalPrograms: AutoOpenParaview, AutoOpenLogFile
-using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, publish_telemetry!, end_simulation!
+using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, publish_telemetry!, end_simulation!, wait_if_paused!
 
 function fine_resolution_parameters(config,constants::SimulationConstants{T},kernel::SPHKernelInstance{K,D}) where {T,K,D}
     ratio = config.region.ratio
@@ -527,6 +527,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                     damping, paraview_pressure_range=ParaviewPressureRange,
                     initial_floating=body, floating_markers=body === nothing ? Int[] : Int[body_marker],
                     output_vars=output.variable_names)
+                wait_if_paused!(SimLiveViewer)
             end
             CUDA.synchronize()
         end
@@ -567,6 +568,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
                     readbacks=state.readbacks, captured_graphs=length(state.graphs),
                     execution_path=exec_path, floating_state=body,
                     floating_markers=body === nothing ? Int[] : Int[body_marker])
+                wait_if_paused!(SimLiveViewer)
             end
             counts = map(s -> count(==(Fluid),s.Type),cur_snapshots)
             mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1;init=0.0)

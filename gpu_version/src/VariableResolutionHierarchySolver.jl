@@ -169,6 +169,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                     damping, paraview_pressure_range=ParaviewPressureRange,
                     initial_floating=body, floating_markers=body === nothing ? Int[] : Int[config.follow],
                     output_vars=output.variable_names)
+                wait_if_paused!(SimLiveViewer)
             end
             CUDA.synchronize()
         end
@@ -201,6 +202,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
                     readbacks=state.readbacks, captured_graphs=length(state.graphs),
                     execution_path=exec_path, floating_state=body,
                     floating_markers=body === nothing ? Int[] : Int[config.follow])
+                wait_if_paused!(SimLiveViewer)
             end
             counts = map(s -> count(==(Fluid),s.Type),cur_snapshots)
             mass = sum(frame.Mass[i] for i in eachindex(frame.Type) if frame.Type[i] == Fluid && frame.Owned[i] == 1;init=0.0)

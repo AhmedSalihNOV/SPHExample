@@ -22,7 +22,8 @@ using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 
 export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_viewer_stats,
        enable_live_viewer!, disable_live_viewer!, default_live_viewer, open_vtkhdf_viewer,
-       launch_case_builder
+       launch_case_builder, pause_simulation!, resume_simulation!, is_simulation_paused,
+       wait_if_paused!
 
 const MAX_JSON_BODY_BYTES     = 32 * 1024 * 1024 # 32 MiB
 const BUILDER_REQUEST_HANDLER = Ref{Any}(nothing)
@@ -510,6 +511,10 @@ mutable struct LiveViewer
     wake_pending::Threads.Atomic{Bool}
     wake_channel::Channel{Nothing}
 
+    # Simulation pause/resume control (checked by solver loop between output frames)
+    sim_paused::Threads.Atomic{Bool}
+    pause_cond::Threads.Condition
+
     # Pre-allocated grid decode scratch (used only on collector when grid streaming enabled)
     grid_scratch_2d::Vector{CartesianIndex{2}}
     grid_scratch_3d::Vector{CartesianIndex{3}}
@@ -545,6 +550,7 @@ function LiveViewer(;
     title::Union{Nothing, AbstractString} = nothing,
     web_root::AbstractString = WEB_ROOT,
     open_path::AbstractString = "/",
+    start_paused::Bool = false,
 )
     port >= 0 || throw(ArgumentError("port must be nonnegative, got $port"))
     fps = Float64(max_fps)
@@ -572,6 +578,7 @@ function LiveViewer(;
         Vector{Float64}[],
         ReentrantLock(), Dict{String, AbstractVTKHDFSession}(),
         Threads.Atomic{Bool}(false), Channel{Nothing}(1),
+        Threads.Atomic{Bool}(start_paused), Threads.Condition(),
         CartesianIndex{2}[], CartesianIndex{3}[],
         Set{CartesianIndex{2}}(), Set{CartesianIndex{3}}(),
         Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0),
@@ -696,6 +703,10 @@ end
 
 function stop_live_viewer!(v::LiveViewer)
     was_running = Threads.atomic_xchg!(v.running, false)
+    v.sim_paused[] = false
+    lock(v.pause_cond) do
+        notify(v.pause_cond; all = true)
+    end
     srv = v.server
     v.server = nothing
     if srv !== nothing
@@ -739,6 +750,76 @@ function stop_live_viewer!(v::LiveViewer)
     end
     _close_all_vtkhdf_sessions!(v)
     return v
+end
+
+"""
+    is_simulation_paused(v::LiveViewer) -> Bool
+
+Return `true` if the simulation attached to `v` is currently paused.
+"""
+is_simulation_paused(v::LiveViewer)::Bool = v.sim_paused[]
+
+"""
+    pause_simulation!(v::LiveViewer) -> LiveViewer
+
+Pause the simulation attached to `v` at the next output-frame boundary and
+broadcast the updated status to connected browser clients.
+"""
+function pause_simulation!(v::LiveViewer)
+    v.sim_paused[] = true
+    lock(v.msg_lock) do
+        if v.sim_status == "running"
+            v.sim_status = "paused"
+        end
+        ctrl = to_json((; type = "control", paused = true, status = v.sim_status))
+        push!(v.pending_text_msgs, ctrl)
+    end
+    _wake_broadcaster!(v)
+    return v
+end
+
+"""
+    resume_simulation!(v::LiveViewer) -> LiveViewer
+
+Resume (or start) a paused simulation attached to `v` and broadcast the updated
+status to connected browser clients.
+"""
+function resume_simulation!(v::LiveViewer)
+    v.sim_paused[] = false
+    lock(v.pause_cond) do
+        notify(v.pause_cond; all = true)
+    end
+    lock(v.msg_lock) do
+        if v.sim_status == "paused"
+            v.sim_status = "running"
+        end
+        ctrl = to_json((; type = "control", paused = false, status = v.sim_status))
+        push!(v.pending_text_msgs, ctrl)
+    end
+    _wake_broadcaster!(v)
+    return v
+end
+
+"""
+    wait_if_paused!(v::LiveViewer)
+
+Fast-path no-op when not paused (single atomic load). When paused, blocks the
+calling solver thread on `v.pause_cond` until `resume_simulation!(v)` or
+`stop_live_viewer!(v)` is called.
+"""
+@inline function wait_if_paused!(v::LiveViewer)
+    v.sim_paused[] || return nothing
+    _wait_if_paused_slow!(v)
+    return nothing
+end
+
+@noinline function _wait_if_paused_slow!(v::LiveViewer)
+    lock(v.pause_cond) do
+        while v.sim_paused[] && v.running[]
+            wait(v.pause_cond)
+        end
+    end
+    return nothing
 end
 
 # ------------------------------------------------------------------------------
@@ -989,6 +1070,15 @@ function _handle_client_message!(v::LiveViewer, client::LiveClient, msg::String)
             end
             _recompute_client_preferences!(v)
         end
+    elseif kind == "sim_control"
+        action = _json_extract_string(msg, "action")
+        if action == "pause"
+            pause_simulation!(v)
+        elseif action == "resume" || action == "start"
+            resume_simulation!(v)
+        elseif action == "toggle"
+            v.sim_paused[] ? resume_simulation!(v) : pause_simulation!(v)
+        end
     elseif kind == "ping"
         t = _json_extract_number(msg, "t")
         reply = to_json((; type = "pong", t = t === nothing ? 0.0 : t, serverTimeNs = Float64(time_ns())))
@@ -1030,6 +1120,7 @@ function _handle_websocket!(v::LiveViewer, sock::TCPSocket, headers::Dict{String
             serverVersion = "1.0",
             title = v.title,
             status = v.sim_status,
+            paused = v.sim_paused[],
             defaultMaxFps = v.default_max_fps,
             defaultMaxParticles = v.default_max_particles,
         ))
@@ -1159,7 +1250,22 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
         end
 
         if method == "POST"
-            if path_only == "/api/vtkhdf/upload"
+            if path_only == "/api/sim/pause"
+                pause_simulation!(v)
+                body = to_json((; ok = true, paused = v.sim_paused[], status = v.sim_status))
+                _http_response(sock, "200 OK", "application/json; charset=utf-8", body)
+                return nothing
+            elseif path_only == "/api/sim/resume" || path_only == "/api/sim/start"
+                resume_simulation!(v)
+                body = to_json((; ok = true, paused = v.sim_paused[], status = v.sim_status))
+                _http_response(sock, "200 OK", "application/json; charset=utf-8", body)
+                return nothing
+            elseif path_only == "/api/sim/toggle"
+                v.sim_paused[] ? resume_simulation!(v) : pause_simulation!(v)
+                body = to_json((; ok = true, paused = v.sim_paused[], status = v.sim_status))
+                _http_response(sock, "200 OK", "application/json; charset=utf-8", body)
+                return nothing
+            elseif path_only == "/api/vtkhdf/upload"
                 _handle_vtkhdf_upload!(v, target, headers, sock)
                 return nothing
             elseif path_only == "/api/vtkhdf/open"
@@ -1194,6 +1300,7 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
             body = to_json((;
                 running = v.running[],
                 status = v.sim_status,
+                paused = v.sim_paused[],
                 url = live_viewer_url(v),
                 port = v.actual_port,
                 connectedClients = v.client_count[],
@@ -2118,6 +2225,7 @@ end
 
     init_payload = (;
         type = "sim_init",
+        paused = v.sim_paused[],
         simulationName = SimMetaData.SimulationName,
         saveLocation = SimMetaData.SaveLocation,
         dimensions = D,
@@ -2176,7 +2284,7 @@ end
     init_json = to_json(init_payload)
 
     lock(v.msg_lock) do
-        v.sim_status = "running"
+        v.sim_status = v.sim_paused[] ? "paused" : "running"
         v.cached_init_json = init_json
         v.cached_telemetry_json = nothing
         v.cached_end_json = nothing
@@ -2557,6 +2665,10 @@ end
         ),
     )
     end_json = to_json(end_payload)
+    v.sim_paused[] = false
+    lock(v.pause_cond) do
+        notify(v.pause_cond; all = true)
+    end
     lock(v.msg_lock) do
         v.sim_status = status
         v.cached_end_json = end_json

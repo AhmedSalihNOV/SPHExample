@@ -477,6 +477,58 @@ end
             end
         end
 
+        @testset "Simulation pause and resume controls" begin
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true, start_paused = true)
+            try
+                port = live_viewer_stats(v).port
+                @test is_simulation_paused(v)
+
+                # GET /api/status reports paused = true
+                r_st = _http_get("127.0.0.1", port, "/api/status")
+                @test occursin("200 OK", r_st.status)
+                @test occursin("\"paused\":true", String(r_st.body))
+
+                # wait_if_paused! blocks until resumed via HTTP POST /api/sim/resume
+                resumed_flag = Threads.Atomic{Bool}(false)
+                waiter = Threads.@spawn begin
+                    wait_if_paused!(v)
+                    resumed_flag[] = true
+                end
+                sleep(0.05)
+                @test !resumed_flag[]
+
+                r_res = _http_request("127.0.0.1", port, "POST", "/api/sim/resume")
+                @test occursin("200 OK", r_res.status)
+                @test occursin("\"paused\":false", String(r_res.body))
+                wait(waiter)
+                @test resumed_flag[]
+                @test !is_simulation_paused(v)
+
+                # Pause and toggle via HTTP POST /api/sim/pause and /api/sim/toggle
+                r_p = _http_request("127.0.0.1", port, "POST", "/api/sim/pause")
+                @test occursin("200 OK", r_p.status)
+                @test is_simulation_paused(v)
+
+                r_t = _http_request("127.0.0.1", port, "POST", "/api/sim/toggle")
+                @test occursin("200 OK", r_t.status)
+                @test !is_simulation_paused(v)
+
+                # Start a real RunSimulation paused, verify it waits, then resume and complete
+                dir = mktempdir()
+                kw = _make_tiny_box_case(2, dir; sim_time = 0.02, output_times = 0.01)
+                pause_simulation!(v)
+                sim_task = @async RunSimulation(; kw..., SimLiveViewer = v)
+                sleep(0.15)
+                @test !istaskdone(sim_task)
+                resume_simulation!(v)
+                res = fetch(sim_task)
+                @test res.termination_reason == :completed
+                @test !is_simulation_paused(v)
+            finally
+                close(v)
+            end
+        end
+
         @testset "Bounding-box ignores Frozen outliers & non-finite coords" begin
             v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
             try

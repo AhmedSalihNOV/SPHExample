@@ -178,7 +178,8 @@ module SPHExampleGPU
     using .LiveViewerModule
     export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_viewer_stats,
            enable_live_viewer!, disable_live_viewer!, default_live_viewer, open_vtkhdf_viewer,
-           launch_case_builder
+           launch_case_builder, pause_simulation!, resume_simulation!, is_simulation_paused,
+           wait_if_paused!
 
     using .TunerModule
     export TuneMode, TuneForSpeed, TuneForPrecision,

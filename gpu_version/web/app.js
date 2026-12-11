@@ -1921,11 +1921,56 @@ function drawColorbar() {
 // -----------------------------------------------------------------------------
 // Metadata & Telemetry UI Rendering
 // -----------------------------------------------------------------------------
+function updateSimToggleButton(status) {
+  const btn = $("btnSimToggle");
+  if (!btn) return;
+  if (vtkhdfPlayer.active || (status !== "running" && status !== "paused")) {
+    btn.classList.add("hidden");
+    return;
+  }
+  btn.classList.remove("hidden");
+  if (status === "paused") {
+    btn.textContent = "▶ Start";
+    btn.title = "Start / Resume simulation (Space)";
+    btn.classList.remove("btn-sim-pause");
+    btn.classList.add("btn-sim-resume");
+  } else {
+    btn.textContent = "⏸ Pause";
+    btn.title = "Pause running simulation (Space)";
+    btn.classList.remove("btn-sim-resume");
+    btn.classList.add("btn-sim-pause");
+  }
+}
+
+function sendSimControl(action) {
+  if (appState.ws && appState.ws.readyState === WebSocket.OPEN) {
+    appState.ws.send(JSON.stringify({ type: "sim_control", action }));
+    return;
+  }
+  fetch(`/api/sim/${encodeURIComponent(action)}`, { method: "POST" })
+    .then((r) => r.ok ? r.json() : null)
+    .then((data) => {
+      if (data && data.status && !vtkhdfPlayer.active) {
+        setStatusBadge(data.status);
+      }
+    })
+    .catch(() => {});
+}
+
+function toggleSimPause() {
+  if (appState.status === "paused") {
+    sendSimControl("resume");
+  } else if (appState.status === "running") {
+    sendSimControl("pause");
+  }
+}
+
 function setStatusBadge(status) {
   appState.status = status;
   const el = $("statusBadge");
   el.textContent = status;
-  el.className = "pill pill-" + (["running", "completed", "interrupted", "failed", "vtk"].includes(status) ? status : "idle");
+  el.className = "pill pill-" + (["running", "paused", "completed", "interrupted", "failed", "vtk"].includes(status) ? status : "idle");
+  updateSimToggleButton(status);
 }
 
 function renderKV(containerId, pairs) {
@@ -2536,15 +2581,23 @@ function connectWebSocket() {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       if (msg.type === "hello") {
-        if (!vtkhdfPlayer.active) setStatusBadge(msg.status || "idle");
+        if (!vtkhdfPlayer.active) setStatusBadge(msg.status || (msg.paused ? "paused" : "idle"));
         if (msg.title) document.title = `${msg.title} · SPHExampleGPU WebGPU`;
+      } else if (msg.type === "control") {
+        const nextStatus = msg.status || (msg.paused ? "paused" : "running");
+        if (vtkhdfPlayer.active && appState.liveSnapshot) {
+          appState.liveSnapshot.status = nextStatus;
+        } else if (!vtkhdfPlayer.active) {
+          setStatusBadge(nextStatus);
+        }
       } else if (msg.type === "sim_init") {
+        const initStatus = msg.paused ? "paused" : "running";
         if (vtkhdfPlayer.active && appState.liveSnapshot) {
           appState.liveSnapshot.simInit = msg;
-          appState.liveSnapshot.status = "running";
+          appState.liveSnapshot.status = initStatus;
           return;
         }
-        setStatusBadge("running");
+        setStatusBadge(initStatus);
         Object.values(charts).forEach((ch) => ch.clear());
         updateFloatingUI(null);
         populateMetadata(msg, { fitCamera: true });
@@ -2833,6 +2886,9 @@ function bindUI() {
     btnAutoTune.addEventListener("click", () => liveTuner.open());
   }
 
+  if ($("btnSimToggle")) {
+    $("btnSimToggle").addEventListener("click", toggleSimPause);
+  }
   $("btnScreenshot").addEventListener("click", () => {
     appState.pendingScreenshot = true;
     requestRender();
@@ -3194,6 +3250,7 @@ function bindUI() {
     if (e.code === "Space") {
       e.preventDefault();
       if (vtkhdfPlayer.active) vtkhdfPlayer.togglePlay();
+      else if (appState.status === "running" || appState.status === "paused") toggleSimPause();
       else setLiveFollow(!appState.liveFollow);
     } else if (e.key === "ArrowLeft") {
       e.preventDefault();

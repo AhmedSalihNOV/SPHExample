@@ -54,7 +54,8 @@ using ..GPUConfiguration: effective_configuration, configuration_snapshot, log_e
 using ..GPUFloating
 using ..OpenBoundaries
 using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_download_frame!, publish_telemetry!,
-                          publish_measurement_sample!, end_simulation!, resolve_live_viewer
+                          publish_measurement_sample!, end_simulation!, resolve_live_viewer,
+                          wait_if_paused!
 using ..Constraints: RigidBodyDynamics
 using ..SimulationResults: SimulationResult
 
@@ -5187,6 +5188,7 @@ end
             SimStateSampling.sample(SimMetaData.TotalTime, SimParticles)
         end
         while true
+            SimLiveViewer !== nothing && wait_if_paused!(SimLiveViewer)
             frame_deadline = next_output_time(SimMetaData)
             sample_deadline = sample_index <= length(sample_times) ? sample_times[sample_index] : Inf
             os.current_grid_due = SimMetaData.ExportGridCells && grid_export_due(grid_schedule, Float64(frame_deadline))

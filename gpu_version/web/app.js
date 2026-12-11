@@ -3268,6 +3268,20 @@ function bindUI() {
         }
       }
       if (hit && e.button === 0) {
+        if (hit.type === "card-resize") {
+          const rect = canvas.getBoundingClientRect();
+          dragMode = "line-probe-card-resize";
+          lineProbe.startCardResize(hit.lineId, hit.edge, e.clientX - rect.left, e.clientY - rect.top);
+          canvas.style.cursor =
+            hit.edge === "n" || hit.edge === "s"
+              ? "ns-resize"
+              : hit.edge === "e" || hit.edge === "w"
+                ? "ew-resize"
+                : hit.edge === "nw" || hit.edge === "se"
+                  ? "nwse-resize"
+                  : "nesw-resize";
+          return;
+        }
         if (hit.type === "card") {
           const rect = canvas.getBoundingClientRect();
           dragMode = "line-probe-card";
@@ -3329,7 +3343,7 @@ function bindUI() {
   canvas.addEventListener("dblclick", (e) => {
     if (!lineProbe.hasLine()) return;
     const hit = hitTestLineProbeFromEvent(e.clientX, e.clientY);
-    if (hit && hit.type === "card") {
+    if (hit && (hit.type === "card" || hit.type === "card-resize")) {
       lineProbe.resetCardPosition(hit.lineId);
       return;
     }
@@ -3345,11 +3359,19 @@ function bindUI() {
       lineProbe.setHoverTarget(hit);
       if (hit) {
         canvas.style.cursor =
-          hit.type === "point" || hit.type === "card"
-            ? "grab"
-            : hit.type === "midpoint"
-              ? "copy"
-              : "move";
+          hit.type === "card-resize"
+            ? (hit.edge === "n" || hit.edge === "s"
+                ? "ns-resize"
+                : hit.edge === "e" || hit.edge === "w"
+                  ? "ew-resize"
+                  : hit.edge === "nw" || hit.edge === "se"
+                    ? "nwse-resize"
+                    : "nesw-resize")
+            : hit.type === "point" || hit.type === "card"
+              ? "grab"
+              : hit.type === "midpoint"
+                ? "copy"
+                : "move";
       } else {
         canvas.style.cursor = "";
       }
@@ -3407,6 +3429,13 @@ function bindUI() {
       }
       return;
     }
+    if (dragMode === "line-probe-card-resize") {
+      if (lineProbe.dragging) {
+        const rect = canvas.getBoundingClientRect();
+        lineProbe.updateCardResize(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+      }
+      return;
+    }
     if (dragMode === "line-probe-edit") {
       if (lineStartWorld && lineProbe.dragging) {
         const frame = getActiveFrame();
@@ -3431,7 +3460,7 @@ function bindUI() {
     const prevMode = dragMode;
     const wasClick = dragMode !== null && downButton === 0 && movedPx < 5;
     dragMode = null;
-    if ((prevMode === "line-probe" || prevMode === "line-probe-edit" || prevMode === "line-probe-card") && lineProbe.dragging) {
+    if ((prevMode === "line-probe" || prevMode === "line-probe-edit" || prevMode === "line-probe-card" || prevMode === "line-probe-card-resize") && lineProbe.dragging) {
       lineProbe.endDrag(getActiveFrame(), appState.simInit);
       lineStartWorld = null;
       lineSnapRefWorld = null;

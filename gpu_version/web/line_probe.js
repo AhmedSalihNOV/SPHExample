@@ -454,6 +454,7 @@ export class LineProbeController {
       color,
       profile: null,
       cardPos: null,
+      cardSize: null,
       _cardRect: null,
     };
     this.lines.push(line);
@@ -529,10 +530,71 @@ export class LineProbeController {
     this.onChange();
   }
 
+  startCardResize(lineId, edge, screenX, screenY) {
+    const line = this.getLineById(lineId);
+    if (!line || !line._cardRect) return false;
+    this.selectedLineId = lineId;
+    this.dragging = true;
+    this.dragTarget = {
+      type: "card-resize",
+      lineId,
+      edge,
+      startX: screenX,
+      startY: screenY,
+      startRect: { ...line._cardRect },
+    };
+    this._syncToolbar();
+    this.onChange();
+    return true;
+  }
+
+  updateCardResize(screenX, screenY, cssW, cssH) {
+    if (!this.dragging || !this.dragTarget || this.dragTarget.type !== "card-resize") return;
+    const line = this.getLineById(this.dragTarget.lineId);
+    if (!line) return;
+    const margin = 12;
+    const minW = 220;
+    const minH = 130;
+    const { edge, startX, startY, startRect } = this.dragTarget;
+    const dx = screenX - startX;
+    const dy = screenY - startY;
+
+    let x = startRect.x;
+    let y = startRect.y;
+    let w = startRect.w;
+    let h = startRect.h;
+
+    if (edge.includes("e")) {
+      const maxW = Math.max(minW, cssW - margin - x);
+      w = Math.max(minW, Math.min(maxW, startRect.w + dx));
+    }
+    if (edge.includes("s")) {
+      const maxH = Math.max(minH, cssH - margin - y);
+      h = Math.max(minH, Math.min(maxH, startRect.h + dy));
+    }
+    if (edge.includes("w")) {
+      const right = startRect.x + startRect.w;
+      const clampedX = Math.max(margin, Math.min(right - minW, startRect.x + dx));
+      x = clampedX;
+      w = right - clampedX;
+    }
+    if (edge.includes("n")) {
+      const bottom = startRect.y + startRect.h;
+      const clampedY = Math.max(margin, Math.min(bottom - minH, startRect.y + dy));
+      y = clampedY;
+      h = bottom - clampedY;
+    }
+
+    line.cardPos = { x, y };
+    line.cardSize = { w, h };
+    this.onChange();
+  }
+
   resetCardPosition(lineId) {
     const line = this.getLineById(lineId);
-    if (!line || !line.cardPos) return false;
+    if (!line || (!line.cardPos && !line.cardSize)) return false;
     line.cardPos = null;
+    line.cardSize = null;
     this.onChange();
     return true;
   }
@@ -604,7 +666,7 @@ export class LineProbeController {
     const target = this.dragTarget;
     this.dragging = false;
     this.dragTarget = null;
-    if (target.type === "card") {
+    if (target.type === "card" || target.type === "card-resize") {
       this._syncToolbar();
       this.onChange();
       return;
@@ -719,7 +781,8 @@ export class LineProbeController {
         prev.type === hit.type &&
         prev.lineId === hit.lineId &&
         prev.pointIndex === hit.pointIndex &&
-        prev.segIndex === hit.segIndex);
+        prev.segIndex === hit.segIndex &&
+        prev.edge === hit.edge);
     if (same) return;
     this.hoverTarget = hit;
     this.onChange();
@@ -741,15 +804,50 @@ export class LineProbeController {
     }
 
     // 0. Floating profile graph cards (drawn on top of curves/handles)
+    const edgePad = 7;
+    const outerPad = 4;
+    const gripPad = 14;
     for (const line of ordered) {
       const r = line._cardRect;
       if (!r) continue;
-      if (screenX >= r.x && screenX <= r.x + r.w && screenY >= r.y && screenY <= r.y + r.h) {
-        return {
-          type: "card",
-          lineId: line.id,
-          cardRect: { ...r },
-        };
+      if (
+        screenX >= r.x - outerPad &&
+        screenX <= r.x + r.w + outerPad &&
+        screenY >= r.y - outerPad &&
+        screenY <= r.y + r.h + outerPad
+      ) {
+        // Bottom-right corner resize grip gets a slightly larger hit target
+        if (
+          screenX >= r.x + r.w - gripPad &&
+          screenY >= r.y + r.h - gripPad
+        ) {
+          return {
+            type: "card-resize",
+            lineId: line.id,
+            edge: "se",
+            cardRect: { ...r },
+          };
+        }
+        const nearL = screenX <= r.x + edgePad;
+        const nearR = screenX >= r.x + r.w - edgePad;
+        const nearT = screenY <= r.y + edgePad;
+        const nearB = screenY >= r.y + r.h - edgePad;
+        const edge = `${nearT ? "n" : nearB ? "s" : ""}${nearL ? "w" : nearR ? "e" : ""}`;
+        if (edge) {
+          return {
+            type: "card-resize",
+            lineId: line.id,
+            edge,
+            cardRect: { ...r },
+          };
+        }
+        if (screenX >= r.x && screenX <= r.x + r.w && screenY >= r.y && screenY <= r.y + r.h) {
+          return {
+            type: "card",
+            lineId: line.id,
+            cardRect: { ...r },
+          };
+        }
       }
     }
 
@@ -985,8 +1083,19 @@ export class LineProbeController {
       return;
     }
 
-    const cardW = Math.min(340, Math.max(230, cssW - 24));
-    const cardH = 166;
+    const margin = 12;
+    const minCardW = 220;
+    const minCardH = 130;
+    const maxAvailW = Math.max(minCardW, cssW - 2 * margin);
+    const maxAvailH = Math.max(minCardH, cssH - 2 * margin);
+    const defaultCardW = Math.min(340, Math.max(230, cssW - 24));
+    const defaultCardH = 166;
+    const cardW = line.cardSize
+      ? Math.max(minCardW, Math.min(maxAvailW, line.cardSize.w))
+      : defaultCardW;
+    const cardH = line.cardSize
+      ? Math.max(minCardH, Math.min(maxAvailH, line.cardSize.h))
+      : defaultCardH;
     const midIdx = Math.floor(screenCurve.length * 0.5);
     const midPt = screenCurve[midIdx];
 
@@ -996,8 +1105,6 @@ export class LineProbeController {
       if (sp.y < topY) topY = sp.y;
       if (sp.y > botY) botY = sp.y;
     }
-
-    const margin = 12;
     const gap = 18;
     const maxCardX = Math.max(margin, cssW - cardW - margin);
     const maxCardY = Math.max(margin, cssH - cardH - margin);
@@ -1066,12 +1173,21 @@ export class LineProbeController {
 
     const isHoverCard =
       this.hoverTarget &&
-      this.hoverTarget.type === "card" &&
+      (this.hoverTarget.type === "card" || this.hoverTarget.type === "card-resize") &&
+      this.hoverTarget.lineId === line.id;
+    const isHoverResize =
+      this.hoverTarget &&
+      this.hoverTarget.type === "card-resize" &&
       this.hoverTarget.lineId === line.id;
     const isDragCard =
       this.dragging &&
       this.dragTarget &&
-      this.dragTarget.type === "card" &&
+      (this.dragTarget.type === "card" || this.dragTarget.type === "card-resize") &&
+      this.dragTarget.lineId === line.id;
+    const isDragResize =
+      this.dragging &&
+      this.dragTarget &&
+      this.dragTarget.type === "card-resize" &&
       this.dragTarget.lineId === line.id;
 
     // Opaque card background with drop shadow
@@ -1152,14 +1268,15 @@ export class LineProbeController {
     ctx.font = "500 9.5px 'Cascadia Code', Consolas, monospace";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    for (let i = 0; i <= 2; i++) {
-      const frac = i / 2;
+    const yDivs = Math.max(2, Math.min(6, Math.floor(plotH / 42)));
+    for (let i = 0; i <= yDivs; i++) {
+      const frac = i / yDivs;
       const gy = plotY + plotH * (1 - frac);
       const val = yMin + frac * (yMax - yMin);
       ctx.beginPath();
       ctx.moveTo(plotX, gy);
       ctx.lineTo(plotX + plotW, gy);
-      ctx.strokeStyle = i === 0 || i === 2 ? "rgba(35, 48, 71, 0.8)" : "rgba(35, 48, 71, 0.5)";
+      ctx.strokeStyle = i === 0 || i === yDivs ? "rgba(35, 48, 71, 0.8)" : "rgba(35, 48, 71, 0.5)";
       ctx.lineWidth = 1;
       ctx.stroke();
 
@@ -1223,6 +1340,18 @@ export class LineProbeController {
     ctx.fillText(`${formatCompact(prof.length * 0.5)} m`, plotX + plotW * 0.5, plotY + plotH + 5);
     ctx.textAlign = "right";
     ctx.fillText(`${formatCompact(prof.length)} m (${lastLabel})`, plotX + plotW, plotY + plotH + 5);
+
+    // Bottom-right resize grip indicator
+    const rx = cardX + cardW - 4;
+    const ry = cardY + cardH - 4;
+    ctx.beginPath();
+    ctx.moveTo(rx - 7, ry);
+    ctx.lineTo(rx, ry - 7);
+    ctx.moveTo(rx - 3.5, ry);
+    ctx.lineTo(rx, ry - 3.5);
+    ctx.strokeStyle = isHoverResize || isDragResize ? accent : "rgba(142, 160, 187, 0.55)";
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
 
     ctx.restore();
   }

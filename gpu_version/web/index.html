@@ -20,7 +20,6 @@
           <span id="simName" class="sim-name">Waiting for simulation…</span>
           <span id="dimBadge" class="pill pill-dim">--</span>
           <span id="statusBadge" class="pill pill-idle">Idle</span>
-          <button id="btnSimToggle" class="btn btn-sim-pause hidden" title="Pause / Start running simulation (Space)">⏸ Pause</button>
         </div>
       </div>
 
@@ -368,7 +367,8 @@
 
           <!-- Bottom Live / Scrub Ring-Buffer Timeline -->
           <div id="liveTimelineBar" class="timeline-bar">
-            <button id="btnLiveFollow" class="btn btn-live active" title="Follow incoming live frames (Space)">● LIVE</button>
+            <button id="btnSimToggle" class="btn btn-sim-pause hidden" title="Pause / Start running simulation (Space)">⏸ Pause</button>
+            <button id="btnLiveFollow" class="btn btn-live active" title="Follow incoming live frames">● LIVE</button>
             <button id="btnStepPrev" class="btn-icon" title="Previous buffered frame">◀</button>
             <button id="btnStepNext" class="btn-icon" title="Next buffered frame">▶</button>
             <input id="sldTimeline" type="range" min="0" max="0" value="0" />

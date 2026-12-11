@@ -2975,6 +2975,13 @@ function bindUI() {
         }
       }
       if (hit && e.button === 0) {
+        if (hit.type === "card") {
+          const rect = canvas.getBoundingClientRect();
+          dragMode = "line-probe-card";
+          lineProbe.startCardDrag(hit.lineId, e.clientX - rect.left, e.clientY - rect.top);
+          canvas.style.cursor = "grabbing";
+          return;
+        }
         if (hit.type === "point") {
           dragMode = "line-probe-edit";
           lineStartWorld = hit.worldPos;
@@ -3029,6 +3036,10 @@ function bindUI() {
   canvas.addEventListener("dblclick", (e) => {
     if (!lineProbe.hasLine()) return;
     const hit = hitTestLineProbeFromEvent(e.clientX, e.clientY);
+    if (hit && hit.type === "card") {
+      lineProbe.resetCardPosition(hit.lineId);
+      return;
+    }
     if (hit && (hit.type === "segment" || hit.type === "midpoint")) {
       const frame = getActiveFrame();
       lineProbe.insertPoint(hit.lineId, hit.insertIndex, hit.worldPos, frame, appState.simInit, false);
@@ -3040,7 +3051,12 @@ function bindUI() {
       const hit = hitTestLineProbeFromEvent(e.clientX, e.clientY);
       lineProbe.setHoverTarget(hit);
       if (hit) {
-        canvas.style.cursor = hit.type === "point" ? "grab" : hit.type === "midpoint" ? "copy" : "move";
+        canvas.style.cursor =
+          hit.type === "point" || hit.type === "card"
+            ? "grab"
+            : hit.type === "midpoint"
+              ? "copy"
+              : "move";
       } else {
         canvas.style.cursor = "";
       }
@@ -3091,6 +3107,13 @@ function bindUI() {
       }
       return;
     }
+    if (dragMode === "line-probe-card") {
+      if (lineProbe.dragging) {
+        const rect = canvas.getBoundingClientRect();
+        lineProbe.updateCardDrag(e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+      }
+      return;
+    }
     if (dragMode === "line-probe-edit") {
       if (lineStartWorld && lineProbe.dragging) {
         const frame = getActiveFrame();
@@ -3115,7 +3138,7 @@ function bindUI() {
     const prevMode = dragMode;
     const wasClick = dragMode !== null && downButton === 0 && movedPx < 5;
     dragMode = null;
-    if ((prevMode === "line-probe" || prevMode === "line-probe-edit") && lineProbe.dragging) {
+    if ((prevMode === "line-probe" || prevMode === "line-probe-edit" || prevMode === "line-probe-card") && lineProbe.dragging) {
       lineProbe.endDrag(getActiveFrame(), appState.simInit);
       lineStartWorld = null;
       lineSnapRefWorld = null;

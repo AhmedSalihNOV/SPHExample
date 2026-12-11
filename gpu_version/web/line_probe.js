@@ -453,6 +453,8 @@ export class LineProbeController {
       property: this.defaultProperty,
       color,
       profile: null,
+      cardPos: null,
+      _cardRect: null,
     };
     this.lines.push(line);
     this.selectedLineId = id;
@@ -492,6 +494,45 @@ export class LineProbeController {
     this._lastFrame = frame || this._lastFrame;
     this._lastSimInit = simInit || this._lastSimInit;
     this._syncToolbar();
+    this.onChange();
+    return true;
+  }
+
+  startCardDrag(lineId, screenX, screenY) {
+    const line = this.getLineById(lineId);
+    if (!line || !line._cardRect) return false;
+    this.selectedLineId = lineId;
+    this.dragging = true;
+    this.dragTarget = {
+      type: "card",
+      lineId,
+      offsetX: screenX - line._cardRect.x,
+      offsetY: screenY - line._cardRect.y,
+    };
+    this._syncToolbar();
+    this.onChange();
+    return true;
+  }
+
+  updateCardDrag(screenX, screenY, cssW, cssH) {
+    if (!this.dragging || !this.dragTarget || this.dragTarget.type !== "card") return;
+    const line = this.getLineById(this.dragTarget.lineId);
+    if (!line) return;
+    const margin = 12;
+    const cardW = line._cardRect ? line._cardRect.w : Math.min(340, Math.max(230, cssW - 24));
+    const cardH = line._cardRect ? line._cardRect.h : 166;
+    const maxX = Math.max(margin, cssW - cardW - margin);
+    const maxY = Math.max(margin, cssH - cardH - margin);
+    const x = Math.max(margin, Math.min(maxX, screenX - this.dragTarget.offsetX));
+    const y = Math.max(margin, Math.min(maxY, screenY - this.dragTarget.offsetY));
+    line.cardPos = { x, y };
+    this.onChange();
+  }
+
+  resetCardPosition(lineId) {
+    const line = this.getLineById(lineId);
+    if (!line || !line.cardPos) return false;
+    line.cardPos = null;
     this.onChange();
     return true;
   }
@@ -563,6 +604,11 @@ export class LineProbeController {
     const target = this.dragTarget;
     this.dragging = false;
     this.dragTarget = null;
+    if (target.type === "card") {
+      this._syncToolbar();
+      this.onChange();
+      return;
+    }
     this._lastFrame = frame || this._lastFrame;
     this._lastSimInit = simInit || this._lastSimInit;
 
@@ -692,6 +738,19 @@ export class LineProbeController {
     if (sel) ordered.push(sel);
     for (let i = this.lines.length - 1; i >= 0; i--) {
       if (!sel || this.lines[i].id !== sel.id) ordered.push(this.lines[i]);
+    }
+
+    // 0. Floating profile graph cards (drawn on top of curves/handles)
+    for (const line of ordered) {
+      const r = line._cardRect;
+      if (!r) continue;
+      if (screenX >= r.x && screenX <= r.x + r.w && screenY >= r.y && screenY <= r.y + r.h) {
+        return {
+          type: "card",
+          lineId: line.id,
+          cardRect: { ...r },
+        };
+      }
     }
 
     // 1. Control point handles (10px radius)
@@ -921,6 +980,7 @@ export class LineProbeController {
     // 4. Opaque floating profile graph card
     const prof = line.profile;
     if (!prof || !(prof.length > 1e-9)) {
+      line._cardRect = null;
       ctx.restore();
       return;
     }
@@ -939,47 +999,80 @@ export class LineProbeController {
 
     const margin = 12;
     const gap = 18;
-    let cardX = midPt.x - cardW * 0.5;
-    cardX = Math.max(margin, Math.min(cssW - cardW - margin, cardX));
+    const maxCardX = Math.max(margin, cssW - cardW - margin);
+    const maxCardY = Math.max(margin, cssH - cardH - margin);
+    let cardX;
+    let cardY;
 
-    let cardY = topY - cardH - gap;
-    let placedAbove = true;
-    if (cardY < margin + 38) {
-      cardY = Math.min(cssH - cardH - margin, botY + gap);
-      placedAbove = false;
-    }
-    cardY = Math.max(margin, Math.min(cssH - cardH - margin, cardY));
+    if (line.cardPos) {
+      cardX = Math.max(margin, Math.min(maxCardX, line.cardPos.x));
+      cardY = Math.max(margin, Math.min(maxCardY, line.cardPos.y));
+    } else {
+      cardX = midPt.x - cardW * 0.5;
+      cardX = Math.max(margin, Math.min(maxCardX, cardX));
 
-    // Simple overlap avoidance with previously placed cards
-    for (const prev of placedCards) {
-      const overlapX = cardX < prev.x + prev.w + 8 && cardX + cardW + 8 > prev.x;
-      const overlapY = cardY < prev.y + prev.h + 8 && cardY + cardH + 8 > prev.y;
-      if (overlapX && overlapY) {
-        const tryRight = prev.x + prev.w + 10;
-        const tryLeft = prev.x - cardW - 10;
-        const tryBelow = prev.y + prev.h + 10;
-        if (tryRight + cardW <= cssW - margin) {
-          cardX = tryRight;
-        } else if (tryLeft >= margin) {
-          cardX = tryLeft;
-        } else if (tryBelow + cardH <= cssH - margin) {
-          cardY = tryBelow;
+      cardY = topY - cardH - gap;
+      if (cardY < margin + 38) {
+        cardY = Math.min(maxCardY, botY + gap);
+      }
+      cardY = Math.max(margin, Math.min(maxCardY, cardY));
+
+      // Simple overlap avoidance with previously placed cards
+      for (const prev of placedCards) {
+        const overlapX = cardX < prev.x + prev.w + 8 && cardX + cardW + 8 > prev.x;
+        const overlapY = cardY < prev.y + prev.h + 8 && cardY + cardH + 8 > prev.y;
+        if (overlapX && overlapY) {
+          const tryRight = prev.x + prev.w + 10;
+          const tryLeft = prev.x - cardW - 10;
+          const tryBelow = prev.y + prev.h + 10;
+          if (tryRight + cardW <= cssW - margin) {
+            cardX = tryRight;
+          } else if (tryLeft >= margin) {
+            cardX = tryLeft;
+          } else if (tryBelow + cardH <= cssH - margin) {
+            cardY = tryBelow;
+          }
         }
       }
     }
-    placedCards.push({ x: cardX, y: cardY, w: cardW, h: cardH });
+    const cardRect = { x: cardX, y: cardY, w: cardW, h: cardH };
+    line._cardRect = cardRect;
+    placedCards.push(cardRect);
 
-    // Leader line from curve midpoint to the opaque graph card
-    const anchorX = Math.max(cardX + 16, Math.min(cardX + cardW - 16, midPt.x));
-    const anchorY = placedAbove ? cardY + cardH : cardY;
-    ctx.beginPath();
-    ctx.setLineDash([4, 3]);
-    ctx.moveTo(midPt.x, midPt.y);
-    ctx.lineTo(anchorX, anchorY);
-    ctx.strokeStyle = isSelected ? accent : "rgba(142, 160, 187, 0.7)";
-    ctx.lineWidth = 1.25;
-    ctx.stroke();
-    ctx.setLineDash([]);
+    // Leader line from curve midpoint to the nearest point on the card boundary
+    const insideCard =
+      midPt.x >= cardX && midPt.x <= cardX + cardW && midPt.y >= cardY && midPt.y <= cardY + cardH;
+    if (!insideCard) {
+      const cx = cardX + cardW * 0.5;
+      const cy = cardY + cardH * 0.5;
+      const dx = midPt.x - cx;
+      const dy = midPt.y - cy;
+      const halfW = cardW * 0.5;
+      const halfH = cardH * 0.5;
+      const scaleX = Math.abs(dx) > 1e-6 ? halfW / Math.abs(dx) : Infinity;
+      const scaleY = Math.abs(dy) > 1e-6 ? halfH / Math.abs(dy) : Infinity;
+      const s = Math.min(scaleX, scaleY);
+      const anchorX = cx + dx * s;
+      const anchorY = cy + dy * s;
+      ctx.beginPath();
+      ctx.setLineDash([4, 3]);
+      ctx.moveTo(midPt.x, midPt.y);
+      ctx.lineTo(anchorX, anchorY);
+      ctx.strokeStyle = isSelected ? accent : "rgba(142, 160, 187, 0.7)";
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    const isHoverCard =
+      this.hoverTarget &&
+      this.hoverTarget.type === "card" &&
+      this.hoverTarget.lineId === line.id;
+    const isDragCard =
+      this.dragging &&
+      this.dragTarget &&
+      this.dragTarget.type === "card" &&
+      this.dragTarget.lineId === line.id;
 
     // Opaque card background with drop shadow
     ctx.save();
@@ -992,8 +1085,8 @@ export class LineProbeController {
     ctx.restore();
 
     drawRoundedRect(ctx, cardX, cardY, cardW, cardH, 8);
-    ctx.strokeStyle = isSelected ? accent : "#2b3b57";
-    ctx.lineWidth = isSelected ? 1.6 : 1.15;
+    ctx.strokeStyle = isSelected || isHoverCard || isDragCard ? accent : "#2b3b57";
+    ctx.lineWidth = isDragCard ? 2.0 : isSelected || isHoverCard ? 1.6 : 1.15;
     ctx.stroke();
 
     // Card header

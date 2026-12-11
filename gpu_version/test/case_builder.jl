@@ -259,6 +259,72 @@ end
         @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed.args)
     end
 
+    @testset "Per-shape mDBC normalMode (both / inward / outward / left / right)" begin
+        dx = 0.02
+        base_spec = Dict{String, Any}(
+            "name" => "BaffleNormals",
+            "dimensions" => 2,
+            "dx" => dx,
+            "floatType" => "Float32",
+            "boundaryMode" => "UpdatedMDBC",
+            "shapes" => Any[
+                Dict{String, Any}(
+                    "id" => "baffle", "name" => "Baffle", "type" => "Fixed", "groupMarker" => 1,
+                    "kind" => "polyline",
+                    "points" => Any[Any[0.50, 0.0], Any[0.50, 0.40]],
+                    "thickness" => dx, "side" => "right", "closed" => false,
+                    "includeSurface" => true, "normalMode" => "both",
+                ),
+                Dict{String, Any}(
+                    "id" => "water", "name" => "Water", "type" => "Fluid", "groupMarker" => 2,
+                    "kind" => "rectangle", "x" => 0.10, "y" => 0.0, "width" => 0.30, "height" => 0.30,
+                    "includeSurface" => false,
+                ),
+            ],
+        )
+
+        # normalMode = "both" produces normals pointing both -x and +x across the baffle
+        res_both = CB.discretize_builder_case(base_spec)
+        gb = res_both["ghosts"]
+        mid_b = [k for k in eachindex(gb["px"]) if 0.06 <= gb["py"][k] <= 0.34]
+        @test !isempty(mid_b)
+        nx_b = [gb["gx"][k] - gb["px"][k] for k in mid_b]
+        @test any(<(-0.5dx), nx_b) && any(>(0.5dx), nx_b)
+
+        # normalMode = "right" makes all baffle layers point +x; "left" makes all point -x
+        spec_right = deepcopy(base_spec)
+        spec_right["shapes"][1]["normalMode"] = "right"
+        gr = CB.discretize_builder_case(spec_right)["ghosts"]
+        mid_r = [k for k in eachindex(gr["px"]) if 0.06 <= gr["py"][k] <= 0.34]
+        @test all(k -> gr["gx"][k] - gr["px"][k] > 0.5dx, mid_r)
+
+        spec_left = deepcopy(base_spec)
+        spec_left["shapes"][1]["normalMode"] = "left"
+        gl = CB.discretize_builder_case(spec_left)["ghosts"]
+        mid_l = [k for k in eachindex(gl["px"]) if 0.06 <= gl["py"][k] <= 0.34]
+        @test all(k -> gl["gx"][k] - gl["px"][k] < -0.5dx, mid_l)
+
+        # Simulation object builder and exported script both honor normalMode
+        built = CB._build_simulation_objects(base_spec)
+        baffle_geom = first(g for g in built.sim_geometries if g.Type == SPHExampleGPU.Fixed)
+        b_mid = [i for (i, p) in enumerate(baffle_geom.Particles.Position) if 0.06 <= p[2] <= 0.34]
+        @test any(i -> baffle_geom.Particles.GhostNormals[i][1] < -0.5f0 * Float32(dx), b_mid)
+        @test any(i -> baffle_geom.Particles.GhostNormals[i][1] >  0.5f0 * Float32(dx), b_mid)
+
+        script_both = CB.generate_case_script(base_spec)
+        @test occursin("normal_mode = :both", script_both)
+        @test occursin("generate_mdbc_ghosts(", script_both)
+        @test !occursin("_builder_ghost_nodes", script_both)
+        parsed = Meta.parseall(script_both)
+        @test parsed.head == :toplevel
+        @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed.args)
+
+        # Invalid normalMode fails explicitly
+        spec_bad = deepcopy(base_spec)
+        spec_bad["shapes"][1]["normalMode"] = "diagonal_invalid"
+        @test_throws ArgumentError CB.discretize_builder_case(spec_bad)
+    end
+
     @testset "Floating DOF Constraints & Prescribed Moving Bodies" begin
         by_id = Dict(t["id"] => t["spec"] for t in CB.builder_templates())
 

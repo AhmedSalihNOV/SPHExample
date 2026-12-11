@@ -566,188 +566,27 @@ function build_shape_from_spec(shape_dict::AbstractDict, dims::Int)
 end
 
 # ------------------------------------------------------------------------------
-# Geometric mDBC ghost point & normal computation (2D and 3D)
+# Geometric mDBC ghost point & normal computation (delegates to ParticleGenerator)
 # ------------------------------------------------------------------------------
-const _V2 = SVector{2, Float64}
-const _V3 = SVector{3, Float64}
-
-@inline _cross2(a::_V2, b::_V2) = a[1] * b[2] - a[2] * b[1]
-@inline _left_normal2(u::_V2) = _V2(-u[2], u[1])
-
-function _extract_2d_rings(geom)
+function _parse_normal_mode(shape_dict::AbstractDict)
     root = _sph_root()
-    PD = root.PolygonDrawing
-    base = geom isa PD.ExtrudedPolygon ? geom.base : geom
-    if base isa PolyArea
-        return PD.normalized_rings(base)
-    elseif base isa Multi
-        out = Vector{Vector{_V2}}()
-        for p in parent(base)
-            append!(out, PD.normalized_rings(p))
-        end
-        return out
-    else
-        return Vector{Vector{_V2}}()
-    end
+    PG = root.ParticleGenerator
+    raw = lowercase(strip(_get_str(shape_dict, "normalMode", "auto")))
+    isempty(raw) && return :auto
+    mode = Symbol(raw)
+    mode in PG.MDBC_NORMAL_MODES ||
+        throw(ArgumentError("Unsupported normalMode '$raw'; expected one of $(PG.MDBC_NORMAL_MODES)"))
+    return mode
 end
 
-function _point_in_any_fluid_2d(pt::_V2, fluid_geoms)::Bool
-    isempty(fluid_geoms) && return false
-    mp = Point(pt[1], pt[2])
-    for fg in fluid_geoms
-        g2 = hasproperty(fg, :base) ? fg.base : fg
-        if mp in g2
-            return true
-        end
-    end
-    return false
-end
-
-function _closest_point_on_segments(p::_V2, segs::Vector{Tuple{_V2, _V2, _V2}})
-    best_d2 = Inf
-    best_q = p
-    best_n = _V2(0.0, 1.0)
-    for (a, b, n_unit) in segs
-        ab = b - a
-        ab2 = dot(ab, ab)
-        t = ab2 > 0.0 ? clamp(dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0
-        q = a + t * ab
-        d2 = sum(abs2, p - q)
-        if d2 < best_d2
-            best_d2 = d2
-            best_q = q
-            best_n = n_unit
-        end
-    end
-    return best_q, best_n, sqrt(best_d2)
-end
-
-function _polyline_wetted_segments(shape_dict::AbstractDict)
+function _polyline_ghost_kwargs(shape_dict::AbstractDict)
+    kind = lowercase(_get_str(shape_dict, "kind", ""))
+    kind == "polyline" || return (; path_points = nothing, path_closed = false, wall_side = nothing)
     raw_pts = get(shape_dict, "points", Any[])
-    pts = _V2[_V2(Float64(v[1]), Float64(v[2])) for v in raw_pts]
+    pts = SVector{2, Float64}[SVector{2, Float64}(Float64(v[1]), Float64(v[2])) for v in raw_pts]
     closed = _get_bool(shape_dict, "closed", false)
     side_str = lowercase(_get_str(shape_dict, "side", closed ? "outward" : "right"))
-    n_pts = length(pts)
-    segs = Tuple{_V2, _V2, _V2}[]
-    n_pts < 2 && return segs, false
-
-    # When wall grows on :right of path, cavity is on :left (+left_normal).
-    # When wall grows on :left of path, cavity is on :right (-left_normal).
-    # When closed outline grows :outward, cavity is interior (inward normal).
-    if closed
-        area = 0.0
-        for i in 1:n_pts
-            a, b = pts[i], pts[mod1(i + 1, n_pts)]
-            area += _cross2(a, b)
-        end
-        # CCW ring has interior on left_normal; CW ring has interior on -left_normal
-        ccw_sign = area >= 0.0 ? 1.0 : -1.0
-        if side_str == "outward"
-            sgn = ccw_sign
-        elseif side_str == "inward"
-            sgn = -ccw_sign
-        elseif side_str == "right"
-            sgn = 1.0
-        elseif side_str == "left"
-            sgn = -1.0
-        else
-            return segs, false
-        end
-        for i in 1:n_pts
-            a, b = pts[i], pts[mod1(i + 1, n_pts)]
-            e = b - a
-            el = norm(e)
-            el > 1e-12 || continue
-            push!(segs, (a, b, sgn * _left_normal2(e / el)))
-        end
-        return segs, true
-    else
-        if side_str == "right"
-            sgn = 1.0
-        elseif side_str == "left"
-            sgn = -1.0
-        else
-            return segs, false
-        end
-        for i in 1:(n_pts - 1)
-            a, b = pts[i], pts[i + 1]
-            e = b - a
-            el = norm(e)
-            el > 1e-12 || continue
-            push!(segs, (a, b, sgn * _left_normal2(e / el)))
-        end
-        return segs, true
-    end
-end
-
-function _reflect_2d_with_segs(p::_V2, dx::Float64, segs::Vector{Tuple{_V2, _V2, _V2}})
-    # Check if multiple segments meet near the closest point (concave corner)
-    q, n_best, d_best = _closest_point_on_segments(p, segs)
-    # Accumulate unique normals of segments almost tied at vertex q for sharp corners
-    n_sum = _V2(0.0, 0.0)
-    tied_count = 0
-    tol = 1e-5 * max(dx, 1e-6)
-    for (a, b, n_unit) in segs
-        ab = b - a
-        ab2 = dot(ab, ab)
-        t = ab2 > 0.0 ? clamp(dot(p - a, ab) / ab2, 0.0, 1.0) : 0.0
-        qs = a + t * ab
-        if norm(qs - q) <= tol && abs(norm(p - qs) - d_best) <= tol
-            n_sum = n_sum + n_unit
-            tied_count += 1
-        end
-    end
-    shift_vec = if tied_count >= 2 && norm(n_sum) > 1e-6
-        # At a 90° concave corner with normals (1,0) and (0,1), n_sum = (1,1)
-        # so shifting q by 0.5*dx * n_sum shifts 0.5*dx along BOTH faces!
-        (0.5 * dx) * n_sum
-    else
-        (0.5 * dx) * n_best
-    end
-    q_virt = q + shift_vec
-    g = 2.0 * q_virt - p
-    # Safety: ensure ghost lies on the fluid/cavity side with finite non-zero offset
-    if sum(abs2, g - p) < (0.25 * dx)^2
-        g = p + dx * n_best
-    end
-    return g
-end
-
-function _boundary_shape_segments_2d(shape_dict::AbstractDict, geom, dx::Float64,
-                                     fluid_geoms, domain_lo2::_V2, domain_hi2::_V2)
-    kind = lowercase(_get_str(shape_dict, "kind", ""))
-    if kind == "polyline"
-        segs, ok = _polyline_wetted_segments(shape_dict)
-        ok && !isempty(segs) && return segs
-    end
-
-    # Extract outward-facing edges of the polygon rings (for CCW outer ring,
-    # outward normal is -left_normal; for CW hole ring, outward into hole is -left_normal too!)
-    rings_list = _extract_2d_rings(geom)
-    all_segs = Tuple{_V2, _V2, _V2}[]
-    cavity_segs = Tuple{_V2, _V2, _V2}[]
-    tol_box = 0.25 * dx
-    for ring in rings_list
-        n = length(ring)
-        for i in 1:n
-            a, b = ring[i], ring[mod1(i + 1, n)]
-            e = b - a
-            el = norm(e)
-            el > 1e-12 || continue
-            # normalized_rings makes left_normal point INTO the solid;
-            # so -left_normal points OUT of the solid into fluid/cavity!
-            n_out = -_left_normal2(e / el)
-            push!(all_segs, (a, b, n_out))
-            probe = 0.5 * (a + b) + (0.5 * dx) * n_out
-            in_fluid = _point_in_any_fluid_2d(probe, fluid_geoms)
-            in_box = (domain_lo2[1] + tol_box <= probe[1] <= domain_hi2[1] - tol_box) &&
-                     (domain_lo2[2] + tol_box <= probe[2] <= domain_hi2[2] - tol_box)
-            if in_fluid || in_box
-                push!(cavity_segs, (a, b, n_out))
-            end
-        end
-    end
-    return isempty(cavity_segs) ? all_segs : cavity_segs
+    return (; path_points = pts, path_closed = closed, wall_side = Symbol(side_str))
 end
 
 function _compute_region_ghosts(shape_dict::AbstractDict, geom, positions::AbstractVector,
@@ -756,85 +595,23 @@ function _compute_region_ghosts(shape_dict::AbstractDict, geom, positions::Abstr
                                 domain_hi::AbstractVector{Float64},
                                 fluid_lo::AbstractVector{Float64} = domain_lo,
                                 fluid_hi::AbstractVector{Float64} = domain_hi)
-    n = length(positions)
-    if dims == 2
-        ghosts = Vector{_V2}(undef, n)
-        n == 0 && return ghosts
-        dom_lo2 = _V2(domain_lo[1], domain_lo[2])
-        dom_hi2 = _V2(domain_hi[1], domain_hi[2])
-        segs = _boundary_shape_segments_2d(shape_dict, geom, dx, fluid_geoms, dom_lo2, dom_hi2)
-        if isempty(segs)
-            for i in 1:n
-                ghosts[i] = _V2(positions[i][1], positions[i][2] + dx)
-            end
-            return ghosts
-        end
-        for i in 1:n
-            p = _V2(Float64(positions[i][1]), Float64(positions[i][2]))
-            ghosts[i] = _reflect_2d_with_segs(p, dx, segs)
-        end
-        return ghosts
-    else
-        # 3D prism: combine 2D lateral reflection with top/bottom z-faces facing cavity
-        ghosts = Vector{_V3}(undef, n)
-        n == 0 && return ghosts
-        dom_lo2 = _V2(domain_lo[1], domain_lo[2])
-        dom_hi2 = _V2(domain_hi[1], domain_hi[2])
-        zmin = _get_f64(shape_dict, "zMin", 0.0)
-        zmax = _get_f64(shape_dict, "zMax", 0.4)
-        kind = lowercase(_get_str(shape_dict, "kind", ""))
-        segs2 = _boundary_shape_segments_2d(shape_dict, geom, dx, fluid_geoms, dom_lo2, dom_hi2)
-
-        # Determine if top face (z = zmax) and/or bottom face (z = zmin) face into the fluid/cavity
-        tol_z = 0.25 * dx
-        fl_z_lo = isfinite(fluid_lo[3]) ? fluid_lo[3] : domain_lo[3]
-        top_exposed = (zmax + 0.5 * dx <= domain_hi[3] + tol_z) && (zmax < domain_hi[3] - tol_z)
-        bot_exposed = (zmin > fl_z_lo + tol_z) && (zmin > domain_lo[3] + tol_z)
-        # Check if this is a floor slab (its top lies at or below the fluid base)
-        is_floor_slab = (kind == "rectangle" || kind == "polygon") && top_exposed && !bot_exposed &&
-                        (zmax <= fl_z_lo + dx + tol_z)
-
-        for i in 1:n
-            p3 = _V3(Float64(positions[i][1]), Float64(positions[i][2]), Float64(positions[i][3]))
-            p2 = _V2(p3[1], p3[2])
-            if is_floor_slab
-                # Floor slab reflects straight up across z = zmax + 0.5*dx
-                g_z = 2.0 * (zmax + 0.5 * dx) - p3[3]
-                if g_z - p3[3] < 0.5 * dx
-                    g_z = p3[3] + dx
-                end
-                ghosts[i] = _V3(p3[1], p3[2], g_z)
-                continue
-            end
-
-            d_top = top_exposed ? max(0.0, zmax - p3[3]) : Inf
-            d_bot = bot_exposed ? max(0.0, p3[3] - zmin) : Inf
-            q2, n2, d_lat = isempty(segs2) ? (p2, _V2(0.0, 1.0), Inf) : _closest_point_on_segments(p2, segs2)
-            d_min = min(d_lat, d_top, d_bot)
-
-            if isfinite(d_lat) && d_lat <= d_min + 1e-6 * dx
-                g2 = _reflect_2d_with_segs(p2, dx, segs2)
-                # Also reflect z if at a horizontal-vertical concave seam (e.g. tank wall below floor)
-                g_z = p3[3]
-                if top_exposed && d_top <= d_min + 1e-6 * dx
-                    g_z = 2.0 * (zmax + 0.5 * dx) - p3[3]
-                elseif p3[3] < fl_z_lo - 0.25 * dx
-                    # Wall extending below floor plane: mirror z upwards across fluid floor too
-                    g_z = 2.0 * (fl_z_lo + 0.5 * dx) - p3[3]
-                end
-                ghosts[i] = _V3(g2[1], g2[2], g_z)
-            elseif isfinite(d_top) && d_top <= d_bot
-                g_z = 2.0 * (zmax + 0.5 * dx) - p3[3]
-                ghosts[i] = _V3(p3[1], p3[2], g_z)
-            elseif isfinite(d_bot)
-                g_z = 2.0 * (zmin - 0.5 * dx) - p3[3]
-                ghosts[i] = _V3(p3[1], p3[2], g_z)
-            else
-                ghosts[i] = _V3(p3[1], p3[2], p3[3] + dx)
-            end
-        end
-        return ghosts
-    end
+    root = _sph_root()
+    PG = root.ParticleGenerator
+    nmode = _parse_normal_mode(shape_dict)
+    pk = _polyline_ghost_kwargs(shape_dict)
+    dom_bounds = (all(isfinite, domain_lo) && all(isfinite, domain_hi)) ? (domain_lo, domain_hi) : nothing
+    fl_bounds = (all(isfinite, fluid_lo) && all(isfinite, fluid_hi)) ? (fluid_lo, fluid_hi) : dom_bounds
+    res = PG.generate_mdbc_ghosts(
+        geom, positions, dx;
+        normal_mode = nmode,
+        fluid_geometries = fluid_geoms,
+        domain_bounds = dom_bounds,
+        fluid_bounds = fl_bounds,
+        path_points = pk.path_points,
+        path_closed = pk.path_closed,
+        wall_side = pk.wall_side,
+    )
+    return res.ghost_points
 end
 
 # ------------------------------------------------------------------------------
@@ -1068,10 +845,12 @@ function _sample_spec_regions(spec::AbstractDict; enforce_preview_budget::Bool =
         end
         layers_raw = get(sd, "layers", nothing)
         layers = (sampling === :conforming && layers_raw !== nothing) ? _int(layers_raw, 1) : nothing
+        nmode = _parse_normal_mode(sd)
         push!(shapes_specs, sd)
         push!(geoms, geom)
         push!(regions, PG.ParticleRegion(name, geom, ptype;
-            include_surface = inc_surf, offset = offset, sampling = sampling, layers = layers))
+            include_surface = inc_surf, offset = offset, sampling = sampling,
+            layers = layers, normal_mode = nmode))
     end
 
     if isempty(regions)
@@ -1607,39 +1386,33 @@ function generate_case_script(spec::AbstractDict)::String
         push!(kw, "include_surface = $(inc_surf)")
         abs(offset) > 1e-12 && push!(kw, "offset = $(_fmt_num(offset))")
         samp == "conforming" && push!(kw, "sampling = :conforming")
+        nmode = _parse_normal_mode(sd)
+        if nmode !== :auto && lowercase(ptype_str) != "fluid"
+            push!(kw, "normal_mode = :$(nmode)")
+        end
         println(io, "        ParticleRegion($(repr(rname)), $(shape_vars[idx]), $(ptype_str); $(join(kw, ", "))),")
     end
     println(io, "    ]")
     println(io, "    sampled = sample_particles(regions, dx)")
     println(io)
 
-    # Emit mDBC ghost helper when boundary_mode !== NoMDBC
+    # Compute mDBC ghost nodes using the shared ParticleGenerator API
     if bmode_str != "NoMDBC"
-        println(io, "    # Compute mDBC ghost nodes reflected across the nearest fluid-facing surface")
-        println(io, "    function _builder_ghost_nodes(positions, box_lo, box_hi, dx)")
-        if dims == 2
-            println(io, "        return map(positions) do p")
-            println(io, "            q = SVector(clamp(p[1], box_lo[1], box_hi[1]), clamp(p[2], box_lo[2], box_hi[2]))")
-            println(io, "            d = q - p")
-            println(io, "            dn = hypot(d[1], d[2])")
-            println(io, "            n_dir = dn > 1e-9 * dx ? d / dn : SVector(0.0, 1.0)")
-            println(io, "            g = 2 * (q + (0.5 * dx) * n_dir) - p")
-            println(io, "            hypot(g[1] - p[1], g[2] - p[2]) < 0.25 * dx ? p + dx * n_dir : g")
-            println(io, "        end")
-        else
-            println(io, "        return map(positions) do p")
-            println(io, "            q = SVector(clamp(p[1], box_lo[1], box_hi[1]), clamp(p[2], box_lo[2], box_hi[2]), clamp(p[3], box_lo[3], box_hi[3]))")
-            println(io, "            d = q - p")
-            println(io, "            dn = sqrt(d[1]^2 + d[2]^2 + d[3]^2)")
-            println(io, "            n_dir = dn > 1e-9 * dx ? d / dn : SVector(0.0, 0.0, 1.0)")
-            println(io, "            g = 2 * (q + (0.5 * dx) * n_dir) - p")
-            println(io, "            sqrt((g[1]-p[1])^2 + (g[2]-p[2])^2 + (g[3]-p[3])^2) < 0.25 * dx ? p + dx * n_dir : g")
-            println(io, "        end")
+        println(io, "    # Compute mDBC ghost nodes & normals (honors each region's normal_mode)")
+        println(io, "    mdbc_ghosts = generate_mdbc_ghosts(regions, sampled, dx)")
+        has_polyline_override = any(raw_shapes) do s
+            sd = Dict{String, Any}(string(k) => v for (k, v) in s)
+            lowercase(_get_str(sd, "type", "Fixed")) != "fluid" &&
+                lowercase(_get_str(sd, "kind", "")) == "polyline" &&
+                (_parse_normal_mode(sd) in (:auto, :left, :right))
         end
-        println(io, "    end")
-        println(io, "    fluid_positions = reduce(vcat, (r.positions for r in sampled if r.type == Fluid); init = SVector{Dimensions, Float64}[])")
-        println(io, "    fluid_lo = isempty(fluid_positions) ? zero(SVector{Dimensions, Float64}) : reduce((a, b) -> min.(a, b), fluid_positions)")
-        println(io, "    fluid_hi = isempty(fluid_positions) ? zero(SVector{Dimensions, Float64}) : reduce((a, b) -> max.(a, b), fluid_positions)")
+        if has_polyline_override
+            println(io, "    fluid_geoms = [r.geometry for r in regions if r.type == Fluid]")
+            println(io, "    all_pts = reduce(vcat, (r.positions for r in sampled); init = SVector{Dimensions, Float64}[])")
+            println(io, "    fluid_pts = reduce(vcat, (r.positions for r in sampled if r.type == Fluid); init = SVector{Dimensions, Float64}[])")
+            println(io, "    dom_bounds = isempty(all_pts) ? nothing : (reduce((a, b) -> min.(a, b), all_pts), reduce((a, b) -> max.(a, b), all_pts))")
+            println(io, "    fl_bounds = isempty(fluid_pts) ? dom_bounds : (reduce((a, b) -> min.(a, b), fluid_pts), reduce((a, b) -> max.(a, b), fluid_pts))")
+        end
         println(io)
     end
 
@@ -1696,13 +1469,20 @@ function generate_case_script(spec::AbstractDict)::String
         end
 
         if bmode_str != "NoMDBC" && lowercase(ptype_str) != "fluid"
-            println(io, "    ghosts_$(idx) = _builder_ghost_nodes(sampled[$idx].positions, fluid_lo, fluid_hi, dx)")
+            nmode = _parse_normal_mode(sd)
+            if lowercase(_get_str(sd, "kind", "")) == "polyline" && (nmode in (:auto, :left, :right))
+                pk = _polyline_ghost_kwargs(sd)
+                pts_literal = "[" * join(["($(_fmt_num(p[1])), $(_fmt_num(p[2])))" for p in pk.path_points], ", ") * "]"
+                println(io, "    ghosts_$(idx) = generate_mdbc_ghosts($(shape_vars[idx]), sampled[$idx].positions, dx; normal_mode = :$(nmode), fluid_geometries = fluid_geoms, domain_bounds = dom_bounds, fluid_bounds = fl_bounds, path_points = $(pts_literal), path_closed = $(pk.path_closed), wall_side = :$(pk.wall_side))")
+            else
+                println(io, "    ghosts_$(idx) = mdbc_ghosts[$idx]")
+            end
             println(io, "    $(gvar) = SPHGeometry{Dimensions, FloatType}(")
             println(io, "        Particles = StructArray((;")
             println(io, "            Position = sampled[$idx].positions,")
             println(io, "            Density = FloatType.($(dens_expr)),")
-            println(io, "            GhostPoints = ghosts_$(idx),")
-            println(io, "            GhostNormals = SVector{Dimensions, FloatType}.(ghosts_$(idx) .- sampled[$idx].positions),")
+            println(io, "            GhostPoints = ghosts_$(idx).ghost_points,")
+            println(io, "            GhostNormals = SVector{Dimensions, FloatType}.(ghosts_$(idx).ghost_normals),")
             println(io, "        )),")
             println(io, "        GroupMarker = $(gm), Type = $(ptype_str),$(motion_kw)$(float_kw)")
             println(io, "    )")

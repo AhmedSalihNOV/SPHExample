@@ -62,6 +62,7 @@
     discretizeMs: 0,
     discretizeAbort: null,
     discretizeTimer: null,
+    dxScaleAnchor: null,
     lastScriptFilename: "CustomSPHCase.jl",
     lastScriptText: "",
 
@@ -3337,10 +3338,64 @@
       cb.checked = activeVars.has(cb.value);
     });
 
+    updateDxStepTooltips();
     updateSnapStatus();
     renderRegionsList();
     renderProbeList();
     renderInspector();
+  }
+
+  const MIN_DX = 1e-6;
+
+  function computeAnchoredDx(anchor, steps) {
+    const raw = anchor.baseDx * Math.pow(2, -steps / anchor.dim);
+    if (steps === 0) return anchor.baseDx;
+    if (steps % anchor.dim === 0) {
+      return Number(raw.toPrecision(8));
+    }
+    return Number(raw.toPrecision(5));
+  }
+
+  function updateDxStepTooltips() {
+    const is3D = Number(state.spec.dimensions) === 3;
+    const dimTag = is3D ? "3D" : "2D";
+    const coarserTitle = `Half particle count in ${dimTag} (coarser: dx × ${is3D ? "∛2 ≈ ×1.260" : "√2 ≈ ×1.414"})`;
+    const finerTitle = `Double particle count in ${dimTag} (finer: dx ÷ ${is3D ? "∛2 ≈ ×0.794" : "√2 ≈ ×0.707"})`;
+    for (const id of ["btnDxCoarser", "btnResHalf"]) {
+      const el = $(id);
+      if (el) el.title = coarserTitle;
+    }
+    for (const id of ["btnDxFiner", "btnResDouble"]) {
+      const el = $(id);
+      if (el) el.title = finerTitle;
+    }
+  }
+
+  function scaleParticleResolution(deltaSteps) {
+    const inpVal = Number($("inpDx").value);
+    const specDx = Number(state.spec.dx);
+    const currentDx = (Number.isFinite(inpVal) && inpVal > 0)
+      ? inpVal
+      : (Number.isFinite(specDx) && specDx > 0 ? specDx : 0.02);
+    const dim = Number(state.spec.dimensions) === 3 ? 3 : 2;
+    let anchor = state.dxScaleAnchor;
+    const expected = anchor ? computeAnchoredDx(anchor, anchor.steps) : NaN;
+    if (!anchor || anchor.dim !== dim || Math.abs(currentDx - expected) > Math.max(currentDx * 1e-5, 1e-9)) {
+      anchor = { baseDx: currentDx, dim, steps: 0 };
+      state.dxScaleAnchor = anchor;
+    }
+    const nextSteps = anchor.steps + deltaSteps;
+    const nextDx = computeAnchoredDx(anchor, nextSteps);
+    if (!Number.isFinite(nextDx) || nextDx < MIN_DX) {
+      showToast(`Minimum particle spacing is <strong>${MIN_DX} m</strong>.`, "warn", 2500);
+      return;
+    }
+    anchor.steps = nextSteps;
+    pushUndo();
+    state.spec.dx = nextDx;
+    syncAllUIFromSpec();
+    renderCanvas();
+    scheduleDiscretize();
   }
 
   function updateKernelFieldsVisibility() {
@@ -3392,7 +3447,21 @@
     wire("inpDx", (e) => {
       const v = Number(e.value);
       state.spec.dx = (Number.isFinite(v) && v > 0) ? v : 0.02;
+      state.dxScaleAnchor = null;
     }, true);
+    $("btnDxCoarser").addEventListener("click", () => scaleParticleResolution(-1));
+    $("btnDxFiner").addEventListener("click", () => scaleParticleResolution(+1));
+    $("btnResHalf").addEventListener("click", () => scaleParticleResolution(-1));
+    $("btnResDouble").addEventListener("click", () => scaleParticleResolution(+1));
+    $("inpDx").addEventListener("keydown", (ev) => {
+      if (ev.key === "ArrowUp") {
+        ev.preventDefault();
+        scaleParticleResolution(-1);
+      } else if (ev.key === "ArrowDown") {
+        ev.preventDefault();
+        scaleParticleResolution(+1);
+      }
+    });
     wire("inpSimTime", (e) => { state.spec.simulationTime = Math.max(0.001, Number(e.value) || 1.0); }, false);
     wire("inpOutTimes", (e) => { state.spec.outputTimes = Math.max(0.0001, Number(e.value) || 0.01); }, false);
     wire("inpSaveLoc", (e) => { state.spec.saveLocation = e.value.trim(); }, false);

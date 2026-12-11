@@ -2898,6 +2898,37 @@ ramp, arc baffle and tilted square, and a 3D tank of prisms. The cylinder,
 baffle and square are sampled along their outlines. It writes both scenes as
 VTKHDF and CSV files:
 
+#### Generating mDBC ghost points and normals
+
+For `SimpleMDBC` / `UpdatedMDBC` simulations built from `PolygonDrawing`
+shapes, `generate_mdbc_ghosts` mirrors boundary particles across the selected
+boundary surfaces (offset by `surface_shift * dx`, default `0.5 * dx`) and
+returns `(; ghost_points, ghost_normals)`. Set `normal_mode` either per
+`ParticleRegion` or directly on `generate_mdbc_ghosts`:
+
+- `:auto` (default) — infers wetted surfaces from polyline `wall_side`, fluid
+  geometries, and domain bounds.
+- `:both` — uses **all** outward-facing surfaces of the solid so walls,
+  internal baffles, dividers, obstacles, and floating bodies generate normals
+  pointing into fluid on every side (each particle reflects across its nearest
+  face; walls hit from both sides should be at least two particle layers thick).
+- `:inward` / `:outward` — forces single-sided normals into a hollow wall's
+  cavity or away from its outer perimeter (keeping all layers of an outer tank
+  wall mirrored into the fluid).
+- `:left` / `:right` — single-sided path-relative normals for polyline walls (or
+  `-x` / `+x` faces for general solids), or pass an explicit direction vector
+  such as `SVector(1.0, 0.0)`.
+
+```julia
+regions = [
+    ParticleRegion("Tank", tank, Fixed; normal_mode = :inward),
+    ParticleRegion("Baffle", baffle, Fixed; normal_mode = :both),
+    ParticleRegion("Fluid", water, Fluid),
+]
+sampled = sample_particles(regions, dx)
+ghosts  = generate_mdbc_ghosts(regions, sampled, dx)
+```
+
 ```bash
 julia --project=gpu_version gpu_version/example/GenerateShapesShowcase.jl [output_dir] [dx]
 ```
@@ -5399,7 +5430,8 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   Draw rectangles, polygons, thick polyline walls, circles, and measurement
   probes on a snap-to-grid metric canvas; inspect real-time Julia particle
   discretization (`PolygonDrawing` + `ParticleGenerator`), hydrostatic pressure,
-  mDBC ghost normals, and estimated GPU VRAM; configure all physics, kernel,
+  mDBC ghost normals (with per-shape `auto`/`both`/`inward`/`outward`/`left`/`right`
+  direction control), and estimated GPU VRAM; configure all physics, kernel,
   boundary, shifting, time-stepping, and GPU parameters; export clean
   validation-case-style `.jl` scripts; or launch simulations directly on the GPU
   into LiveViewer.

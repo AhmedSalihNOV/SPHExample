@@ -186,7 +186,8 @@ module SPHExampleGPU
            ExtrudedPolygon, PolygonSurface, prism
 
     using .ParticleGenerator
-    export ParticleRegion, sample_particles, hydrostatic_density, write_particle_csv
+    export ParticleRegion, sample_particles, hydrostatic_density, write_particle_csv,
+           MDBC_NORMAL_MODES, generate_mdbc_ghosts
 
     using .VariableResolution
     export VariableResolutionBox, VariableResolutionConfig, run_variable_resolution_simulation

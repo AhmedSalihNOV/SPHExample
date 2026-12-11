@@ -1,0 +1,706 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SPHExampleGPU · Help &amp; FAQ</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1019;
+      --bg-panel: #111826;
+      --bg-card: #161f30;
+      --bg-input: #0e1522;
+      --border: #233047;
+      --border-soft: #1b2639;
+      --text: #e6edf7;
+      --text-muted: #8ea0bb;
+      --accent: #38bdf8;
+      --accent-dim: rgba(56, 189, 248, 0.16);
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --violet: #a855f7;
+      --radius: 8px;
+      --font-sans: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+      --font-mono: "Cascadia Code", "JetBrains Mono", "Consolas", ui-monospace, monospace;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    .mono, code {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    code {
+      background: var(--bg-input);
+      border: 1px solid var(--border-soft);
+      border-radius: 4px;
+      padding: 1px 5px;
+      font-size: 12.5px;
+      color: #bae6fd;
+    }
+
+    pre {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      overflow-x: auto;
+      margin: 10px 0;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: #d8e6f8;
+    }
+
+    pre code {
+      background: transparent;
+      border: none;
+      padding: 0;
+      color: inherit;
+    }
+
+    /* Top Bar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      height: 50px;
+      background: linear-gradient(180deg, #131c2c 0%, #0f1623 100%);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      gap: 12px;
+    }
+
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+    }
+
+    .brand-tag {
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--accent);
+      background: var(--accent-dim);
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      border-radius: 999px;
+      padding: 2px 8px;
+    }
+
+    .nav-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 11px;
+      border-radius: 6px;
+      font-size: 12.5px;
+      font-weight: 500;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text);
+      text-decoration: none;
+      transition: border-color 0.15s, background 0.15s;
+    }
+
+    .nav-btn:hover {
+      border-color: var(--accent);
+      background: #1b273d;
+      text-decoration: none;
+    }
+
+    .nav-btn-accent {
+      background: var(--accent-dim);
+      border-color: rgba(56, 189, 248, 0.4);
+      color: #bae6fd;
+    }
+
+    /* Layout */
+    .layout {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 24px 20px 64px;
+      display: grid;
+      grid-template-columns: 240px minmax(0, 1fr);
+      gap: 24px;
+      align-items: start;
+    }
+
+    @media (max-width: 860px) {
+      .layout {
+        grid-template-columns: 1fr;
+      }
+      .toc {
+        position: static !important;
+      }
+    }
+
+    /* Sidebar TOC */
+    .toc {
+      position: sticky;
+      top: 70px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+    }
+
+    .toc-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--text-muted);
+      margin-bottom: 10px;
+      font-weight: 600;
+    }
+
+    .toc ul {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .toc a {
+      display: block;
+      padding: 5px 8px;
+      border-radius: 5px;
+      color: var(--text-muted);
+      font-size: 13px;
+      transition: background 0.12s, color 0.12s;
+    }
+
+    .toc a:hover {
+      background: var(--bg-card);
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    /* Main Content */
+    .hero {
+      background: linear-gradient(135deg, #131d31 0%, #0f1727 100%);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px 24px;
+      margin-bottom: 20px;
+    }
+
+    .hero h1 {
+      font-size: 22px;
+      font-weight: 600;
+      margin-bottom: 6px;
+    }
+
+    .hero p {
+      color: var(--text-muted);
+      margin-bottom: 16px;
+    }
+
+    .search-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .search-input {
+      flex: 1;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 9px 12px;
+      color: var(--text);
+      font-size: 13.5px;
+      outline: none;
+    }
+
+    .search-input:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.18);
+    }
+
+    .search-clear {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 6px;
+      padding: 8px 12px;
+      cursor: pointer;
+      font-size: 12.5px;
+    }
+
+    .search-clear:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .search-status {
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+      min-height: 18px;
+    }
+
+    .doc-section {
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px 22px;
+      margin-bottom: 18px;
+      scroll-margin-top: 66px;
+    }
+
+    .doc-section h2 {
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-soft);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .badge {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+    }
+
+    .doc-section p {
+      color: #cbd7ea;
+      margin-bottom: 10px;
+    }
+
+    .doc-section ul {
+      margin: 6px 0 12px 20px;
+      color: #cbd7ea;
+    }
+
+    .doc-section li {
+      margin-bottom: 5px;
+    }
+
+    /* FAQ Accordion */
+    .faq-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    details.faq-item {
+      background: var(--bg-card);
+      border: 1px solid var(--border-soft);
+      border-radius: 6px;
+      padding: 10px 14px;
+    }
+
+    details.faq-item[open] {
+      border-color: rgba(56, 189, 248, 0.35);
+    }
+
+    details.faq-item summary {
+      cursor: pointer;
+      font-weight: 600;
+      color: var(--text);
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    details.faq-item summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.faq-item summary::after {
+      content: "+";
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    details.faq-item[open] summary::after {
+      content: "−";
+    }
+
+    .faq-body {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-soft);
+      color: #cbd7ea;
+      font-size: 13.5px;
+    }
+
+    /* Keyboard Shortcuts Table */
+    .kbd-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+      gap: 14px;
+    }
+
+    .kbd-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    .kbd-table th, .kbd-table td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .kbd-table th {
+      color: var(--text-muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+
+    kbd {
+      display: inline-block;
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-bottom-width: 2px;
+      border-radius: 4px;
+      padding: 1px 6px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: #e6edf7;
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>SPHExampleGPU</span>
+        <span class="brand-tag">Help &amp; FAQ</span>
+      </div>
+      <a href="/" class="nav-btn" title="Return to WebGPU Live Viewer">← Live Viewer</a>
+      <a href="/builder.html" class="nav-btn nav-btn-accent" title="Open Case Builder GUI">Case Builder</a>
+    </div>
+    <div class="topbar-right">
+      <span class="badge mono">WebGPU · CUDA SPH</span>
+    </div>
+  </header>
+
+  <div class="layout">
+    <nav class="toc" aria-label="Help sections">
+      <div class="toc-title">On This Page</div>
+      <ul>
+        <li><a href="#getting-started">Getting Started</a></li>
+        <li><a href="#live-viewer">LiveViewer Controls</a></li>
+        <li><a href="#zero-slowdown">Zero-Slowdown GPU Budget</a></li>
+        <li><a href="#probes-measurements">Probes &amp; Measurements</a></li>
+        <li><a href="#vtkhdf-playback">VTKHDF Playback</a></li>
+        <li><a href="#case-builder">Case Builder GUI</a></li>
+        <li><a href="#shortcuts">Keyboard Shortcuts</a></li>
+        <li><a href="#faq">Troubleshooting &amp; FAQ</a></li>
+      </ul>
+    </nav>
+
+    <main>
+      <section class="hero">
+        <h1>SPHExampleGPU LiveViewer — Help &amp; FAQ</h1>
+        <p>Quick reference for real-time WebGPU particle visualization, probes, VTKHDF playback, and the Case Builder GUI.</p>
+        <div class="search-row">
+          <input id="faqSearch" class="search-input" type="search" placeholder="Search help &amp; FAQ (e.g. WebGPU, probe, vtkhdf, stride, iGPU, shortcut)…" autocomplete="off" />
+          <button id="btnClearSearch" class="search-clear" type="button">Clear</button>
+        </div>
+        <div id="searchStatus" class="search-status"></div>
+      </section>
+
+      <section id="getting-started" class="doc-section searchable-section">
+        <h2>Getting Started <span class="badge">Overview</span></h2>
+        <p>
+          <strong>LiveViewer</strong> streams particle positions, velocities, pressures, and densities from an active
+          <code>SPHExampleGPU</code> CUDA simulation to your browser over a local WebSocket and renders them with
+          <strong>WebGPU</strong>. It also hosts the <strong>Case Builder GUI</strong> (<code>/builder.html</code>)
+          and an offline <strong>.vtkhdf</strong> result player.
+        </p>
+        <pre><code>using SPHExampleGPU
+
+# Launch LiveViewer alongside a simulation
+viewer = LiveViewer()
+# Pass viewer to your simulation / RunSimulation(..., live_viewer = viewer)
+
+# Or open the interactive Case Builder directly
+open_case_builder()</code></pre>
+        <ul>
+          <li><strong>Browser requirement:</strong> A WebGPU-capable browser (Chromium / Edge / Chrome with hardware acceleration enabled).</li>
+          <li><strong>Navigation:</strong> Switch freely between <a href="/">Live Viewer</a>, <a href="/builder.html">Case Builder</a>, and this Help page from the top bar.</li>
+        </ul>
+      </section>
+
+      <section id="live-viewer" class="doc-section searchable-section">
+        <h2>LiveViewer Controls <span class="badge">Visualization</span></h2>
+        <ul>
+          <li><strong>Color &amp; Field:</strong> Color particles by Speed <code>‖v‖</code>, Pressure <code>P</code>, Density <code>ρ</code>, Velocity components (X/Y/Z), Elevation, Particle Type, or Group Marker using Turbo, Ocean, Viridis, Plasma, Cool-Warm, or Inferno colormaps.</li>
+          <li><strong>Auto-range:</strong> Click <em>Auto</em> or enable <em>Continuous auto-range (fluid)</em> to keep the color scale fitted to active fluid particles.</li>
+          <li><strong>Particles &amp; Walls:</strong> Adjust particle radius (<code>×dx</code>), keep fixed walls neutral slate, or hide/show wall groups.</li>
+          <li><strong>Overlays &amp; Slice Box:</strong> Clip 3D domains along X/Y/Z to inspect interior flows and wave profiles.</li>
+          <li><strong>Camera HUD:</strong> Use <em>Fit</em> (<kbd>F</kbd>), <em>Front</em>, <em>Side</em>, <em>Top</em>, and <em>Iso</em> presets; drag to orbit/pan and scroll to zoom.</li>
+          <li><strong>Snapshot:</strong> Press <kbd>P</kbd> or click <em>Snapshot</em> in the top bar to save a PNG screenshot of the current frame.</li>
+        </ul>
+      </section>
+
+      <section id="zero-slowdown" class="doc-section searchable-section">
+        <h2>Zero-Slowdown GPU Budget <span class="badge">Performance</span></h2>
+        <p>
+          LiveViewer is engineered so visualizing a run does not starve the CUDA solver on your discrete NVIDIA GPU:
+        </p>
+        <ul>
+          <li><strong>Low-power iGPU adapter:</strong> Prefer the integrated GPU in the WebGPU adapter setting so your discrete NVIDIA GPU remains dedicated to CUDA kernels.</li>
+          <li><strong>Render cadence &amp; Julia FPS cap:</strong> Throttle how frequently WebGPU submits draw calls and how many frames per second the Julia background task pushes.</li>
+          <li><strong>Preview stride:</strong> For million-particle simulations, increase the deterministic uniform stride to stream a lightweight subsample while the solver still computes 100% of particles.</li>
+        </ul>
+      </section>
+
+      <section id="probes-measurements" class="doc-section searchable-section">
+        <h2>Probes &amp; Measurements <span class="badge">Analysis</span></h2>
+        <ul>
+          <li><strong>SPH Kernel Probe (<kbd>K</kbd>):</strong> Hover over the fluid to inspect physically interpolated SPH quantities at the cursor; click to pin probes and use <em>Clear Pins</em> to remove them.</li>
+          <li><strong>Line Probes:</strong> Hold <kbd>Shift</kbd> + left-drag to draw a measurement line across the domain. Hold <kbd>Alt</kbd> to snap to 15° angles, drag handles to move points, click <code>+</code> or double-click the line to insert points, right-click a handle to remove it, and toggle smooth <em>Spline</em> vs piecewise linear.</li>
+          <li><strong>Measurements Drawer (<kbd>M</kbd>):</strong> View live time-series graphs for configured measurement points, resize or expand the chart, and click <em>Export CSV</em> to download the full history.</li>
+          <li><strong>Telemetry Sidebar:</strong> Track live solver throughput, step time, real-time trends, floating-body kinematics, and simulation metadata.</li>
+        </ul>
+      </section>
+
+      <section id="vtkhdf-playback" class="doc-section searchable-section">
+        <h2>VTKHDF Playback <span class="badge">Offline Results</span></h2>
+        <p>
+          Click <strong>Open .vtkhdf</strong> in the LiveViewer top bar to open a local file path or upload a
+          <code>.vtkhdf</code> output file for full interactive playback:
+        </p>
+        <ul>
+          <li>Use <kbd>Space</kbd> to Play/Pause, <kbd>←</kbd> / <kbd>→</kbd> to step frame-by-frame, toggle Loop (<code>↻</code>), and adjust playback speed.</li>
+          <li>All colormaps, slice boxes, probes, and camera presets work identically on VTKHDF files.</li>
+          <li>Click <strong>Back to Live</strong> at any time to close the VTKHDF session and resume the live WebSocket stream.</li>
+        </ul>
+      </section>
+
+      <section id="case-builder" class="doc-section searchable-section">
+        <h2>Case Builder GUI <span class="badge">/builder.html</span></h2>
+        <p>
+          The <a href="/builder.html">Case Builder GUI</a> lets you sketch 2D SPH geometries on a grid, discretize them
+          using exact Julia particle generation, export runnable <code>.jl</code> scripts, and launch directly into LiveViewer.
+        </p>
+        <ul>
+          <li><strong>Presets:</strong> Pick a starter SPH template from the top-center dropdown to inspect a working setup.</li>
+          <li><strong>Drawing Tools:</strong> Select (<kbd>V</kbd>), Rectangle (<kbd>R</kbd>), Polygon (<kbd>P</kbd>), Polyline Wall (<kbd>W</kbd>), Circle (<kbd>C</kbd>), and Measurement Probe (<kbd>M</kbd>).</li>
+          <li><strong>Discretize &amp; Run:</strong> Click <em>◎ Discretize</em> to preview exact Julia particles, <em>&lt;/&gt; Export .jl</em> to save a standalone script, or <em>▶ Run in LiveViewer</em> to simulate immediately on your GPU.</li>
+        </ul>
+      </section>
+
+      <section id="shortcuts" class="doc-section searchable-section">
+        <h2>Keyboard Shortcuts <span class="badge">Quick Reference</span></h2>
+        <div class="kbd-grid">
+          <div>
+            <table class="kbd-table">
+              <thead>
+                <tr><th>LiveViewer Key</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><kbd>F</kbd></td><td>Fit camera to domain</td></tr>
+                <tr><td><kbd>K</kbd></td><td>Toggle SPH Kernel Probe</td></tr>
+                <tr><td><kbd>M</kbd></td><td>Toggle Measurements drawer</td></tr>
+                <tr><td><kbd>P</kbd></td><td>Save PNG snapshot</td></tr>
+                <tr><td><kbd>Space</kbd></td><td>Follow Live / Play-Pause VTKHDF</td></tr>
+                <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Previous / Next VTKHDF frame</td></tr>
+                <tr><td><kbd>Shift</kbd> + Drag</td><td>Create measurement line probe</td></tr>
+                <tr><td><kbd>Del</kbd> / <kbd>Esc</kbd></td><td>Delete selected / Clear all line probes</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <div>
+            <table class="kbd-table">
+              <thead>
+                <tr><th>Case Builder Key</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                <tr><td><kbd>V</kbd></td><td>Select / move / edit vertices</td></tr>
+                <tr><td><kbd>R</kbd></td><td>Draw Rectangle</td></tr>
+                <tr><td><kbd>P</kbd></td><td>Draw Polygon (Enter / dbl-click closes)</td></tr>
+                <tr><td><kbd>W</kbd></td><td>Draw Polyline Wall</td></tr>
+                <tr><td><kbd>C</kbd></td><td>Draw Circle</td></tr>
+                <tr><td><kbd>M</kbd></td><td>Place Measurement Probe</td></tr>
+                <tr><td><kbd>F</kbd></td><td>Fit geometry to view</td></tr>
+                <tr><td><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Y</kbd></td><td>Undo / Redo</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="faq" class="doc-section searchable-section">
+        <h2>Troubleshooting &amp; FAQ <span class="badge">Common Questions</span></h2>
+        <div class="faq-list">
+          <details class="faq-item" open>
+            <summary>Why does LiveViewer say WebGPU is unavailable or show a blank canvas?</summary>
+            <div class="faq-body">
+              LiveViewer requires WebGPU. Use a recent version of Chrome, Edge, or another Chromium-based browser with
+              hardware acceleration enabled, and make sure your GPU drivers are up to date. If you are accessing the
+              viewer over a non-localhost IP, browsers restrict WebGPU to secure contexts (<code>localhost</code>,
+              <code>127.0.0.1</code>, or HTTPS).
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Will keeping LiveViewer open slow down my CUDA simulation?</summary>
+            <div class="faq-body">
+              By design, frame downloads and WebSocket streaming are decoupled from the CUDA solver loop. To minimize
+              any contention on single-GPU laptops, select the <strong>low-power iGPU</strong> adapter in the
+              <em>Zero-Slowdown Budget</em> panel, cap the Julia stream FPS, and increase the <em>preview stride</em>
+              when running very large (500k–2M+) particle counts.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Why is the status stuck on "Waiting for simulation…"?</summary>
+            <div class="faq-body">
+              The HTTP/WebSocket server is running, but no simulation has pushed a frame yet. Start a run with
+              <code>live_viewer = viewer</code> in Julia, launch a case from the <a href="/builder.html">Case Builder</a>,
+              or click <strong>Open .vtkhdf</strong> to inspect an existing result file offline.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Where did my particles go? (Everything disappeared after adjusting settings)</summary>
+            <div class="faq-body">
+              Press <kbd>F</kbd> to re-fit the camera to the simulation domain. Also check <em>Overlays &amp; Slice Box</em>
+              in the left sidebar to verify the slice bounds aren't clipping out the fluid, and check that the particle
+              radius slider isn't set too small.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>Can I inspect saved ParaView / VTKHDF results without running a live simulation?</summary>
+            <div class="faq-body">
+              Yes! Click <strong>Open .vtkhdf</strong> in the top bar of LiveViewer to load a <code>.vtkhdf</code> file
+              directly. You can scrub through frames, change colormaps, slice 3D volumes, and use kernel/line probes
+              without a running CUDA job.
+            </div>
+          </details>
+
+          <details class="faq-item">
+            <summary>How do I run multithreaded CPU code safely on Julia 1.12?</summary>
+            <div class="faq-body">
+              When launching Julia 1.12 with multiple threads for CPU comparisons or preprocessing, pass an explicit
+              compute thread count with zero interactive threads, e.g. <code>julia -t 8,0 --project=gpu_version</code>,
+              rather than <code>-t auto</code>.
+            </div>
+          </details>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      const input = document.getElementById("faqSearch");
+      const clearBtn = document.getElementById("btnClearSearch");
+      const status = document.getElementById("searchStatus");
+      const sections = Array.from(document.querySelectorAll(".searchable-section"));
+      const faqItems = Array.from(document.querySelectorAll("details.faq-item"));
+
+      function applyFilter() {
+        const q = input.value.trim().toLowerCase();
+        if (!q) {
+          sections.forEach((s) => s.classList.remove("hidden"));
+          faqItems.forEach((d) => d.classList.remove("hidden"));
+          status.textContent = "";
+          return;
+        }
+        let visibleSections = 0;
+        let visibleFaqs = 0;
+        sections.forEach((section) => {
+          if (section.id === "faq") {
+            let anyFaq = false;
+            faqItems.forEach((item) => {
+              const hit = item.textContent.toLowerCase().includes(q);
+              item.classList.toggle("hidden", !hit);
+              if (hit) {
+                item.open = true;
+                anyFaq = true;
+                visibleFaqs++;
+              }
+            });
+            section.classList.toggle("hidden", !anyFaq);
+            if (anyFaq) visibleSections++;
+          } else {
+            const hit = section.textContent.toLowerCase().includes(q);
+            section.classList.toggle("hidden", !hit);
+            if (hit) visibleSections++;
+          }
+        });
+        status.textContent = visibleSections === 0
+          ? `No matches for "${input.value.trim()}".`
+          : `Showing ${visibleSections} matching section${visibleSections === 1 ? "" : "s"}${visibleFaqs ? ` (${visibleFaqs} FAQ${visibleFaqs === 1 ? "" : "s"})` : ""}.`;
+      }
+
+      input.addEventListener("input", applyFilter);
+      clearBtn.addEventListener("click", () => {
+        input.value = "";
+        applyFilter();
+        input.focus();
+      });
+    })();
+  </script>
+</body>
+</html>

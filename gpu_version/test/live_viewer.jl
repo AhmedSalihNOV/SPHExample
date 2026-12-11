@@ -214,7 +214,17 @@ end
             r_html = _http_get("127.0.0.1", st.port, "/")
             @test occursin("200 OK", r_html.status)
             @test occursin("text/html", r_html.headers["content-type"])
-            @test occursin("SPHExampleGPU", String(r_html.body))
+            html_src = String(r_html.body)
+            @test occursin("SPHExampleGPU", html_src)
+            @test occursin("/help.html", html_src)
+
+            r_help = _http_get("127.0.0.1", st.port, "/help.html")
+            @test occursin("200 OK", r_help.status)
+            @test occursin("text/html", r_help.headers["content-type"])
+            help_src = String(r_help.body)
+            @test occursin("Help &amp; FAQ", help_src)
+            @test occursin("href=\"/\"", help_src)
+            @test occursin("href=\"/builder.html\"", help_src)
 
             r_js = _http_get("127.0.0.1", st.port, "/app.js")
             @test occursin("200 OK", r_js.status)

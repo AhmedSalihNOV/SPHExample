@@ -62,7 +62,6 @@
     discretizeMs: 0,
     discretizeAbort: null,
     discretizeTimer: null,
-    dxScaleAnchor: null,
     lastScriptFilename: "CustomSPHCase.jl",
     lastScriptText: "",
 
@@ -1852,6 +1851,7 @@
       sampling: "lattice",
       includeSurface: type !== "Fluid",
       offset: 0.0,
+      normalMode: "auto",
       zMin: Number.isFinite(state.defaultZMin) ? state.defaultZMin : 0.0,
       zMax: Number.isFinite(state.defaultZMax) && state.defaultZMax > (state.defaultZMin ?? 0) ? state.defaultZMax : (Number(state.defaultZMin) || 0) + 0.4,
       hydrostatic: type === "Fluid" && (Number(state.spec.constants.g) || 0) > 0,
@@ -2814,6 +2814,27 @@
       </div>
     ` : "";
 
+    const nmode = String(s.normalMode || "auto").toLowerCase();
+    const isPolyline = s.kind === "polyline";
+    const mdbcHtml = s.type !== "Fluid" ? `
+      <div class="sub-card">
+        <div class="sub-card-title">mDBC Ghost Normals</div>
+        <label class="ctrl-row"><span>Direction</span>
+          <select id="shNormalMode">
+            <option value="auto" ${nmode === "auto" ? "selected" : ""}>auto (wetted faces)</option>
+            <option value="both" ${nmode === "both" ? "selected" : ""}>both (all outward faces)</option>
+            <option value="inward" ${nmode === "inward" ? "selected" : ""}>inward (cavity / fluid-facing)</option>
+            <option value="outward" ${nmode === "outward" ? "selected" : ""}>outward (exterior)</option>
+            <option value="left" ${nmode === "left" ? "selected" : ""}>${isPolyline ? "left (path left)" : "left (-x faces)"}</option>
+            <option value="right" ${nmode === "right" ? "selected" : ""}>${isPolyline ? "right (path right)" : "right (+x faces)"}</option>
+          </select>
+        </label>
+        <div style="font-size:11px; opacity:0.75; margin-top:4px; line-height:1.35;">
+          Use <b>both</b> for baffles, dividers, or obstacles hit from either side (&ge; 2 layers thick); use single-sided modes for outer tank walls.
+        </div>
+      </div>
+    ` : "";
+
     const optVal = (v) => (v === null || v === undefined || v === "" ? "" : v);
     const mot = s.motion || { mode: "linear", velocity: 0.5, startTime: 0, duration: 2, dirX: 1, dirY: 0, dirZ: 0, moveParticles: true };
     const mMode = (mot.mode || "linear").toLowerCase();
@@ -3020,6 +3041,7 @@
         <label class="check-row"><input id="shIncSurf" type="checkbox" ${s.includeSurface ? "checked" : ""} /><span>includeSurface (own outline nodes)</span></label>
         ${geomHtml}
         ${zHtml}
+        ${mdbcHtml}
         ${hydroHtml}
         ${motionHtml}
         ${floatHtml}
@@ -3055,6 +3077,7 @@
     bind("shSamp", (e) => { s.sampling = e.value; });
     bind("shOff", (e) => { s.offset = Number(e.value) || 0; });
     bind("shIncSurf", (e) => { s.includeSurface = e.checked; });
+    bind("shNormalMode", (e) => { s.normalMode = e.value || "auto"; });
 
     bind("shX", (e) => { s.x = Number(e.value) || 0; });
     bind("shY", (e) => { s.y = Number(e.value) || 0; });
@@ -3338,64 +3361,10 @@
       cb.checked = activeVars.has(cb.value);
     });
 
-    updateDxStepTooltips();
     updateSnapStatus();
     renderRegionsList();
     renderProbeList();
     renderInspector();
-  }
-
-  const MIN_DX = 1e-6;
-
-  function computeAnchoredDx(anchor, steps) {
-    const raw = anchor.baseDx * Math.pow(2, -steps / anchor.dim);
-    if (steps === 0) return anchor.baseDx;
-    if (steps % anchor.dim === 0) {
-      return Number(raw.toPrecision(8));
-    }
-    return Number(raw.toPrecision(5));
-  }
-
-  function updateDxStepTooltips() {
-    const is3D = Number(state.spec.dimensions) === 3;
-    const dimTag = is3D ? "3D" : "2D";
-    const coarserTitle = `Half particle count in ${dimTag} (coarser: dx × ${is3D ? "∛2 ≈ ×1.260" : "√2 ≈ ×1.414"})`;
-    const finerTitle = `Double particle count in ${dimTag} (finer: dx ÷ ${is3D ? "∛2 ≈ ×0.794" : "√2 ≈ ×0.707"})`;
-    for (const id of ["btnDxCoarser", "btnResHalf"]) {
-      const el = $(id);
-      if (el) el.title = coarserTitle;
-    }
-    for (const id of ["btnDxFiner", "btnResDouble"]) {
-      const el = $(id);
-      if (el) el.title = finerTitle;
-    }
-  }
-
-  function scaleParticleResolution(deltaSteps) {
-    const inpVal = Number($("inpDx").value);
-    const specDx = Number(state.spec.dx);
-    const currentDx = (Number.isFinite(inpVal) && inpVal > 0)
-      ? inpVal
-      : (Number.isFinite(specDx) && specDx > 0 ? specDx : 0.02);
-    const dim = Number(state.spec.dimensions) === 3 ? 3 : 2;
-    let anchor = state.dxScaleAnchor;
-    const expected = anchor ? computeAnchoredDx(anchor, anchor.steps) : NaN;
-    if (!anchor || anchor.dim !== dim || Math.abs(currentDx - expected) > Math.max(currentDx * 1e-5, 1e-9)) {
-      anchor = { baseDx: currentDx, dim, steps: 0 };
-      state.dxScaleAnchor = anchor;
-    }
-    const nextSteps = anchor.steps + deltaSteps;
-    const nextDx = computeAnchoredDx(anchor, nextSteps);
-    if (!Number.isFinite(nextDx) || nextDx < MIN_DX) {
-      showToast(`Minimum particle spacing is <strong>${MIN_DX} m</strong>.`, "warn", 2500);
-      return;
-    }
-    anchor.steps = nextSteps;
-    pushUndo();
-    state.spec.dx = nextDx;
-    syncAllUIFromSpec();
-    renderCanvas();
-    scheduleDiscretize();
   }
 
   function updateKernelFieldsVisibility() {
@@ -3447,21 +3416,7 @@
     wire("inpDx", (e) => {
       const v = Number(e.value);
       state.spec.dx = (Number.isFinite(v) && v > 0) ? v : 0.02;
-      state.dxScaleAnchor = null;
     }, true);
-    $("btnDxCoarser").addEventListener("click", () => scaleParticleResolution(-1));
-    $("btnDxFiner").addEventListener("click", () => scaleParticleResolution(+1));
-    $("btnResHalf").addEventListener("click", () => scaleParticleResolution(-1));
-    $("btnResDouble").addEventListener("click", () => scaleParticleResolution(+1));
-    $("inpDx").addEventListener("keydown", (ev) => {
-      if (ev.key === "ArrowUp") {
-        ev.preventDefault();
-        scaleParticleResolution(-1);
-      } else if (ev.key === "ArrowDown") {
-        ev.preventDefault();
-        scaleParticleResolution(+1);
-      }
-    });
     wire("inpSimTime", (e) => { state.spec.simulationTime = Math.max(0.001, Number(e.value) || 1.0); }, false);
     wire("inpOutTimes", (e) => { state.spec.outputTimes = Math.max(0.0001, Number(e.value) || 0.01); }, false);
     wire("inpSaveLoc", (e) => { state.spec.saveLocation = e.value.trim(); }, false);

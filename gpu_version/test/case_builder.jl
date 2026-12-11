@@ -650,6 +650,51 @@ endsolid unit_box
             @test up_obj["triangleCount"] == 12
             @test up_obj["closed"] === true
             @test isfile(up_obj["path"])
+
+            # 5. Uppercase ASCII STL keywords (*.STL) + degenerate triangle fallback
+            upper_degen = replace(stl_text, "vertex" => "VERTEX")
+            upper_degen = replace(upper_degen, "endsolid box" => """
+              facet normal 0 0 0
+                outer loop
+                  VERTEX 0.0 0.0 0.0
+                  VERTEX 0.0 0.0 0.0
+                  VERTEX 0.1 0.0 0.0
+                endloop
+              endfacet
+            endsolid box""")
+            r_up2 = _http_call("POST", "/api/builder/upload_stl",
+                               CB._encode_json(Dict("filename" => "UPPER_BOX.STL",
+                                                    "contentBase64" => Base64.base64encode(upper_degen))))
+            @test r_up2.handled == true
+            @test occursin("200 OK", r_up2.status)
+            up_obj2 = CB.parse_json(r_up2.body)
+            @test up_obj2["triangleCount"] == 12
+            @test up_obj2["closed"] === false
+            @test !isempty(up_obj2["warning"])
+            @test isfile(up_obj2["path"])
+
+            # 6. Binary STL with trailing padding bytes
+            bin_buf = IOBuffer()
+            write(bin_buf, zeros(UInt8, 80))
+            write(bin_buf, htol(UInt32(length(mesh.faces))))
+            for f in mesh.faces
+                write(bin_buf, zeros(UInt8, 12))
+                for v in f
+                    for c in v
+                        write(bin_buf, htol(Float32(c)))
+                    end
+                end
+                write(bin_buf, UInt16(0))
+            end
+            write(bin_buf, UInt8[0x00, 0x0a]) # trailing padding
+            r_up3 = _http_call("POST", "/api/builder/upload_stl",
+                               CB._encode_json(Dict("filename" => "padded_box.STL",
+                                                    "contentBase64" => Base64.base64encode(take!(bin_buf)))))
+            @test r_up3.handled == true
+            @test occursin("200 OK", r_up3.status)
+            up_obj3 = CB.parse_json(r_up3.body)
+            @test up_obj3["triangleCount"] == 12
+            @test up_obj3["closed"] === true
         finally
             isfile(stl_path) && rm(stl_path; force = true)
         end

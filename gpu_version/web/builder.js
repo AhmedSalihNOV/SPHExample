@@ -730,6 +730,9 @@
       }
     } else if (s.kind === "polyline") {
       s.points = s.points.map(([x, y]) => [roundCoord(x + dx), roundCoord(y + dy)]);
+    } else if (s.kind === "stl") {
+      s.tx = roundCoord((Number(s.tx) || 0) + dx);
+      s.ty = roundCoord((Number(s.ty) || 0) + dy);
     }
   }
 
@@ -4373,6 +4376,7 @@
     if (btnBrowseStlRow) {
       btnBrowseStlRow.addEventListener("click", () => {
         state.stlReplaceTargetId = s.id;
+        $("inpStlFile").value = "";
         $("inpStlFile").click();
       });
     }
@@ -5592,7 +5596,13 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ filename: file.name, contentBase64: b64 }),
           });
-          const data = await resp.json();
+          const rawText = await resp.text();
+          let data;
+          try {
+            data = JSON.parse(rawText);
+          } catch (_) {
+            throw new Error(rawText || `HTTP ${resp.status} ${resp.statusText}`);
+          }
           if (!resp.ok) throw new Error(data.error || "STL upload failed");
 
           pushUndo();

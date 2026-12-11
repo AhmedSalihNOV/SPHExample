@@ -1,6 +1,7 @@
 ﻿module STLDiscretization
 
 using StaticArrays, LinearAlgebra
+using ..PolygonDrawing: PolygonDrawing, as_vec3, rotate_points_3d, scale_factors_3d, scale_points_3d
 export TriangleSurface, load_stl, signed_distance, sample_solid, packing_quality
 
 const Point = SVector{3,Float64}
@@ -21,19 +22,28 @@ struct TriangleSurface
 end
 
 function TriangleSurface(faces::AbstractVector; check_closed=true)
-    triangles = Face[Tuple(Point.(f)) for f in faces]
-    isempty(triangles) && throw(ArgumentError("surface contains no triangles"))
+    raw_triangles = Face[Tuple(Point.(f)) for f in faces]
+    isempty(raw_triangles) && throw(ArgumentError("surface contains no triangles"))
+    triangles = Face[]
+    sizehint!(triangles, length(raw_triangles))
     edges = Dict{Tuple{Point,Point},Tuple{Int,Int}}()
-    for (a,b,c) in triangles
+    for (a,b,c) in raw_triangles
         all(isfinite,a) && all(isfinite,b) && all(isfinite,c) || throw(ArgumentError("nonfinite mesh vertex"))
-        norm(cross(b-a,c-a)) > 0 || throw(ArgumentError("degenerate mesh triangle"))
-        for (u,v) in ((a,b),(b,c),(c,a))
-            forward = isless(Tuple(u),Tuple(v))
-            key = forward ? (u,v) : (v,u)
-            count,balance = get(edges,key,(0,0))
-            edges[key] = (count+1,balance+(forward ? 1 : -1))
+        if norm(cross(b-a,c-a)) <= 0
+            check_closed && throw(ArgumentError("degenerate mesh triangle"))
+            continue
+        end
+        push!(triangles, (a,b,c))
+        if check_closed
+            for (u,v) in ((a,b),(b,c),(c,a))
+                forward = isless(Tuple(u),Tuple(v))
+                key = forward ? (u,v) : (v,u)
+                count,balance = get(edges,key,(0,0))
+                edges[key] = (count+1,balance+(forward ? 1 : -1))
+            end
         end
     end
+    isempty(triangles) && throw(ArgumentError("surface contains no nondegenerate triangles"))
     if check_closed
         bad = count(e -> e[1] != 2 || e[2] != 0,values(edges))
         bad == 0 || throw(ArgumentError("surface has $bad open, nonmanifold or inconsistently oriented edges; repair/weld the STL before volume sampling"))
@@ -74,17 +84,27 @@ function load_stl(path;scale=1,translation=(0,0,0),check_closed=true)
     faces = Face[]
     open(path,"r") do io
         binary = false
-        if filesize(path) >= 84
+        fsize = filesize(path)
+        if fsize >= 84
             seek(io,80)
             count = ltoh(read(io,UInt32))
-            binary = 84+50Int64(count) == filesize(path)
+            expected = 84 + 50 * Int64(count)
+            if expected == fsize
+                binary = true
+            elseif count > 0 && expected < fsize
+                seekstart(io)
+                probe = read(io, min(fsize, 512))
+                binary = (0x00 in probe)
+                seek(io, 84)
+            end
             if binary
+                sizehint!(faces, count)
                 for _ in 1:count
-                    read!(io,Vector{UInt8}(undef,12))
+                    skip(io, 12)
                     vertices = ntuple(3) do _
                         Point(ntuple(_ -> Float64(reinterpret(Float32,ltoh(read(io,UInt32)))),3))*scale+offset
                     end
-                    read(io,UInt16)
+                    skip(io, 2)
                     push!(faces,vertices)
                 end
             end
@@ -94,7 +114,7 @@ function load_stl(path;scale=1,translation=(0,0,0),check_closed=true)
             vertices = Point[]
             for line in eachline(io)
                 fields = split(strip(line))
-                if !isempty(fields) && fields[1] == "vertex"
+                if !isempty(fields) && lowercase(fields[1]) == "vertex"
                     length(fields) == 4 || throw(ArgumentError("invalid STL vertex"))
                     push!(vertices,Point(parse.(Float64,fields[2:4]))*scale+offset)
                 end
@@ -324,5 +344,25 @@ function packing_quality(mesh,positions,spacing)
     return (;particles=length(positions),represented_volume=length(positions)*dx^3,
         minimum_spacing=minimum(nearest;init=Inf),
         minimum_clearance=minimum(p -> -signed_distance(mesh,p),positions;init=Inf))
+end
+
+function PolygonDrawing.translate(mesh::TriangleSurface, displacement)
+    offset = as_vec3(displacement)
+    faces = Face[ntuple(i -> f[i] + offset, 3) for f in mesh.faces]
+    return TriangleSurface(faces; check_closed = false)
+end
+
+function PolygonDrawing.rotate(mesh::TriangleSurface, angle::Real; origin = (0.0, 0.0, 0.0), axis = (0.0, 0.0, 1.0))
+    o = as_vec3(origin)
+    ax = as_vec3(axis)
+    faces = Face[Tuple(rotate_points_3d(f, angle, o, ax)) for f in mesh.faces]
+    return TriangleSurface(faces; check_closed = false)
+end
+
+function PolygonDrawing.scale(mesh::TriangleSurface, factor; origin = (0.0, 0.0, 0.0))
+    s = scale_factors_3d(factor)
+    o = as_vec3(origin)
+    faces = Face[Tuple(scale_points_3d(f, s, o)) for f in mesh.faces]
+    return TriangleSurface(faces; check_closed = false)
 end
 end

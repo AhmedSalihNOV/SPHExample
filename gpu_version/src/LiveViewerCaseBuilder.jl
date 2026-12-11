@@ -1645,6 +1645,7 @@ function generate_case_script(spec::AbstractDict)::String
 
     # Construct SPHGeometry list
     geom_vars = String[]
+    prescribed_motion_lines = String[]
     for (idx, s) in enumerate(raw_shapes)
         sd = Dict{String, Any}(string(k) => v for (k, v) in s)
         rname = region_names[idx]
@@ -1669,26 +1670,29 @@ function generate_case_script(spec::AbstractDict)::String
         if lowercase(ptype_str) == "moving"
             md = get(sd, "motion", Dict{String, Any}())
             md isa AbstractDict || (md = Dict{String, Any}())
-            vel = _get_f64(md, "velocity", 1.0)
-            st  = _get_f64(md, "startTime", 0.0)
-            dur = _get_f64(md, "duration", sim_time)
-            dx_dir = _get_f64(md, "dirX", 1.0)
-            dy_dir = _get_f64(md, "dirY", 0.0)
-            dz_dir = _get_f64(md, "dirZ", 0.0)
-            mv_pts = _get_bool(md, "moveParticles", true)
-            dir_vec = dims == 2 ?
-                "SVector{2, FloatType}(FloatType($(_fmt_num(dx_dir))), FloatType($(_fmt_num(dy_dir))))" :
-                "SVector{3, FloatType}(FloatType($(_fmt_num(dx_dir))), FloatType($(_fmt_num(dy_dir))), FloatType($(_fmt_num(dz_dir))))"
-            motion_kw = "\n        Motion = MotionDetails{Dimensions, FloatType}(Velocity = FloatType($(_fmt_num(vel))), StartTime = FloatType($(_fmt_num(st))), Duration = FloatType($(_fmt_num(dur))), Direction = $(dir_vec), MoveParticles = $(mv_pts)),"
+            mmode = lowercase(_get_str(md, "mode", "linear"))
+            if mmode == "prescribed"
+                push!(prescribed_motion_lines, _format_prescribed_motion_code(md, gm, dims, sim_time))
+            else
+                vel = _get_f64(md, "velocity", 1.0)
+                st  = _get_f64(md, "startTime", 0.0)
+                dur = _get_f64(md, "duration", sim_time)
+                dx_dir = _get_f64(md, "dirX", 1.0)
+                dy_dir = _get_f64(md, "dirY", 0.0)
+                dz_dir = _get_f64(md, "dirZ", 0.0)
+                mv_pts = _get_bool(md, "moveParticles", true)
+                dir_vec = dims == 2 ?
+                    "SVector{2, FloatType}(FloatType($(_fmt_num(dx_dir))), FloatType($(_fmt_num(dy_dir))))" :
+                    "SVector{3, FloatType}(FloatType($(_fmt_num(dx_dir))), FloatType($(_fmt_num(dy_dir))), FloatType($(_fmt_num(dz_dir))))"
+                motion_kw = "\n        Motion = MotionDetails{Dimensions, FloatType}(Velocity = FloatType($(_fmt_num(vel))), StartTime = FloatType($(_fmt_num(st))), Duration = FloatType($(_fmt_num(dur))), Direction = $(dir_vec), MoveParticles = $(mv_pts)),"
+            end
         end
 
         float_kw = ""
         if lowercase(ptype_str) == "floating"
             fd = get(sd, "floating", Dict{String, Any}())
             fd isa AbstractDict || (fd = Dict{String, Any}())
-            rw = _get_f64(fd, "relativeWeight", 0.8)
-            pt = _get_f64(fd, "pauseTime", 0.0)
-            float_kw = "\n        Floating = FloatingDetails{FloatType}(RelativeWeight = FloatType($(_fmt_num(rw))), PauseTime = FloatType($(_fmt_num(pt)))),"
+            float_kw = "\n        Floating = $(_format_floating_details_code(fd, dims)),"
         end
 
         if bmode_str != "NoMDBC" && lowercase(ptype_str) != "fluid"
@@ -1710,6 +1714,14 @@ function generate_case_script(spec::AbstractDict)::String
         end
     end
     println(io, "    SimulationGeometry = [$(join(geom_vars, ", "))]")
+    has_sim_motion = !isempty(prescribed_motion_lines)
+    if has_sim_motion
+        println(io, "    SimMotion = MotionSystem([")
+        for mline in prescribed_motion_lines
+            println(io, "        $(mline),")
+        end
+        println(io, "    ])")
+    end
     println(io)
 
     # Measurement probes
@@ -1808,6 +1820,9 @@ function generate_case_script(spec::AbstractDict)::String
     if has_meas
         println(io, "            SimMeasurements = SimMeasurements,")
     end
+    if has_sim_motion
+        println(io, "            SimMotion = SimMotion,")
+    end
     println(io, "            SimLiveViewer = SimLiveViewer,")
     println(io, "        )")
     println(io, "    finally")
@@ -1817,6 +1832,256 @@ function generate_case_script(spec::AbstractDict)::String
     println(io, "    return SimParticles")
     println(io, "end")
     return String(take!(io))
+end
+
+# ------------------------------------------------------------------------------
+# FloatingDetails & PrescribedMotion helpers (shared by script export & live run)
+# ------------------------------------------------------------------------------
+function _opt_f64(v)
+    (v === nothing || v == "") && return nothing
+    val = Float64(v)
+    isfinite(val) || throw(ArgumentError("Numeric value must be finite, got $v"))
+    return val
+end
+
+function _opt_tuple_f64(raw, n::Int)
+    raw === nothing && return nothing
+    if raw isa AbstractVector
+        vals = [_opt_f64(i <= length(raw) ? raw[i] : nothing) for i in 1:n]
+        all(isnothing, vals) && return nothing
+        return ntuple(i -> something(vals[i], 0.0), n)
+    elseif raw isa AbstractDict
+        keys_xyz = ("x", "y", "z")
+        vals = [_opt_f64(get(raw, keys_xyz[i], nothing)) for i in 1:n]
+        all(isnothing, vals) && return nothing
+        return ntuple(i -> something(vals[i], 0.0), n)
+    end
+    return nothing
+end
+
+function _parse_floating_spec(fd::AbstractDict, dims::Int)
+    rw = _get_f64(fd, "relativeWeight", 0.8)
+    pt = _get_f64(fd, "pauseTime", 0.0)
+    imass = _opt_f64(get(fd, "interactionMass", nothing))
+    init_vel = _opt_tuple_f64(get(fd, "initialVelocity", nothing), dims)
+    center = _opt_tuple_f64(get(fd, "center", nothing), dims)
+
+    raw_inertia = get(fd, "inertia", nothing)
+    inertia = nothing
+    if raw_inertia !== nothing && raw_inertia != ""
+        if dims == 2
+            inertia = raw_inertia isa AbstractVector ? _opt_f64(first(raw_inertia)) : _opt_f64(raw_inertia)
+        else
+            inertia = _opt_tuple_f64(raw_inertia, 3)
+        end
+    end
+
+    cmode = lowercase(_get_str(fd, "constraintMode", "free"))
+    rot_n = dims == 2 ? 1 : 3
+    constraints_spec = nothing
+    if cmode == "components"
+        raw_tl = get(fd, "translationLocks", nothing)
+        raw_rl = get(fd, "rotationLocks", nothing)
+        raw_pv = get(fd, "prescribedVelocity", nothing)
+        raw_po = get(fd, "prescribedOmega", nothing)
+        tlocks = ntuple(i -> (raw_tl isa AbstractVector && i <= length(raw_tl)) ? _bool(raw_tl[i], false) : false, dims)
+        rlocks = ntuple(i -> (raw_rl isa AbstractVector && i <= length(raw_rl)) ? _bool(raw_rl[i], false) : false, rot_n)
+        pvel = ntuple(i -> tlocks[i] ? nothing : ((raw_pv isa AbstractVector && i <= length(raw_pv)) ? _opt_f64(raw_pv[i]) : nothing), dims)
+        pomega = ntuple(i -> rlocks[i] ? nothing : ((raw_po isa AbstractVector && i <= length(raw_po)) ? _opt_f64(raw_po[i]) : nothing), rot_n)
+        if any(tlocks) || any(rlocks) || any(!isnothing, pvel) || any(!isnothing, pomega)
+            constraints_spec = (; mode = :components, tlocks, rlocks, pvel, pomega)
+        end
+    elseif cmode == "hinge"
+        hpt = _opt_tuple_f64(get(fd, "hingePoint", nothing), dims)
+        hpt === nothing && (hpt = ntuple(_ -> 0.0, dims))
+        hax = dims == 3 ? something(_opt_tuple_f64(get(fd, "hingeAxis", nothing), 3), (0.0, 0.0, 1.0)) : nothing
+        hvel = _opt_f64(get(fd, "hingeVelocity", nothing))
+        constraints_spec = (; mode = :hinge, hpt, hax, hvel)
+    end
+    return (; rw, pt, imass, init_vel, center, inertia, constraints_spec)
+end
+
+function _build_floating_details(root, fd::AbstractDict, dims::Int, ::Type{T}) where {T}
+    SG = root.SimulationGeometry
+    p = _parse_floating_spec(fd, dims)
+    constraints = nothing
+    if p.constraints_spec !== nothing
+        cs = p.constraints_spec
+        if cs.mode === :components
+            constraints = SG.FloatingConstraints{dims, T}(;
+                TranslationLocks = cs.tlocks,
+                RotationLocks = cs.rlocks,
+                PrescribedVelocity = cs.pvel,
+                PrescribedOmega = cs.pomega,
+            )
+        else
+            constraints = SG.FloatingConstraints{dims, T}(;
+                HingePoint = cs.hpt,
+                HingeAxis = cs.hax,
+                HingeVelocity = cs.hvel,
+            )
+        end
+    end
+    return SG.FloatingDetails{T}(;
+        RelativeWeight = T(p.rw),
+        PauseTime = T(p.pt),
+        Constraints = constraints,
+        InitialVelocity = p.init_vel,
+        Center = p.center,
+        Inertia = p.inertia,
+        InteractionMass = p.imass,
+    )
+end
+
+function _fmt_tuple_opt(t)
+    parts = [v === nothing ? "nothing" : _fmt_num(v) for v in t]
+    return length(parts) == 1 ? "($(parts[1]),)" : "($(join(parts, ", ")))"
+end
+
+function _fmt_tuple_bool(t)
+    parts = [b ? "true" : "false" for b in t]
+    return length(parts) == 1 ? "($(parts[1]),)" : "($(join(parts, ", ")))"
+end
+
+function _format_floating_details_code(fd::AbstractDict, dims::Int)::String
+    p = _parse_floating_spec(fd, dims)
+    args = String[
+        "RelativeWeight = FloatType($(_fmt_num(p.rw)))",
+        "PauseTime = FloatType($(_fmt_num(p.pt)))",
+    ]
+    if p.imass !== nothing
+        push!(args, "InteractionMass = FloatType($(_fmt_num(p.imass)))")
+    end
+    if p.init_vel !== nothing
+        push!(args, "InitialVelocity = $(_fmt_tuple_opt(p.init_vel))")
+    end
+    if p.center !== nothing
+        push!(args, "Center = $(_fmt_tuple_opt(p.center))")
+    end
+    if p.inertia !== nothing
+        if dims == 2
+            push!(args, "Inertia = FloatType($(_fmt_num(p.inertia)))")
+        else
+            push!(args, "Inertia = $(_fmt_tuple_opt(p.inertia))")
+        end
+    end
+    if p.constraints_spec !== nothing
+        cs = p.constraints_spec
+        if cs.mode === :components
+            cargs = String[
+                "TranslationLocks = $(_fmt_tuple_bool(cs.tlocks))",
+                "RotationLocks = $(_fmt_tuple_bool(cs.rlocks))",
+            ]
+            if any(!isnothing, cs.pvel)
+                push!(cargs, "PrescribedVelocity = $(_fmt_tuple_opt(cs.pvel))")
+            end
+            if any(!isnothing, cs.pomega)
+                push!(cargs, "PrescribedOmega = $(_fmt_tuple_opt(cs.pomega))")
+            end
+            push!(args, "Constraints = FloatingConstraints{Dimensions, FloatType}($(join(cargs, ", ")))")
+        else
+            cargs = String["HingePoint = $(_fmt_tuple_opt(cs.hpt))"]
+            if cs.hax !== nothing
+                push!(cargs, "HingeAxis = $(_fmt_tuple_opt(cs.hax))")
+            end
+            if cs.hvel !== nothing
+                push!(cargs, "HingeVelocity = $(_fmt_num(cs.hvel))")
+            end
+            push!(args, "Constraints = FloatingConstraints{Dimensions, FloatType}($(join(cargs, ", ")))")
+        end
+    end
+    return "FloatingDetails{FloatType}($(join(args, ", ")))"
+end
+
+function _build_prescribed_motion(root, md::AbstractDict, gm::Int, dims::Int, sim_time::Float64)
+    MT = root.MotionTrajectories
+    PM = root.PrescribedMotions
+    st = max(0.0, _get_f64(md, "startTime", 0.0))
+    dur = max(1e-6, _get_f64(md, "duration", sim_time))
+    center = something(_opt_tuple_f64(get(md, "center", nothing), dims), ntuple(_ -> 0.0, dims))
+    axis = dims == 3 ? something(_opt_tuple_f64(get(md, "axis", nothing), 3), (0.0, 0.0, 1.0)) : (0.0, 0.0, 1.0)
+
+    tmode = lowercase(_get_str(md, "translationMode", "none"))
+    trans = nothing
+    if tmode == "linear"
+        vel = something(_opt_tuple_f64(get(md, "transVelocity", nothing), dims), ntuple(i -> i == 1 ? 0.5 : 0.0, dims))
+        acc = something(_opt_tuple_f64(get(md, "transAcceleration", nothing), dims), ntuple(_ -> 0.0, dims))
+        seq = MT.MotionSequence([MT.KinematicSegment(dur; velocity = vel, acceleration = acc)])
+        trans = st > 0.0 ? MT.TrajectoryWindow(seq; start_time = st) : seq
+    elseif tmode == "sinusoidal"
+        amp = something(_opt_tuple_f64(get(md, "transAmplitude", nothing), dims), ntuple(i -> i == 1 ? 0.1 : 0.0, dims))
+        freq = max(0.0, _get_f64(md, "transFrequency", 0.5))
+        phase = _get_f64(md, "transPhase", 0.0)
+        freq_t = ntuple(_ -> freq, dims)
+        phase_t = ntuple(_ -> phase, dims)
+        seq = MT.MotionSequence([MT.SinusoidalSegment(dur; amplitude = amp, frequency = freq_t, phase = phase_t)])
+        trans = st > 0.0 ? MT.TrajectoryWindow(seq; start_time = st) : seq
+    end
+
+    rmode = lowercase(_get_str(md, "rotationMode", "none"))
+    rot = nothing
+    if rmode == "linear"
+        omega = _get_f64(md, "rotOmega", 1.0)
+        alpha = _get_f64(md, "rotAlpha", 0.0)
+        seq = MT.MotionSequence([MT.KinematicSegment(dur; velocity = omega, acceleration = alpha)])
+        rot = st > 0.0 ? MT.TrajectoryWindow(seq; start_time = st) : seq
+    elseif rmode == "sinusoidal"
+        amp = _get_f64(md, "rotAmplitude", 0.3)
+        freq = max(0.0, _get_f64(md, "rotFrequency", 0.5))
+        phase = _get_f64(md, "rotPhase", 0.0)
+        seq = MT.MotionSequence([MT.SinusoidalSegment(dur; amplitude = amp, frequency = freq, phase = phase)])
+        rot = st > 0.0 ? MT.TrajectoryWindow(seq; start_time = st) : seq
+    end
+
+    return PM.PrescribedMotion(gm; group_marker = gm, translation = trans, rotation = rot, center = center, axis = axis)
+end
+
+function _format_prescribed_motion_code(md::AbstractDict, gm::Int, dims::Int, sim_time::Float64)::String
+    st = max(0.0, _get_f64(md, "startTime", 0.0))
+    dur = max(1e-6, _get_f64(md, "duration", sim_time))
+    center = something(_opt_tuple_f64(get(md, "center", nothing), dims), ntuple(_ -> 0.0, dims))
+    axis = dims == 3 ? something(_opt_tuple_f64(get(md, "axis", nothing), 3), (0.0, 0.0, 1.0)) : (0.0, 0.0, 1.0)
+
+    args = String["group_marker = $(gm)", "center = $(_fmt_tuple_opt(center))"]
+    if dims == 3
+        push!(args, "axis = $(_fmt_tuple_opt(axis))")
+    end
+
+    tmode = lowercase(_get_str(md, "translationMode", "none"))
+    if tmode == "linear"
+        vel = something(_opt_tuple_f64(get(md, "transVelocity", nothing), dims), ntuple(i -> i == 1 ? 0.5 : 0.0, dims))
+        acc = something(_opt_tuple_f64(get(md, "transAcceleration", nothing), dims), ntuple(_ -> 0.0, dims))
+        seq_str = "MotionSequence([KinematicSegment($(_fmt_num(dur)); velocity = $(_fmt_tuple_opt(vel)), acceleration = $(_fmt_tuple_opt(acc)))])"
+        t_str = st > 0.0 ? "TrajectoryWindow($(seq_str); start_time = $(_fmt_num(st)))" : seq_str
+        push!(args, "translation = $(t_str)")
+    elseif tmode == "sinusoidal"
+        amp = something(_opt_tuple_f64(get(md, "transAmplitude", nothing), dims), ntuple(i -> i == 1 ? 0.1 : 0.0, dims))
+        freq = max(0.0, _get_f64(md, "transFrequency", 0.5))
+        phase = _get_f64(md, "transPhase", 0.0)
+        freq_t = ntuple(_ -> freq, dims)
+        phase_t = ntuple(_ -> phase, dims)
+        seq_str = "MotionSequence([SinusoidalSegment($(_fmt_num(dur)); amplitude = $(_fmt_tuple_opt(amp)), frequency = $(_fmt_tuple_opt(freq_t)), phase = $(_fmt_tuple_opt(phase_t)))])"
+        t_str = st > 0.0 ? "TrajectoryWindow($(seq_str); start_time = $(_fmt_num(st)))" : seq_str
+        push!(args, "translation = $(t_str)")
+    end
+
+    rmode = lowercase(_get_str(md, "rotationMode", "none"))
+    if rmode == "linear"
+        omega = _get_f64(md, "rotOmega", 1.0)
+        alpha = _get_f64(md, "rotAlpha", 0.0)
+        seq_str = "MotionSequence([KinematicSegment($(_fmt_num(dur)); velocity = $(_fmt_num(omega)), acceleration = $(_fmt_num(alpha)))])"
+        r_str = st > 0.0 ? "TrajectoryWindow($(seq_str); start_time = $(_fmt_num(st)))" : seq_str
+        push!(args, "rotation = $(r_str)")
+    elseif rmode == "sinusoidal"
+        amp = _get_f64(md, "rotAmplitude", 0.3)
+        freq = max(0.0, _get_f64(md, "rotFrequency", 0.5))
+        phase = _get_f64(md, "rotPhase", 0.0)
+        seq_str = "MotionSequence([SinusoidalSegment($(_fmt_num(dur)); amplitude = $(_fmt_num(amp)), frequency = $(_fmt_num(freq)), phase = $(_fmt_num(phase)))])"
+        r_str = st > 0.0 ? "TrajectoryWindow($(seq_str); start_time = $(_fmt_num(st)))" : seq_str
+        push!(args, "rotation = $(r_str)")
+    end
+
+    return "PrescribedMotion($(gm); $(join(args, ", ")))"
 end
 
 # ------------------------------------------------------------------------------
@@ -1920,7 +2185,7 @@ function _build_simulation_objects(spec::AbstractDict)
 
     use_mdbc = BMode !== SM.NoMDBC
     sim_geometries = SG.SPHGeometry{dims, T}[]
-
+    prescribed_motions = Any[]
     for (idx, reg) in enumerate(sampled)
         pts = reg.positions
         isempty(pts) && continue
@@ -1942,26 +2207,28 @@ function _build_simulation_objects(spec::AbstractDict)
         if reg.type == SG.Moving
             md = get(sd, "motion", Dict{String, Any}())
             md isa AbstractDict || (md = Dict{String, Any}())
-            dir = dims == 2 ?
-                SVector{2, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0))) :
-                SVector{3, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0)), T(_get_f64(md, "dirZ", 0.0)))
-            motion_obj = SG.MotionDetails{dims, T}(
-                Velocity = T(_get_f64(md, "velocity", 1.0)),
-                StartTime = T(_get_f64(md, "startTime", 0.0)),
-                Duration = T(_get_f64(md, "duration", sim_time)),
-                Direction = dir,
-                MoveParticles = _get_bool(md, "moveParticles", true),
-            )
+            mmode = lowercase(_get_str(md, "mode", "linear"))
+            if mmode == "prescribed"
+                push!(prescribed_motions, _build_prescribed_motion(root, md, gm, dims, sim_time))
+            else
+                dir = dims == 2 ?
+                    SVector{2, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0))) :
+                    SVector{3, T}(T(_get_f64(md, "dirX", 1.0)), T(_get_f64(md, "dirY", 0.0)), T(_get_f64(md, "dirZ", 0.0)))
+                motion_obj = SG.MotionDetails{dims, T}(
+                    Velocity = T(_get_f64(md, "velocity", 1.0)),
+                    StartTime = T(_get_f64(md, "startTime", 0.0)),
+                    Duration = T(_get_f64(md, "duration", sim_time)),
+                    Direction = dir,
+                    MoveParticles = _get_bool(md, "moveParticles", true),
+                )
+            end
         end
 
         floating_obj = nothing
         if reg.type == SG.Floating
             fd = get(sd, "floating", Dict{String, Any}())
             fd isa AbstractDict || (fd = Dict{String, Any}())
-            floating_obj = SG.FloatingDetails{T}(
-                RelativeWeight = T(_get_f64(fd, "relativeWeight", 0.8)),
-                PauseTime = T(_get_f64(fd, "pauseTime", 0.0)),
-            )
+            floating_obj = _build_floating_details(root, fd, dims, T)
         end
 
         if use_mdbc && reg.type != SG.Fluid
@@ -2023,10 +2290,12 @@ function _build_simulation_objects(spec::AbstractDict)
         OpenLogFile = false,
     )
 
+    sim_motion = isempty(prescribed_motions) ? nothing : root.PrescribedMotions.MotionSystem(prescribed_motions)
+
     return (;
         sim_name, save_dir, total_n,
         sim_geometries, sim_meta, sim_constants, sim_kernel,
-        sim_visc, sim_dd, sim_ts, sim_meas,
+        sim_visc, sim_dd, sim_ts, sim_meas, sim_motion,
     )
 end
 
@@ -2080,6 +2349,9 @@ function run_builder_case!(viewer, spec::AbstractDict)
             )
             if built.sim_meas !== nothing
                 kwargs[:SimMeasurements] = built.sim_meas
+            end
+            if built.sim_motion !== nothing
+                kwargs[:SimMotion] = built.sim_motion
             end
             CL.RunSimulation(; kwargs...)
         catch err

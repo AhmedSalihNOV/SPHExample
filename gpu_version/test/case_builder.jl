@@ -259,6 +259,95 @@ end
         @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed.args)
     end
 
+    @testset "Floating DOF Constraints & Prescribed Moving Bodies" begin
+        by_id = Dict(t["id"] => t["spec"] for t in CB.builder_templates())
+
+        # 2D Floating with DOF locks, prescribed velocity, initial velocity, center, inertia, interactionMass
+        fspec = deepcopy(by_id["floating_cylinder_2d"])
+        fshape = first(s for s in fspec["shapes"] if s["type"] == "Floating")
+        fshape["floating"] = Dict{String, Any}(
+            "relativeWeight" => 0.65,
+            "pauseTime" => 0.25,
+            "interactionMass" => 0.12,
+            "initialVelocity" => Any[0.0, -0.4],
+            "center" => Any[0.6, 0.35],
+            "inertia" => 0.05,
+            "constraintMode" => "components",
+            "translationLocks" => Any[true, false],
+            "rotationLocks" => Any[false],
+            "prescribedVelocity" => Any[nothing, nothing],
+            "prescribedOmega" => Any[0.8],
+        )
+        fbuilt = CB._build_simulation_objects(fspec)
+        fgeom = first(g for g in fbuilt.sim_geometries if g.Type == SPHExampleGPU.Floating)
+        @test fgeom.Floating.RelativeWeight ≈ Float32(0.65)
+        @test fgeom.Floating.InteractionMass ≈ 0.12
+        @test fgeom.Floating.InitialVelocity == (0.0, -0.4)
+        @test fgeom.Floating.Center == (0.6, 0.35)
+        @test fgeom.Floating.Inertia ≈ 0.05
+        @test fgeom.Floating.Constraints !== nothing
+        @test Tuple(fgeom.Floating.Constraints.translation_free) == (false, true)
+        @test Tuple(fgeom.Floating.Constraints.rotation_free) == (false,)
+        @test fgeom.Floating.Constraints.omega[1] ≈ Float32(0.8)
+        fscript = CB.generate_case_script(fspec)
+        @test occursin("FloatingConstraints{Dimensions, FloatType}", fscript)
+        @test occursin("TranslationLocks = (true, false)", fscript)
+        @test occursin("PrescribedOmega = (0.8,)", fscript)
+        @test occursin("InitialVelocity = (0.0, -0.4)", fscript)
+        @test occursin("Inertia = FloatType(0.05)", fscript)
+        @test occursin("InteractionMass = FloatType(0.12)", fscript)
+        @test Meta.parseall(fscript).head == :toplevel
+
+        # 2D Floating with Hinge constraint
+        hspec = deepcopy(by_id["floating_cylinder_2d"])
+        hshape = first(s for s in hspec["shapes"] if s["type"] == "Floating")
+        hshape["floating"] = Dict{String, Any}(
+            "relativeWeight" => 0.7,
+            "pauseTime" => 0.0,
+            "constraintMode" => "hinge",
+            "hingePoint" => Any[0.6, 0.5],
+            "hingeVelocity" => 1.2,
+        )
+        hbuilt = CB._build_simulation_objects(hspec)
+        hgeom = first(g for g in hbuilt.sim_geometries if g.Type == SPHExampleGPU.Floating)
+        @test hgeom.Floating.Constraints.hinge === true
+        @test Tuple(hgeom.Floating.Constraints.point) == (0.6, 0.5)
+        @test hgeom.Floating.Constraints.hinge_prescribed === true
+        @test hgeom.Floating.Constraints.hinge_velocity ≈ Float32(1.2)
+        hscript = CB.generate_case_script(hspec)
+        @test occursin("HingePoint = (0.6, 0.5)", hscript)
+        @test occursin("HingeVelocity = 1.2", hscript)
+        @test Meta.parseall(hscript).head == :toplevel
+
+        # Moving with PrescribedMotion (sinusoidal translation + linear rotation)
+        mspec = deepcopy(by_id["wave_tank_2d"])
+        mshape = first(s for s in mspec["shapes"] if s["type"] == "Moving")
+        mshape["motion"] = Dict{String, Any}(
+            "mode" => "prescribed",
+            "startTime" => 0.1,
+            "duration" => 1.5,
+            "center" => Any[0.15, 0.25],
+            "translationMode" => "sinusoidal",
+            "transAmplitude" => Any[0.08, 0.0],
+            "transFrequency" => 0.75,
+            "transPhase" => 0.0,
+            "rotationMode" => "linear",
+            "rotOmega" => 0.5,
+            "rotAlpha" => 0.0,
+        )
+        mbuilt = CB._build_simulation_objects(mspec)
+        mgeom = first(g for g in mbuilt.sim_geometries if g.Type == SPHExampleGPU.Moving)
+        @test mgeom.Motion === nothing
+        @test mbuilt.sim_motion isa SPHExampleGPU.MotionSystem
+        mscript = CB.generate_case_script(mspec)
+        @test occursin("SimMotion = MotionSystem([", mscript)
+        @test occursin("PrescribedMotion(", mscript)
+        @test occursin("SinusoidalSegment(", mscript)
+        @test occursin("KinematicSegment(", mscript)
+        @test occursin("SimMotion = SimMotion,", mscript)
+        @test Meta.parseall(mscript).head == :toplevel
+    end
+
     @testset "HTTP Handler Routes (/api/builder/*)" begin
         # Non-builder route ignored
         r_other = _http_call("GET", "/api/status")

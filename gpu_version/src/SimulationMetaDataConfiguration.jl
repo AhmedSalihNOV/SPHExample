@@ -536,6 +536,7 @@ mutable struct SimulationMetaData{Dimensions,
     SimulationTime::Float64
     IndexCounter::Int
     VisualizeInParaview::Bool
+    VisualizeInLiveViewer::Bool
     ExportSingleVTKHDF::Bool
     ExportGridCells::Bool
     GridOutputTimes::Union{Nothing, Float64, Vector{Float64}}
@@ -714,6 +715,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         SimulationTime                          = 0,
         IndexCounter::Int                       = 0,
         VisualizeInParaview::Bool               = true,
+        VisualizeInLiveViewer::Bool             = false,
         ExportSingleVTKHDF::Bool                = true,
         ExportGridCells::Bool                   = false,
         GridOutputTimes                         = nothing,
@@ -784,7 +786,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         Float64(OutputEach), _output_times(Float64, OutputTimes),
         OutputIterationCounter, StepsTakenForLastOutput,
         FloatType(CurrentTimeStep), Float64(TotalTime), Float64(SimulationTime),
-        IndexCounter, VisualizeInParaview, ExportSingleVTKHDF, ExportGridCells,
+        IndexCounter, VisualizeInParaview, VisualizeInLiveViewer, ExportSingleVTKHDF, ExportGridCells,
         _grid_output_times(GridOutputTimes),
         OutputVariables, OpenLogFile, TimeSteppingMode, VariableResolution,
         GPUSyncTimers, GPUDeterministicSort, GPUMaxCells, GPUInteractionThreads, GPULanesPerParticle,

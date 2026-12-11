@@ -2824,7 +2824,7 @@ runs counter-clockwise and its holes clockwise, whatever the input orientation.
 | `polyline(points; thickness, side, offset, closed, miter_limit)` | a wall along a path |
 | `outline(shape; thickness, side, offset, miter_limit)` | a wall around a shape (every ring, holes included) |
 | `offset_polygon(shape, distance)` | the shape grown (or shrunk, `distance < 0`) along its normals |
-| `translate`, `rotate(shape, θ; origin)`, `mirror(shape; origin, direction)` | moved copies |
+| `translate`, `rotate(shape, θ; origin[, axis])`, `scale(shape, factor; origin)`, `mirror(shape; origin, direction)` | transformed copies (2D shapes, prisms, `PolygonSurface`, `TriangleSurface`) |
 | `prism(base, bottom, top)` | a 3D extrusion of a 2D shape along `z` (box, cylinder, wall…) |
 
 Walls are placed relative to the drawn path with `side`. For paths, `:left`,
@@ -5363,6 +5363,26 @@ any `.vtkhdf` in the browser via **Open `.vtkhdf`**):
 ```julia
 viewer = open_vtkhdf_viewer("gpu_version/output/my_run/Result.vtkhdf")
 ```
+
+To **automatically open the full simulation** in `LiveViewer` after
+`RunSimulation` finishes (so every saved output frame and physical data point
+can be inspected at full fidelity without live-streaming during the run), set
+`VisualizeInLiveViewer = true` on `SimulationMetaData` (requires
+`ExportSingleVTKHDF = true`, the default):
+
+```julia
+SimMetaData = SimulationMetaData{Dimensions, FloatType}(
+    SimulationName = "MyCase",
+    SaveLocation = "./output/MyCase",
+    SimulationTime = 1.0,
+    VisualizeInParaview = false,
+    VisualizeInLiveViewer = true,
+)
+```
+
+You can also invoke `AutoOpenLiveViewer(SimMetaData)` directly. When run from
+a non-interactive terminal script, `AutoOpenLiveViewer` keeps the local HTTP
+server alive at script exit until you press Enter.
 
 To launch the interactive **Case Builder GUI** for drawing geometries on a grid,
 previewing exact Julia particle discretization, configuring parameters,

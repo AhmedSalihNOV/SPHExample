@@ -12,7 +12,7 @@ using ..DampingZones: prepare_damping
 using ..ProduceHDFVTK: SetupVTKOutput
 using ..SPHMeasurements: has_measurements
 using ..OpenExternalPrograms: AutoOpenParaview, AutoOpenLogFile
-using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, publish_telemetry!, end_simulation!, wait_if_paused!
+using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_host_frame!, publish_telemetry!, end_simulation!, wait_if_paused!, AutoOpenLiveViewer
 
 function fine_resolution_parameters(config,constants::SimulationConstants{T},kernel::SPHKernelInstance{K,D}) where {T,K,D}
     ratio = config.region.ratio
@@ -779,6 +779,7 @@ function SPHCellList.run_variable_resolution(; SimGeometry,SimMetaData,SimConsta
             dormant_slots=(coarse.cells.frozen_total,fine.cells.frozen_total),
             events=map(d -> Array(d.events),domains),history_path))
     AutoOpenParaview(meta,SimConstants,meta.OutputVariables;pressure_range=ParaviewPressureRange,show_damping=!isempty(damping))
+    AutoOpenLiveViewer(meta; viewer = SimLiveViewer)
     result = SimulationResult(final_state,performance,diagnostics,status == "finished" ? :completed : :interrupted,configuration)
     if SimLiveViewer !== nothing
         end_simulation!(SimLiveViewer, status == "finished" ? "completed" : status,

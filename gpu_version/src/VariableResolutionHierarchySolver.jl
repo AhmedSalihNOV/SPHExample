@@ -374,6 +374,7 @@ function run_nested_variable_resolution(;SimGeometry,SimMetaData,SimConstants,Si
         captured_graphs=length(state.graphs),resolution=(;level_particles=map(length,snapshots),capacities=map(d -> length(d.particles),domains),
             dormant_slots=map(d -> d.cells.frozen_total,domains),events=map(d -> Array(d.events),domains),history_path))
     AutoOpenParaview(meta,SimConstants,meta.OutputVariables;pressure_range=ParaviewPressureRange,show_damping=!isempty(damping))
+    AutoOpenLiveViewer(meta; viewer = SimLiveViewer)
     cfg_snap = configuration_snapshot(state)
     result = SimulationResult(final_state,performance,diagnostics,status == "finished" ? :completed : :interrupted,cfg_snap)
     if SimLiveViewer !== nothing

@@ -258,6 +258,26 @@ end
         @test !isopen(v)
     end
 
+    @testset "Automatic port fallback when requested port is already in use" begin
+        v1 = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+        v2 = nothing
+        try
+            occupied_port = live_viewer_stats(v1).port
+            @test occupied_port > 0
+            v2 = LiveViewer(; port = occupied_port, open_browser = false, keep_alive = true)
+            @test isopen(v2)
+            st2 = live_viewer_stats(v2)
+            @test st2.port > 0
+            @test st2.port != occupied_port
+            @test startswith(live_viewer_url(v2), "http://127.0.0.1:$(st2.port)/")
+            r_api = _http_get("127.0.0.1", st2.port, "/api/status")
+            @test occursin("200 OK", r_api.status)
+        finally
+            v2 === nothing || close(v2)
+            close(v1)
+        end
+    end
+
     @testset "WebSocket RFC 6455 handshake & control messages" begin
         v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
         try
@@ -1049,6 +1069,64 @@ end
                 end
             finally
                 close(v)
+            end
+        end
+
+        @testset "VisualizeInLiveViewer & AutoOpenLiveViewer" begin
+            dir = mktempdir()
+            kw = _make_tiny_box_case(2, dir; sim_time = 0.02, output_times = 0.01)
+            @test kw.SimMetaData.VisualizeInLiveViewer == false
+            @test AutoOpenLiveViewer(kw.SimMetaData; open_browser = false, wait_for_exit = false) === nothing
+
+            # ExportSingleVTKHDF = false warns and returns nothing
+            meta_multi = SimulationMetaData{2, Float32}(
+                SimulationName = "MultiFileCase", SaveLocation = dir,
+                SimulationTime = 0.01, VisualizeInParaview = false,
+                VisualizeInLiveViewer = true, ExportSingleVTKHDF = false,
+                OpenLogFile = false,
+            )
+            @test (@test_logs (:warn, r"ExportSingleVTKHDF") AutoOpenLiveViewer(meta_multi; open_browser = false, wait_for_exit = false)) === nothing
+
+            # End-to-end RunSimulation with VisualizeInLiveViewer = true reuses active SimLiveViewer
+            kw.SimMetaData.VisualizeInLiveViewer = true
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            prev_open = get(ENV, "SPH_LIVE_OPEN", nothing)
+            ENV["SPH_LIVE_OPEN"] = "false"
+            try
+                res = RunSimulation(; kw..., SimLiveViewer = v)
+                @test res.termination_reason == :completed
+                sids = lock(v.vtkhdf_lock) do
+                    collect(keys(v.vtkhdf_sessions))
+                end
+                @test length(sids) == 1
+                sid = first(sids)
+                port = live_viewer_stats(v).port
+                r_f0 = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid)&frame=0")
+                @test occursin("200 OK", r_f0.status)
+                hdr0 = _parse_sphv_header(r_f0.body)
+                @test hdr0.particle_count == length(kw.SimParticles)
+            finally
+                close(v)
+                if prev_open === nothing
+                    delete!(ENV, "SPH_LIVE_OPEN")
+                else
+                    ENV["SPH_LIVE_OPEN"] = prev_open
+                end
+            end
+
+            # Standalone AutoOpenLiveViewer starts a new LiveViewer server for the saved .vtkhdf
+            v_auto = AutoOpenLiveViewer(kw.SimMetaData; port = 0, open_browser = false, wait_for_exit = false)
+            @test v_auto isa LiveViewer
+            try
+                sids = lock(v_auto.vtkhdf_lock) do
+                    collect(keys(v_auto.vtkhdf_sessions))
+                end
+                @test length(sids) == 1
+                port = live_viewer_stats(v_auto).port
+                r_f0 = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(first(sids))&frame=0")
+                @test occursin("200 OK", r_f0.status)
+            finally
+                close(v_auto)
             end
         end
 

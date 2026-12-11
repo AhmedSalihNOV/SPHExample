@@ -4060,6 +4060,7 @@ end
 include("GPUDualSymplecticDriver.jl")
 
 function run_variable_resolution end
+function run_dual_gpu end
 
 include("GPUWorkspace.jl")
 
@@ -4501,6 +4502,7 @@ mutable struct _RunSimArgs
     ParaviewPressureRange::Any; SimL2Policy::Union{Nothing, L2AccessPolicy}
     SimLiveViewer::Union{Nothing, LiveViewer}
     SimRestart::Union{Nothing, RestartCheckpoint, AbstractString}
+    SimDualGPU::Any
     _RunSimArgs() = new()
 end
 
@@ -4530,6 +4532,7 @@ function run_simulation!(; SimWorkspace = nothing, SimGeometry::AbstractVector,
     SimL2Policy::Union{Nothing, L2AccessPolicy} = nothing,
     SimLiveViewer::Union{Nothing, LiveViewer} = nothing,
     SimRestart::Union{Nothing, RestartCheckpoint, AbstractString} = nothing,
+    SimDualGPU = nothing,
     )
     a = _RunSimArgs()
     a.SimWorkspace = SimWorkspace; a.SimGeometry = SimGeometry; a.SimMetaData = SimMetaData
@@ -4543,7 +4546,7 @@ function run_simulation!(; SimWorkspace = nothing, SimGeometry::AbstractVector,
     a.SimStateSampling = SimStateSampling; a.SimOutputClipTimes = SimOutputClipTimes
     a.SimRotation = SimRotation; a.SimMotion = SimMotion
     a.ParaviewPressureRange = ParaviewPressureRange; a.SimL2Policy = SimL2Policy
-    a.SimLiveViewer = SimLiveViewer; a.SimRestart = SimRestart
+    a.SimLiveViewer = SimLiveViewer; a.SimRestart = SimRestart; a.SimDualGPU = SimDualGPU
     return _run_simulation_body!(a)
 end
 
@@ -4552,7 +4555,15 @@ end
        SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath, SimMeasurements,
        SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping, SimDivergenceCleaning,
        SimDensityObserver, SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion,
-       ParaviewPressureRange, SimL2Policy, SimLiveViewer, SimRestart) = a
+       ParaviewPressureRange, SimL2Policy, SimLiveViewer, SimRestart, SimDualGPU) = a
+    if SimDualGPU !== nothing
+        return run_dual_gpu(; SimDualGPU, SimGeometry, SimMetaData, SimConstants, SimKernel, SimLogger,
+            SimParticles, SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath,
+            SimMeasurements, SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping,
+            SimDivergenceCleaning, SimDensityObserver, SimStateSampling, SimOutputClipTimes,
+            SimRotation, SimMotion, SimWorkspace, ParaviewPressureRange, SimL2Policy,
+            SimLiveViewer, SimRestart)
+    end
     if SimRestart !== nothing
         checkpoint = SimRestart isa AbstractString ? load_restart_checkpoint(SimRestart) : SimRestart
         prepare_restart!(SimParticles, SimMetaData, checkpoint;

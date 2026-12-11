@@ -9,10 +9,11 @@ and laminar+SPS viscosity, all density diffusion models, dynamic and mDBC
 boundary conditions, particle shifting, prescribed motion of bodies) is
 supported in 2D and 3D, in `Float64` or `Float32`.
 
-Each simulation currently uses one CUDA device. The
-[dual-GPU design study](docs/dual_gpu_simulation.md) describes how domain
-decomposition and halo exchange could support a single run across two devices,
-and which workloads could benefit.
+A single simulation runs on one CUDA device by default, or across two NVIDIA
+GPUs via spatial domain decomposition with `SimDualGPU = DualGPUConfig(...)`
+(see the [dual-GPU simulation guide](docs/dual_gpu_simulation.md),
+[3D Dual-GPU DamBreak example](example/DualGPUDamBreak3D.jl), and
+[paired Single vs. Dual-GPU benchmark](benchmark/dual_gpu.jl)).
 
 ## Default timestep criterion
 

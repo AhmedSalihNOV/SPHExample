@@ -130,6 +130,7 @@ include(joinpath(@__DIR__, "vresolution_logging.jl"))
 include(joinpath(@__DIR__, "frozen_grid.jl"))
 include(joinpath(@__DIR__, "live_viewer.jl"))
 include(joinpath(@__DIR__, "case_builder.jl"))
+include(joinpath(@__DIR__, "dual_gpu.jl"))
 
 # Project of the CPU package used as the reference. Defaults to the repository
 # containing `gpu_version`; set `SPHEXAMPLE_CPU_REF` to compare against another

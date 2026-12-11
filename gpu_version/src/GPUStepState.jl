@@ -149,10 +149,11 @@ clock uses Float64. Such a step is always active.
 struct HostStep{T}
     dt::T
     time::Float64
+    umax::T
 end
 
-HostStep(dt::T, time::Real) where {T} = HostStep{T}(dt, Float64(time))
-HostStep(s::StepState{T}) where {T} = HostStep(T(s.fh[F_DT]), s.fh[F_TIME])
+HostStep(dt::T, time::Real, umax::T = zero(T)) where {T} = HostStep{T}(dt, Float64(time), umax)
+HostStep(s::StepState{T}) where {T} = HostStep(T(s.fh[F_DT]), s.fh[F_TIME], T(s.fh[F_UMAX]))
 
 @inline step_active(s::DeviceStep) = @inbounds s.i[I_STOP] == STOP_NONE
 @inline step_dt(s::DeviceStep{T}) where {T} = @inbounds T(s.f[F_DT])
@@ -162,7 +163,7 @@ HostStep(s::StepState{T}) where {T} = HostStep(T(s.fh[F_DT]), s.fh[F_TIME])
 @inline step_active(::HostStep)  = true
 @inline step_dt(s::HostStep)     = s.dt
 @inline step_time(s::HostStep)   = s.time
-@inline step_umax(::HostStep{T}) where {T} = zero(T)
+@inline step_umax(s::HostStep{T}) where {T} = s.umax
 
 # Private particle pools can keep their live prefix length on the device.
 @inline step_particle_count(step, n) = n

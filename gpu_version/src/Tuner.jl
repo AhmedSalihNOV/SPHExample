@@ -23,7 +23,8 @@ using ..SimulationLoggerConfiguration: SimulationLogger
 using ..PreProcess: AllocateDataStructures
 using ..SPHCellList: RunSimulation
 using ..LiveViewerModule: LiveViewer, TUNER_REQUEST_HANDLER, to_json, _http_response, _http_json_error,
-                          _json_extract_string, _json_extract_number, with_live_viewer_suppressed
+                          _json_extract_string, _json_extract_number, _json_extract_bool,
+                          with_live_viewer_suppressed
 
 export TuneMode, TuneForSpeed, TuneForPrecision,
        TuneCandidate, TuneParameterDiff, TuneResult,
@@ -569,14 +570,15 @@ end
 """
     auto_tune(SimGeometry, SimMetaData, SimConstants, SimKernel,
               SimViscosity, SimDensityDiffusion, SimTimeStepping;
-              mode = :speed, max_seconds = 10.0, ...) -> TuneResult
+              mode = :speed, enforce_time_budget = true, max_seconds = 10.0, ...) -> TuneResult
 
-Run a short, time-bounded GPU auto-tuning sweep (default ≤ 10 seconds) for either
-`:speed` (`TuneForSpeed()`) or `:precision` (`TuneForPrecision()`).
+Run a GPU auto-tuning sweep for either `:speed` (`TuneForSpeed()`) or `:precision`
+(`TuneForPrecision()`).
 
-Benchmarks the current configuration and a curated set of candidate configurations
-for a few steps each, then returns a `TuneResult` comparing current vs suggested
-parameters with measured timings.
+When `enforce_time_budget = true` (default), tuning is capped to `max_seconds`
+(default `10.0`s) and skips remaining candidates once the budget is reached.
+Set `enforce_time_budget = false` (or `max_seconds = nothing` / `Inf`) to benchmark
+every candidate without a time limit.
 """
 function auto_tune(
     SimGeometry,
@@ -587,7 +589,8 @@ function auto_tune(
     SimDensityDiffusion,
     SimTimeStepping::TimeSteppingMode;
     mode = :speed,
-    max_seconds::Real = 10.0,
+    enforce_time_budget::Bool = true,
+    max_seconds::Union{Nothing, Real} = 10.0,
     steps_per_candidate::Int = 12,
     warmup_steps::Int = 2,
     SimExternalForces = nothing,
@@ -599,9 +602,10 @@ function auto_tune(
     SimMotion = nothing,
 )::TuneResult where {D, T}
     t_start = time()
-    budget = clamp(Float64(max_seconds), 2.0, 30.0)
-    # Leave a small safety margin so total elapsed time stays <= max_seconds
-    deadline = t_start + max(1.0, budget - 0.8)
+    use_budget = enforce_time_budget && max_seconds !== nothing && isfinite(Float64(max_seconds))
+    budget = use_budget ? clamp(Float64(max_seconds), 2.0, 600.0) : Inf
+    # Leave a small safety margin so total elapsed time stays <= max_seconds when budgeted
+    deadline = use_budget ? (t_start + max(1.0, budget - 0.8)) : Inf
 
     tune_mode, mode_str = _normalize_tune_mode(mode)
     total_n = sum(g -> length(g.Particles), SimGeometry; init = 0)
@@ -614,7 +618,7 @@ function auto_tune(
     with_live_viewer_suppressed() do
         for (idx, (cname, cdesc, cparams)) in enumerate(cand_specs)
             # Always allow baseline (idx == 1) to run; gate subsequent candidates on remaining budget
-            cand_deadline = idx == 1 ? (t_start + budget) : deadline
+            cand_deadline = use_budget ? (idx == 1 ? (t_start + budget) : deadline) : Inf
             cand = _benchmark_one_candidate(
                 cname, cdesc, cparams,
                 SimGeometry, SimMetaData, SimConstants, SimKernel,
@@ -711,7 +715,8 @@ function tune_result_to_dict(r::TuneResult)::Dict{String, Any}
     return Dict{String, Any}(
         "mode" => r.mode,
         "elapsedSeconds" => round(r.elapsed_seconds; digits = 2),
-        "budgetSeconds" => r.budget_seconds,
+        "enforceTimeBudget" => isfinite(r.budget_seconds),
+        "budgetSeconds" => isfinite(r.budget_seconds) ? r.budget_seconds : nothing,
         "particleCount" => r.particle_count,
         "dimensions" => r.dimensions,
         "baseline" => _cand_to_dict(r.baseline),
@@ -769,8 +774,9 @@ function handle_tuner_request!(v::LiveViewer, method::AbstractString, target::Ab
         try
             body_str = String(body)
             mode_str = something(_json_extract_string(body_str, "mode"), "speed")
+            enforce_budget = something(_json_extract_bool(body_str, "enforceTimeBudget"), true)
             max_sec_raw = _json_extract_number(body_str, "maxSeconds")
-            max_sec = max_sec_raw === nothing ? 10.0 : clamp(Float64(max_sec_raw), 2.0, 15.0)
+            max_sec = max_sec_raw === nothing ? 10.0 : clamp(Float64(max_sec_raw), 2.0, 600.0)
             res = auto_tune(
                 ctx.SimGeometry,
                 ctx.SimMetaData,
@@ -780,6 +786,7 @@ function handle_tuner_request!(v::LiveViewer, method::AbstractString, target::Ab
                 ctx.SimDensityDiffusion,
                 ctx.SimTimeStepping;
                 mode = mode_str,
+                enforce_time_budget = enforce_budget,
                 max_seconds = max_sec,
             )
             _http_response(sock, "200 OK", "application/json; charset=utf-8",

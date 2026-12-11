@@ -135,6 +135,22 @@ function injectTunerStyles() {
       border: 2px solid #38bdf844; border-top-color: #38bdf8;
       border-radius: 50%; animation: sph-tuner-spin 0.7s linear infinite;
     }
+    .tuner-budget-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 8px 12px; border-radius: 8px;
+      background: #0f172a; border: 1px solid #1e293b; font-size: 12px; color: #cbd5e1;
+      flex-wrap: wrap;
+    }
+    .tuner-budget-left { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+    .tuner-budget-left input[type="checkbox"] { accent-color: #38bdf8; width: 14px; height: 14px; cursor: pointer; }
+    .tuner-budget-input-wrap { display: flex; align-items: center; gap: 6px; }
+    .tuner-budget-input {
+      width: 64px; padding: 4px 7px; border-radius: 6px;
+      background: #162033; border: 1px solid #334155; color: #f8fafc;
+      font-family: ui-monospace, monospace; font-size: 12px; text-align: right;
+    }
+    .tuner-budget-input:disabled { opacity: 0.4; cursor: not-allowed; }
+    .tuner-budget-hint { font-size: 11px; color: #94a3b8; }
     @keyframes sph-tuner-spin { to { transform: rotate(360deg); } }
   `;
   document.head.appendChild(style);
@@ -143,7 +159,7 @@ function injectTunerStyles() {
 /**
  * Initialize a reusable Auto-Tune modal.
  * @param {object} opts
- * @param {() => Promise<object>} opts.runTune - async (mode) => TuneResult JSON
+ * @param {(mode: string, opts: { enforceTimeBudget: boolean, maxSeconds: number }) => Promise<object>} opts.runTune
  * @param {((result: object) => void) | null} [opts.onApply] - optional callback to apply suggestedParams
  */
 export function initTunerModal({ runTune, onApply = null }) {
@@ -157,11 +173,23 @@ export function initTunerModal({ runTune, onApply = null }) {
       <div class="tuner-header">
         <div>
           <h2 id="tunerTitle">⚡ Auto-Tune Simulation</h2>
-          <div class="tuner-sub">Runs a few GPU steps (≤ 10s) to compare your current parameters against tuned suggestions.</div>
+          <div class="tuner-sub">Runs a few GPU steps to compare your current parameters against tuned suggestions.</div>
         </div>
         <button id="tunerCloseBtn" class="tuner-btn" title="Close (Esc)">✕</button>
       </div>
       <div class="tuner-body">
+        <div class="tuner-budget-bar">
+          <label class="tuner-budget-left">
+            <input id="tunerChkTimeLimit" type="checkbox" checked />
+            <span><strong>Limit tuning time</strong></span>
+          </label>
+          <div class="tuner-budget-input-wrap">
+            <input id="tunerInpMaxSec" class="tuner-budget-input" type="number" min="2" max="600" step="1" value="10" />
+            <span>s</span>
+            <span id="tunerBudgetHint" class="tuner-budget-hint">Stops early to stay within budget</span>
+          </div>
+        </div>
+
         <div class="tuner-mode-row">
           <button id="tunerBtnSpeed" class="tuner-mode-btn">
             <span class="tuner-mode-title">⚡ Tune for Speed</span>
@@ -227,6 +255,9 @@ export function initTunerModal({ runTune, onApply = null }) {
   document.body.appendChild(backdrop);
 
   const btnClose = backdrop.querySelector("#tunerCloseBtn");
+  const chkTimeLimit = backdrop.querySelector("#tunerChkTimeLimit");
+  const inpMaxSec = backdrop.querySelector("#tunerInpMaxSec");
+  const budgetHint = backdrop.querySelector("#tunerBudgetHint");
   const btnSpeed = backdrop.querySelector("#tunerBtnSpeed");
   const btnPrecision = backdrop.querySelector("#tunerBtnPrecision");
   const statusEl = backdrop.querySelector("#tunerStatus");
@@ -237,6 +268,22 @@ export function initTunerModal({ runTune, onApply = null }) {
   const footerInfo = backdrop.querySelector("#tunerFooterInfo");
   const btnCopy = backdrop.querySelector("#tunerCopyBtn");
   const btnApply = backdrop.querySelector("#tunerApplyBtn");
+
+  function syncBudgetControls() {
+    const enforce = chkTimeLimit.checked;
+    inpMaxSec.disabled = !enforce || running;
+    const sec = Math.max(2, Math.min(600, Number(inpMaxSec.value) || 10));
+    budgetHint.textContent = enforce
+      ? `Stops early to stay within ${sec}s`
+      : "Unlimited — benchmarks every candidate";
+    if (!lastResult) {
+      footerInfo.textContent = enforce
+        ? `Max tuning budget: ${sec} seconds`
+        : "Time budget: unlimited (test all candidates)";
+    }
+  }
+  chkTimeLimit.addEventListener("change", syncBudgetControls);
+  inpMaxSec.addEventListener("input", syncBudgetControls);
 
   let lastResult = null;
   let running = false;
@@ -264,6 +311,8 @@ export function initTunerModal({ runTune, onApply = null }) {
     btnSpeed.disabled = busy;
     btnPrecision.disabled = busy;
     btnClose.disabled = busy;
+    chkTimeLimit.disabled = busy;
+    inpMaxSec.disabled = busy || !chkTimeLimit.checked;
     if (btnApply) btnApply.disabled = busy || !lastResult;
     btnCopy.disabled = busy || !lastResult;
     btnSpeed.classList.toggle("active", mode === "speed");
@@ -336,22 +385,27 @@ export function initTunerModal({ runTune, onApply = null }) {
   async function startTune(mode) {
     if (running) return;
     lastResult = null;
+    const enforceTimeBudget = chkTimeLimit.checked;
+    const maxSeconds = Math.max(2, Math.min(600, Number(inpMaxSec.value) || 10));
     setBusy(true, mode);
     const t0 = performance.now();
     statusEl.className = "tuner-status";
     const updateTimer = () => {
       const sec = ((performance.now() - t0) / 1000).toFixed(1);
+      const budgetLabel = enforceTimeBudget
+        ? `${sec}s / ${maxSeconds.toFixed(1)}s`
+        : `${sec}s · testing all candidates`;
       statusEl.innerHTML = `
         <span style="display:flex;align-items:center;gap:8px;">
           <span class="tuner-spinner"></span>
-          <span>Auto-tuning for <strong>${mode === "speed" ? "Speed" : "Precision"}</strong>… running GPU steps (${sec}s / 10.0s)</span>
+          <span>Auto-tuning for <strong>${mode === "speed" ? "Speed" : "Precision"}</strong>… running GPU steps (${budgetLabel})</span>
         </span>
       `;
     };
     updateTimer();
     timerId = setInterval(updateTimer, 200);
     try {
-      const res = await runTune(mode);
+      const res = await runTune(mode, { enforceTimeBudget, maxSeconds });
       renderResult(res);
     } catch (err) {
       statusEl.className = "tuner-status err";

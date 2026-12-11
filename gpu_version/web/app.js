@@ -2813,11 +2813,15 @@ function bindUI() {
     requestRender();
   });
   const liveTuner = initTunerModal({
-    runTune: async (mode) => {
+    runTune: async (mode, opts = {}) => {
       const resp = await fetch("/api/tune", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode, maxSeconds: 10.0 }),
+        body: JSON.stringify({
+          mode,
+          enforceTimeBudget: opts.enforceTimeBudget ?? true,
+          maxSeconds: opts.maxSeconds ?? 10.0,
+        }),
       });
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);

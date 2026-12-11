@@ -2726,7 +2726,8 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
             spec = get(payload, "spec", payload)
             spec isa AbstractDict || throw(ArgumentError("Expected JSON object with 'spec'"))
             mode_str = _get_str(payload, "mode", "speed")
-            max_sec = clamp(_get_f64(payload, "maxSeconds", 10.0), 2.0, 15.0)
+            enforce_budget = _get_bool(payload, "enforceTimeBudget", true)
+            max_sec = clamp(_get_f64(payload, "maxSeconds", 10.0), 2.0, 600.0)
             objs = _build_simulation_objects(spec)
             root = _sph_root()
             tune_res = root.TunerModule.auto_tune(
@@ -2738,6 +2739,7 @@ function handle_builder_request!(v, method::AbstractString, target::AbstractStri
                 objs.sim_dd,
                 objs.sim_ts;
                 mode = mode_str,
+                enforce_time_budget = enforce_budget,
                 max_seconds = max_sec,
                 SimMotion = objs.sim_motion,
             )

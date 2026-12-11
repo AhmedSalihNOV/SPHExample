@@ -127,4 +127,19 @@ using SPHExampleGPU
             ENV["SPH_LIVE_PORT"] = old_port
         end
     end
+
+    # 4. Unlimited tuning time (enforce_time_budget = false): no candidates skipped for budget
+    res_unlim = auto_tune(
+        SimGeometry, SimMetaDataFast, SimConstants, SimKernel,
+        SimViscosity, SimDensityDiffusion, SingleNeighborTimeStepping();
+        mode = :precision,
+        enforce_time_budget = false,
+        steps_per_candidate = 6,
+        warmup_steps = 1,
+    )
+    @test !isfinite(res_unlim.budget_seconds)
+    @test all(c -> c.status != "skipped_budget", res_unlim.candidates)
+    dict_unlim = tune_result_to_dict(res_unlim)
+    @test dict_unlim["enforceTimeBudget"] == false
+    @test dict_unlim["budgetSeconds"] === nothing
 end

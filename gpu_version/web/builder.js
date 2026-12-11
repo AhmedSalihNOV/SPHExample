@@ -111,6 +111,9 @@
     panStart: null,
     dragOp: null, // { kind, ... }
     draft: null,  // active shape being drawn
+    transformPivot: null, // { x, y } | null (null => shape bbox center)
+    transformOp: null, // { kind: "rotate"|"scale"|"scale_xy"|"pick_pivot", ... } | null
+    pieMenu: { open: false, x: 0, y: 0, wx: 0, wy: 0 },
     cursorWorld: { x: 0, y: 0 },
     cursorSnapped: { x: 0, y: 0 },
     cursorInCanvas: false,
@@ -1016,6 +1019,397 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Interactive Pivot Transforms & Viewport Radial Pie Menu
+  // ---------------------------------------------------------------------------
+  function getSelectedShape() {
+    if (!state.selection || state.selection.kind !== "shape") return null;
+    return state.spec.shapes.find((sh) => sh.id === state.selection.id) || null;
+  }
+
+  function getActivePivot(s) {
+    if (state.transformPivot) {
+      return [state.transformPivot.x, state.transformPivot.y];
+    }
+    return s ? shapeBBoxCenter(s) : [0, 0];
+  }
+
+  function applyRotateShapeAround(s, orig, rad, px, py) {
+    const c = Math.cos(rad), sn = Math.sin(rad);
+    const rotPt = ([x, y]) => [
+      roundCoord(px + c * (x - px) - sn * (y - py)),
+      roundCoord(py + sn * (x - px) + c * (y - py)),
+    ];
+    if (orig.kind === "rectangle") {
+      const [nx, ny] = rotPt([Number(orig.x) || 0, Number(orig.y) || 0]);
+      s.x = nx;
+      s.y = ny;
+      s.angle = roundCoord((Number(orig.angle) || 0) + rad);
+    } else if (orig.kind === "circle") {
+      const [nx, ny] = rotPt([Number(orig.cx) || 0, Number(orig.cy) || 0]);
+      s.cx = nx;
+      s.cy = ny;
+    } else if (orig.kind === "regular_polygon") {
+      const [nx, ny] = rotPt([Number(orig.cx) || 0, Number(orig.cy) || 0]);
+      s.cx = nx;
+      s.cy = ny;
+      s.angle = roundCoord((Number(orig.angle) || 0) + rad);
+    } else if (orig.kind === "polygon") {
+      s.vertices = orig.vertices.map(rotPt);
+      if (Array.isArray(orig.holes)) {
+        s.holes = orig.holes.map((h) => h.map(rotPt));
+      }
+    } else if (orig.kind === "polyline") {
+      s.points = orig.points.map(rotPt);
+    }
+  }
+
+  function applyScaleShapeAround(s, orig, sx, sy, px, py) {
+    const scPt = ([x, y]) => [
+      roundCoord(px + sx * (x - px)),
+      roundCoord(py + sy * (y - py)),
+    ];
+    const uniform = Math.abs(sx - sy) < 1e-6;
+    if (orig.kind === "rectangle") {
+      const ang = Number(orig.angle) || 0;
+      if (uniform || Math.abs(ang) < 1e-6) {
+        const [nx, ny] = scPt([Number(orig.x) || 0, Number(orig.y) || 0]);
+        s.kind = "rectangle";
+        s.x = nx;
+        s.y = ny;
+        s.width = Math.max(1e-4, roundCoord((Number(orig.width) || 0.1) * sx));
+        s.height = Math.max(1e-4, roundCoord((Number(orig.height) || 0.1) * sy));
+        s.angle = ang;
+        s.centered = !!orig.centered;
+      } else {
+        const tmp = deepClone(orig);
+        convertShapeToPolygon(tmp);
+        s.kind = "polygon";
+        s.vertices = tmp.vertices.map(scPt);
+        if (Array.isArray(tmp.holes)) s.holes = tmp.holes.map((h) => h.map(scPt));
+      }
+    } else if (orig.kind === "circle") {
+      if (uniform) {
+        const [nx, ny] = scPt([Number(orig.cx) || 0, Number(orig.cy) || 0]);
+        s.kind = "circle";
+        s.cx = nx;
+        s.cy = ny;
+        s.radius = Math.max(1e-4, roundCoord((Number(orig.radius) || 0.1) * sx));
+      } else {
+        const tmp = deepClone(orig);
+        convertShapeToPolygon(tmp);
+        s.kind = "polygon";
+        s.vertices = tmp.vertices.map(scPt);
+      }
+    } else if (orig.kind === "regular_polygon") {
+      if (uniform) {
+        const [nx, ny] = scPt([Number(orig.cx) || 0, Number(orig.cy) || 0]);
+        s.kind = "regular_polygon";
+        s.cx = nx;
+        s.cy = ny;
+        s.radius = Math.max(1e-4, roundCoord((Number(orig.radius) || 0.1) * sx));
+        s.sides = orig.sides;
+        s.angle = orig.angle;
+      } else {
+        const tmp = deepClone(orig);
+        convertShapeToPolygon(tmp);
+        s.kind = "polygon";
+        s.vertices = tmp.vertices.map(scPt);
+      }
+    } else if (orig.kind === "polygon") {
+      s.vertices = orig.vertices.map(scPt);
+      if (Array.isArray(orig.holes)) {
+        s.holes = orig.holes.map((h) => h.map(scPt));
+      }
+    } else if (orig.kind === "polyline") {
+      s.points = orig.points.map(scPt);
+      s.thickness = Math.max(1e-4, roundCoord((Number(orig.thickness) || 0.04) * 0.5 * (sx + sy)));
+    }
+  }
+
+  function mirrorShapeAround(s, axis, px, py) {
+    const flipPt = ([x, y]) => axis === "x"
+      ? [roundCoord(2 * px - x), roundCoord(y)]
+      : [roundCoord(x), roundCoord(2 * py - y)];
+    pushUndo();
+    if (s.kind === "rectangle") {
+      const [nx, ny] = flipPt([Number(s.x) || 0, Number(s.y) || 0]);
+      if (!s.centered && axis === "x" && Math.abs(Number(s.angle) || 0) < 1e-6) {
+        s.x = roundCoord(nx - (Number(s.width) || 0));
+      } else {
+        s.x = nx;
+        s.y = ny;
+      }
+      s.angle = roundCoord(-(Number(s.angle) || 0));
+    } else if (s.kind === "circle" || s.kind === "regular_polygon") {
+      const [nx, ny] = flipPt([Number(s.cx) || 0, Number(s.cy) || 0]);
+      s.cx = nx;
+      s.cy = ny;
+      if (s.kind === "regular_polygon") s.angle = roundCoord(-(Number(s.angle) || 0));
+    } else if (s.kind === "polygon") {
+      s.vertices = s.vertices.map(flipPt).reverse();
+      if (Array.isArray(s.holes)) s.holes = s.holes.map((h) => h.map(flipPt).reverse());
+    } else if (s.kind === "polyline") {
+      s.points = s.points.map(flipPt);
+      if (s.side === "left") s.side = "right";
+      else if (s.side === "right") s.side = "left";
+    }
+    refreshAfterGeometryEdit();
+  }
+
+  function closePieMenu() {
+    const el = $("pieMenu");
+    if (el) el.classList.add("hidden");
+    state.pieMenu.open = false;
+  }
+
+  function pieSlicePath(cx, cy, rIn, rOut, a0, a1) {
+    const x0 = cx + rOut * Math.cos(a0), y0 = cy + rOut * Math.sin(a0);
+    const x1 = cx + rOut * Math.cos(a1), y1 = cy + rOut * Math.sin(a1);
+    const x2 = cx + rIn * Math.cos(a1), y2 = cy + rIn * Math.sin(a1);
+    const x3 = cx + rIn * Math.cos(a0), y3 = cy + rIn * Math.sin(a0);
+    const large = (a1 - a0) > Math.PI ? 1 : 0;
+    return `M ${x0.toFixed(2)} ${y0.toFixed(2)} A ${rOut} ${rOut} 0 ${large} 1 ${x1.toFixed(2)} ${y1.toFixed(2)} L ${x2.toFixed(2)} ${y2.toFixed(2)} A ${rIn} ${rIn} 0 ${large} 0 ${x3.toFixed(2)} ${y3.toFixed(2)} Z`;
+  }
+
+  function openPieMenu(sx, sy, wx, wy) {
+    const el = $("pieMenu");
+    const stage = $("canvasStage");
+    if (!el || !stage) return;
+    const rect = stage.getBoundingClientRect();
+    const pad = 132;
+    const cx = Math.max(pad, Math.min(rect.width - pad, sx));
+    const cy = Math.max(pad, Math.min(rect.height - pad, sy));
+    state.pieMenu = { open: true, x: cx, y: cy, wx, wy };
+
+    const sel = getSelectedShape();
+    const hasSel = !!sel;
+    const hasPivot = !!state.transformPivot;
+    const items = [
+      { id: "rotate",    icon: "↻", label: "Rotate",    disabled: !hasSel, accent: false },
+      { id: "scale",     icon: "⤢", label: "Scale",     disabled: !hasSel, accent: false },
+      { id: "scale_xy",  icon: "⇔", label: "Scale X/Y", disabled: !hasSel, accent: false },
+      { id: "pick_pivot",icon: "⌖", label: "Set Pivot", disabled: false,   accent: true  },
+      { id: "mirror_x",  icon: "⇆", label: "Mirror X",  disabled: !hasSel, accent: false },
+      { id: "duplicate", icon: "⧉", label: "Duplicate", disabled: !hasSel, accent: false },
+    ];
+
+    const N = items.length;
+    const step = (2 * Math.PI) / N;
+    const gap = 0.045;
+    const C = 122, rIn = 38, rOut = 114, rMid = 77;
+    let svg = `<svg class="pie-menu-svg" viewBox="0 0 244 244">`;
+    items.forEach((it, i) => {
+      const mid = -Math.PI / 2 + i * step;
+      const a0 = mid - step / 2 + gap / 2;
+      const a1 = mid + step / 2 - gap / 2;
+      const lx = C + rMid * Math.cos(mid);
+      const ly = C + rMid * Math.sin(mid);
+      const cls = `pie-slice${it.disabled ? " disabled" : ""}${it.accent ? " accent" : ""}`;
+      svg += `<g class="${cls}" data-action="${it.id}">` +
+             `<path d="${pieSlicePath(C, C, rIn, rOut, a0, a1)}"/>` +
+             `<text class="pie-slice-icon" x="${lx.toFixed(1)}" y="${(ly - 8).toFixed(1)}">${it.icon}</text>` +
+             `<text class="pie-slice-label" x="${lx.toFixed(1)}" y="${(ly + 11).toFixed(1)}">${it.label}</text>` +
+             `</g>`;
+    });
+    svg += `<g class="pie-hub${hasPivot ? " has-pivot" : ""}" data-action="${hasPivot ? "reset_pivot" : "close"}">` +
+           `<circle cx="${C}" cy="${C}" r="33"/>` +
+           `<text x="${C}" y="${C - (hasPivot ? 5 : 0)}">${hasPivot ? "Reset" : "Close"}</text>` +
+           (hasPivot ? `<text x="${C}" y="${C + 7}">Pivot</text>` : "") +
+           `</g></svg>`;
+
+    el.innerHTML = svg;
+    el.style.left = `${cx}px`;
+    el.style.top = `${cy}px`;
+    el.classList.remove("hidden");
+
+    el.querySelectorAll("[data-action]").forEach((node) => {
+      node.addEventListener("mousedown", (ev) => ev.stopPropagation());
+      node.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        if (node.classList.contains("disabled")) return;
+        const action = node.getAttribute("data-action");
+        closePieMenu();
+        handlePieAction(action);
+      });
+    });
+  }
+
+  function handlePieAction(action) {
+    if (action === "close") return;
+    if (action === "reset_pivot") {
+      state.transformPivot = null;
+      showToast("Transform pivot reset to shape center.", "info", 2000);
+      renderCanvas();
+      return;
+    }
+    if (action === "pick_pivot") {
+      state.transformOp = { kind: "pick_pivot", currentLabel: "Click to set pivot" };
+      canvas.style.cursor = "crosshair";
+      renderCanvas();
+      return;
+    }
+    const s = getSelectedShape();
+    if (!s) {
+      showToast("Select a shape first.", "warn", 2200);
+      return;
+    }
+    if (action === "duplicate") {
+      duplicateShape(s);
+      return;
+    }
+    if (action === "mirror_x") {
+      const [px, py] = getActivePivot(s);
+      mirrorShapeAround(s, "x", px, py);
+      return;
+    }
+    if (action === "rotate" || action === "scale" || action === "scale_xy") {
+      startInteractiveTransform(action, s);
+    }
+  }
+
+  function startInteractiveTransform(kind, s) {
+    const [px, py] = getActivePivot(s);
+    const wx = state.cursorInCanvas ? state.cursorWorld.x : state.pieMenu.wx;
+    const wy = state.cursorInCanvas ? state.cursorWorld.y : state.pieMenu.wy;
+    const dx = wx - px, dy = wy - py;
+    const startDist = Math.max(Math.hypot(dx, dy), 1e-3);
+    state.transformOp = {
+      kind,
+      shape: s,
+      origShape: deepClone(s),
+      pivot: [px, py],
+      startAngle: Math.atan2(dy, dx),
+      startDist,
+      startDx: Math.abs(dx) > 1e-3 ? dx : 0.1,
+      startDy: Math.abs(dy) > 1e-3 ? dy : 0.1,
+      currentLabel: kind === "rotate" ? "↻ 0.0°" : "⤢ ×1.00",
+    };
+    canvas.style.cursor = "crosshair";
+    renderCanvas();
+  }
+
+  function updateInteractiveTransform(wx, wy, shiftKey) {
+    const op = state.transformOp;
+    if (!op) return;
+    if (op.kind === "pick_pivot") {
+      renderCanvas();
+      return;
+    }
+    const [px, py] = op.pivot;
+    const dx = wx - px, dy = wy - py;
+    if (op.kind === "rotate") {
+      let rad = Math.atan2(dy, dx) - op.startAngle;
+      if (shiftKey) {
+        const step = (15 * Math.PI) / 180;
+        rad = Math.round(rad / step) * step;
+      }
+      applyRotateShapeAround(op.shape, op.origShape, rad, px, py);
+      const deg = ((rad * 180) / Math.PI).toFixed(1);
+      op.currentLabel = `↻ ${Number(deg) >= 0 ? "+" : ""}${deg}°${shiftKey ? " (15° snap)" : ""}`;
+    } else if (op.kind === "scale") {
+      const dist = Math.hypot(dx, dy);
+      let factor = Math.max(0.05, Math.min(20, dist / op.startDist));
+      if (shiftKey) factor = Math.max(0.05, Math.round(factor * 20) / 20);
+      applyScaleShapeAround(op.shape, op.origShape, factor, factor, px, py);
+      op.currentLabel = `⤢ ×${factor.toFixed(2)}${shiftKey ? " (0.05 snap)" : ""}`;
+    } else if (op.kind === "scale_xy") {
+      let sx = Math.max(0.05, Math.min(20, Math.abs(dx) / Math.max(Math.abs(op.startDx), 0.05)));
+      let sy = Math.max(0.05, Math.min(20, Math.abs(dy) / Math.max(Math.abs(op.startDy), 0.05)));
+      if (shiftKey) {
+        sx = Math.max(0.05, Math.round(sx * 20) / 20);
+        sy = Math.max(0.05, Math.round(sy * 20) / 20);
+      }
+      applyScaleShapeAround(op.shape, op.origShape, sx, sy, px, py);
+      op.currentLabel = `⇔ ${sx.toFixed(2)}×, ${sy.toFixed(2)}×`;
+    }
+    renderCanvas();
+  }
+
+  function commitInteractiveTransform() {
+    const op = state.transformOp;
+    if (!op) return;
+    state.transformOp = null;
+    canvas.style.cursor = "";
+    if (op.kind === "pick_pivot") return;
+    // Push original state onto undo stack, then refresh
+    const currentSnapshot = deepClone(op.shape);
+    Object.assign(op.shape, op.origShape);
+    pushUndo();
+    for (const k of Object.keys(op.shape)) delete op.shape[k];
+    Object.assign(op.shape, currentSnapshot);
+    refreshAfterGeometryEdit();
+  }
+
+  function cancelInteractiveTransform() {
+    const op = state.transformOp;
+    if (!op) return;
+    state.transformOp = null;
+    canvas.style.cursor = "";
+    if (op.kind !== "pick_pivot" && op.shape && op.origShape) {
+      for (const k of Object.keys(op.shape)) delete op.shape[k];
+      Object.assign(op.shape, op.origShape);
+    }
+    renderCanvas();
+  }
+
+  function drawTransformOverlay() {
+    const op = state.transformOp;
+    const pivot = op && op.pivot
+      ? op.pivot
+      : (state.transformPivot ? [state.transformPivot.x, state.transformPivot.y] : null);
+
+    if (pivot) {
+      const sp = worldToScreen(pivot[0], pivot[1]);
+      ctx.save();
+      ctx.strokeStyle = "#fbbf24";
+      ctx.fillStyle = "rgba(251, 191, 36, 0.22)";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(sp.x, sp.y, 7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(sp.x - 11, sp.y); ctx.lineTo(sp.x + 11, sp.y);
+      ctx.moveTo(sp.x, sp.y - 11); ctx.lineTo(sp.x, sp.y + 11);
+      ctx.stroke();
+      ctx.fillStyle = "#fde68a";
+      ctx.font = "700 9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText("PIVOT", sp.x + 10, sp.y - 8);
+      ctx.restore();
+    }
+
+    if (op && state.cursorInCanvas) {
+      if (op.kind === "pick_pivot") {
+        const sc = worldToScreen(state.cursorSnapped.x, state.cursorSnapped.y);
+        ctx.save();
+        ctx.strokeStyle = "#fbbf24";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(sc.x, sc.y, 8, 0, Math.PI * 2);
+        ctx.moveTo(sc.x - 12, sc.y); ctx.lineTo(sc.x + 12, sc.y);
+        ctx.moveTo(sc.x, sc.y - 12); ctx.lineTo(sc.x, sc.y + 12);
+        ctx.stroke();
+        drawCallout(sc.x + 14, sc.y - 14, `Pivot (${state.cursorSnapped.x.toFixed(3)}, ${state.cursorSnapped.y.toFixed(3)})`);
+        ctx.restore();
+      } else if (op.pivot) {
+        const sp = worldToScreen(op.pivot[0], op.pivot[1]);
+        const sc = worldToScreen(state.cursorWorld.x, state.cursorWorld.y);
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(sp.x, sp.y);
+        ctx.lineTo(sc.x, sc.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawCallout(sc.x + 14, sc.y - 14, op.currentLabel);
+        ctx.restore();
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Canvas2D High-DPI Rendering
   // ---------------------------------------------------------------------------
   function niceGridStep(pxPerMeter) {
@@ -1187,6 +1581,11 @@
     // 7. Active Draft Shape (while drawing)
     if (state.draft) {
       drawDraftOverlay();
+    }
+
+    // 7b. Transform Pivot & Interactive Transform Overlay
+    if (state.transformPivot || state.transformOp) {
+      drawTransformOverlay();
     }
 
     // 8. Snap Cursor Reticle (when using a drawing tool)
@@ -2479,10 +2878,41 @@
     const w = screenToWorld(pos.x, pos.y);
     const sw = snapWorld(w.x, w.y);
 
+    if (state.pieMenu.open) {
+      closePieMenu();
+    }
+
+    // Active interactive transform or pivot-pick mode
+    if (state.transformOp) {
+      if (ev.button === 2) {
+        cancelInteractiveTransform();
+        return;
+      }
+      if (ev.button === 0) {
+        if (state.transformOp.kind === "pick_pivot") {
+          state.transformPivot = { x: sw.x, y: sw.y };
+          state.transformOp = null;
+          canvas.style.cursor = "";
+          showToast(`Pivot set to (${sw.x.toFixed(3)}, ${sw.y.toFixed(3)}). Right-click or press Q for pie menu.`, "info", 2800);
+          renderCanvas();
+        } else {
+          commitInteractiveTransform();
+        }
+        return;
+      }
+    }
+
     // Pan with Middle button, Right button, or Space + Left button
     if (ev.button === 1 || ev.button === 2 || (ev.button === 0 && state.spaceDown)) {
       state.panning = true;
-      state.panStart = { sx: pos.x, sy: pos.y, cx: state.cam.cx, cy: state.cam.cy };
+      state.panStart = {
+        sx: pos.x,
+        sy: pos.y,
+        cx: state.cam.cx,
+        cy: state.cam.cy,
+        rightClick: ev.button === 2,
+        startW: w,
+      };
       canvas.classList.add("panning");
       return;
     }
@@ -2652,6 +3082,11 @@
     const sw = snapWorld(w.x, w.y);
     state.cursorWorld = w;
     state.cursorSnapped = sw;
+
+    if (state.transformOp) {
+      updateInteractiveTransform(w.x, w.y, ev.shiftKey);
+      return;
+    }
 
     if (state.orbitDrag) {
       const od = state.orbitDrag;
@@ -2847,9 +3282,24 @@
     }
 
     if (state.panning) {
+      const ps = state.panStart;
       state.panning = false;
       state.panStart = null;
       canvas.classList.remove("panning");
+      if (ps && ps.rightClick) {
+        const pos = getCanvasPos(ev);
+        if (Math.hypot(pos.x - ps.sx, pos.y - ps.sy) < 5) {
+          const hitS = hitTestShape(ps.startW.x, ps.startW.y);
+          if (hitS && (!state.selection || state.selection.id !== hitS.id)) {
+            state.selection = { kind: "shape", id: hitS.id };
+            renderRegionsList();
+            renderProbeList();
+            renderInspector();
+            renderCanvas();
+          }
+          openPieMenu(pos.x, pos.y, ps.startW.x, ps.startW.y);
+        }
+      }
       return;
     }
 
@@ -3038,6 +3488,14 @@
 
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
+      if (state.pieMenu.open) {
+        closePieMenu();
+        return;
+      }
+      if (state.transformOp) {
+        cancelInteractiveTransform();
+        return;
+      }
       if (!$("tank3dModal").classList.contains("hidden")) {
         $("tank3dModal").classList.add("hidden");
         return;
@@ -3109,6 +3567,19 @@
     }
 
     const k = ev.key.toLowerCase();
+    if (k === "q") {
+      ev.preventDefault();
+      if (state.pieMenu.open) {
+        closePieMenu();
+      } else {
+        const sel = getSelectedShape();
+        const wx = state.cursorInCanvas ? state.cursorWorld.x : (sel ? shapeBBoxCenter(sel)[0] : state.cam.cx);
+        const wy = state.cursorInCanvas ? state.cursorWorld.y : (sel ? shapeBBoxCenter(sel)[1] : state.cam.cy);
+        const sc = worldToScreen(wx, wy);
+        openPieMenu(sc.x, sc.y, wx, wy);
+      }
+      return;
+    }
     if (k === "v") setTool("select");
     else if (k === "r") setTool("rectangle");
     else if (k === "p") setTool("polygon");
@@ -4745,11 +5216,16 @@
       if (!builderTunerPromise) {
         builderTunerPromise = import("/tuner_modal.js").then(({ initTunerModal }) =>
           initTunerModal({
-            runTune: async (mode) => {
+            runTune: async (mode, opts = {}) => {
               const resp = await fetch("/api/builder/tune", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ spec: state.spec, mode, maxSeconds: 10.0 }),
+                body: JSON.stringify({
+                  spec: state.spec,
+                  mode,
+                  enforceTimeBudget: opts.enforceTimeBudget ?? true,
+                  maxSeconds: opts.maxSeconds ?? 10.0,
+                }),
               });
               const data = await resp.json();
               if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);

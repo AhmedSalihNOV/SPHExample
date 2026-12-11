@@ -289,10 +289,23 @@
                   <option value="Float64">Float64 (reference)</option>
                 </select>
               </label>
-              <label class="ctrl-row">
-                <span>Spacing dx (m)</span>
-                <input id="inpDx" type="number" step="any" min="1e-6" value="0.02" />
-              </label>
+              <div class="ctrl-row">
+                <label for="inpDx">Spacing dx (m)</label>
+                <div class="dx-control">
+                  <input id="inpDx" class="dx-input" type="number" step="any" min="1e-6" value="0.02" />
+                  <div class="dx-step-btns">
+                    <button id="btnDxCoarser" type="button" class="dx-step-btn" aria-label="Increase spacing (half particle count)" title="Half particle count in 2D (coarser: dx × √2 ≈ ×1.414)">▲</button>
+                    <button id="btnDxFiner" type="button" class="dx-step-btn" aria-label="Decrease spacing (double particle count)" title="Double particle count in 2D (finer: dx ÷ √2 ≈ ×0.707)">▼</button>
+                  </div>
+                </div>
+              </div>
+              <div class="ctrl-row">
+                <span>Particle count</span>
+                <div class="dx-res-group">
+                  <button id="btnResHalf" type="button" class="btn-mini dx-res-btn" title="Half particle count in 2D (coarser: dx × √2 ≈ ×1.414)">½× fewer</button>
+                  <button id="btnResDouble" type="button" class="btn-mini dx-res-btn" title="Double particle count in 2D (finer: dx ÷ √2 ≈ ×0.707)">2× more</button>
+                </div>
+              </div>
             </div>
           </section>
 

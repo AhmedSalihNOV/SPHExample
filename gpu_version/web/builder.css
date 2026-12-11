@@ -404,7 +404,8 @@ html, body {
   gap: 8px;
   font-size: 11.5px;
 }
-.ctrl-row > span {
+.ctrl-row > span,
+.ctrl-row > label {
   color: #c2d0e4;
   white-space: nowrap;
 }
@@ -448,6 +449,83 @@ input[type="number"]::-webkit-outer-spin-button {
 input[type="number"]:hover::-webkit-inner-spin-button,
 input[type="number"]:focus::-webkit-inner-spin-button {
   opacity: 1;
+}
+
+.dx-control {
+  width: 138px;
+  display: flex;
+  align-items: stretch;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.dx-control:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-dim);
+}
+.ctrl-row input[type="number"].dx-input {
+  width: auto;
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  -moz-appearance: textfield;
+}
+.ctrl-row input[type="number"].dx-input:focus {
+  border-color: transparent;
+  box-shadow: none;
+}
+input[type="number"].dx-input::-webkit-inner-spin-button,
+input[type="number"].dx-input::-webkit-outer-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.dx-step-btns {
+  display: flex;
+  flex-direction: column;
+  width: 20px;
+  flex: 0 0 20px;
+  border-left: 1px solid var(--border);
+  background: var(--bg-card);
+}
+.dx-step-btn {
+  flex: 1 1 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 7px;
+  line-height: 1;
+  padding: 0;
+  cursor: pointer;
+  user-select: none;
+  transition: background 100ms, color 100ms;
+}
+.dx-step-btn:first-child {
+  border-bottom: 1px solid var(--border-soft);
+}
+.dx-step-btn:hover {
+  background: var(--accent-dim);
+  color: var(--accent);
+}
+.dx-step-btn:active {
+  background: rgba(56, 189, 248, 0.28);
+}
+.dx-res-group {
+  width: 138px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+}
+.dx-res-btn {
+  padding: 3px 4px;
+  text-align: center;
+  white-space: nowrap;
 }
 
 .grid-2 {

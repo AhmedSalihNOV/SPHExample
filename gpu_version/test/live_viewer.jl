@@ -1299,5 +1299,59 @@ end
                 close(v_fl)
             end
         end
+
+        @testset "Compare mode assets and concurrent VTKHDF sessions" begin
+            dir = mktempdir()
+            path_a = joinpath(dir, "sim_a.vtkhdf")
+            path_b = joinpath(dir, "sim_b.vtkhdf")
+            pts_a = [SVector{3, Float64}(i * 0.05, j * 0.05, 0.0) for j in 0:2 for i in 0:3]
+            pts_b = [SVector{3, Float64}(i * 0.05, j * 0.05, 0.0) for j in 0:3 for i in 0:4]
+            SaveVTKHDF(path_a, pts_a, ["Pressure"], Float32[100.0f0 * k for k in eachindex(pts_a)])
+            SaveVTKHDF(path_b, pts_b, ["Pressure"], Float32[200.0f0 * k for k in eachindex(pts_b)])
+
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                port = live_viewer_stats(v).port
+                r_idx = _http_get("127.0.0.1", port, "/index.html")
+                @test occursin("200 OK", r_idx.status)
+                idx_html = String(r_idx.body)
+                @test occursin("id=\"btnCompare\"", idx_html)
+                @test occursin("id=\"compareBar\"", idx_html)
+                @test occursin("id=\"compareDivider\"", idx_html)
+
+                r_js = _http_get("127.0.0.1", port, "/compare_controller.js")
+                @test occursin("200 OK", r_js.status)
+                @test occursin("class CompareController", String(r_js.body))
+
+                ep_a = replace(path_a, "\\" => "\\\\")
+                ep_b = replace(path_b, "\\" => "\\\\")
+                r_a = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/open";
+                    body = "{\"path\":\"$(ep_a)\"}", content_type = "application/json")
+                r_b = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/open";
+                    body = "{\"path\":\"$(ep_b)\"}", content_type = "application/json")
+                @test occursin("200 OK", r_a.status)
+                @test occursin("200 OK", r_b.status)
+                sid_a = SPHExampleGPU.LiveViewerModule._json_extract_string(String(r_a.body), "sessionId")
+                sid_b = SPHExampleGPU.LiveViewerModule._json_extract_string(String(r_b.body), "sessionId")
+                @test sid_a != sid_b
+                @test length(v.vtkhdf_sessions) == 2
+
+                fa = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid_a)&frame=0")
+                fb = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid_b)&frame=0")
+                @test occursin("200 OK", fa.status)
+                @test occursin("200 OK", fb.status)
+                @test _parse_sphv_header(fa.body).particle_count == length(pts_a)
+                @test _parse_sphv_header(fb.body).particle_count == length(pts_b)
+
+                r_del_b = _http_request("127.0.0.1", port, "DELETE", "/api/vtkhdf/session?id=$(sid_b)")
+                @test occursin("200 OK", r_del_b.status)
+                @test length(v.vtkhdf_sessions) == 1
+                fa2 = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid_a)&frame=0")
+                @test occursin("200 OK", fa2.status)
+                @test _parse_sphv_header(fa2.body).particle_count == length(pts_a)
+            finally
+                close(v)
+            end
+        end
     end
 end

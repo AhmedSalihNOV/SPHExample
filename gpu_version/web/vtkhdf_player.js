@@ -61,6 +61,7 @@ export class VtkhdfPlayer {
     this.localFiles = [];
     this.localFilter = "";
     this._activeXhr = null;
+    this._modalOnLoaded = null;
     this._bound = false;
   }
 
@@ -218,8 +219,17 @@ export class VtkhdfPlayer {
     });
   }
 
-  openModal(tab = null) {
+  openModal(tab = null, opts = {}) {
     this.modalOpen = true;
+    this._modalOnLoaded = typeof opts.onLoaded === "function" ? opts.onLoaded : null;
+    const titleEl = document.getElementById("vtkModalTitle");
+    const subEl = document.getElementById("vtkModalSub");
+    if (titleEl) {
+      titleEl.textContent = opts.title || "Open .vtkhdf Result File";
+    }
+    if (subEl) {
+      subEl.textContent = opts.subtitle || "Upload a file, browse local workspace outputs, or open any path for full-result WebGPU playback.";
+    }
     const modal = document.getElementById("vtkhdfModal");
     if (modal) modal.classList.remove("hidden");
     this._setStatus("", "");
@@ -232,8 +242,19 @@ export class VtkhdfPlayer {
 
   closeModal() {
     this.modalOpen = false;
+    this._modalOnLoaded = null;
     const modal = document.getElementById("vtkhdfModal");
     if (modal) modal.classList.add("hidden");
+  }
+
+  _handleLoadedSession(data) {
+    const cb = this._modalOnLoaded;
+    this.closeModal();
+    if (cb) {
+      cb(data);
+    } else {
+      this._activateSession(data);
+    }
   }
 
   _switchTab(tab) {
@@ -309,8 +330,7 @@ export class VtkhdfPlayer {
         try {
           const data = JSON.parse(xhr.responseText);
           this._setUploadProgress(null);
-          this._activateSession(data);
-          this.closeModal();
+          this._handleLoadedSession(data);
         } catch (err) {
           this._setUploadProgress(null);
           this._setStatus(`Invalid server response: ${err.message}`, "error");
@@ -412,8 +432,7 @@ export class VtkhdfPlayer {
         throw new Error(txt || `HTTP ${resp.status}`);
       }
       const data = await resp.json();
-      this._activateSession(data);
-      this.closeModal();
+      this._handleLoadedSession(data);
     } catch (err) {
       this._setStatus(`Failed to open file: ${err.message}`, "error");
     }

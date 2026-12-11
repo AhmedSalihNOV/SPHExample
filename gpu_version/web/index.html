@@ -38,6 +38,8 @@
 
       <div class="topbar-right">
         <button id="btnOpenVtkhdf" class="btn btn-vtk" title="Open or upload a .vtkhdf result file for full playback">Open .vtkhdf</button>
+        <button id="btnCompare" class="btn btn-compare" title="Compare active simulation with another .vtkhdf file (Side-by-Side or Swipe)">Compare</button>
+        <button id="btnAutoTune" class="btn btn-ghost" title="Auto-tune simulation parameters for Speed or Precision (≤ 10s)">⚡ Auto-Tune</button>
         <button id="btnMeasurements" class="btn btn-ghost" title="Toggle Measurement Points & Graphs Drawer (M)">
           Measurements <span id="measCountBadge" class="count-badge hidden">0</span>
         </button>
@@ -292,6 +294,32 @@
             </div>
           </div>
 
+          <!-- Compare Mode Controls & Badges -->
+          <div id="compareBar" class="compare-bar hidden">
+            <span class="compare-pill">COMPARE</span>
+            <div class="compare-seg">
+              <button id="btnCompareSplit" class="compare-seg-btn active" title="Side-by-Side synchronized split view">Side-by-Side</button>
+              <button id="btnCompareSwipe" class="compare-seg-btn" title="Draggable vertical swipe curtain overlay">Swipe</button>
+            </div>
+            <label class="compare-sync-chk" title="Automatically sync Simulation B to Simulation A's timestamp">
+              <input id="chkCompareSync" type="checkbox" checked />
+              <span>Sync t</span>
+            </label>
+            <div id="compareBScrubWrap" class="compare-b-scrub hidden">
+              <span class="mono muted">B:</span>
+              <input id="sldCompareB" type="range" min="0" max="0" value="0" />
+              <span id="lblCompareBFrame" class="mono muted">0/0</span>
+            </div>
+            <button id="btnCompareChangeB" class="btn-mini" title="Pick a different .vtkhdf file for Simulation B">Change B</button>
+            <button id="btnCompareExit" class="btn-mini compare-exit-btn" title="Exit Compare mode">×</button>
+          </div>
+
+          <div id="compareBadgeA" class="compare-badge compare-badge-a mono hidden">A · --</div>
+          <div id="compareBadgeB" class="compare-badge compare-badge-b mono hidden">B · --</div>
+          <div id="compareDivider" class="compare-divider hidden">
+            <div class="compare-handle" title="Drag to swipe between Simulation A and B">⇄</div>
+          </div>
+
           <!-- Physical SPH Kernel Probe Readout Card (Top-Left below camera toolbar) -->
           <div id="probeCard" class="probe-card hidden">
             <div id="probeHoverBody"></div>
@@ -507,7 +535,7 @@
       <div class="modal-header">
         <div>
           <h2 id="vtkModalTitle">Open .vtkhdf Result File</h2>
-          <p class="modal-sub">Upload a file, browse local workspace outputs, or open any path for full-result WebGPU playback.</p>
+          <p id="vtkModalSub" class="modal-sub">Upload a file, browse local workspace outputs, or open any path for full-result WebGPU playback.</p>
         </div>
         <button id="btnVtkModalClose" class="btn-icon" title="Close">×</button>
       </div>

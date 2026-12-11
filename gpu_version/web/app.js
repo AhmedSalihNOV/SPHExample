@@ -7,6 +7,8 @@ import { KernelProbeController, screenToWorldRay, pickWorldPoint3D } from "./ker
 import { LineProbeController, snapWorldPointToAngle } from "./line_probe.js";
 import { MeasurementsPanel } from "./measurements_panel.js";
 import { VtkhdfPlayer } from "./vtkhdf_player.js";
+import { initTunerModal } from "./tuner_modal.js";
+import { CompareController } from "./compare_controller.js";
 
 const SPHV_MAGIC = 0x53504856;
 const SPHV_HEADER_BYTES = 96;
@@ -419,13 +421,26 @@ class WebGPURenderer {
     this.uniformF32 = new Float32Array(this.uniformData);
     this.uniformU32 = new Uint32Array(this.uniformData);
 
+    this.uniformBufferB = null;
+    this.uniformDataB = new ArrayBuffer(UNIFORM_BYTES);
+    this.uniformF32B = new Float32Array(this.uniformDataB);
+    this.uniformU32B = new Uint32Array(this.uniformDataB);
+
     this.particleBuffer = null;
     this.particleCapacity = 0;
     this.particleCount = 0;
 
+    this.particleBufferB = null;
+    this.particleCapacityB = 0;
+    this.particleCountB = 0;
+
     this.gridCellBuffer = null;
     this.gridCellCapacity = 0;
     this.gridCellCount = 0;
+
+    this.gridCellBufferB = null;
+    this.gridCellCapacityB = 0;
+    this.gridCellCountB = 0;
 
     this.lineBuffer = null;
     this.lineCapacity = 0;
@@ -436,8 +451,11 @@ class WebGPURenderer {
     this.gridCellPipeline = null;
 
     this.particleBindGroup = null;
+    this.particleBindGroupB = null;
     this.lineBindGroup = null;
+    this.lineBindGroupB = null;
     this.gridBindGroup = null;
+    this.gridBindGroupB = null;
     this.particleBGL = null;
     this.lineBGL = null;
     this.gridBGL = null;
@@ -518,6 +536,10 @@ class WebGPURenderer {
     }
 
     this.uniformBuffer = device.createBuffer({
+      size: UNIFORM_BYTES,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.uniformBufferB = device.createBuffer({
       size: UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
@@ -617,13 +639,21 @@ class WebGPURenderer {
       layout: this.lineBGL,
       entries: [{ binding: 0, resource: { buffer: this.uniformBuffer } }],
     });
+    this.lineBindGroupB = device.createBindGroup({
+      layout: this.lineBGL,
+      entries: [{ binding: 0, resource: { buffer: this.uniformBufferB } }],
+    });
 
     // Allocate initial dummy buffers so bind groups are valid immediately
     this.particleCapacity = 0;
+    this.particleCapacityB = 0;
     this.gridCellCapacity = 0;
+    this.gridCellCapacityB = 0;
     this.lineCapacity = 0;
     this._ensureParticleCapacity(1024);
+    this._ensureParticleCapacityB(64);
     this._ensureGridCellCapacity(256);
+    this._ensureGridCellCapacityB(64);
     this._ensureLineCapacity(512);
 
     this.msaaWidth = 0;
@@ -709,6 +739,86 @@ class WebGPURenderer {
     }
   }
 
+  _ensureParticleCapacityB(count) {
+    const needed = Math.max(count, 64);
+    if (this.particleBufferB && this.particleCapacityB >= needed) return;
+    const cap = Math.max(needed, Math.ceil(this.particleCapacityB * 1.5));
+    if (this.particleBufferB) this.particleBufferB.destroy();
+    this.particleBufferB = this.device.createBuffer({
+      size: cap * PARTICLE_STRIDE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.particleCapacityB = cap;
+    this.particleBindGroupB = this.device.createBindGroup({
+      layout: this.particleBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBufferB } },
+        { binding: 1, resource: { buffer: this.particleBufferB } },
+      ],
+    });
+  }
+
+  _ensureGridCellCapacityB(count) {
+    const needed = Math.max(count, 64);
+    if (this.gridCellBufferB && this.gridCellCapacityB >= needed) return;
+    const cap = Math.max(needed, Math.ceil(this.gridCellCapacityB * 1.5));
+    if (this.gridCellBufferB) this.gridCellBufferB.destroy();
+    this.gridCellBufferB = this.device.createBuffer({
+      size: cap * GRID_CELL_STRIDE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.gridCellCapacityB = cap;
+    this.gridBindGroupB = this.device.createBindGroup({
+      layout: this.gridBGL,
+      entries: [
+        { binding: 0, resource: { buffer: this.uniformBufferB } },
+        { binding: 2, resource: { buffer: this.gridCellBufferB } },
+      ],
+    });
+  }
+
+  uploadFrameB(frame) {
+    if (!this.ready || !frame) return;
+    this._ensureParticleCapacityB(frame.particleCount);
+    this.particleCountB = frame.particleCount;
+    if (frame.particleCount > 0) {
+      this.device.queue.writeBuffer(
+        this.particleBufferB,
+        0,
+        frame.buffer,
+        SPHV_HEADER_BYTES,
+        frame.particleCount * PARTICLE_STRIDE
+      );
+    }
+    this.gridCellCountB = frame.gridCellCount || 0;
+    if (this.gridCellCountB > 0) {
+      this._ensureGridCellCapacityB(this.gridCellCountB);
+      const gridOffset = SPHV_HEADER_BYTES + frame.particleCount * PARTICLE_STRIDE;
+      this.device.queue.writeBuffer(
+        this.gridCellBufferB,
+        0,
+        frame.buffer,
+        gridOffset,
+        this.gridCellCountB * GRID_CELL_STRIDE
+      );
+    }
+  }
+
+  uploadGridCellsB(float32Centers, count) {
+    if (!this.ready) return;
+    this.gridCellCountB = count || 0;
+    if (this.gridCellCountB > 0) {
+      this._ensureGridCellCapacityB(this.gridCellCountB);
+      this.device.queue.writeBuffer(
+        this.gridCellBufferB,
+        0,
+        float32Centers,
+        0,
+        this.gridCellCountB * 4
+      );
+    }
+  }
+
   uploadGridCells(float32Centers, count) {
     if (!this.ready) return;
     this.gridCellCount = count || 0;
@@ -760,6 +870,151 @@ class WebGPURenderer {
       this.msaaHeight = h;
     }
     return { w, h, aspect: w / Math.max(h, 1) };
+  }
+
+  _fillUniforms(f32, u32, viewMat, projMat, viewProj, params) {
+    f32.set(viewMat, 0);
+    f32.set(projMat, 16);
+    f32.set(viewProj, 32);
+
+    // renderParams (offset 192 -> f32[48..51])
+    f32[48] = params.radius;
+    f32[49] = params.wallRadiusScale;
+    f32[50] = params.cellEdge;
+    f32[51] = params.wallDitherLevel;
+
+    // colorParams (offset 208 -> f32[52..55])
+    f32[52] = params.minVal;
+    f32[53] = params.maxVal;
+    f32[54] = 1.0;
+    f32[55] = 1.0;
+
+    // eosParams (offset 224 -> f32[56..59])
+    f32[56] = params.rho0;
+    f32[57] = params.c0;
+    f32[58] = params.gamma;
+    f32[59] = params.pBg;
+
+    // clipMin (offset 240 -> f32[60..63])
+    f32[60] = params.clipMin[0];
+    f32[61] = params.clipMin[1];
+    f32[62] = params.clipMin[2];
+    f32[63] = 0;
+
+    // clipMax (offset 256 -> f32[64..67])
+    f32[64] = params.clipMax[0];
+    f32[65] = params.clipMax[1];
+    f32[66] = params.clipMax[2];
+    f32[67] = 0;
+
+    // flags (offset 272 -> u32[68..71])
+    u32[68] = params.typeMask >>> 0;
+    u32[69] = params.colorField >>> 0;
+    u32[70] = params.colormapId >>> 0;
+    u32[71] = params.optionBits >>> 0;
+
+    // lightParams (offset 288 -> f32[72..75])
+    f32[72] = 0.42;
+    f32[73] = 0.62;
+    f32[74] = 0.66;
+    f32[75] = 1.0;
+  }
+
+  renderCompare(camera, paramsA, paramsB, showGridCells, compareMode, swipePos, captureCallback = null) {
+    if (!this.ready) return;
+    const t0 = performance.now();
+    const { w, h, aspect } = this._ensureAttachments();
+    const isSplit = compareMode === "split";
+    const halfW = Math.max(1, Math.floor(w / 2));
+    const rightW = Math.max(1, w - halfW);
+    const viewAspect = isSplit ? (halfW / Math.max(h, 1)) : aspect;
+    const { viewMat, projMat, viewProj } = camera.getMatrices(viewAspect);
+
+    this._fillUniforms(this.uniformF32, this.uniformU32, viewMat, projMat, viewProj, paramsA);
+    this._fillUniforms(this.uniformF32B, this.uniformU32B, viewMat, projMat, viewProj, paramsB);
+    this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
+    this.device.queue.writeBuffer(this.uniformBufferB, 0, this.uniformDataB);
+
+    const swapView = this.context.getCurrentTexture().createView();
+    const encoder = this.device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: this.msaaTexture.createView(),
+        resolveTarget: swapView,
+        clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
+        loadOp: "clear",
+        storeOp: "discard",
+      }],
+      depthStencilAttachment: {
+        view: this.depthTexture.createView(),
+        depthClearValue: 1.0,
+        depthLoadOp: "clear",
+        depthStoreOp: "discard",
+      },
+    });
+
+    const splitX = Math.max(1, Math.min(w - 1, Math.round(w * swipePos)));
+    const vertsPerCell = camera.is3D ? 24 : 8;
+
+    // --- Simulation A (Left half or left of swipe curtain) ---
+    if (isSplit) {
+      pass.setViewport(0, 0, halfW, h, 0, 1);
+      pass.setScissorRect(0, 0, halfW, h);
+    } else {
+      pass.setViewport(0, 0, w, h, 0, 1);
+      pass.setScissorRect(0, 0, splitX, h);
+    }
+    if (this.particleCount > 0) {
+      pass.setPipeline(this.particlePipeline);
+      pass.setBindGroup(0, this.particleBindGroup);
+      pass.draw(6, this.particleCount, 0, 0);
+    }
+    if (this.lineVertexCount > 0) {
+      pass.setPipeline(this.linePipeline);
+      pass.setBindGroup(0, this.lineBindGroup);
+      pass.setVertexBuffer(0, this.lineBuffer);
+      pass.draw(this.lineVertexCount, 1, 0, 0);
+    }
+    if (showGridCells && this.gridCellCount > 0 && paramsA.cellEdge > 0) {
+      pass.setPipeline(this.gridCellPipeline);
+      pass.setBindGroup(0, this.gridBindGroup);
+      pass.draw(vertsPerCell, this.gridCellCount, 0, 0);
+    }
+
+    // --- Simulation B (Right half or right of swipe curtain) ---
+    if (isSplit) {
+      pass.setViewport(halfW, 0, rightW, h, 0, 1);
+      pass.setScissorRect(halfW, 0, rightW, h);
+    } else {
+      pass.setViewport(0, 0, w, h, 0, 1);
+      pass.setScissorRect(splitX, 0, w - splitX, h);
+    }
+    if (this.particleCountB > 0) {
+      pass.setPipeline(this.particlePipeline);
+      pass.setBindGroup(0, this.particleBindGroupB);
+      pass.draw(6, this.particleCountB, 0, 0);
+    }
+    if (this.lineVertexCount > 0) {
+      pass.setPipeline(this.linePipeline);
+      pass.setBindGroup(0, this.lineBindGroupB);
+      pass.setVertexBuffer(0, this.lineBuffer);
+      pass.draw(this.lineVertexCount, 1, 0, 0);
+    }
+    if (showGridCells && this.gridCellCountB > 0 && paramsB.cellEdge > 0) {
+      pass.setPipeline(this.gridCellPipeline);
+      pass.setBindGroup(0, this.gridBindGroupB);
+      pass.draw(vertsPerCell, this.gridCellCountB, 0, 0);
+    }
+
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+
+    if (captureCallback) {
+      try {
+        captureCallback(this.canvas.toDataURL("image/png"));
+      } catch {}
+    }
+    this.lastRenderMs = performance.now() - t0;
   }
 
   render(camera, params, showGridCells, captureCallback = null) {
@@ -1386,6 +1641,31 @@ const vtkhdfPlayer = new VtkhdfPlayer({
   onExitToLive: () => handleVtkhdfExitToLive(),
 });
 
+const compareController = new CompareController({
+  parseBinaryFrame,
+  getMaxParticles: () => appState.maxParticles,
+  onStateChanged: () => {
+    if (compareController.active && compareController.syncTime) {
+      const fA = getActiveFrame();
+      if (fA) compareController.syncToTime(fA.simTime);
+    }
+    requestRender(false);
+  },
+  onFrameBReady: (frameB) => {
+    renderer.uploadFrameB(frameB);
+    if (appState.showCells && frameB.gridCellCount === 0) {
+      const ceB = frameB.cellEdge > 0
+        ? frameB.cellEdge
+        : ((compareController.session && compareController.session.simInit && compareController.session.simInit.cellEdge) || 0);
+      if (ceB > 0) {
+        const res = computeOccupiedCellsFromFrame(frameB, ceB);
+        renderer.uploadGridCellsB(res.data, res.count);
+      }
+    }
+    requestRender(false);
+  },
+});
+
 function getActiveFrame() {
   if (vtkhdfPlayer.active) return vtkhdfPlayer.currentFrame;
   return appState.currentFrameIdx >= 0 ? appState.frames[appState.currentFrameIdx] : null;
@@ -1493,37 +1773,72 @@ function renderTick(ts) {
     };
   }
 
-  renderer.render(
-    camera,
-    {
-      radius: dx * appState.radiusScale,
-      wallRadiusScale: 0.94,
-      cellEdge,
-      wallDitherLevel: 0.16,
-      minVal: appState.minVal,
-      maxVal: appState.maxVal > appState.minVal ? appState.maxVal : appState.minVal + 1e-12,
-      rho0: c ? c.rho0 : 1000.0,
-      c0: c ? c.c0 : 40.0,
-      gamma: c ? c.gamma : 7.0,
-      pBg: c ? c.backgroundPressure : 0.0,
-      clipMin: [
-        mn[0] + appState.clipFracMin[0] * spanX,
-        mn[1] + appState.clipFracMin[1] * spanY,
-        is3D ? mn[2] + appState.clipFracMin[2] * spanZ : -1e6,
-      ],
-      clipMax: [
-        mn[0] + appState.clipFracMax[0] * spanX,
-        mn[1] + appState.clipFracMax[1] * spanY,
-        is3D ? mn[2] + appState.clipFracMax[2] * spanZ : 1e6,
-      ],
-      typeMask,
-      colorField: appState.colorField,
-      colormapId: appState.colormapId,
-      optionBits,
-    },
-    appState.showCells,
-    captureCb
-  );
+  const baseParams = {
+    radius: dx * appState.radiusScale,
+    wallRadiusScale: 0.94,
+    cellEdge,
+    wallDitherLevel: 0.16,
+    minVal: appState.minVal,
+    maxVal: appState.maxVal > appState.minVal ? appState.maxVal : appState.minVal + 1e-12,
+    rho0: c ? c.rho0 : 1000.0,
+    c0: c ? c.c0 : 40.0,
+    gamma: c ? c.gamma : 7.0,
+    pBg: c ? c.backgroundPressure : 0.0,
+    clipMin: [
+      mn[0] + appState.clipFracMin[0] * spanX,
+      mn[1] + appState.clipFracMin[1] * spanY,
+      is3D ? mn[2] + appState.clipFracMin[2] * spanZ : -1e6,
+    ],
+    clipMax: [
+      mn[0] + appState.clipFracMax[0] * spanX,
+      mn[1] + appState.clipFracMax[1] * spanY,
+      is3D ? mn[2] + appState.clipFracMax[2] * spanZ : 1e6,
+    ],
+    typeMask,
+    colorField: appState.colorField,
+    colormapId: appState.colormapId,
+    optionBits,
+  };
+
+  if (compareController.active) {
+    const sessB = compareController.session;
+    const initB = sessB ? sessB.simInit : null;
+    const cB = initB ? initB.constants : null;
+    const frameB = compareController.currentFrame;
+    const dxB = (cB && cB.dx) || dx;
+    const cellEdgeB = (frameB && frameB.cellEdge > 0)
+      ? frameB.cellEdge
+      : ((initB && initB.cellEdge) || cellEdge);
+    const paramsB = {
+      ...baseParams,
+      radius: dxB * appState.radiusScale,
+      cellEdge: cellEdgeB,
+      rho0: cB ? cB.rho0 : baseParams.rho0,
+      c0: cB ? cB.c0 : baseParams.c0,
+      gamma: cB ? cB.gamma : baseParams.gamma,
+      pBg: cB ? cB.backgroundPressure : baseParams.pBg,
+    };
+    renderer.renderCompare(
+      camera,
+      baseParams,
+      paramsB,
+      appState.showCells,
+      compareController.mode,
+      compareController.swipePos,
+      captureCb
+    );
+    const labelA = vtkhdfPlayer.active && vtkhdfPlayer.session
+      ? vtkhdfPlayer.session.filename
+      : ((appState.simInit && appState.simInit.simulationName) || "LIVE");
+    compareController.updateBadges(labelA, curFrame);
+  } else {
+    renderer.render(
+      camera,
+      baseParams,
+      appState.showCells,
+      captureCb
+    );
+  }
 
   renderOverlay2D();
 
@@ -1957,6 +2272,10 @@ function applyFrameToViewport(frame, pushSparklines = false) {
 
   const displayCells = appState.showCells ? renderer.gridCellCount : frame.gridCellCount;
   updateHudParticlesText(frame, displayCells);
+
+  if (compareController.active && compareController.syncTime) {
+    compareController.syncToTime(frame.simTime);
+  }
 
   // Sync measurements cursor & kernel probe readouts
   measurementsPanel.setCurrentTime(frame.simTime);
@@ -2479,6 +2798,7 @@ function bindUI() {
     appState.maxParticles = Number(e.target.value);
     sendServerConfig();
     if (vtkhdfPlayer.active) vtkhdfPlayer.invalidateForMaxParticles();
+    if (compareController.active) compareController.invalidateCacheForMaxParticles();
   });
 
   // Header & Panel toggles
@@ -2492,6 +2812,23 @@ function bindUI() {
     e.currentTarget.classList.toggle("active", !collapsed);
     requestRender();
   });
+  const liveTuner = initTunerModal({
+    runTune: async (mode) => {
+      const resp = await fetch("/api/tune", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, maxSeconds: 10.0 }),
+      });
+      const data = await resp.json();
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      return data;
+    },
+  });
+  const btnAutoTune = $("btnAutoTune");
+  if (btnAutoTune) {
+    btnAutoTune.addEventListener("click", () => liveTuner.open());
+  }
+
   $("btnScreenshot").addEventListener("click", () => {
     appState.pendingScreenshot = true;
     requestRender();
@@ -2867,6 +3204,16 @@ function bindUI() {
   // Sub-module UI bindings
   measurementsPanel.bindUI();
   vtkhdfPlayer.bindUI();
+  compareController.bindUI(() => {
+    vtkhdfPlayer.openModal("local", {
+      title: "Compare with .vtkhdf Result File",
+      subtitle: "Select a second .vtkhdf simulation (B) to compare side-by-side or with a swipe curtain against the active simulation (A).",
+      onLoaded: (data) => {
+        const fA = getActiveFrame();
+        compareController.activateSession(data, fA ? fA.simTime : null);
+      },
+    });
+  });
 
   // Resize observer so WebGPU viewport stays crisp on window or panel resize
   const ro = new ResizeObserver(() => requestRender());

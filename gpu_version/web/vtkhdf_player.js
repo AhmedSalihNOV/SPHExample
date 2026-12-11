@@ -542,18 +542,29 @@ export class VtkhdfPlayer {
       if (!resp.ok || !resp.body) throw new Error(`HTTP ${resp.status}`);
       const reader = resp.body.getReader();
 
-      let pending = new Uint8Array(0);
+      let buf = new Uint8Array(4 * 1024 * 1024);
+      let readPos = 0;
+      let writePos = 0;
       let frameIdx = 0;
 
       const appendBytes = (chunk) => {
-        if (pending.byteLength === 0) {
-          pending = chunk;
-          return;
+        const avail = writePos - readPos;
+        const needed = avail + chunk.byteLength;
+        if (needed > buf.byteLength) {
+          let newCap = buf.byteLength;
+          while (newCap < needed) newCap *= 2;
+          const next = new Uint8Array(newCap);
+          if (avail > 0) next.set(buf.subarray(readPos, writePos), 0);
+          buf = next;
+          readPos = 0;
+          writePos = avail;
+        } else if (writePos + chunk.byteLength > buf.byteLength) {
+          if (avail > 0) buf.copyWithin(0, readPos, writePos);
+          readPos = 0;
+          writePos = avail;
         }
-        const merged = new Uint8Array(pending.byteLength + chunk.byteLength);
-        merged.set(pending, 0);
-        merged.set(chunk, pending.byteLength);
-        pending = merged;
+        buf.set(chunk, writePos);
+        writePos += chunk.byteLength;
       };
 
       while (true) {
@@ -567,13 +578,17 @@ export class VtkhdfPlayer {
           appendBytes(value);
         }
 
-        while (pending.byteLength >= 4) {
-          const dv = new DataView(pending.buffer, pending.byteOffset, 4);
+        while (writePos - readPos >= 4) {
+          const dv = new DataView(buf.buffer, buf.byteOffset + readPos, 4);
           const frameLen = dv.getUint32(0, true);
-          if (pending.byteLength < 4 + frameLen) break;
+          if (writePos - readPos < 4 + frameLen) break;
 
-          const slice = pending.slice(4, 4 + frameLen);
-          pending = pending.subarray(4 + frameLen);
+          const slice = buf.slice(readPos + 4, readPos + 4 + frameLen);
+          readPos += 4 + frameLen;
+          if (readPos === writePos) {
+            readPos = 0;
+            writePos = 0;
+          }
 
           const frame = this.parseBinaryFrame(slice.buffer);
           if (frame) {
@@ -640,11 +655,13 @@ export class VtkhdfPlayer {
     this._clearCache();
 
     const frameCount = Math.max(0, Number(data.frameCount) || 0);
+    const pointCounts = Array.isArray(data.pointCounts) ? data.pointCounts : [];
     this.session = {
       sessionId: data.sessionId,
       filename: data.filename || "result.vtkhdf",
       frameCount,
       times: Array.isArray(data.times) ? data.times : [],
+      pointCounts,
       simInit: data.simInit || null,
       measurementHistory: data.measurementHistory || null,
       floatingFrames: Array.isArray(data.floatingFrames) ? data.floatingFrames : null,
@@ -654,11 +671,23 @@ export class VtkhdfPlayer {
     this.currentFrame = null;
 
     this._syncTimelineUI();
+    this._syncPreloadButton();
     if (typeof this.onSessionOpened === "function") {
       this.onSessionOpened(this.session);
     }
     if (frameCount > 0) {
       this.seekFrame(0);
+      // Automatically front-load into GPU VRAM when estimated footprint <= 512 MiB
+      const maxP = typeof this.getMaxParticles === "function" ? (this.getMaxParticles() || 0) : 0;
+      let estParticles = 0;
+      for (let i = 0; i < pointCounts.length; i++) {
+        const c = Number(pointCounts[i]) || 0;
+        estParticles += (maxP > 0 && c > maxP) ? maxP : c;
+      }
+      const estBytes = estParticles * 32;
+      if (frameCount > 1 && estBytes > 0 && estBytes <= 512 * 1024 * 1024) {
+        this.preloadToGpu();
+      }
     }
   }
 
@@ -843,6 +872,8 @@ export class VtkhdfPlayer {
       this.currentIdx = 0;
     }
     this.playing = true;
+    this._lastRafTs = 0;
+    this._accMs = 0;
     this._syncPlayButton();
     this._scheduleNextPlaybackTick();
   }
@@ -886,11 +917,23 @@ export class VtkhdfPlayer {
         return;
       }
     }
-    if (this.speed === "max" && this.gpuMeta.has(nextIdx)) {
-      this._rafId = requestAnimationFrame(() => {
+    if (this.gpuMeta.has(nextIdx)) {
+      this._rafId = requestAnimationFrame((now) => {
         this._rafId = null;
         if (!this.playing || !this.active || !this.session) return;
-        this.seekFrame(nextIdx);
+        if (this.speed === "max") {
+          this.seekFrame(nextIdx);
+          this._scheduleNextPlaybackTick();
+          return;
+        }
+        const dt = this._lastRafTs > 0 ? Math.min(now - this._lastRafTs, 100) : 0;
+        this._lastRafTs = now;
+        this._accMs += dt;
+        const targetDelay = this._computeFrameDelayMs(this.currentIdx, nextIdx);
+        if (this._accMs >= targetDelay) {
+          this._accMs = Math.min(this._accMs - targetDelay, targetDelay);
+          this.seekFrame(nextIdx);
+        }
         this._scheduleNextPlaybackTick();
       });
       return;

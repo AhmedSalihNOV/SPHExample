@@ -9,6 +9,7 @@ import { MeasurementsPanel } from "./measurements_panel.js";
 import { VtkhdfPlayer } from "./vtkhdf_player.js";
 import { initTunerModal } from "./tuner_modal.js";
 import { CompareController } from "./compare_controller.js";
+import { extractWallSdfMesh, interpolateWallSdfFields, WALL_SDF_VERTEX_STRIDE_F32 } from "./wall_sdf.js";
 
 const SPHV_MAGIC = 0x53504856;
 const SPHV_HEADER_BYTES = 96;
@@ -21,13 +22,14 @@ const MAX_RING_FRAMES = 90;
 const FIELD_META = [
   { name: "Speed ‖v‖", unit: "m/s", short: "Speed ‖v‖ (m/s)" },
   { name: "Pressure P", unit: "Pa", short: "Pressure P (Pa)" },
-  { name: "Density ρ", unit: "kg/m³", short: "Density ρ (kg/m³)" },
+  { name: "Density / Rhop ρ", unit: "kg/m³", short: "Density / Rhop ρ (kg/m³)" },
   { name: "Velocity X", unit: "m/s", short: "Vel X (m/s)" },
   { name: "Velocity Y", unit: "m/s", short: "Vel Y (m/s)" },
   { name: "Velocity Z", unit: "m/s", short: "Vel Z (m/s)" },
   { name: "Elevation", unit: "m", short: "Elevation (m)" },
   { name: "Particle Type", unit: "", short: "Particle Type", categorical: true },
   { name: "Group Marker", unit: "", short: "Group Marker", categorical: true },
+  { name: "Acceleration ‖a‖", unit: "m/s²", short: "Accel ‖a‖ (m/s²)" },
 ];
 
 // -----------------------------------------------------------------------------
@@ -415,6 +417,25 @@ class WebGPURenderer {
     this.depthTexture = null;
     this.msaaWidth = 0;
     this.msaaHeight = 0;
+    this.sampleCount = 4;
+    this.shaderModule = null;
+    this.cullPipeline = null;
+    this.cullBGL = null;
+    this.particleCullReadBGL = null;
+    this.indirectBuffer = null;
+    this.indirectBufferB = null;
+    this.cullParamsBuffer = null;
+    this.cullParamsBufferB = null;
+    this.visibleIndicesBuffer = null;
+    this.visibleIndicesBufferB = null;
+    this.visibleCapacity = 0;
+    this.visibleCapacityB = 0;
+    this.cullBindGroup = null;
+    this.cullBindGroupB = null;
+    this.particleCullReadBindGroup = null;
+    this.particleCullReadBindGroupB = null;
+    this.indirectResetData = new Uint32Array([3, 0, 0, 0]);
+    this.cullParamsData = new Uint32Array(4);
 
     this.uniformBuffer = null;
     this.uniformData = new ArrayBuffer(UNIFORM_BYTES);
@@ -560,13 +581,26 @@ class WebGPURenderer {
 
     this.particleBGL = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+        { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 3, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      ],
+    });
+    this.cullBGL = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: "storage" } },
+        { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+      ],
+    });
+    this.particleCullReadBGL = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
       ],
     });
     this.lineBGL = device.createBindGroupLayout({
       entries: [
-        { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform" } },
+        { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } },
       ],
     });
     this.gridBGL = device.createBindGroupLayout({
@@ -576,8 +610,65 @@ class WebGPURenderer {
       ],
     });
 
+    this.shaderModule = module;
+    this.cullPipeline = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.particleBGL, this.cullBGL] }),
+      compute: { module, entryPoint: "cs_cull_particles" },
+    });
+
+    this.indirectBuffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+    });
+    this.indirectBufferB = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST,
+    });
+    this.cullParamsBuffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+    this.cullParamsBufferB = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+    });
+
+    this._buildRenderPipelines();
+
+    this.lineBindGroup = device.createBindGroup({
+      layout: this.lineBGL,
+      entries: [{ binding: 0, resource: { buffer: this.uniformBuffer } }],
+    });
+    this.lineBindGroupB = device.createBindGroup({
+      layout: this.lineBGL,
+      entries: [{ binding: 0, resource: { buffer: this.uniformBufferB } }],
+    });
+
+    // Allocate initial dummy buffers so bind groups are valid immediately
+    this.particleCapacity = 0;
+    this.particleCapacityB = 0;
+    this.gridCellCapacity = 0;
+    this.gridCellCapacityB = 0;
+    this.lineCapacity = 0;
+    this._ensureParticleCapacity(1024);
+    this._ensureParticleCapacityB(64);
+    this._ensureGridCellCapacity(256);
+    this._ensureGridCellCapacityB(64);
+    this._ensureLineCapacity(512);
+
+    this.msaaWidth = 0;
+    this.msaaHeight = 0;
+    this.ready = true;
+    return true;
+  }
+
+  _buildRenderPipelines() {
+    const device = this.device;
+    const module = this.shaderModule;
+    const sc = this.sampleCount;
+
     this.particlePipeline = device.createRenderPipeline({
-      layout: device.createPipelineLayout({ bindGroupLayouts: [this.particleBGL] }),
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.particleBGL, this.particleCullReadBGL] }),
       vertex: { module, entryPoint: "vs_particle" },
       fragment: {
         module,
@@ -590,7 +681,7 @@ class WebGPURenderer {
         depthWriteEnabled: true,
         depthCompare: "less",
       },
-      multisample: { count: 4 },
+      multisample: { count: sc },
     });
 
     this.linePipeline = device.createRenderPipeline({
@@ -623,7 +714,7 @@ class WebGPURenderer {
         depthWriteEnabled: false,
         depthCompare: "less-equal",
       },
-      multisample: { count: 4 },
+      multisample: { count: sc },
     });
 
     this.gridCellPipeline = device.createRenderPipeline({
@@ -646,43 +737,112 @@ class WebGPURenderer {
         depthWriteEnabled: false,
         depthCompare: "less-equal",
       },
-      multisample: { count: 4 },
+      multisample: { count: sc },
     });
 
-    this.lineBindGroup = device.createBindGroup({
-      layout: this.lineBGL,
-      entries: [{ binding: 0, resource: { buffer: this.uniformBuffer } }],
+    this.wallSdfPipeline = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [this.lineBGL] }),
+      vertex: {
+        module,
+        entryPoint: "vs_wall_sdf",
+        buffers: [{
+          arrayStride: WALL_SDF_VERTEX_STRIDE_F32 * 4, // 32 bytes
+          attributes: [
+            { shaderLocation: 0, offset: 0,  format: "float32x3" },
+            { shaderLocation: 1, offset: 12, format: "float32x3" },
+            { shaderLocation: 2, offset: 24, format: "float32" },
+            { shaderLocation: 3, offset: 28, format: "float32" },
+          ],
+        }],
+      },
+      fragment: {
+        module,
+        entryPoint: "fs_wall_sdf",
+        targets: [{ format: this.format }],
+      },
+      primitive: { topology: "triangle-list", cullMode: "none" },
+      depthStencil: {
+        format: "depth24plus",
+        depthWriteEnabled: true,
+        depthCompare: "less",
+      },
+      multisample: { count: sc },
     });
-    this.lineBindGroupB = device.createBindGroup({
-      layout: this.lineBGL,
-      entries: [{ binding: 0, resource: { buffer: this.uniformBufferB } }],
-    });
+  }
 
-    // Allocate initial dummy buffers so bind groups are valid immediately
-    this.particleCapacity = 0;
-    this.particleCapacityB = 0;
-    this.gridCellCapacity = 0;
-    this.gridCellCapacityB = 0;
-    this.lineCapacity = 0;
-    this._ensureParticleCapacity(1024);
-    this._ensureParticleCapacityB(64);
-    this._ensureGridCellCapacity(256);
-    this._ensureGridCellCapacityB(64);
-    this._ensureLineCapacity(512);
-
+  setSampleCount(count) {
+    const next = count === 1 ? 1 : 4;
+    if (this.sampleCount === next) return;
+    this.sampleCount = next;
+    if (!this.ready) return;
     this.msaaWidth = 0;
     this.msaaHeight = 0;
-    this.ready = true;
-    return true;
+    this._buildRenderPipelines();
+  }
+
+  _ensureCullCapacity(count, isB = false) {
+    const needed = Math.max(count, 64);
+    if (!isB) {
+      if (this.visibleIndicesBuffer && this.visibleCapacity >= needed) return;
+      const cap = Math.max(needed, Math.ceil(this.visibleCapacity * 1.5));
+      if (this.visibleIndicesBuffer) this.visibleIndicesBuffer.destroy();
+      this.visibleIndicesBuffer = this.device.createBuffer({
+        size: cap * 4,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      this.visibleCapacity = cap;
+      this.cullBindGroup = this.device.createBindGroup({
+        layout: this.cullBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.visibleIndicesBuffer } },
+          { binding: 1, resource: { buffer: this.indirectBuffer } },
+          { binding: 2, resource: { buffer: this.cullParamsBuffer } },
+        ],
+      });
+      this.particleCullReadBindGroup = this.device.createBindGroup({
+        layout: this.particleCullReadBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.visibleIndicesBuffer } },
+        ],
+      });
+    } else {
+      if (this.visibleIndicesBufferB && this.visibleCapacityB >= needed) return;
+      const cap = Math.max(needed, Math.ceil(this.visibleCapacityB * 1.5));
+      if (this.visibleIndicesBufferB) this.visibleIndicesBufferB.destroy();
+      this.visibleIndicesBufferB = this.device.createBuffer({
+        size: cap * 4,
+        usage: GPUBufferUsage.STORAGE,
+      });
+      this.visibleCapacityB = cap;
+      this.cullBindGroupB = this.device.createBindGroup({
+        layout: this.cullBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.visibleIndicesBufferB } },
+          { binding: 1, resource: { buffer: this.indirectBufferB } },
+          { binding: 2, resource: { buffer: this.cullParamsBufferB } },
+        ],
+      });
+      this.particleCullReadBindGroupB = this.device.createBindGroup({
+        layout: this.particleCullReadBGL,
+        entries: [
+          { binding: 0, resource: { buffer: this.visibleIndicesBufferB } },
+        ],
+      });
+    }
   }
 
   _ensureParticleCapacity(count) {
     const needed = Math.max(count, 64);
-    if (this.particleBuffer && this.particleCapacity >= needed) return;
+    if (this.particleBuffer && this.particleAccBuffer && this.particleCapacity >= needed) return;
     const cap = Math.max(needed, Math.ceil(this.particleCapacity * 1.5));
     if (this.particleBuffer) this.particleBuffer.destroy();
+    if (this.particleAccBuffer) this.particleAccBuffer.destroy();
     this.particleBuffer = this.device.createBuffer({
       size: cap * PARTICLE_STRIDE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.particleAccBuffer = this.device.createBuffer({
+      size: cap * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.particleCapacity = cap;
@@ -691,8 +851,32 @@ class WebGPURenderer {
       entries: [
         { binding: 0, resource: { buffer: this.uniformBuffer } },
         { binding: 1, resource: { buffer: this.particleBuffer } },
+        { binding: 3, resource: { buffer: this.particleAccBuffer } },
       ],
     });
+  }
+
+  uploadWallSdf(vertices, vertexCount) {
+    if (!this.ready) return;
+    this.wallSdfVertexCount = vertexCount || 0;
+    if (!vertices || this.wallSdfVertexCount <= 0) return;
+    const needed = this.wallSdfVertexCount;
+    if (!this.wallSdfBuffer || (this.wallSdfCapacity || 0) < needed) {
+      const cap = Math.max(needed, Math.ceil((this.wallSdfCapacity || 0) * 1.5), 256);
+      if (this.wallSdfBuffer) this.wallSdfBuffer.destroy();
+      this.wallSdfBuffer = this.device.createBuffer({
+        size: cap * WALL_SDF_VERTEX_STRIDE_F32 * 4,
+        usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+      });
+      this.wallSdfCapacity = cap;
+    }
+    this.device.queue.writeBuffer(
+      this.wallSdfBuffer,
+      0,
+      vertices.buffer,
+      vertices.byteOffset,
+      this.wallSdfVertexCount * WALL_SDF_VERTEX_STRIDE_F32 * 4
+    );
   }
 
   _ensureGridCellCapacity(count) {
@@ -784,6 +968,7 @@ class WebGPURenderer {
         entries: [
           { binding: 0, resource: { buffer: this.uniformBuffer } },
           { binding: 1, resource: { buffer: buf } },
+          { binding: 3, resource: { buffer: this.particleAccBuffer } },
         ],
       });
       this.vtkGpuFrames.set(frameIdx, { buffer: buf, bindGroup: bg, bytes, particleCount: frame.particleCount });
@@ -844,6 +1029,7 @@ class WebGPURenderer {
           entries: [
             { binding: 0, resource: { buffer: this.uniformBuffer } },
             { binding: 1, resource: { buffer: buf } },
+            { binding: 3, resource: { buffer: this.particleAccBuffer } },
           ],
         });
         this.gpuFrameCache.set(key, { buffer: buf, bindGroup: bg, bytes, particleCount: frame.particleCount });
@@ -877,15 +1063,28 @@ class WebGPURenderer {
         this.gridCellCount * GRID_CELL_STRIDE
       );
     }
+    if ((frame.fieldMask & 64) !== 0 && frame.particleCount > 0) {
+      this._ensureParticleCapacity(frame.particleCount);
+      const accOffset = SPHV_HEADER_BYTES + frame.particleCount * PARTICLE_STRIDE + this.gridCellCount * GRID_CELL_STRIDE;
+      const accBytes = frame.particleCount * 4;
+      if (accOffset + accBytes <= frame.buffer.byteLength) {
+        this.device.queue.writeBuffer(this.particleAccBuffer, 0, frame.buffer, accOffset, accBytes);
+      }
+    }
   }
 
   _ensureParticleCapacityB(count) {
     const needed = Math.max(count, 64);
-    if (this.particleBufferB && this.particleCapacityB >= needed) return;
+    if (this.particleBufferB && this.particleAccBufferB && this.particleCapacityB >= needed) return;
     const cap = Math.max(needed, Math.ceil(this.particleCapacityB * 1.5));
     if (this.particleBufferB) this.particleBufferB.destroy();
+    if (this.particleAccBufferB) this.particleAccBufferB.destroy();
     this.particleBufferB = this.device.createBuffer({
       size: cap * PARTICLE_STRIDE,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.particleAccBufferB = this.device.createBuffer({
+      size: cap * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.particleCapacityB = cap;
@@ -894,6 +1093,7 @@ class WebGPURenderer {
       entries: [
         { binding: 0, resource: { buffer: this.uniformBufferB } },
         { binding: 1, resource: { buffer: this.particleBufferB } },
+        { binding: 3, resource: { buffer: this.particleAccBufferB } },
       ],
     });
   }
@@ -992,17 +1192,19 @@ class WebGPURenderer {
       this.canvas.height = h;
     }
     if (this.msaaWidth !== w || this.msaaHeight !== h) {
-      if (this.msaaTexture) this.msaaTexture.destroy();
-      if (this.depthTexture) this.depthTexture.destroy();
-      this.msaaTexture = this.device.createTexture({
-        size: [w, h],
-        sampleCount: 4,
-        format: this.format,
-        usage: GPUTextureUsage.RENDER_ATTACHMENT,
-      });
+      if (this.msaaTexture) { this.msaaTexture.destroy(); this.msaaTexture = null; }
+      if (this.depthTexture) { this.depthTexture.destroy(); this.depthTexture = null; }
+      if (this.sampleCount > 1) {
+        this.msaaTexture = this.device.createTexture({
+          size: [w, h],
+          sampleCount: this.sampleCount,
+          format: this.format,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT,
+        });
+      }
       this.depthTexture = this.device.createTexture({
         size: [w, h],
-        sampleCount: 4,
+        sampleCount: this.sampleCount,
         format: "depth24plus",
         usage: GPUTextureUsage.RENDER_ATTACHMENT,
       });
@@ -1053,10 +1255,10 @@ class WebGPURenderer {
     u32[70] = params.colormapId >>> 0;
     u32[71] = params.optionBits >>> 0;
 
-    // lightParams (offset 288 -> f32[72..75])
-    f32[72] = 0.42;
-    f32[73] = 0.62;
-    f32[74] = 0.66;
+    // lightParams (offset 288 -> f32[72..75]) — pre-normalized key light direction
+    f32[72] = 0.42038938;
+    f32[73] = 0.62057480;
+    f32[74] = 0.66061188;
     f32[75] = 1.0;
   }
 
@@ -1075,16 +1277,55 @@ class WebGPURenderer {
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
     this.device.queue.writeBuffer(this.uniformBufferB, 0, this.uniformDataB);
 
+    if (this.particleCount > 0) {
+      this._ensureCullCapacity(this.particleCount, false);
+      this.device.queue.writeBuffer(this.indirectBuffer, 0, this.indirectResetData);
+      this.cullParamsData[0] = this.particleCount >>> 0;
+      this.device.queue.writeBuffer(this.cullParamsBuffer, 0, this.cullParamsData);
+    }
+    if (this.particleCountB > 0) {
+      this._ensureCullCapacity(this.particleCountB, true);
+      this.device.queue.writeBuffer(this.indirectBufferB, 0, this.indirectResetData);
+      this.cullParamsData[0] = this.particleCountB >>> 0;
+      this.device.queue.writeBuffer(this.cullParamsBufferB, 0, this.cullParamsData);
+    }
+
     const swapView = this.context.getCurrentTexture().createView();
     const encoder = this.device.createCommandEncoder();
+
+    // GPU compute indirect frustum/clip/type culling for A and B
+    if (this.particleCount > 0 || this.particleCountB > 0) {
+      const cpass = encoder.beginComputePass();
+      cpass.setPipeline(this.cullPipeline);
+      if (this.particleCount > 0) {
+        cpass.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
+        cpass.setBindGroup(1, this.cullBindGroup);
+        cpass.dispatchWorkgroups(Math.ceil(this.particleCount / 256));
+      }
+      if (this.particleCountB > 0) {
+        cpass.setBindGroup(0, this.particleBindGroupB);
+        cpass.setBindGroup(1, this.cullBindGroupB);
+        cpass.dispatchWorkgroups(Math.ceil(this.particleCountB / 256));
+      }
+      cpass.end();
+    }
+
+    const colorAttachment = this.sampleCount > 1
+      ? {
+          view: this.msaaTexture.createView(),
+          resolveTarget: swapView,
+          clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
+          loadOp: "clear",
+          storeOp: "discard",
+        }
+      : {
+          view: swapView,
+          clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
+          loadOp: "clear",
+          storeOp: "store",
+        };
     const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: this.msaaTexture.createView(),
-        resolveTarget: swapView,
-        clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
-        loadOp: "clear",
-        storeOp: "discard",
-      }],
+      colorAttachments: [colorAttachment],
       depthStencilAttachment: {
         view: this.depthTexture.createView(),
         depthClearValue: 1.0,
@@ -1107,7 +1348,8 @@ class WebGPURenderer {
     if (this.particleCount > 0) {
       pass.setPipeline(this.particlePipeline);
       pass.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
-      pass.draw(6, this.particleCount, 0, 0);
+      pass.setBindGroup(1, this.particleCullReadBindGroup);
+      pass.drawIndirect(this.indirectBuffer, 0);
     }
     if (this.lineVertexCount > 0) {
       pass.setPipeline(this.linePipeline);
@@ -1132,7 +1374,8 @@ class WebGPURenderer {
     if (this.particleCountB > 0) {
       pass.setPipeline(this.particlePipeline);
       pass.setBindGroup(0, this.particleBindGroupB);
-      pass.draw(6, this.particleCountB, 0, 0);
+      pass.setBindGroup(1, this.particleCullReadBindGroupB);
+      pass.drawIndirect(this.indirectBufferB, 0);
     }
     if (this.lineVertexCount > 0) {
       pass.setPipeline(this.linePipeline);
@@ -1205,24 +1448,50 @@ class WebGPURenderer {
     u32[70] = params.colormapId >>> 0;
     u32[71] = params.optionBits >>> 0;
 
-    // lightParams (offset 288 -> f32[72..75])
-    f32[72] = 0.42;
-    f32[73] = 0.62;
-    f32[74] = 0.66;
+    // lightParams (offset 288 -> f32[72..75]) — pre-normalized key light direction
+    f32[72] = 0.42038938;
+    f32[73] = 0.62057480;
+    f32[74] = 0.66061188;
     f32[75] = 1.0;
 
     this.device.queue.writeBuffer(this.uniformBuffer, 0, this.uniformData);
 
+    if (this.particleCount > 0) {
+      this._ensureCullCapacity(this.particleCount, false);
+      this.device.queue.writeBuffer(this.indirectBuffer, 0, this.indirectResetData);
+      this.cullParamsData[0] = this.particleCount >>> 0;
+      this.device.queue.writeBuffer(this.cullParamsBuffer, 0, this.cullParamsData);
+    }
+
     const swapView = this.context.getCurrentTexture().createView();
     const encoder = this.device.createCommandEncoder();
+
+    // GPU compute indirect frustum/clip/type culling
+    if (this.particleCount > 0) {
+      const cpass = encoder.beginComputePass();
+      cpass.setPipeline(this.cullPipeline);
+      cpass.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
+      cpass.setBindGroup(1, this.cullBindGroup);
+      cpass.dispatchWorkgroups(Math.ceil(this.particleCount / 256));
+      cpass.end();
+    }
+
+    const colorAttachment = this.sampleCount > 1
+      ? {
+          view: this.msaaTexture.createView(),
+          resolveTarget: swapView,
+          clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
+          loadOp: "clear",
+          storeOp: "discard",
+        }
+      : {
+          view: swapView,
+          clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
+          loadOp: "clear",
+          storeOp: "store",
+        };
     const pass = encoder.beginRenderPass({
-      colorAttachments: [{
-        view: this.msaaTexture.createView(),
-        resolveTarget: swapView,
-        clearValue: { r: 0.043, g: 0.063, b: 0.098, a: 1.0 },
-        loadOp: "clear",
-        storeOp: "discard",
-      }],
+      colorAttachments: [colorAttachment],
       depthStencilAttachment: {
         view: this.depthTexture.createView(),
         depthClearValue: 1.0,
@@ -1231,11 +1500,20 @@ class WebGPURenderer {
       },
     });
 
-    // 1. Particles
+    // 1. Particles (1-triangle sphere impostors via indirect culled draw)
     if (this.particleCount > 0) {
       pass.setPipeline(this.particlePipeline);
       pass.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
-      pass.draw(6, this.particleCount, 0, 0);
+      pass.setBindGroup(1, this.particleCullReadBindGroup);
+      pass.drawIndirect(this.indirectBuffer, 0);
+    }
+
+    // 1b. Compact SDF Wall Surface (replaces Fixed wall particles when wallMode === "sdf")
+    if (params.showWallSdf && this.wallSdfVertexCount > 0 && this.wallSdfBuffer) {
+      pass.setPipeline(this.wallSdfPipeline);
+      pass.setBindGroup(0, this.lineBindGroup);
+      pass.setVertexBuffer(0, this.wallSdfBuffer);
+      pass.draw(this.wallSdfVertexCount, 1, 0, 0);
     }
 
     // 2. Wireframe overlays (domain bbox, floor grid, axes, damping, floating)
@@ -1623,6 +1901,11 @@ function computeFluidSampleStats(frame, simInit, colorField) {
   const pBg = c ? c.backgroundPressure : 0.0;
   const is3D = frame.dimensions === 3;
   const clonedWall = (frame.fieldMask & 32) !== 0;
+  const hasAcc = (frame.fieldMask & 64) !== 0;
+  const accOff = SPHV_HEADER_BYTES + n * PARTICLE_STRIDE + (frame.gridCellCount || 0) * GRID_CELL_STRIDE;
+  const accF32 = (hasAcc && accOff + n * 4 <= frame.buffer.byteLength)
+    ? new Float32Array(frame.buffer, accOff, n)
+    : null;
 
   let fieldMin = Infinity, fieldMax = -Infinity;
   let maxSpeed = 0;
@@ -1652,6 +1935,7 @@ function computeFluidSampleStats(frame, simInit, colorField) {
     else if (colorField === 4) v = vy;
     else if (colorField === 5) v = vz;
     else if (colorField === 6) v = is3D ? pz : py;
+    else if (colorField === 9) v = accF32 ? accF32[i] : 0;
     if (v < fieldMin) fieldMin = v;
     if (v > fieldMax) fieldMax = v;
   }
@@ -1672,6 +1956,7 @@ function computeFluidSampleStats(frame, simInit, colorField) {
       if (colorField === 1) v = prs;
       else if (colorField === 2) v = rho;
       else if (colorField === 6) v = is3D ? f32[base + 2] : f32[base + 1];
+      else if (colorField === 9) v = accF32 ? accF32[i] : 0;
       if (v < fieldMin) fieldMin = v;
       if (v > fieldMax) fieldMax = v;
       if (spd > maxSpeed) maxSpeed = spd;
@@ -1888,7 +2173,7 @@ function renderTick(ts) {
   for (let t = 1; t <= 5; t++) {
     if (appState.typeVisible[t]) typeMask |= (1 << t);
   }
-  if (appState.wallMode === "hidden") {
+  if (appState.wallMode === "hidden" || appState.wallMode === "sdf") {
     typeMask &= ~(1 << 2);
   }
 
@@ -1922,6 +2207,7 @@ function renderTick(ts) {
     wallRadiusScale: 0.94,
     cellEdge,
     wallDitherLevel: 0.16,
+    showWallSdf: appState.wallMode === "sdf" && Boolean(appState.typeVisible[2]),
     minVal: appState.minVal,
     maxVal: appState.maxVal > appState.minVal ? appState.maxVal : appState.minVal + 1e-12,
     rho0: c ? c.rho0 : 1000.0,
@@ -2181,23 +2467,27 @@ function populateMetadata(init, { fitCamera = true } = {}) {
     ["Periodicity", init.periodicity ? `${init.periodicity.kind}` : "None"],
   ]);
 
-  const g = init.gpuConfig || {};
-  renderKV("metaGpu", [
-    ["CUDA Graphs", g.useGraph ? "Enabled" : "Disabled"],
-    ["Async Output", g.asyncOutput ? "Enabled" : "Sync"],
-    ["Cell Subdivision", `R=${g.cellSubdivision}, Rx=${g.xCellSubdivision}`],
-    ["Partitioned Grid", g.partitionedCellList ? "Yes (Fluid/Wall)" : "No"],
-    ["Sparse Brick Grid", g.sparseGrid ? "Enabled" : "Dense"],
-    ["Spherical Row Clip", g.sphericalRowClip ? "Yes" : "No"],
-    ["Origin Shift", g.originShift ? "Float32 shifted" : (g.doublePosition ? "Float64" : "Off")],
-    ["Packed Buffers", [g.packVelRho && "VelRho", g.packVelRhoP && "VelRhoP", g.packPosition && "Pos4"].filter(Boolean).join(", ") || "Standard"],
-    ["Kernel Fusion", [g.fusePredictor && "Predictor", g.fuseCorrector && "Corrector"].filter(Boolean).join(", ") || "Separate"],
-    ["Interactions", g.symmetricInteractions ? "N3L Symmetric" : (g.radialInteractions ? "Radial Gather" : "Reference Gather")],
-    ["Fast Math", g.fastMath ? "On" : "Strict"],
-    ["Compact Buffers", g.compactBuffers ? "On" : "Full"],
-    ["Threads / Lanes", `${g.interactionThreads} thr / ${g.lanesPerParticle || "auto"} lane`],
-    ["Max Steps/Sync", `${g.maxStepsPerSync}`],
-  ]);
+  const g = init.gpuConfig;
+  if (g) {
+    renderKV("metaGpu", [
+      ["CUDA Graphs", g.useGraph ? "Enabled" : "Disabled"],
+      ["Async Output", g.asyncOutput ? "Enabled" : "Sync"],
+      ["Cell Subdivision", `R=${g.cellSubdivision}, Rx=${g.xCellSubdivision}`],
+      ["Partitioned Grid", g.partitionedCellList ? "Yes (Fluid/Wall)" : "No"],
+      ["Sparse Brick Grid", g.sparseGrid ? "Enabled" : "Dense"],
+      ["Spherical Row Clip", g.sphericalRowClip ? "Yes" : "No"],
+      ["Origin Shift", g.originShift ? "Float32 shifted" : (g.doublePosition ? "Float64" : "Off")],
+      ["Packed Buffers", [g.packVelRho && "VelRho", g.packVelRhoP && "VelRhoP", g.packPosition && "Pos4"].filter(Boolean).join(", ") || "Standard"],
+      ["Kernel Fusion", [g.fusePredictor && "Predictor", g.fuseCorrector && "Corrector"].filter(Boolean).join(", ") || "Separate"],
+      ["Interactions", g.symmetricInteractions ? "N3L Symmetric" : (g.radialInteractions ? "Radial Gather" : "Reference Gather")],
+      ["Fast Math", g.fastMath ? "On" : "Strict"],
+      ["Compact Buffers", g.compactBuffers ? "On" : "Full"],
+      ["Threads / Lanes", `${g.interactionThreads} thr / ${g.lanesPerParticle || "auto"} lane`],
+      ["Max Steps/Sync", `${g.maxStepsPerSync}`],
+    ]);
+  } else {
+    renderKV("metaGpu", [["GPU Config", "Not recorded in VTKHDF"]]);
+  }
 
   const geomEl = $("metaGeom");
   geomEl.innerHTML = "";
@@ -2220,7 +2510,10 @@ function populateMetadata(init, { fitCamera = true } = {}) {
 }
 
 function populateMemory(info) {
-  if (!info) return;
+  if (!info) {
+    renderKV("metaMem", [["Device & Memory", "Not recorded in VTKHDF"]]);
+    return;
+  }
   const vramText = info.freeVramBytes > 0
     ? `${formatBytes(info.totalVramBytes)} (${formatBytes(info.freeVramBytes)} free)`
     : formatBytes(info.totalVramBytes);
@@ -2425,8 +2718,42 @@ function syncGridCellsForCurrentFrame(frame = (appState.currentFrameIdx >= 0 ? a
   }
 }
 
+function refreshWallSdf(frame) {
+  const infoEl = $("wallSdfInfo");
+  if (appState.wallMode !== "sdf" || !frame || !frame.buffer || !renderer || !renderer.ready) {
+    if (infoEl) infoEl.classList.add("hidden");
+    return;
+  }
+  const simKey = `${appState.simInit?.simulationName || ""}_${frame.dimensions}_${frame.particleCount}`;
+  if (!appState.wallSdfMesh || appState.wallSdfSimKey !== simKey) {
+    appState.wallSdfMesh = extractWallSdfMesh(frame, appState.simInit);
+    appState.wallSdfSimKey = simKey;
+  }
+  const mesh = appState.wallSdfMesh;
+  if (!mesh || mesh.vertexCount <= 0) {
+    renderer.uploadWallSdf(null, 0);
+    if (infoEl) {
+      infoEl.textContent = "SDF: no Fixed wall particles in frame";
+      infoEl.classList.remove("hidden");
+    }
+    return;
+  }
+  interpolateWallSdfFields(mesh, frame, appState.simInit, appState.colorField, {
+    neutralWalls: appState.neutralWalls,
+  });
+  renderer.uploadWallSdf(mesh.vertices, mesh.vertexCount);
+  if (infoEl) {
+    const pct = mesh.wallParticleCount > 0
+      ? Math.max(0, (1 - mesh.quadCount / mesh.wallParticleCount) * 100).toFixed(1)
+      : "0.0";
+    infoEl.textContent = `SDF: ${mesh.quadCount.toLocaleString()} quads vs ${mesh.wallParticleCount.toLocaleString()} wall pts (${pct}% fewer)`;
+    infoEl.classList.remove("hidden");
+  }
+}
+
 function applyFrameToViewport(frame, pushSparklines = false) {
   renderer.uploadFrame(frame);
+  refreshWallSdf(frame);
   if (frame.buffer) {
     syncGridCellsForCurrentFrame(frame);
   }
@@ -2903,12 +3230,13 @@ function bindUI() {
     } else if (appState.autoScale && activeFrame) {
       const stats = computeFluidSampleStats(activeFrame, appState.simInit, appState.colorField);
       if (stats) {
-        appState.minVal = appState.colorField === 0 ? 0 : stats.fieldMin;
+        appState.minVal = (appState.colorField === 0 || appState.colorField === 9) ? 0 : stats.fieldMin;
         appState.maxVal = stats.fieldMax > appState.minVal ? stats.fieldMax : appState.minVal + 1;
         $("inpMinVal").value = Number(appState.minVal.toPrecision(4));
         $("inpMaxVal").value = Number(appState.maxVal.toPrecision(4));
       }
     }
+    refreshWallSdf(activeFrame);
     drawColorbar();
     requestRender();
   });
@@ -2955,6 +3283,7 @@ function bindUI() {
 
   $("chkNeutralWalls").addEventListener("change", (e) => {
     appState.neutralWalls = e.target.checked;
+    refreshWallSdf(getActiveFrame());
     requestRender();
   });
 
@@ -2967,8 +3296,17 @@ function bindUI() {
 
   $("selWallMode").addEventListener("change", (e) => {
     appState.wallMode = e.target.value;
+    refreshWallSdf(getActiveFrame());
     requestRender();
   });
+
+  if ($("selRenderAA")) {
+    $("selRenderAA").addEventListener("change", (e) => {
+      const sc = parseInt(e.target.value, 10) === 1 ? 1 : 4;
+      if (renderer) renderer.setSampleCount(sc);
+      requestRender();
+    });
+  }
 
   for (let t = 1; t <= 5; t++) {
     $(`chkType${t}`).addEventListener("change", (e) => {
@@ -3531,10 +3869,11 @@ function bindUI() {
       camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, aspect(), getCurrentDx());
       requestRender();
     } else if (e.key === "w" || e.key === "W") {
-      const modes = ["solid", "ghost", "hidden"];
+      const modes = ["solid", "sdf", "ghost", "hidden"];
       const next = modes[(modes.indexOf(appState.wallMode) + 1) % modes.length];
       appState.wallMode = next;
       $("selWallMode").value = next;
+      refreshWallSdf(getActiveFrame());
       requestRender();
     } else if (e.key === "g" || e.key === "G") {
       appState.showCells = !appState.showCells;

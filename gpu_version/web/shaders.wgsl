@@ -37,6 +37,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var<storage, read> particles: array<Particle>;
 @group(0) @binding(2) var<storage, read> gridCells: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> particleAcc: array<f32>;
 
 // -----------------------------------------------------------------------------
 // Scientific Colormaps (analytical polynomial / piecewise-smooth fits)
@@ -176,7 +177,15 @@ fn compute_pressure(rho: f32, ptype: u32, cloned_wall: bool) -> f32 {
         return c0 * c0 * (rho - rho0) + p_bg;
     }
     let ratio = max(rho / rho0, 0.01);
-    let p = (c0 * c0 * rho0 / gamma) * (pow(ratio, gamma) - 1.0);
+    var ratioPow: f32;
+    if (abs(gamma - 7.0) < 1e-4) {
+        let r2 = ratio * ratio;
+        let r4 = r2 * r2;
+        ratioPow = r4 * r2 * ratio;
+    } else {
+        ratioPow = pow(ratio, gamma);
+    }
+    let p = (c0 * c0 * rho0 / gamma) * (ratioPow - 1.0);
     return p + p_bg;
 }
 
@@ -195,14 +204,120 @@ fn bayer4(px: vec2<f32>) -> f32 {
 }
 
 // -----------------------------------------------------------------------------
-// 1. Particle Billboard Sphere / Disc Pipeline
+// 0. GPU Compute Indirect Frustum / Clip-Box / TypeMask Culling
 // -----------------------------------------------------------------------------
+struct DrawIndirectArgs {
+    vertexCount: u32,
+    instanceCount: atomic<u32>,
+    firstVertex: u32,
+    firstInstance: u32,
+};
+
+struct CullParams {
+    particleCount: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(1) @binding(0) var<storage, read_write> visibleIndicesOut: array<u32>;
+@group(1) @binding(1) var<storage, read_write> indirectArgs: DrawIndirectArgs;
+@group(1) @binding(2) var<uniform> cullParams: CullParams;
+
+var<workgroup> wgCount: atomic<u32>;
+var<workgroup> wgBase: u32;
+
+@compute @workgroup_size(256)
+fn cs_cull_particles(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    if (lid == 0u) {
+        atomicStore(&wgCount, 0u);
+    }
+    workgroupBarrier();
+
+    let idx = gid.x;
+    var visible = false;
+    if (idx < cullParams.particleCount) {
+        let p = particles[idx];
+        let ptype = p.packedMeta & 0xffu;
+        let typeMask = u.flags.x;
+        let opts = u.flags.w;
+        let is3D = (opts & 1u) != 0u;
+        let ghostWalls = (opts & 8u) != 0u;
+        let clipEnabled = (opts & 16u) != 0u;
+
+        visible = ((typeMask >> ptype) & 1u) != 0u;
+
+        if (visible && clipEnabled) {
+            if (p.pos.x < u.clipMin.x || p.pos.x > u.clipMax.x ||
+                p.pos.y < u.clipMin.y || p.pos.y > u.clipMax.y ||
+                (is3D && (p.pos.z < u.clipMin.z || p.pos.z > u.clipMax.z))) {
+                visible = false;
+            }
+        }
+
+        if (visible) {
+            var r = u.renderParams.x;
+            if (ptype == 2u) {
+                r *= u.renderParams.y;
+                if (ghostWalls) {
+                    r *= 0.65;
+                }
+            }
+            let worldPos = select(vec3<f32>(p.pos.x, p.pos.y, 0.0), p.pos, is3D);
+            let viewCenter = (u.viewMat * vec4<f32>(worldPos, 1.0)).xyz;
+            let isPersp = u.projMat[2][3] != 0.0;
+            if (isPersp && (viewCenter.z - r > 0.0)) {
+                visible = false;
+            } else {
+                let clipC = u.projMat * vec4<f32>(viewCenter, 1.0);
+                if (!isPersp || clipC.w > 1e-6) {
+                    let rx = abs(u.projMat[0][0]) * r * 1.15;
+                    let ry = abs(u.projMat[1][1]) * r * 1.15;
+                    let rz = abs(u.projMat[2][2]) * r * 1.15;
+                    let w = max(clipC.w, 1e-6);
+                    if (clipC.x + rx < -w || clipC.x - rx > w ||
+                        clipC.y + ry < -w || clipC.y - ry > w ||
+                        clipC.z + rz < 0.0 || clipC.z - rz > w) {
+                        visible = false;
+                    }
+                }
+            }
+        }
+    }
+
+    var localSlot = 0u;
+    if (visible) {
+        localSlot = atomicAdd(&wgCount, 1u);
+    }
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let total = atomicLoad(&wgCount);
+        if (total > 0u) {
+            wgBase = atomicAdd(&indirectArgs.instanceCount, total);
+        }
+    }
+    workgroupBarrier();
+
+    if (visible) {
+        visibleIndicesOut[wgBase + localSlot] = idx;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 1. Particle Billboard Sphere / Disc Pipeline (1-Triangle Circumscribing Impostor)
+// -----------------------------------------------------------------------------
+@group(1) @binding(0) var<storage, read> visibleIndices: array<u32>;
+
 struct ParticleVSOut {
     @builtin(position) clipPos: vec4<f32>,
     @location(0) localUV: vec2<f32>,
-    @location(1) viewCenter: vec3<f32>,
-    @location(2) color: vec3<f32>,
-    @location(3) radius: f32,
+    @location(1) @interpolate(flat) viewCenterZ: f32,
+    @location(2) @interpolate(flat) color: vec3<f32>,
+    @location(3) @interpolate(flat) radius: f32,
     @location(4) @interpolate(flat) ptype: u32,
 };
 
@@ -212,50 +327,24 @@ fn vs_particle(
     @builtin(instance_index) iid: u32,
 ) -> ParticleVSOut {
     var out: ParticleVSOut;
-    let p = particles[iid];
+    let pid = visibleIndices[iid];
+    let p = particles[pid];
     let ptype = p.packedMeta & 0xffu;
     let group_id = (p.packedMeta >> 8u) & 0xffffu;
 
-    let typeMask = u.flags.x;
     let colorField = u.flags.y;
     let cmapId = u.flags.z;
     let opts = u.flags.w;
     let is3D = (opts & 1u) != 0u;
     let clonedWallP = (opts & 2u) != 0u;
     let ghostWalls = (opts & 8u) != 0u;
-    let clipEnabled = (opts & 16u) != 0u;
     let neutralWalls = (opts & 32u) != 0u;
 
-    // Visibility bit test (ptype 1..5 -> bit 1..5)
-    var visible = ((typeMask >> ptype) & 1u) != 0u;
-
-    // Axis-aligned slice clipping
-    if (visible && clipEnabled) {
-        if (p.pos.x < u.clipMin.x || p.pos.x > u.clipMax.x ||
-            p.pos.y < u.clipMin.y || p.pos.y > u.clipMax.y ||
-            (is3D && (p.pos.z < u.clipMin.z || p.pos.z > u.clipMax.z))) {
-            visible = false;
-        }
-    }
-
-    if (!visible) {
-        out.clipPos = vec4<f32>(2.0, 2.0, 2.0, 1.0); // cull off-screen
-        out.localUV = vec2<f32>(0.0);
-        out.viewCenter = vec3<f32>(0.0);
-        out.color = vec3<f32>(0.0);
-        out.radius = 0.0;
-        out.ptype = ptype;
-        return out;
-    }
-
-    // Quad corners for 2 triangles (6 vertices)
-    var corners = array<vec2<f32>, 6>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0, -1.0),
-        vec2<f32>( 1.0,  1.0),
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>( 1.0,  1.0),
-        vec2<f32>(-1.0,  1.0),
+    // 1 equilateral triangle circumscribing the unit circle: (-sqrt(3), -1), (+sqrt(3), -1), (0, 2)
+    var corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.7320508, -1.0),
+        vec2<f32>( 1.7320508, -1.0),
+        vec2<f32>( 0.0,        2.0),
     );
     let corner = corners[vid];
 
@@ -286,6 +375,7 @@ fn vs_particle(
             case 4u: { val = p.vel.y; }
             case 5u: { val = p.vel.z; }
             case 6u: { val = select(p.pos.y, p.pos.z, is3D); }
+            case 9u: { val = select(0.0, particleAcc[pid], pid < arrayLength(&particleAcc)); }
             default: { val = length(p.vel); }
         }
         let denom = max(u.colorParams.y - u.colorParams.x, 1e-12);
@@ -314,15 +404,14 @@ fn vs_particle(
         worldPos = vec3<f32>(p.pos.x, p.pos.y, layerZ);
     }
 
-    let viewCenter4 = u.viewMat * vec4<f32>(worldPos, 1.0);
-    let viewCenter = viewCenter4.xyz;
-    // Slight padding (1.06x) ensures anti-aliased edge never clips on quad border
-    let pad = 1.06;
+    let viewCenter = (u.viewMat * vec4<f32>(worldPos, 1.0)).xyz;
+    // Slight padding (1.04x) ensures anti-aliased edge never clips on triangle border
+    let pad = 1.04;
     let quadViewPos = vec4<f32>(viewCenter.xy + corner * (radius * pad), viewCenter.z, 1.0);
 
     out.clipPos = u.projMat * quadViewPos;
     out.localUV = corner * pad;
-    out.viewCenter = viewCenter;
+    out.viewCenterZ = viewCenter.z;
     out.color = col;
     out.radius = radius;
     out.ptype = ptype;
@@ -361,14 +450,15 @@ fn fs_particle(in: ParticleVSOut) -> ParticleFSOut {
     var outDepth = in.clipPos.z;
 
     if (is3D) {
-        // Exact sphere surface point in view space for true depth sorting
-        let surfView = in.viewCenter + normal * in.radius;
-        let surfClip = u.projMat * vec4<f32>(surfView, 1.0);
-        outDepth = clamp(surfClip.z / surfClip.w, 0.0, 1.0);
+        // Exact sphere surface Z projection using 2 FMAs + 1 div (no mat4x4 multiply)
+        let surfZ = in.viewCenterZ + nz * in.radius;
+        let clipZ = u.projMat[2][2] * surfZ + u.projMat[3][2];
+        let clipW = u.projMat[2][3] * surfZ + u.projMat[3][3];
+        outDepth = clamp(clipZ / clipW, 0.0, 1.0);
 
-        // Two-light studio shading + subtle rim highlight
-        let keyDir = normalize(u.lightParams.xyz);
-        let fillDir = normalize(vec3<f32>(-0.6, -0.3, 0.7));
+        // Two-light studio shading + subtle rim highlight (pre-normalized light vectors)
+        let keyDir = u.lightParams.xyz;
+        const fillDir = vec3<f32>(-0.61858957, -0.30929479, 0.72168784);
         let ndlKey = max(dot(normal, keyDir), 0.0);
         let ndlFill = max(dot(normal, fillDir), 0.0);
         let hemi = 0.5 + 0.5 * normal.y;
@@ -376,26 +466,33 @@ fn fs_particle(in: ParticleVSOut) -> ParticleFSOut {
         let ambient = mix(0.24, 0.38, hemi) * u.lightParams.w;
         let diffuse = 0.68 * ndlKey + 0.22 * ndlFill;
 
-        // Wet specular on fluid particles; matte on walls
-        let halfVec = normalize(keyDir + vec3<f32>(0.0, 0.0, 1.0));
-        let specPow = select(18.0, 42.0, in.ptype == 1u);
+        // Wet specular on fluid particles; matte on walls (exact ndh^18 / ndh^42 via squaring)
+        const halfVec = vec3<f32>(0.23073818, 0.34061350, 0.91146128);
+        let ndh = max(dot(normal, halfVec), 0.0);
+        let s2 = ndh * ndh;
+        let s4 = s2 * s2;
+        let s8 = s4 * s4;
+        let s16 = s8 * s8;
+        let specBase = select(s16 * s2, s16 * s16 * s8 * s2, in.ptype == 1u);
         let specStrength = select(0.06, 0.24, in.ptype == 1u);
-        let spec = pow(max(dot(normal, halfVec), 0.0), specPow) * specStrength;
+        let spec = specBase * specStrength;
 
-        // Subtle fresnel edge lift so overlapping fluid particles stay distinguishable
-        let rim = pow(1.0 - nz, 2.4) * select(0.05, 0.14, in.ptype == 1u);
+        // Subtle fresnel edge lift (omz^2.5 without log2/exp2)
+        let omz = 1.0 - nz;
+        let rim = omz * omz * sqrt(omz) * select(0.05, 0.14, in.ptype == 1u);
 
         litColor = in.color * (ambient + diffuse) + vec3<f32>(spec + rim * 0.55);
     } else if (shaded2D) {
-        let keyDir = normalize(vec3<f32>(0.35, 0.55, 0.76));
-        let ndl = max(dot(normal, keyDir), 0.0);
+        const keyDir2D = vec3<f32>(0.34965070, 0.54945110, 0.75924152);
+        let ndl = max(dot(normal, keyDir2D), 0.0);
         let shade = 0.52 + 0.48 * ndl;
         let rimDark = mix(0.86, 1.0, smoothstep(0.0, 0.35, nz));
         litColor = in.color * shade * rimDark;
-        // Slight depth convexity so discs layer nicely
-        let surfView = in.viewCenter + vec3<f32>(0.0, 0.0, nz * in.radius * 0.25);
-        let surfClip = u.projMat * vec4<f32>(surfView, 1.0);
-        outDepth = clamp(surfClip.z / surfClip.w, 0.0, 1.0);
+        // Slight depth convexity so discs layer nicely (2 FMAs + 1 div)
+        let surfZ = in.viewCenterZ + nz * in.radius * 0.25;
+        let clipZ = u.projMat[2][2] * surfZ + u.projMat[3][2];
+        let clipW = u.projMat[2][3] * surfZ + u.projMat[3][3];
+        outDepth = clamp(clipZ / clipW, 0.0, 1.0);
     } else {
         // Flat scientific disc with crisp subtle outline
         let edgeFactor = smoothstep(0.0, 0.22, nz);
@@ -489,4 +586,81 @@ fn vs_grid_cell(
 @fragment
 fn fs_grid_cell(in: LineVSOut) -> @location(0) vec4<f32> {
     return in.color;
+}
+
+// -----------------------------------------------------------------------------
+// 4. SDF Wall Surface Pipeline (compact shapes + SPH-interpolated fields)
+// -----------------------------------------------------------------------------
+struct WallSdfVSOut {
+    @builtin(position) clipPos: vec4<f32>,
+    @location(0) worldPos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) fieldVal: f32,
+    @location(3) support: f32,
+};
+
+@vertex
+fn vs_wall_sdf(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) fieldVal: f32,
+    @location(3) support: f32,
+) -> WallSdfVSOut {
+    var out: WallSdfVSOut;
+    out.clipPos = u.viewProj * vec4<f32>(pos, 1.0);
+    out.worldPos = pos;
+    out.normal = normal;
+    out.fieldVal = fieldVal;
+    out.support = support;
+    return out;
+}
+
+@fragment
+fn fs_wall_sdf(in: WallSdfVSOut) -> @location(0) vec4<f32> {
+    let opts = u.flags.w;
+    let is3D = (opts & 1u) != 0u;
+    let clipEnabled = (opts & 16u) != 0u;
+
+    if (clipEnabled) {
+        if (in.worldPos.x < u.clipMin.x || in.worldPos.x > u.clipMax.x ||
+            in.worldPos.y < u.clipMin.y || in.worldPos.y > u.clipMax.y ||
+            (is3D && (in.worldPos.z < u.clipMin.z || in.worldPos.z > u.clipMax.z))) {
+            discard;
+        }
+    }
+
+    let colorField = u.flags.y;
+    let cmapId = u.flags.z;
+    let baseSlate = vec3<f32>(0.34, 0.41, 0.50);
+    var col = baseSlate;
+
+    if (in.support > 1e-4) {
+        var fieldCol = baseSlate;
+        if (colorField == 7u) {
+            fieldCol = categorical_type_color(u32(round(in.fieldVal)));
+        } else if (colorField == 8u) {
+            fieldCol = categorical_group_color(u32(max(0.0, round(in.fieldVal))));
+        } else {
+            let denom = max(u.colorParams.y - u.colorParams.x, 1e-12);
+            let t = (in.fieldVal - u.colorParams.x) / denom;
+            fieldCol = sample_colormap(cmapId, t);
+        }
+        col = mix(baseSlate, fieldCol, clamp(in.support, 0.0, 1.0));
+    }
+
+    var litColor = col;
+    if (is3D) {
+        let n = normalize(in.normal);
+        let vn = normalize((u.viewMat * vec4<f32>(n, 0.0)).xyz);
+        let keyDir = u.lightParams.xyz;
+        const fillDir = vec3<f32>(-0.61858957, -0.30929479, 0.72168784);
+        let ndlKey = max(abs(dot(vn, keyDir)), 0.0);
+        let ndlFill = max(abs(dot(vn, fillDir)), 0.0);
+        let hemi = 0.5 + 0.5 * vn.y;
+        let ambient = mix(0.28, 0.44, hemi) * u.lightParams.w;
+        let diffuse = 0.58 * ndlKey + 0.22 * ndlFill;
+        litColor = col * (ambient + diffuse);
+    }
+
+    return vec4<f32>(clamp(litColor, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

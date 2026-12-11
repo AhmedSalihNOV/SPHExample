@@ -70,13 +70,14 @@
               <select id="selColorField">
                 <option value="0" selected>Speed ‖v‖ (m/s)</option>
                 <option value="1">Pressure P (Pa)</option>
-                <option value="2">Density ρ (kg/m³)</option>
+                <option value="2">Density / Rhop ρ (kg/m³)</option>
                 <option value="3">Velocity X (m/s)</option>
                 <option value="4">Velocity Y (m/s)</option>
                 <option value="5">Velocity Z (m/s)</option>
                 <option value="6">Elevation (m)</option>
                 <option value="7">Particle Type</option>
                 <option value="8">Group Marker</option>
+                <option value="9">Acceleration ‖a‖ (m/s²)</option>
               </select>
             </label>
             <label class="ctrl-row">
@@ -124,8 +125,17 @@
               <span>Fixed walls</span>
               <select id="selWallMode">
                 <option value="solid" selected>Solid</option>
+                <option value="sdf">SDF Surface (Shapes)</option>
                 <option value="ghost">Ghost (Cutaway)</option>
                 <option value="hidden">Hidden</option>
+              </select>
+            </label>
+            <div id="wallSdfInfo" class="mono muted hidden" style="font-size:10.5px; margin-top:-2px;"></div>
+            <label class="ctrl-row" title="Switch between 4x MSAA smooth silhouettes and 1x Fast (zero MSAA resolve, 1/4th framebuffer bandwidth)">
+              <span>Render AA</span>
+              <select id="selRenderAA">
+                <option value="4" selected>4x MSAA (Smooth)</option>
+                <option value="1">1x Fast (Max FPS)</option>
               </select>
             </label>
             <div class="type-toggles">

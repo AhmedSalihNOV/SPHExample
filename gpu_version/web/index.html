@@ -253,6 +253,11 @@
                 <option value="500000">500k preview</option>
               </select>
             </label>
+            <label class="check-row" title="Retain all frames of small simulations in GPU memory (up to 128 MiB) for instant scrubbing">
+              <input id="chkRetainGpu" type="checkbox" />
+              <span>Retain frames in GPU (&le;128 MiB)</span>
+            </label>
+            <div id="lblGpuCacheStatus" class="mono muted" style="font-size:11px;"></div>
           </div>
         </section>
       </aside>

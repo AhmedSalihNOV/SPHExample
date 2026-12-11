@@ -430,6 +430,13 @@ class WebGPURenderer {
     this.particleCapacity = 0;
     this.particleCount = 0;
 
+    // Optional GPU-resident frame cache (GPUBuffer per frame, bounded by gpuCacheMaxBytes)
+    this.gpuCacheEnabled = false;
+    this.gpuCacheMaxBytes = 128 * 1024 * 1024;
+    this.gpuFrameCache = new Map(); // frameIndex -> { buffer, bindGroup, bytes, particleCount }
+    this.gpuCacheBytes = 0;
+    this.activeParticleBindGroup = null;
+
     this.particleBufferB = null;
     this.particleCapacityB = 0;
     this.particleCountB = 0;
@@ -712,18 +719,81 @@ class WebGPURenderer {
     this.lineCapacity = cap;
   }
 
+  clearGpuFrameCache() {
+    for (const entry of this.gpuFrameCache.values()) {
+      try { entry.buffer.destroy(); } catch {}
+    }
+    this.gpuFrameCache.clear();
+    this.gpuCacheBytes = 0;
+    this.activeParticleBindGroup = this.particleBindGroup;
+  }
+
+  getGpuCacheStats() {
+    return {
+      enabled: this.gpuCacheEnabled,
+      frames: this.gpuFrameCache.size,
+      bytes: this.gpuCacheBytes,
+      maxBytes: this.gpuCacheMaxBytes,
+    };
+  }
+
   uploadFrame(frame) {
     if (!this.ready || !frame) return;
-    this._ensureParticleCapacity(frame.particleCount);
     this.particleCount = frame.particleCount;
-    if (frame.particleCount > 0) {
-      this.device.queue.writeBuffer(
-        this.particleBuffer,
-        0,
-        frame.buffer,
-        SPHV_HEADER_BYTES,
-        frame.particleCount * PARTICLE_STRIDE
-      );
+    let usedGpuCache = false;
+    if (this.gpuCacheEnabled && frame.particleCount > 0 && Number.isInteger(frame.frameIndex)) {
+      const key = frame.frameIndex;
+      const bytes = frame.particleCount * PARTICLE_STRIDE;
+      const existing = this.gpuFrameCache.get(key);
+      if (existing && existing.particleCount === frame.particleCount) {
+        // Refresh LRU order and bind directly — zero CPU->GPU upload!
+        this.gpuFrameCache.delete(key);
+        this.gpuFrameCache.set(key, existing);
+        this.activeParticleBindGroup = existing.bindGroup;
+        usedGpuCache = true;
+      } else if (bytes <= this.gpuCacheMaxBytes) {
+        if (existing) {
+          try { existing.buffer.destroy(); } catch {}
+          this.gpuCacheBytes -= existing.bytes;
+          this.gpuFrameCache.delete(key);
+        }
+        while (this.gpuFrameCache.size > 0 && (this.gpuCacheBytes + bytes) > this.gpuCacheMaxBytes) {
+          const oldestKey = this.gpuFrameCache.keys().next().value;
+          const oldest = this.gpuFrameCache.get(oldestKey);
+          try { oldest.buffer.destroy(); } catch {}
+          this.gpuCacheBytes -= oldest.bytes;
+          this.gpuFrameCache.delete(oldestKey);
+        }
+        const buf = this.device.createBuffer({
+          size: bytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(buf, 0, frame.buffer, SPHV_HEADER_BYTES, bytes);
+        const bg = this.device.createBindGroup({
+          layout: this.particleBGL,
+          entries: [
+            { binding: 0, resource: { buffer: this.uniformBuffer } },
+            { binding: 1, resource: { buffer: buf } },
+          ],
+        });
+        this.gpuFrameCache.set(key, { buffer: buf, bindGroup: bg, bytes, particleCount: frame.particleCount });
+        this.gpuCacheBytes += bytes;
+        this.activeParticleBindGroup = bg;
+        usedGpuCache = true;
+      }
+    }
+    if (!usedGpuCache) {
+      this._ensureParticleCapacity(frame.particleCount);
+      if (frame.particleCount > 0) {
+        this.device.queue.writeBuffer(
+          this.particleBuffer,
+          0,
+          frame.buffer,
+          SPHV_HEADER_BYTES,
+          frame.particleCount * PARTICLE_STRIDE
+        );
+      }
+      this.activeParticleBindGroup = this.particleBindGroup;
     }
     this.gridCellCount = frame.gridCellCount || 0;
     if (this.gridCellCount > 0) {
@@ -966,7 +1036,7 @@ class WebGPURenderer {
     }
     if (this.particleCount > 0) {
       pass.setPipeline(this.particlePipeline);
-      pass.setBindGroup(0, this.particleBindGroup);
+      pass.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
       pass.draw(6, this.particleCount, 0, 0);
     }
     if (this.lineVertexCount > 0) {
@@ -1094,7 +1164,7 @@ class WebGPURenderer {
     // 1. Particles
     if (this.particleCount > 0) {
       pass.setPipeline(this.particlePipeline);
-      pass.setBindGroup(0, this.particleBindGroup);
+      pass.setBindGroup(0, this.activeParticleBindGroup || this.particleBindGroup);
       pass.draw(6, this.particleCount, 0, 0);
     }
 
@@ -2492,12 +2562,26 @@ function handleVtkhdfExitToLive() {
   }
 }
 
+function updateGpuCacheStatusUI() {
+  const el = $("lblGpuCacheStatus");
+  if (!el) return;
+  const st = renderer.getGpuCacheStats();
+  if (!appState.retainInGpu) {
+    el.textContent = "";
+    return;
+  }
+  const mib = (st.bytes / (1024 * 1024)).toFixed(1);
+  const maxMib = (st.maxBytes / (1024 * 1024)).toFixed(0);
+  el.textContent = `GPU cache: ${st.frames} frame${st.frames === 1 ? "" : "s"} (${mib} / ${maxMib} MiB)`;
+}
+
 function pushIncomingFrame(frame) {
   // Reset ring buffer on a fresh simulation initial frame
   if ((frame.flags & 2) !== 0) {
     appState.frames = [];
     appState.ringBytes = 0;
     appState.currentFrameIdx = -1;
+    renderer.clearGpuFrameCache();
   }
   appState.frames.push(frame);
   appState.ringBytes += frame.buffer.byteLength;
@@ -2514,6 +2598,49 @@ function pushIncomingFrame(frame) {
   } else {
     $("sldTimeline").max = Math.max(0, appState.frames.length - 1);
   }
+  updateGpuCacheStatusUI();
+}
+
+async function hydrateRetainedFrames() {
+  try {
+    const resp = await fetch("/api/live/frames", { cache: "no-store" });
+    if (!resp.ok) return;
+    const meta = await resp.json();
+    if (!meta || !Array.isArray(meta.frames) || meta.frames.length === 0) return;
+
+    const existingByIndex = new Map();
+    for (const f of appState.frames) {
+      existingByIndex.set(f.frameIndex, f);
+    }
+
+    const hydrated = [];
+    let totalBytes = 0;
+    for (let i = 0; i < meta.frames.length; i++) {
+      const m = meta.frames[i];
+      let f = existingByIndex.get(m.frameIndex);
+      if (!f) {
+        const fResp = await fetch(`/api/live/frame?index=${m.index}`, { cache: "no-store" });
+        if (!fResp.ok) continue;
+        const buf = await fResp.arrayBuffer();
+        f = parseBinaryFrame(buf);
+      }
+      if (f) {
+        hydrated.push(f);
+        totalBytes += f.buffer.byteLength;
+      }
+    }
+    if (hydrated.length === 0) return;
+    hydrated.sort((a, b) => a.frameIndex - b.frameIndex);
+    appState.frames = hydrated;
+    appState.ringBytes = totalBytes;
+    if (!vtkhdfPlayer.active) {
+      const targetIdx = appState.liveFollow
+        ? hydrated.length - 1
+        : Math.max(0, Math.min(appState.currentFrameIdx, hydrated.length - 1));
+      displayFrame(targetIdx);
+      updateGpuCacheStatusUI();
+    }
+  } catch {}
 }
 
 // -----------------------------------------------------------------------------
@@ -2531,6 +2658,7 @@ function sendServerConfig() {
     sendGrid: appState.showCells,
     maxFps: appState.maxFps,
     maxParticles: appState.maxParticles,
+    retainFrames: Boolean(appState.retainInGpu),
   }));
 }
 
@@ -2568,6 +2696,7 @@ function connectWebSocket() {
     $("connDot").className = "brand-dot connected";
     sendServerConfig();
     fetchInitialMeasurementsREST();
+    hydrateRetainedFrames();
     if (pingTimer) clearInterval(pingTimer);
     pingTimer = setInterval(() => {
       if (ws && ws.readyState === WebSocket.OPEN) {
@@ -2592,6 +2721,16 @@ function connectWebSocket() {
         }
       } else if (msg.type === "sim_init") {
         const initStatus = msg.paused ? "paused" : "running";
+        if (msg.viewerConfig && typeof msg.viewerConfig.retainFrames === "boolean") {
+          appState.retainInGpu = msg.viewerConfig.retainFrames;
+          renderer.gpuCacheEnabled = appState.retainInGpu;
+          if (typeof msg.viewerConfig.retainMaxBytes === "number" && msg.viewerConfig.retainMaxBytes > 0) {
+            renderer.gpuCacheMaxBytes = msg.viewerConfig.retainMaxBytes;
+          }
+          const chk = $("chkRetainGpu");
+          if (chk) chk.checked = appState.retainInGpu;
+          updateGpuCacheStatusUI();
+        }
         if (vtkhdfPlayer.active && appState.liveSnapshot) {
           appState.liveSnapshot.simInit = msg;
           appState.liveSnapshot.status = initStatus;
@@ -2638,6 +2777,9 @@ function connectWebSocket() {
         }
         if (msg.execution) {
           $("execPathBadge").textContent = msg.execution.path || "--";
+        }
+        if (msg.retainedFrames && msg.retainedFrames.count > 0) {
+          hydrateRetainedFrames();
         }
       } else if (msg.type === "pong") {
         const rtt = performance.now() - (msg.t || 0);
@@ -2853,6 +2995,22 @@ function bindUI() {
     if (vtkhdfPlayer.active) vtkhdfPlayer.invalidateForMaxParticles();
     if (compareController.active) compareController.invalidateCacheForMaxParticles();
   });
+
+  const chkRetainGpu = $("chkRetainGpu");
+  if (chkRetainGpu) {
+    chkRetainGpu.addEventListener("change", (e) => {
+      appState.retainInGpu = e.target.checked;
+      renderer.gpuCacheEnabled = appState.retainInGpu;
+      if (!appState.retainInGpu) {
+        renderer.clearGpuFrameCache();
+      } else {
+        const activeFrame = getActiveFrame();
+        if (activeFrame) renderer.uploadFrame(activeFrame);
+      }
+      updateGpuCacheStatusUI();
+      sendServerConfig();
+    });
+  }
 
   // Header & Panel toggles
   $("btnToggleLeft").addEventListener("click", (e) => {

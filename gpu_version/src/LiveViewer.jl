@@ -23,9 +23,10 @@ using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_viewer_stats,
        enable_live_viewer!, disable_live_viewer!, default_live_viewer, open_vtkhdf_viewer,
        launch_case_builder, pause_simulation!, resume_simulation!, is_simulation_paused,
-       wait_if_paused!
+       wait_if_paused!, set_retain_frames!, clear_retained_frames!
 
 const MAX_JSON_BODY_BYTES     = 32 * 1024 * 1024 # 32 MiB
+const DEFAULT_RETAIN_MAX_BYTES = 128 * 1024 * 1024 # 128 MiB
 const BUILDER_REQUEST_HANDLER = Ref{Any}(nothing)
 const TUNER_REQUEST_HANDLER   = Ref{Any}(nothing)
 
@@ -515,6 +516,15 @@ mutable struct LiveViewer
     sim_paused::Threads.Atomic{Bool}
     pause_cond::Threads.Condition
 
+    # Opt-in in-memory frame retention for fast/small simulations (bounded by retain_max_bytes)
+    retain_frames::Threads.Atomic{Bool}
+    retain_max_bytes::Int
+    retained_lock::ReentrantLock
+    retained_frames::Vector{Vector{UInt8}}
+    retained_meta::Vector{NamedTuple{(:frameIndex, :simTime, :particleCount, :byteLength), Tuple{Int, Float64, Int, Int}}}
+    retained_bytes::Int
+    retained_truncated::Bool
+
     # Pre-allocated grid decode scratch (used only on collector when grid streaming enabled)
     grid_scratch_2d::Vector{CartesianIndex{2}}
     grid_scratch_3d::Vector{CartesianIndex{3}}
@@ -551,11 +561,14 @@ function LiveViewer(;
     web_root::AbstractString = WEB_ROOT,
     open_path::AbstractString = "/",
     start_paused::Bool = false,
+    retain_frames::Bool = false,
+    retain_max_bytes::Integer = DEFAULT_RETAIN_MAX_BYTES,
 )
     port >= 0 || throw(ArgumentError("port must be nonnegative, got $port"))
     fps = Float64(max_fps)
     (isfinite(fps) && fps > 0.0) || throw(ArgumentError("max_fps must be finite and positive, got $max_fps"))
     max_particles >= 0 || throw(ArgumentError("max_particles must be nonnegative, got $max_particles"))
+    retain_max_bytes >= 0 || throw(ArgumentError("retain_max_bytes must be nonnegative, got $retain_max_bytes"))
     min_ns = UInt64(max(1, round(Int64, 1e9 / fps)))
     norm_open = isempty(open_path) ? "/" : (startswith(open_path, "/") ? String(open_path) : "/" * String(open_path))
 
@@ -579,6 +592,10 @@ function LiveViewer(;
         ReentrantLock(), Dict{String, AbstractVTKHDFSession}(),
         Threads.Atomic{Bool}(false), Channel{Nothing}(1),
         Threads.Atomic{Bool}(start_paused), Threads.Condition(),
+        Threads.Atomic{Bool}(retain_frames), Int(retain_max_bytes),
+        ReentrantLock(), Vector{UInt8}[],
+        NamedTuple{(:frameIndex, :simTime, :particleCount, :byteLength), Tuple{Int, Float64, Int, Int}}[],
+        0, false,
         CartesianIndex{2}[], CartesianIndex{3}[],
         Set{CartesianIndex{2}}(), Set{CartesianIndex{3}}(),
         Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0),
@@ -600,6 +617,9 @@ function live_viewer_url(v::LiveViewer)::String
 end
 
 function live_viewer_stats(v::LiveViewer)
+    ret_count, ret_bytes, ret_trunc = lock(v.retained_lock) do
+        length(v.retained_frames), v.retained_bytes, v.retained_truncated
+    end
     return (;
         running = v.running[],
         url = live_viewer_url(v),
@@ -612,7 +632,90 @@ function live_viewer_stats(v::LiveViewer)
         frames_dropped = v.frames_dropped[],
         telemetry_sent = v.telemetry_sent[],
         bytes_sent = v.bytes_sent[],
+        retain_frames = v.retain_frames[],
+        retained_frames = ret_count,
+        retained_bytes = ret_bytes,
+        retained_max_bytes = v.retain_max_bytes,
+        retained_truncated = ret_trunc,
     )
+end
+
+"""
+    set_retain_frames!(v::LiveViewer, enabled::Bool) -> LiveViewer
+
+Enable or disable in-memory frame retention for fast/small simulations on `v`.
+When enabled, published output frames are retained up to `v.retain_max_bytes`
+even if no browser client is connected or the solver runs faster than `max_fps`.
+"""
+function set_retain_frames!(v::LiveViewer, enabled::Bool)
+    v.retain_frames[] = enabled
+    return v
+end
+
+"""
+    clear_retained_frames!(v::LiveViewer) -> LiveViewer
+
+Release all retained binary frames currently stored in `v`.
+"""
+function clear_retained_frames!(v::LiveViewer)
+    lock(v.retained_lock) do
+        empty!(v.retained_frames)
+        empty!(v.retained_meta)
+        v.retained_bytes = 0
+        v.retained_truncated = false
+    end
+    return v
+end
+
+function _retain_slot_payload!(v::LiveViewer, slot::LiveFrameSlot, payload_bytes::Int)
+    v.retain_frames[] || return nothing
+    lock(v.retained_lock) do
+        v.retained_truncated && return nothing
+        # If the final frame republishes the same frame_index as the last retained frame, replace it.
+        if !isempty(v.retained_meta) && v.retained_meta[end].frameIndex == slot.frame_index
+            old_bytes = v.retained_meta[end].byteLength
+            if v.retained_bytes - old_bytes + payload_bytes <= v.retain_max_bytes
+                raw = Vector{UInt8}(undef, payload_bytes)
+                copyto!(raw, 1, slot.buf, WS_MAX_HEADER_BYTES + 1, payload_bytes)
+                v.retained_frames[end] = raw
+                v.retained_meta[end] = (;
+                    frameIndex = slot.frame_index,
+                    simTime = slot.sim_time,
+                    particleCount = slot.particle_count,
+                    byteLength = payload_bytes,
+                )
+                v.retained_bytes = v.retained_bytes - old_bytes + payload_bytes
+            end
+            return nothing
+        end
+        if v.retained_bytes + payload_bytes > v.retain_max_bytes
+            v.retained_truncated = true
+            return nothing
+        end
+        raw = Vector{UInt8}(undef, payload_bytes)
+        copyto!(raw, 1, slot.buf, WS_MAX_HEADER_BYTES + 1, payload_bytes)
+        push!(v.retained_frames, raw)
+        push!(v.retained_meta, (;
+            frameIndex = slot.frame_index,
+            simTime = slot.sim_time,
+            particleCount = slot.particle_count,
+            byteLength = payload_bytes,
+        ))
+        v.retained_bytes += payload_bytes
+    end
+    return nothing
+end
+
+function _retained_frames_summary(v::LiveViewer)
+    return lock(v.retained_lock) do
+        (;
+            enabled = v.retain_frames[],
+            count = length(v.retained_frames),
+            bytes = v.retained_bytes,
+            maxBytes = v.retain_max_bytes,
+            truncated = v.retained_truncated,
+        )
+    end
 end
 
 function Base.show(io::IO, v::LiveViewer)
@@ -1059,6 +1162,8 @@ function _handle_client_message!(v::LiveViewer, client::LiveClient, msg::String)
         send_grid = _json_extract_bool(msg, "sendGrid")
         max_fps = _json_extract_number(msg, "maxFps")
         max_particles = _json_extract_number(msg, "maxParticles")
+        retain_frames = _json_extract_bool(msg, "retainFrames")
+        retain_frames === nothing || (v.retain_frames[] = retain_frames)
         lock(v.clients_lock) do
             paused === nothing || (client.paused = paused)
             send_grid === nothing || (client.send_grid = send_grid)
@@ -1297,6 +1402,7 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
 
         head_only = (method == "HEAD")
         if path_only == "/api/status"
+            ret = _retained_frames_summary(v)
             body = to_json((;
                 running = v.running[],
                 status = v.sim_status,
@@ -1311,8 +1417,45 @@ function _handle_connection!(v::LiveViewer, sock::TCPSocket)
                 telemetrySent = v.telemetry_sent[],
                 bytesSent = v.bytes_sent[],
                 uptimeSeconds = (time_ns() - v.started_ns) / 1e9,
+                retainedFrames = ret,
             ))
             _http_response(sock, "200 OK", "application/json; charset=utf-8", body; head_only = head_only)
+        elseif path_only == "/api/live/frames"
+            payload = lock(v.retained_lock) do
+                frames_list = [(;
+                    index = i - 1,
+                    frameIndex = m.frameIndex,
+                    simTime = m.simTime,
+                    particleCount = m.particleCount,
+                    byteLength = m.byteLength,
+                ) for (i, m) in enumerate(v.retained_meta)]
+                (;
+                    enabled = v.retain_frames[],
+                    count = length(v.retained_frames),
+                    bytes = v.retained_bytes,
+                    maxBytes = v.retain_max_bytes,
+                    truncated = v.retained_truncated,
+                    frames = frames_list,
+                )
+            end
+            _http_response(sock, "200 OK", "application/json; charset=utf-8", to_json(payload); head_only = head_only)
+        elseif path_only == "/api/live/frame"
+            q = _parse_query(target)
+            idx_str = get(q, "index", "")
+            idx0 = tryparse(Int, idx_str)
+            if idx0 === nothing || idx0 < 0
+                _http_json_error(sock, "400 Bad Request", "Invalid frame index")
+            else
+                raw = lock(v.retained_lock) do
+                    k = idx0 + 1
+                    (1 <= k <= length(v.retained_frames)) ? v.retained_frames[k] : nothing
+                end
+                if raw === nothing
+                    _http_json_error(sock, "404 Not Found", "Retained frame not found")
+                else
+                    _http_response(sock, "200 OK", "application/octet-stream", raw; head_only = head_only)
+                end
+            end
         elseif path_only == "/api/measurements"
             body = _build_measurement_history_json(v)
             _http_response(sock, "200 OK", "application/json; charset=utf-8", body; head_only = head_only)
@@ -2102,6 +2245,7 @@ end
     v.last_step_wall_ns = v.sim_start_ns
     v.last_frame_ns[] = UInt64(0)
     v.last_telemetry_ns[] = UInt64(0)
+    clear_retained_frames!(v)
     v.last_sim_context = (;
         SimGeometry,
         SimMetaData,
@@ -2279,7 +2423,12 @@ end
         periodicity = _serialize_periodicity(SimMetaData.Periodicity, D),
         dampingZones = _serialize_damping(damping, D),
         measurements = meas_cfg,
-        viewerConfig = (; maxFps = v.default_max_fps, maxParticles = v.default_max_particles),
+        viewerConfig = (;
+            maxFps = v.default_max_fps,
+            maxParticles = v.default_max_particles,
+            retainFrames = v.retain_frames[],
+            retainMaxBytes = v.retain_max_bytes,
+        ),
     )
     init_json = to_json(init_payload)
 
@@ -2330,16 +2479,21 @@ end
 )
     v.running[] || return nothing
 
-    # Fast-path exit: literally ONE atomic load when no active browser client!
+    # Fast-path exit: literally ONE atomic load when no active browser client and retention is off!
+    want_retain = v.retain_frames[] && !v.retained_truncated
+    should_broadcast = force
     if !force
-        v.active_client_count[] > 0 || return nothing
-        now_ns = time_ns()
-        prev_ns = v.last_frame_ns[]
-        if prev_ns != 0 && (now_ns - prev_ns) < v.effective_min_interval_ns[]
-            Threads.atomic_add!(v.frames_dropped, 1)
-            return nothing
+        if v.active_client_count[] > 0
+            now_ns = time_ns()
+            prev_ns = v.last_frame_ns[]
+            if prev_ns != 0 && (now_ns - prev_ns) < v.effective_min_interval_ns[]
+                want_retain || Threads.atomic_add!(v.frames_dropped, 1)
+            else
+                v.last_frame_ns[] = now_ns
+                should_broadcast = true
+            end
         end
-        v.last_frame_ns[] = now_ns
+        (should_broadcast || want_retain) || return nothing
     end
 
     fields = dl.fields::Vector{Symbol}
@@ -2426,7 +2580,8 @@ end
     slot.grid_cell_count = grid_n
     slot.flags = UInt32(0)
 
-    _commit_producer_slot!(v)
+    want_retain && _retain_slot_payload!(v, slot, actual_payload_bytes)
+    should_broadcast && _commit_producer_slot!(v)
     return nothing
 end
 
@@ -2445,15 +2600,20 @@ end
     force::Bool = false,
 )
     v.running[] || return nothing
+    want_retain = v.retain_frames[] && !v.retained_truncated
+    should_broadcast = force
     if !force
-        v.active_client_count[] > 0 || return nothing
-        now_ns = time_ns()
-        prev_ns = v.last_frame_ns[]
-        if prev_ns != 0 && (now_ns - prev_ns) < v.effective_min_interval_ns[]
-            Threads.atomic_add!(v.frames_dropped, 1)
-            return nothing
+        if v.active_client_count[] > 0
+            now_ns = time_ns()
+            prev_ns = v.last_frame_ns[]
+            if prev_ns != 0 && (now_ns - prev_ns) < v.effective_min_interval_ns[]
+                want_retain || Threads.atomic_add!(v.frames_dropped, 1)
+            else
+                v.last_frame_ns[] = now_ns
+                should_broadcast = true
+            end
         end
-        v.last_frame_ns[] = now_ns
+        (should_broadcast || want_retain) || return nothing
     end
 
     positions = SimParticles.Position
@@ -2515,7 +2675,8 @@ end
     slot.grid_cell_count = grid_n
     slot.flags = flags
 
-    _commit_producer_slot!(v)
+    want_retain && _retain_slot_payload!(v, slot, actual_payload_bytes)
+    should_broadcast && _commit_producer_slot!(v)
     return nothing
 end
 
@@ -2663,6 +2824,7 @@ end
             framesBroadcast = v.frames_broadcast[],
             framesDropped = v.frames_dropped[],
         ),
+        retainedFrames = _retained_frames_summary(v),
     )
     end_json = to_json(end_payload)
     v.sim_paused[] = false

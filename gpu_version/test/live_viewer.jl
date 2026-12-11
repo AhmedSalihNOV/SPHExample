@@ -421,6 +421,56 @@ end
             end
         end
 
+        @testset "Opt-in frame retention (/api/live/frames & /api/live/frame)" begin
+            dir = mktempdir()
+            kw = _make_tiny_box_case(2, dir; sim_time = 0.03, output_times = 0.01)
+            # Run with 0 clients connected and retain_frames = true
+            v = LiveViewer(; port = 0, open_browser = false, keep_alive = true, retain_frames = true, retain_max_bytes = 16 * 1024 * 1024)
+            try
+                res = RunSimulation(; kw..., SimLiveViewer = v)
+                @test res.termination_reason == :completed
+                st = live_viewer_stats(v)
+                @test st.retain_frames == true
+                @test st.retained_frames >= 3
+                @test st.retained_bytes > 0
+                @test st.retained_truncated == false
+
+                port = st.port
+                r_list = _http_request("127.0.0.1", port, "GET", "/api/live/frames")
+                @test occursin("200", r_list.status)
+                body_str = String(r_list.body)
+                @test occursin("\"enabled\":true", body_str)
+                @test occursin("\"truncated\":false", body_str)
+
+                r_f0 = _http_request("127.0.0.1", port, "GET", "/api/live/frame?index=0")
+                @test occursin("200", r_f0.status)
+                hdr0 = _parse_sphv_header(r_f0.body)
+                @test hdr0.magic == 0x53504856
+                @test hdr0.dims == 2
+                @test hdr0.particle_count == length(kw.SimParticles)
+
+                r_oob = _http_request("127.0.0.1", port, "GET", "/api/live/frame?index=9999")
+                @test occursin("404", r_oob.status)
+
+                # Test tight byte budget truncation
+                v_small = LiveViewer(; port = 0, open_browser = false, keep_alive = true, retain_frames = true, retain_max_bytes = length(r_f0.body) + 10)
+                try
+                    RunSimulation(; kw..., SimLiveViewer = v_small)
+                    st_small = live_viewer_stats(v_small)
+                    @test st_small.retained_frames == 1
+                    @test st_small.retained_truncated == true
+                    clear_retained_frames!(v_small)
+                    @test live_viewer_stats(v_small).retained_frames == 0
+                    set_retain_frames!(v_small, false)
+                    @test live_viewer_stats(v_small).retain_frames == false
+                finally
+                    close(v_small)
+                end
+            finally
+                close(v)
+            end
+        end
+
         @testset "HTTP CORS, OPTIONS & /api/builder/* delegation hook" begin
             v = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
             try

@@ -46,6 +46,7 @@ module SPHExampleGPU
         "GPUConfiguration.jl",
         "GPUFloating.jl",
         "SimulationResults.jl",
+        "SimulationRestart.jl",
         "SimulationReports.jl",
         "LiveViewer.jl",
         "SPHCellList.jl",
@@ -171,6 +172,11 @@ module SPHExampleGPU
 
     using .SimulationResults
     export SimulationResult
+
+    using .SimulationRestart
+    export RestartCheckpoint, extract_base_parameters, capture_restart_checkpoint,
+           save_restart_checkpoint, load_restart_checkpoint,
+           validate_restart_parameters, prepare_restart!
 
     using .SimulationReports
     export write_simulation_report

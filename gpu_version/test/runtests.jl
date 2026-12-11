@@ -11,6 +11,7 @@ include(joinpath(@__DIR__, "simulation_constants.jl"))
 include(joinpath(@__DIR__, "pairwise_timestep.jl"))
 include(joinpath(@__DIR__, "timestep_floor.jl"))
 include(joinpath(@__DIR__, "simulation_result.jl"))
+include(joinpath(@__DIR__, "simulation_restart.jl"))
 include(joinpath(@__DIR__, "typst_report.jl"))
 include(joinpath(@__DIR__, "effective_configuration.jl"))
 

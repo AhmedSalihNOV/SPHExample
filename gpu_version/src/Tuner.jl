@@ -23,7 +23,7 @@ using ..SimulationLoggerConfiguration: SimulationLogger
 using ..PreProcess: AllocateDataStructures
 using ..SPHCellList: RunSimulation
 using ..LiveViewerModule: LiveViewer, TUNER_REQUEST_HANDLER, to_json, _http_response, _http_json_error,
-                          _json_extract_string, _json_extract_number
+                          _json_extract_string, _json_extract_number, with_live_viewer_suppressed
 
 export TuneMode, TuneForSpeed, TuneForPrecision,
        TuneCandidate, TuneParameterDiff, TuneResult,
@@ -611,18 +611,20 @@ function auto_tune(
     cand_specs = _build_candidates(tune_mode, SimMetaData, SimTimeStepping, total_n, base_params)
 
     results = TuneCandidate[]
-    for (idx, (cname, cdesc, cparams)) in enumerate(cand_specs)
-        # Always allow baseline (idx == 1) to run; gate subsequent candidates on remaining budget
-        cand_deadline = idx == 1 ? (t_start + budget) : deadline
-        cand = _benchmark_one_candidate(
-            cname, cdesc, cparams,
-            SimGeometry, SimMetaData, SimConstants, SimKernel,
-            SimViscosity, SimDensityDiffusion, SimTimeStepping,
-            dt_est, warmup_steps, steps_per_candidate, cand_deadline;
-            SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries,
-            SimDamping, SimDivergenceCleaning, SimRotation, SimMotion,
-        )
-        push!(results, cand)
+    with_live_viewer_suppressed() do
+        for (idx, (cname, cdesc, cparams)) in enumerate(cand_specs)
+            # Always allow baseline (idx == 1) to run; gate subsequent candidates on remaining budget
+            cand_deadline = idx == 1 ? (t_start + budget) : deadline
+            cand = _benchmark_one_candidate(
+                cname, cdesc, cparams,
+                SimGeometry, SimMetaData, SimConstants, SimKernel,
+                SimViscosity, SimDensityDiffusion, SimTimeStepping,
+                dt_est, warmup_steps, steps_per_candidate, cand_deadline;
+                SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries,
+                SimDamping, SimDivergenceCleaning, SimRotation, SimMotion,
+            )
+            push!(results, cand)
+        end
     end
 
     baseline = results[1]
@@ -657,7 +659,10 @@ function auto_tune(
     snippet = _build_julia_snippet(suggested_params, changes)
     elapsed_s = time() - t_start
 
-    summary = if isempty(changes)
+    summary = if isempty(ok_cands)
+        err_detail = isempty(baseline.error) ? "unknown error" : baseline.error
+        @sprintf("Auto-tuning failed for all candidates: %s (%.1fs).", err_detail, elapsed_s)
+    elseif isempty(changes)
         @sprintf("Your current parameters are already optimal for %s (%.2f ms/step, %.0f steps/s; tuned in %.1fs).",
                  mode_str, baseline.ms_per_step, baseline.steps_per_second, elapsed_s)
     elseif tune_mode isa TuneForSpeed

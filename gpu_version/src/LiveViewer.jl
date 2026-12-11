@@ -794,8 +794,20 @@ function disable_live_viewer!()
     return nothing
 end
 
+const _LIVE_VIEWER_SUPPRESSED = Threads.Atomic{Int}(0)
+
+function with_live_viewer_suppressed(f)
+    Threads.atomic_add!(_LIVE_VIEWER_SUPPRESSED, 1)
+    try
+        return f()
+    finally
+        Threads.atomic_sub!(_LIVE_VIEWER_SUPPRESSED, 1)
+    end
+end
+
 function resolve_live_viewer(explicit::Union{Nothing, LiveViewer})::Union{Nothing, LiveViewer}
     explicit !== nothing && return explicit
+    _LIVE_VIEWER_SUPPRESSED[] > 0 && return nothing
     return lock(_DEFAULT_VIEWER_LOCK) do
         v = _DEFAULT_VIEWER[]
         if v !== nothing && isopen(v)

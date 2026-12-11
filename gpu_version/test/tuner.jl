@@ -1,4 +1,5 @@
 using Test
+using Sockets
 using StaticArrays
 using SPHExampleGPU
 
@@ -94,4 +95,36 @@ using SPHExampleGPU
     @test res_prec.suggested_params["GPUCellSubdivision"] == 1
     @test res_prec.suggested_params["timeStepping"] == "SymplecticTimeStepping"
     @test !isempty(res_prec.changes)
+
+    # 3. Regression: auto_tune must not fail with EADDRINUSE when SPH_LIVE_VIEWER=1
+    #    and SPH_LIVE_PORT is already occupied by a running LiveViewer server.
+    port, occupied_sock = Sockets.listenany(ip"127.0.0.1", 18088)
+    old_lv = get(ENV, "SPH_LIVE_VIEWER", nothing)
+    old_port = get(ENV, "SPH_LIVE_PORT", nothing)
+    try
+        ENV["SPH_LIVE_VIEWER"] = "1"
+        ENV["SPH_LIVE_PORT"] = string(port)
+        res_env = auto_tune(
+            SimGeometry, SimMetaDataFast, SimConstants, SimKernel,
+            SimViscosity, SimDensityDiffusion, SimTimeStepping;
+            mode = :speed,
+            max_seconds = 6.0,
+            steps_per_candidate = 6,
+            warmup_steps = 1,
+        )
+        @test res_env.baseline.status == "ok"
+        @test res_env.recommended.status == "ok"
+    finally
+        close(occupied_sock)
+        if old_lv === nothing
+            delete!(ENV, "SPH_LIVE_VIEWER")
+        else
+            ENV["SPH_LIVE_VIEWER"] = old_lv
+        end
+        if old_port === nothing
+            delete!(ENV, "SPH_LIVE_PORT")
+        else
+            ENV["SPH_LIVE_PORT"] = old_port
+        end
+    end
 end

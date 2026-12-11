@@ -273,11 +273,12 @@ export function initTunerModal({ runTune, onApply = null }) {
   function renderResult(res) {
     lastResult = res;
     resultsEl.style.display = "flex";
+    const recOk = res.recommended?.status === "ok";
     const speedup = res.recommended?.speedup ?? 1.0;
-    const badgeClass = speedup > 1.02 ? "tuner-badge gain" : "tuner-badge";
-    const badgeText = `${Number(speedup).toFixed(2)}×`;
+    const badgeClass = !recOk ? "tuner-badge" : (speedup > 1.02 ? "tuner-badge gain" : "tuner-badge");
+    const badgeText = recOk ? `${Number(speedup).toFixed(2)}×` : "Failed";
 
-    statusEl.className = "tuner-status ok";
+    statusEl.className = recOk ? "tuner-status ok" : "tuner-status err";
     statusEl.innerHTML = `
       <span>${escHtml(res.summary || "Auto-tuning complete.")}</span>
       <span class="${badgeClass}">${escHtml(badgeText)}</span>
@@ -312,7 +313,7 @@ export function initTunerModal({ runTune, onApply = null }) {
       const ms = c.msPerStep != null ? Number(c.msPerStep).toFixed(3) : "—";
       const sps = c.stepsPerSecond != null ? Number(c.stepsPerSecond).toFixed(1) : "—";
       const sp = c.status === "ok" ? `${Number(c.speedup ?? 1).toFixed(2)}×` : "—";
-      const isRec = res.recommended && c.name === res.recommended.name;
+      const isRec = recOk && res.recommended && c.name === res.recommended.name;
       return `
         <tr class="${isRec ? "changed" : ""}">
           <td><strong>${escHtml(c.name)}</strong>${isRec ? ' <span class="tuner-badge gain">Recommended</span>' : ""}</td>
@@ -328,8 +329,8 @@ export function initTunerModal({ runTune, onApply = null }) {
 
     snippetPre.textContent = res.juliaSnippet || "";
     footerInfo.textContent = `Tuned ${res.particleCount ?? "?"} particles (${res.dimensions ?? "?"}D) in ${res.elapsedSeconds ?? "?"}s`;
-    btnCopy.disabled = false;
-    if (btnApply) btnApply.disabled = false;
+    btnCopy.disabled = !recOk;
+    if (btnApply) btnApply.disabled = !recOk;
   }
 
   async function startTune(mode) {

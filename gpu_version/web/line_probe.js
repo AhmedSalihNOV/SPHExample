@@ -35,6 +35,19 @@ export function getLinePropertyMeta(propKey) {
   return LINE_PROBE_PROPERTIES.find((p) => p.key === propKey) || LINE_PROBE_PROPERTIES[0];
 }
 
+export function normalizeLineProperties(propKeys, fallback = "speed") {
+  const validSet = new Set(LINE_PROBE_PROPERTIES.map((p) => p.key));
+  const selected = new Set();
+  const list = Array.isArray(propKeys) ? propKeys : propKeys ? [propKeys] : [];
+  for (const key of list) {
+    if (validSet.has(key)) selected.add(key);
+  }
+  if (selected.size === 0) {
+    selected.add(validSet.has(fallback) ? fallback : LINE_PROBE_PROPERTIES[0].key);
+  }
+  return LINE_PROBE_PROPERTIES.filter((p) => selected.has(p.key)).map((p) => p.key);
+}
+
 export function extractProbeProperty(sample, propKey) {
   if (!sample) return NaN;
   switch (propKey) {
@@ -246,23 +259,10 @@ export function sampleCurveByArcLength(curve, sampleCount) {
   return { positions, sValues, length: totalLength };
 }
 
-/**
- * Evaluate an SPH property profile along a multi-point polyline or spline.
- */
-export function evaluateCurveProfile(frame, simInit, points, options = {}) {
-  const sampleCount = Math.max(8, Math.min(256, Math.round(options.sampleCount || 72)));
-  const propKey = options.property || "speed";
-  const fluidOnly = options.fluidOnly !== undefined ? Boolean(options.fluidOnly) : true;
-  const supportScale = options.supportScale || 1.0;
-  const mode = options.mode || "spline";
-
-  const cleanPts = (points || []).map((p) => [p[0] || 0, p[1] || 0, p[2] || 0]);
-  const curve = buildCurvePolyline(cleanPts, mode, 16);
-  const { positions, sValues, length } = sampleCurveByArcLength(curve, sampleCount);
-
+function buildSeriesFromSamples(samples, propKey) {
+  const sampleCount = samples.length;
   const values = new Float64Array(sampleCount);
   const valid = new Uint8Array(sampleCount);
-  const samples = new Array(sampleCount);
 
   let min = Infinity;
   let max = -Infinity;
@@ -270,10 +270,7 @@ export function evaluateCurveProfile(frame, simInit, points, options = {}) {
   let validCount = 0;
 
   for (let i = 0; i < sampleCount; i++) {
-    const pos = positions[i];
-    const res = pos ? evaluateKernelProbe(frame, simInit, pos, { fluidOnly, supportScale }) : null;
-    samples[i] = res;
-
+    const res = samples[i];
     const isFluidSample =
       res &&
       res.neighborCount > 0 &&
@@ -294,6 +291,45 @@ export function evaluateCurveProfile(frame, simInit, points, options = {}) {
   }
 
   return {
+    property: propKey,
+    values,
+    valid,
+    min: validCount > 0 ? min : NaN,
+    max: validCount > 0 ? max : NaN,
+    mean: validCount > 0 ? sum / validCount : NaN,
+    validCount,
+  };
+}
+
+/**
+ * Evaluate one or more SPH property profiles along a multi-point polyline or spline.
+ */
+export function evaluateCurveProfile(frame, simInit, points, options = {}) {
+  const sampleCount = Math.max(8, Math.min(256, Math.round(options.sampleCount || 72)));
+  const propList = normalizeLineProperties(
+    options.properties !== undefined ? options.properties : options.property,
+    "speed"
+  );
+  const fluidOnly = options.fluidOnly !== undefined ? Boolean(options.fluidOnly) : true;
+  const supportScale = options.supportScale || 1.0;
+  const mode = options.mode || "spline";
+
+  const cleanPts = (points || []).map((p) => [p[0] || 0, p[1] || 0, p[2] || 0]);
+  const curve = buildCurvePolyline(cleanPts, mode, 16);
+  const { positions, sValues, length } = sampleCurveByArcLength(curve, sampleCount);
+
+  const samples = new Array(sampleCount);
+  for (let i = 0; i < sampleCount; i++) {
+    const pos = positions[i];
+    samples[i] = pos ? evaluateKernelProbe(frame, simInit, pos, { fluidOnly, supportScale }) : null;
+  }
+
+  const series = propList.map((propKey) => buildSeriesFromSamples(samples, propKey));
+  const seriesByKey = {};
+  for (const s of series) seriesByKey[s.property] = s;
+  const primary = series[0];
+
+  return {
     points: cleanPts,
     startPos: cleanPts[0] || [0, 0, 0],
     endPos: cleanPts[cleanPts.length - 1] || [0, 0, 0],
@@ -301,15 +337,18 @@ export function evaluateCurveProfile(frame, simInit, points, options = {}) {
     curvePts: curve.pts,
     segMidpoints: curve.segMidpoints,
     length,
-    property: propKey,
+    property: primary.property,
+    properties: propList,
+    series,
+    seriesByKey,
     samples,
     sValues,
-    values,
-    valid,
-    min: validCount > 0 ? min : NaN,
-    max: validCount > 0 ? max : NaN,
-    mean: validCount > 0 ? sum / validCount : NaN,
-    validCount,
+    values: primary.values,
+    valid: primary.valid,
+    min: primary.min,
+    max: primary.max,
+    mean: primary.mean,
+    validCount: primary.validCount,
     sampleCount,
   };
 }
@@ -363,6 +402,8 @@ export class LineProbeController {
     this.toolbarEl = opts.toolbarEl || null;
     this.lineSelectEl = opts.lineSelectEl || null;
     this.propSelectEl = opts.propSelectEl || null;
+    this.propMenuBtnEl = opts.propMenuBtnEl || null;
+    this.propMenuEl = opts.propMenuEl || null;
     this.modeBtnEl = opts.modeBtnEl || null;
     this.deleteBtnEl = opts.deleteBtnEl || null;
     this.clearBtnEl = opts.clearBtnEl || null;
@@ -375,12 +416,14 @@ export class LineProbeController {
     this.dragTarget = null; // { type: "new-line" | "point", lineId, pointIndex }
     this.hoverTarget = null; // { type: "point" | "midpoint" | "segment", lineId, ... }
 
+    this.defaultProperties = ["speed"];
     this.defaultProperty = "speed";
     this.defaultMode = "spline";
     this.fluidOnly = true;
     this.supportScale = 1.0;
     this._lastFrame = null;
     this._lastSimInit = null;
+    this._propMenuOpen = false;
 
     if (this.lineSelectEl) {
       this.lineSelectEl.addEventListener("change", (e) => {
@@ -391,6 +434,21 @@ export class LineProbeController {
       this.propSelectEl.addEventListener("change", (e) => {
         this.setProperty(e.target.value);
       });
+    }
+    if (this.propMenuBtnEl && this.propMenuEl) {
+      this._buildPropMenu();
+      this.propMenuBtnEl.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this._setPropMenuOpen(!this._propMenuOpen);
+      });
+      this.propMenuEl.addEventListener("click", (e) => {
+        e.stopPropagation();
+      });
+      if (typeof document !== "undefined") {
+        document.addEventListener("click", () => {
+          if (this._propMenuOpen) this._setPropMenuOpen(false);
+        });
+      }
     }
     if (this.modeBtnEl) {
       this.modeBtnEl.addEventListener("click", () => {
@@ -406,6 +464,57 @@ export class LineProbeController {
       this.clearBtnEl.addEventListener("click", () => {
         this.clear();
       });
+    }
+  }
+
+  _setPropMenuOpen(open) {
+    this._propMenuOpen = Boolean(open);
+    if (this.propMenuEl) {
+      this.propMenuEl.classList.toggle("hidden", !this._propMenuOpen);
+    }
+    if (this.propMenuBtnEl) {
+      this.propMenuBtnEl.classList.toggle("active", this._propMenuOpen);
+    }
+  }
+
+  _buildPropMenu() {
+    if (!this.propMenuEl) return;
+    this.propMenuEl.innerHTML = "";
+
+    const header = document.createElement("div");
+    header.className = "line-probe-prop-menu-header";
+    header.textContent = "Sketch properties (each on own graph)";
+    this.propMenuEl.appendChild(header);
+
+    for (const meta of LINE_PROBE_PROPERTIES) {
+      const label = document.createElement("label");
+      label.className = "line-probe-prop-item";
+      label.dataset.propKey = meta.key;
+
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = meta.key;
+      cb.addEventListener("change", () => {
+        this.toggleProperty(meta.key);
+      });
+
+      const dot = document.createElement("span");
+      dot.className = "line-probe-prop-dot";
+      dot.style.background = meta.color;
+
+      const text = document.createElement("span");
+      text.className = "line-probe-prop-name";
+      text.textContent = meta.label;
+
+      const unit = document.createElement("span");
+      unit.className = "line-probe-prop-unit mono";
+      unit.textContent = meta.unit || "";
+
+      label.appendChild(cb);
+      label.appendChild(dot);
+      label.appendChild(text);
+      label.appendChild(unit);
+      this.propMenuEl.appendChild(label);
     }
   }
 
@@ -432,8 +541,11 @@ export class LineProbeController {
 
   _evaluateLine(line, frame, simInit, sampleCount) {
     if (!line || !frame) return;
+    const props = normalizeLineProperties(line.properties || line.property, this.defaultProperty);
+    line.properties = props;
+    line.property = props[0];
     line.profile = evaluateCurveProfile(frame, simInit, line.points, {
-      property: line.property,
+      properties: props,
       mode: line.mode,
       fluidOnly: this.fluidOnly,
       supportScale: this.supportScale,
@@ -445,12 +557,14 @@ export class LineProbeController {
     const id = this._nextLineNumber++;
     const color = LINE_PROBE_COLORS[(id - 1) % LINE_PROBE_COLORS.length];
     const p = [worldPos[0] || 0, worldPos[1] || 0, worldPos[2] || 0];
+    const props = normalizeLineProperties(this.defaultProperties, this.defaultProperty);
     const line = {
       id,
       name: `Line ${id}`,
       points: [p, [...p]],
       mode: this.defaultMode,
-      property: this.defaultProperty,
+      property: props[0],
+      properties: props,
       color,
       profile: null,
       cardPos: null,
@@ -553,8 +667,11 @@ export class LineProbeController {
     const line = this.getLineById(this.dragTarget.lineId);
     if (!line) return;
     const margin = 12;
+    const propCount = line.properties ? line.properties.length : 1;
     const minW = 220;
-    const minH = 130;
+    const minH = propCount > 1
+      ? Math.min(Math.max(130, cssH - 2 * margin), 32 + propCount * 58 + 22)
+      : 130;
     const { edge, startX, startY, startRect } = this.dragTarget;
     const dx = screenX - startX;
     const dy = screenY - startY;
@@ -689,17 +806,48 @@ export class LineProbeController {
     this.onChange();
   }
 
-  setProperty(propKey) {
-    this.defaultProperty = propKey;
+  setProperties(propKeys) {
+    const normalized = normalizeLineProperties(propKeys, this.defaultProperty);
+    this.defaultProperties = [...normalized];
+    this.defaultProperty = normalized[0];
     const line = this.getSelectedLine();
     if (line) {
-      line.property = propKey;
+      const prevCount = line.properties ? line.properties.length : 1;
+      line.properties = [...normalized];
+      line.property = normalized[0];
+      if (line.cardSize && prevCount !== normalized.length) {
+        line.cardSize = null;
+      }
       if (this._lastFrame) {
         this._evaluateLine(line, this._lastFrame, this._lastSimInit, 96);
       }
     }
     this._syncToolbar();
     this.onChange();
+  }
+
+  toggleProperty(propKey) {
+    const line = this.getSelectedLine();
+    const current = normalizeLineProperties(
+      line ? line.properties || line.property : this.defaultProperties,
+      this.defaultProperty
+    );
+    const has = current.includes(propKey);
+    let next;
+    if (has) {
+      if (current.length <= 1) {
+        this._syncToolbar();
+        return;
+      }
+      next = current.filter((k) => k !== propKey);
+    } else {
+      next = [...current, propKey];
+    }
+    this.setProperties(next);
+  }
+
+  setProperty(propKey) {
+    this.setProperties([propKey]);
   }
 
   setMode(mode) {
@@ -768,6 +916,7 @@ export class LineProbeController {
     this.dragging = false;
     this.dragTarget = null;
     this.hoverTarget = null;
+    this._setPropMenuOpen(false);
     this._syncToolbar();
     this.onChange();
   }
@@ -922,6 +1071,7 @@ export class LineProbeController {
       this.toolbarEl.classList.remove("hidden");
     } else {
       this.toolbarEl.classList.add("hidden");
+      this._setPropMenuOpen(false);
       return;
     }
 
@@ -938,9 +1088,39 @@ export class LineProbeController {
       }
       this.lineSelectEl.value = currentVal;
     }
+    const selProps = normalizeLineProperties(
+      sel ? sel.properties || sel.property : this.defaultProperties,
+      this.defaultProperty
+    );
     if (this.propSelectEl && sel) {
-      if (this.propSelectEl.value !== sel.property) {
-        this.propSelectEl.value = sel.property;
+      if (this.propSelectEl.value !== selProps[0]) {
+        this.propSelectEl.value = selProps[0];
+      }
+    }
+    if (this.propMenuBtnEl) {
+      if (selProps.length === 1) {
+        const meta = getLinePropertyMeta(selProps[0]);
+        this.propMenuBtnEl.textContent = `Graphs: ${meta.short} ▾`;
+      } else if (selProps.length <= 3) {
+        const shorts = selProps.map((k) => getLinePropertyMeta(k).short).join(", ");
+        this.propMenuBtnEl.textContent = `Graphs (${selProps.length}): ${shorts} ▾`;
+      } else {
+        this.propMenuBtnEl.textContent = `Graphs (${selProps.length}) ▾`;
+      }
+    }
+    if (this.propMenuEl) {
+      const selectedSet = new Set(selProps);
+      const onlyOne = selectedSet.size <= 1;
+      const items = this.propMenuEl.querySelectorAll(".line-probe-prop-item");
+      for (const item of items) {
+        const key = item.dataset.propKey;
+        const cb = item.querySelector('input[type="checkbox"]');
+        if (!cb) continue;
+        const checked = selectedSet.has(key);
+        cb.checked = checked;
+        cb.disabled = onlyOne && checked;
+        item.classList.toggle("checked", checked);
+        item.classList.toggle("locked", onlyOne && checked);
       }
     }
     if (this.modeBtnEl && sel) {
@@ -1083,13 +1263,33 @@ export class LineProbeController {
       return;
     }
 
+    const seriesList =
+      prof.series && prof.series.length > 0
+        ? prof.series
+        : [
+            {
+              property: prof.property || line.property || "speed",
+              values: prof.values,
+              valid: prof.valid,
+              min: prof.min,
+              max: prof.max,
+              mean: prof.mean,
+              validCount: prof.validCount,
+            },
+          ];
+    const propCount = seriesList.length;
+
     const margin = 12;
     const minCardW = 220;
-    const minCardH = 130;
     const maxAvailW = Math.max(minCardW, cssW - 2 * margin);
-    const maxAvailH = Math.max(minCardH, cssH - 2 * margin);
-    const defaultCardW = Math.min(340, Math.max(230, cssW - 24));
-    const defaultCardH = 166;
+    const maxAvailH = Math.max(130, cssH - 2 * margin);
+    const minCardH =
+      propCount > 1 ? Math.min(maxAvailH, 32 + propCount * 58 + 22) : 130;
+    const defaultCardW = Math.min(360, Math.max(240, cssW - 24));
+    const defaultCardH =
+      propCount > 1
+        ? Math.min(maxAvailH, 32 + propCount * 94 + 22)
+        : 166;
     const cardW = line.cardSize
       ? Math.max(minCardW, Math.min(maxAvailW, line.cardSize.w))
       : defaultCardW;
@@ -1205,17 +1405,99 @@ export class LineProbeController {
     ctx.lineWidth = isDragCard ? 2.0 : isSelected || isHoverCard ? 1.6 : 1.15;
     ctx.stroke();
 
-    // Card header
+    // Card header & stacked plot layout
     const padL = 48;
     const padR = 14;
-    const padT = 36;
-    const padB = 26;
+    const padB = 24;
     const plotX = cardX + padL;
-    const plotY = cardY + padT;
     const plotW = cardW - padL - padR;
-    const plotH = cardH - padT - padB;
+    const modeTag = line.points.length >= 3 ? (line.mode === "spline" ? " · Spline" : " · Linear") : "";
 
-    // Color dot + line name + property
+    // Helper to render one independent plot box for a single series
+    const drawSeriesPlot = (ser, seriesColor, boxY, boxH) => {
+      ctx.fillStyle = "#090e17";
+      ctx.fillRect(plotX, boxY, plotW, boxH);
+      ctx.strokeStyle = "#1d293e";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(plotX, boxY, plotW, boxH);
+
+      let yMin = Number.isFinite(ser.min) ? ser.min : 0;
+      let yMax = Number.isFinite(ser.max) ? ser.max : 1;
+      if (Math.abs(yMax - yMin) < 1e-12) {
+        const pad = Math.max(Math.abs(yMin) * 0.1, 1e-3);
+        yMin -= pad;
+        yMax += pad;
+      } else {
+        const pad = (yMax - yMin) * 0.08;
+        yMin -= pad;
+        yMax += pad;
+      }
+
+      ctx.font = "500 9.5px 'Cascadia Code', Consolas, monospace";
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      const yDivs = Math.max(2, Math.min(6, Math.floor(boxH / 34)));
+      for (let i = 0; i <= yDivs; i++) {
+        const frac = i / yDivs;
+        const gy = boxY + boxH * (1 - frac);
+        const val = yMin + frac * (yMax - yMin);
+        ctx.beginPath();
+        ctx.moveTo(plotX, gy);
+        ctx.lineTo(plotX + plotW, gy);
+        ctx.strokeStyle = i === 0 || i === yDivs ? "rgba(35, 48, 71, 0.8)" : "rgba(35, 48, 71, 0.5)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+
+        ctx.fillStyle = "#8ea0bb";
+        ctx.fillText(formatCompact(val), plotX - 5, gy);
+      }
+
+      if (ser.validCount > 0) {
+        const n = prof.sampleCount;
+        const xOf = (idx) => plotX + (n > 1 ? (idx / (n - 1)) * plotW : 0);
+        const yOf = (val) => boxY + boxH * (1 - (val - yMin) / (yMax - yMin));
+
+        let segStart = -1;
+        for (let i = 0; i <= n; i++) {
+          const isOk = i < n && ser.valid[i] === 1;
+          if (isOk && segStart < 0) {
+            segStart = i;
+          } else if (!isOk && segStart >= 0) {
+            const segEnd = i - 1;
+            if (segEnd > segStart) {
+              ctx.beginPath();
+              ctx.moveTo(xOf(segStart), boxY + boxH);
+              for (let k = segStart; k <= segEnd; k++) {
+                ctx.lineTo(xOf(k), yOf(ser.values[k]));
+              }
+              ctx.lineTo(xOf(segEnd), boxY + boxH);
+              ctx.closePath();
+              ctx.fillStyle = `${seriesColor}2b`;
+              ctx.fill();
+
+              ctx.beginPath();
+              for (let k = segStart; k <= segEnd; k++) {
+                const px = xOf(k);
+                const py = yOf(ser.values[k]);
+                if (k === segStart) ctx.moveTo(px, py);
+                else ctx.lineTo(px, py);
+              }
+              ctx.strokeStyle = seriesColor;
+              ctx.lineWidth = 2;
+              ctx.stroke();
+            } else {
+              ctx.beginPath();
+              ctx.arc(xOf(segStart), yOf(ser.values[segStart]), 2.5, 0, Math.PI * 2);
+              ctx.fillStyle = seriesColor;
+              ctx.fill();
+            }
+            segStart = -1;
+          }
+        }
+      }
+    };
+
+    // Top card header: line dot + title + length
     ctx.beginPath();
     ctx.arc(cardX + 14, cardY + 14, 3.5, 0, Math.PI * 2);
     ctx.fillStyle = accent;
@@ -1225,107 +1507,80 @@ export class LineProbeController {
     ctx.fillStyle = "#e6edf7";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    const unitSuffix = meta.unit ? ` (${meta.unit})` : "";
-    const modeTag = line.points.length >= 3 ? (line.mode === "spline" ? " · Spline" : " · Linear") : "";
-    ctx.fillText(`${line.name}: ${meta.label}${unitSuffix}${modeTag}`, cardX + 22, cardY + 14);
+    if (propCount === 1) {
+      const sMeta = getLinePropertyMeta(seriesList[0].property);
+      const unitSuffix = sMeta.unit ? ` (${sMeta.unit})` : "";
+      ctx.fillText(`${line.name}: ${sMeta.label}${unitSuffix}${modeTag}`, cardX + 22, cardY + 14);
+    } else {
+      ctx.fillText(`${line.name} · ${propCount} graphs${modeTag}`, cardX + 22, cardY + 14);
+    }
 
     ctx.font = "500 10px 'Cascadia Code', Consolas, monospace";
     ctx.fillStyle = "#8ea0bb";
     ctx.textAlign = "right";
     ctx.fillText(`L = ${formatCompact(prof.length)} m`, cardX + cardW - 10, cardY + 14);
 
-    // Subheader stats
-    ctx.font = "500 9.5px 'Cascadia Code', Consolas, monospace";
-    ctx.fillStyle = "#9fb0ca";
-    ctx.textAlign = "left";
-    const statsText =
-      prof.validCount > 0
-        ? `min ${formatCompact(prof.min)} · avg ${formatCompact(prof.mean)} · max ${formatCompact(prof.max)}`
-        : "No fluid particles along line";
-    ctx.fillText(statsText, cardX + 10, cardY + 27);
+    let lastPlotBottom = cardY + cardH - padB;
 
-    // Opaque plot interior
-    ctx.fillStyle = "#090e17";
-    ctx.fillRect(plotX, plotY, plotW, plotH);
-    ctx.strokeStyle = "#1d293e";
-    ctx.lineWidth = 1;
-    ctx.strokeRect(plotX, plotY, plotW, plotH);
+    if (propCount === 1) {
+      const ser = seriesList[0];
+      const padT = 36;
+      const plotY = cardY + padT;
+      const plotH = cardH - padT - padB;
 
-    // Y range
-    let yMin = Number.isFinite(prof.min) ? prof.min : 0;
-    let yMax = Number.isFinite(prof.max) ? prof.max : 1;
-    if (Math.abs(yMax - yMin) < 1e-12) {
-      const pad = Math.max(Math.abs(yMin) * 0.1, 1e-3);
-      yMin -= pad;
-      yMax += pad;
+      // Subheader stats
+      ctx.font = "500 9.5px 'Cascadia Code', Consolas, monospace";
+      ctx.fillStyle = "#9fb0ca";
+      ctx.textAlign = "left";
+      const statsText =
+        ser.validCount > 0
+          ? `min ${formatCompact(ser.min)} · avg ${formatCompact(ser.mean)} · max ${formatCompact(ser.max)}`
+          : "No fluid particles along line";
+      ctx.fillText(statsText, cardX + 10, cardY + 27);
+
+      drawSeriesPlot(ser, accent, plotY, plotH);
+      lastPlotBottom = plotY + plotH;
     } else {
-      const pad = (yMax - yMin) * 0.08;
-      yMin -= pad;
-      yMax += pad;
-    }
+      const topStart = cardY + 26;
+      const availH = Math.max(48, cardH - 26 - padB);
+      const slotGap = 6;
+      const slotH = (availH - slotGap * (propCount - 1)) / propCount;
+      const subHeaderH = 15;
 
-    // Horizontal gridlines & Y ticks
-    ctx.font = "500 9.5px 'Cascadia Code', Consolas, monospace";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "middle";
-    const yDivs = Math.max(2, Math.min(6, Math.floor(plotH / 42)));
-    for (let i = 0; i <= yDivs; i++) {
-      const frac = i / yDivs;
-      const gy = plotY + plotH * (1 - frac);
-      const val = yMin + frac * (yMax - yMin);
-      ctx.beginPath();
-      ctx.moveTo(plotX, gy);
-      ctx.lineTo(plotX + plotW, gy);
-      ctx.strokeStyle = i === 0 || i === yDivs ? "rgba(35, 48, 71, 0.8)" : "rgba(35, 48, 71, 0.5)";
-      ctx.lineWidth = 1;
-      ctx.stroke();
+      for (let sIdx = 0; sIdx < propCount; sIdx++) {
+        const ser = seriesList[sIdx];
+        const sMeta = getLinePropertyMeta(ser.property);
+        const sColor = sMeta.color;
+        const slotY = topStart + sIdx * (slotH + slotGap);
+        const boxY = slotY + subHeaderH;
+        const boxH = Math.max(24, slotH - subHeaderH);
 
-      ctx.fillStyle = "#8ea0bb";
-      ctx.fillText(formatCompact(val), plotX - 5, gy);
-    }
+        // Sub-graph header: property dot + name (unit) on left, compact stats on right
+        ctx.beginPath();
+        ctx.arc(cardX + 14, slotY + 7, 3, 0, Math.PI * 2);
+        ctx.fillStyle = sColor;
+        ctx.fill();
 
-    // Plot curve segments (breaking across invalid/air regions)
-    if (prof.validCount > 0) {
-      const n = prof.sampleCount;
-      const xOf = (idx) => plotX + (n > 1 ? (idx / (n - 1)) * plotW : 0);
-      const yOf = (val) => plotY + plotH * (1 - (val - yMin) / (yMax - yMin));
+        ctx.font = "600 10px 'Segoe UI', system-ui, sans-serif";
+        ctx.fillStyle = "#dbe7f8";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        const uStr = sMeta.unit ? ` (${sMeta.unit})` : "";
+        ctx.fillText(`${sMeta.label}${uStr}`, cardX + 21, slotY + 7);
 
-      let segStart = -1;
-      for (let i = 0; i <= n; i++) {
-        const isOk = i < n && prof.valid[i] === 1;
-        if (isOk && segStart < 0) {
-          segStart = i;
-        } else if (!isOk && segStart >= 0) {
-          const segEnd = i - 1;
-          if (segEnd > segStart) {
-            ctx.beginPath();
-            ctx.moveTo(xOf(segStart), plotY + plotH);
-            for (let k = segStart; k <= segEnd; k++) {
-              ctx.lineTo(xOf(k), yOf(prof.values[k]));
-            }
-            ctx.lineTo(xOf(segEnd), plotY + plotH);
-            ctx.closePath();
-            ctx.fillStyle = `${accent}2b`;
-            ctx.fill();
+        ctx.font = "500 9px 'Cascadia Code', Consolas, monospace";
+        ctx.fillStyle = "#9fb0ca";
+        ctx.textAlign = "right";
+        const sStats =
+          ser.validCount > 0
+            ? cardW >= 290
+              ? `${formatCompact(ser.min)} / ${formatCompact(ser.mean)} / ${formatCompact(ser.max)}`
+              : `${formatCompact(ser.min)}..${formatCompact(ser.max)}`
+            : "no fluid";
+        ctx.fillText(sStats, cardX + cardW - padR, slotY + 7);
 
-            ctx.beginPath();
-            for (let k = segStart; k <= segEnd; k++) {
-              const px = xOf(k);
-              const py = yOf(prof.values[k]);
-              if (k === segStart) ctx.moveTo(px, py);
-              else ctx.lineTo(px, py);
-            }
-            ctx.strokeStyle = accent;
-            ctx.lineWidth = 2;
-            ctx.stroke();
-          } else {
-            ctx.beginPath();
-            ctx.arc(xOf(segStart), yOf(prof.values[segStart]), 2.5, 0, Math.PI * 2);
-            ctx.fillStyle = accent;
-            ctx.fill();
-          }
-          segStart = -1;
-        }
+        drawSeriesPlot(ser, sColor, boxY, boxH);
+        lastPlotBottom = boxY + boxH;
       }
     }
 
@@ -1335,11 +1590,11 @@ export class LineProbeController {
     ctx.fillStyle = "#8ea0bb";
     ctx.textBaseline = "top";
     ctx.textAlign = "left";
-    ctx.fillText("0 (A)", plotX, plotY + plotH + 5);
+    ctx.fillText("0 (A)", plotX, lastPlotBottom + 5);
     ctx.textAlign = "center";
-    ctx.fillText(`${formatCompact(prof.length * 0.5)} m`, plotX + plotW * 0.5, plotY + plotH + 5);
+    ctx.fillText(`${formatCompact(prof.length * 0.5)} m`, plotX + plotW * 0.5, lastPlotBottom + 5);
     ctx.textAlign = "right";
-    ctx.fillText(`${formatCompact(prof.length)} m (${lastLabel})`, plotX + plotW, plotY + plotH + 5);
+    ctx.fillText(`${formatCompact(prof.length)} m (${lastLabel})`, plotX + plotW, lastPlotBottom + 5);
 
     // Bottom-right resize grip indicator
     const rx = cardX + cardW - 4;

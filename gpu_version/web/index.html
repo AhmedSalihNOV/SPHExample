@@ -335,17 +335,10 @@
           <div id="lineProbeToolbar" class="line-probe-toolbar hidden">
             <span class="line-probe-badge">Line Profiles</span>
             <select id="selLineProbeActive" title="Active measurement line"></select>
-            <select id="selLineProbeProp" title="Measured property along selected line">
-              <option value="speed" selected>Speed ‖v‖ (m/s)</option>
-              <option value="pressure">Pressure P (Pa)</option>
-              <option value="density">Density ρ (kg/m³)</option>
-              <option value="vx">Velocity X (m/s)</option>
-              <option value="vy">Velocity Y (m/s)</option>
-              <option value="vz">Velocity Z (m/s)</option>
-              <option value="vorticity">Vorticity ω (1/s)</option>
-              <option value="divergence">Divergence ∇·v (1/s)</option>
-              <option value="shepardSum">Completeness ΣWV</option>
-            </select>
+            <div class="line-probe-prop-wrap">
+              <button id="btnLineProbeProps" class="btn-mini line-probe-prop-btn" type="button" title="Select one or more properties to sketch on separate graphs">Graphs: ‖v‖ ▾</button>
+              <div id="lineProbePropMenu" class="line-probe-prop-menu hidden" role="menu"></div>
+            </div>
             <button id="btnLineProbeMode" class="btn-mini active" title="Toggle smooth Catmull-Rom spline vs piecewise linear">Spline</button>
             <button id="btnDeleteLineProbe" class="btn-mini" title="Delete selected measurement line (Del)">Delete</button>
             <button id="btnClearLineProbe" class="btn-mini" title="Clear all measurement lines (Esc)">Clear All</button>

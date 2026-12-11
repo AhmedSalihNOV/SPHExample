@@ -763,6 +763,37 @@ end
             end
         end
 
+        @testset "VTKHDF embedded simulation metadata round-trip" begin
+            dir = mktempdir()
+            kw = _make_tiny_box_case(2, dir; sim_time = 0.01, output_times = 0.005)
+            res = RunSimulation(; kw...)
+            @test res.termination_reason == :completed
+
+            vtk_path = joinpath(dir, kw.SimMetaData.SimulationName * ".vtkhdf")
+            @test isfile(vtk_path)
+
+            sess = SPHExampleGPU.LiveViewerModule._index_vtkhdf_file(vtk_path, basename(vtk_path))
+            try
+                si = sess.sim_init
+                @test si isa Dict{String, Any}
+                @test si["source"] == "vtkhdf"
+                @test si["simulationName"] == kw.SimMetaData.SimulationName
+                @test si["floatType"] == "Float32"
+                @test si["constants"]["dx"] ≈ Float64(kw.SimConstants.dx)
+                @test si["constants"]["c0"] ≈ Float64(kw.SimConstants.c₀)
+                @test si["constants"]["CFL"] ≈ Float64(kw.SimConstants.CFL)
+                @test occursin("ArtificialViscosity", si["models"]["viscosity"])
+                @test occursin("LinearDensityDiffusion", si["models"]["densityDiffusion"])
+                @test occursin("SymplecticTimeStepping", si["models"]["timeStepping"])
+                @test si["gpuConfig"] isa Dict{String, Any}
+                @test haskey(si["gpuConfig"], "cellSubdivision")
+                @test si["gpuInfo"] isa Dict{String, Any}
+                @test !isempty(si["geometries"])
+            finally
+                SPHExampleGPU.LiveViewerModule._close_vtkhdf_session!(sess)
+            end
+        end
+
         @testset "Slim OutputVariables still streams complete fields to LiveViewer" begin
             dir = mktempdir()
             kw = _make_tiny_box_case(2, dir; sim_time = 0.02, output_times = 0.01)

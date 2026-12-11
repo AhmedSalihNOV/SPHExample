@@ -23,7 +23,8 @@ using ..PeriodicBoundaries: PeriodicBoundary, PeriodicBox
 export LiveViewer, start_live_viewer!, stop_live_viewer!, live_viewer_url, live_viewer_stats,
        enable_live_viewer!, disable_live_viewer!, default_live_viewer, open_vtkhdf_viewer,
        launch_case_builder, pause_simulation!, resume_simulation!, is_simulation_paused,
-       wait_if_paused!, set_retain_frames!, clear_retained_frames!
+       wait_if_paused!, set_retain_frames!, clear_retained_frames!,
+       build_simulation_metadata_json
 
 const MAX_JSON_BODY_BYTES     = 32 * 1024 * 1024 # 32 MiB
 const DEFAULT_RETAIN_MAX_BYTES = 128 * 1024 * 1024 # 128 MiB
@@ -48,6 +49,7 @@ const FIELD_TYPE          = UInt32(1) << 2
 const FIELD_GROUP_MARKER  = UInt32(1) << 3
 const FIELD_GRID_CELLS    = UInt32(1) << 4
 const FIELD_CLONED_WALL_P = UInt32(1) << 5
+const FIELD_ACCELERATION  = UInt32(1) << 6
 
 const FRAME_FLAG_FINAL    = UInt32(1) << 0
 const FRAME_FLAG_INITIAL  = UInt32(1) << 1
@@ -2209,11 +2211,7 @@ function _device_info_snapshot(gpu_buffers, output_memory; query_vram::Bool = fa
     return (; deviceName = dev_name, totalVramBytes = total_vram, freeVramBytes = free_vram, cudaPoolUsedBytes = used_pool, buffers = mem)
 end
 
-# ------------------------------------------------------------------------------
-# Simulation lifecycle hooks (called by SPHCellList / VR drivers)
-# ------------------------------------------------------------------------------
-@noinline function begin_simulation!(
-    v::LiveViewer,
+@noinline function build_simulation_metadata_payload(
     @nospecialize(SimGeometry),
     @nospecialize(SimMetaData::SimulationMetaData),
     @nospecialize(SimConstants::SimulationConstants),
@@ -2231,38 +2229,12 @@ end
     floating_markers::Vector{Int} = Int[],
     output_vars::Vector{String} = String[],
     @nospecialize(measurement_writer = nothing),
+    paused::Bool = false,
+    viewer_config = nothing,
 )
-    v.running[] || start_live_viewer!(v)
-
     D, T, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     n = length(SimParticles)
-    v.sim_dimensions = D
-    v.cloned_pressure_boundary = BMode <: ClonedPressureBoundary
-    v.sim_cell_edge = Float32(Float64(SimKernel.H) / Float64(SimMetaData.GPUCellSubdivision))
-    v.sim_initial_time = Float64(SimMetaData.TotalTime)
-    v.sim_end_time = Float64(SimMetaData.SimulationTime)
-    v.sim_particle_count = n
-    v.sim_start_ns = time_ns()
-    v.last_step_iteration = Int(SimMetaData.Iteration)
-    v.last_step_wall_ns = v.sim_start_ns
-    v.last_frame_ns[] = UInt64(0)
-    v.last_telemetry_ns[] = UInt64(0)
-    clear_retained_frames!(v)
-    v.last_sim_context = (;
-        SimGeometry,
-        SimMetaData,
-        SimConstants,
-        SimKernel,
-        SimViscosity,
-        SimDensityDiffusion,
-        SimTimeStepping,
-    )
-
-    # Pre-allocate triple-buffer slots for zero per-frame allocations during the run
-    base_bytes = SPHV_HEADER_BYTES + n * sizeof(LiveParticleRecord)
-    for s in v.slots
-        _ensure_slot_capacity!(s, base_bytes)
-    end
+    sim_cell_edge = Float64(SimKernel.H) / Float64(SimMetaData.GPUCellSubdivision)
 
     # Compute initial bounds (ignoring non-finite & Frozen particles unless all are Frozen)
     # and type counts in a single pass
@@ -2369,9 +2341,9 @@ end
         "every $(SimMetaData.OutputTimes) s"
     meas_cfg = _serialize_measurements_config(measurement_writer)
 
-    init_payload = (;
+    return (;
         type = "sim_init",
-        paused = v.sim_paused[],
+        paused = paused,
         simulationName = SimMetaData.SimulationName,
         saveLocation = SimMetaData.SaveLocation,
         dimensions = D,
@@ -2421,11 +2393,102 @@ end
         hasFloating = initial_floating !== nothing,
         floatingMarkers = floating_markers,
         exportGridCells = Bool(SimMetaData.ExportGridCells),
-        cellEdge = Float64(v.sim_cell_edge),
+        cellEdge = sim_cell_edge,
         periodicity = _serialize_periodicity(SimMetaData.Periodicity, D),
         dampingZones = _serialize_damping(damping, D),
         measurements = meas_cfg,
-        viewerConfig = (;
+        viewerConfig = viewer_config === nothing ? (; maxFps = 60.0, maxParticles = 0) : viewer_config,
+    )
+end
+
+@noinline function build_simulation_metadata_json(
+    @nospecialize(SimGeometry),
+    @nospecialize(SimMetaData::SimulationMetaData),
+    @nospecialize(SimConstants::SimulationConstants),
+    @nospecialize(SimKernel::SPHKernelInstance),
+    @nospecialize(SimParticles::StructArray),
+    @nospecialize(SimViscosity),
+    @nospecialize(SimDensityDiffusion),
+    @nospecialize(SimTimeStepping);
+    kwargs...,
+)::String
+    payload = build_simulation_metadata_payload(
+        SimGeometry, SimMetaData, SimConstants, SimKernel, SimParticles,
+        SimViscosity, SimDensityDiffusion, SimTimeStepping;
+        kwargs...,
+    )
+    return to_json(payload)
+end
+
+# ------------------------------------------------------------------------------
+# Simulation lifecycle hooks (called by SPHCellList / VR drivers)
+# ------------------------------------------------------------------------------
+@noinline function begin_simulation!(
+    v::LiveViewer,
+    @nospecialize(SimGeometry),
+    @nospecialize(SimMetaData::SimulationMetaData),
+    @nospecialize(SimConstants::SimulationConstants),
+    @nospecialize(SimKernel::SPHKernelInstance),
+    @nospecialize(SimParticles::StructArray),
+    @nospecialize(SimViscosity),
+    @nospecialize(SimDensityDiffusion),
+    @nospecialize(SimTimeStepping);
+    @nospecialize(configuration = nothing),
+    @nospecialize(gpu_buffers = nothing),
+    @nospecialize(output_memory = nothing),
+    @nospecialize(damping = ()),
+    @nospecialize(paraview_pressure_range = nothing),
+    @nospecialize(initial_floating = nothing),
+    floating_markers::Vector{Int} = Int[],
+    output_vars::Vector{String} = String[],
+    @nospecialize(measurement_writer = nothing),
+)
+    v.running[] || start_live_viewer!(v)
+
+    D, T, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
+    n = length(SimParticles)
+    v.sim_dimensions = D
+    v.cloned_pressure_boundary = BMode <: ClonedPressureBoundary
+    v.sim_cell_edge = Float32(Float64(SimKernel.H) / Float64(SimMetaData.GPUCellSubdivision))
+    v.sim_initial_time = Float64(SimMetaData.TotalTime)
+    v.sim_end_time = Float64(SimMetaData.SimulationTime)
+    v.sim_particle_count = n
+    v.sim_start_ns = time_ns()
+    v.last_step_iteration = Int(SimMetaData.Iteration)
+    v.last_step_wall_ns = v.sim_start_ns
+    v.last_frame_ns[] = UInt64(0)
+    v.last_telemetry_ns[] = UInt64(0)
+    clear_retained_frames!(v)
+    v.last_sim_context = (;
+        SimGeometry,
+        SimMetaData,
+        SimConstants,
+        SimKernel,
+        SimViscosity,
+        SimDensityDiffusion,
+        SimTimeStepping,
+    )
+
+    # Pre-allocate triple-buffer slots for zero per-frame allocations during the run
+    base_bytes = SPHV_HEADER_BYTES + n * sizeof(LiveParticleRecord)
+    for s in v.slots
+        _ensure_slot_capacity!(s, base_bytes)
+    end
+
+    init_payload = build_simulation_metadata_payload(
+        SimGeometry, SimMetaData, SimConstants, SimKernel, SimParticles,
+        SimViscosity, SimDensityDiffusion, SimTimeStepping;
+        configuration,
+        gpu_buffers,
+        output_memory,
+        damping,
+        paraview_pressure_range,
+        initial_floating,
+        floating_markers,
+        output_vars,
+        measurement_writer,
+        paused = v.sim_paused[],
+        viewer_config = (;
             maxFps = v.default_max_fps,
             maxParticles = v.default_max_particles,
             retainFrames = v.retain_frames[],
@@ -2440,7 +2503,7 @@ end
         v.cached_telemetry_json = nothing
         v.cached_end_json = nothing
         v.pending_telemetry = nothing
-        _reset_measurement_history_unlocked!(v, meas_cfg)
+        _reset_measurement_history_unlocked!(v, init_payload.measurements)
         push!(v.pending_text_msgs, init_json)
     end
     _wake_broadcaster!(v)
@@ -2468,6 +2531,30 @@ end
 
 # Zero-blocking, zero-allocation hot-path tap called from `_run_collector_task!`
 # (or `_run_write_frame!` when `!GPUAsyncOutput`).
+function _pack_acceleration_typed!(
+    buf::Vector{UInt8},
+    byte_offset::Int,
+    accelerations::AbstractVector,
+    stride::Int,
+    out_n::Int,
+)
+    out_n <= 0 && return nothing
+    GC.@preserve buf begin
+        dst = Ptr{Float32}(pointer(buf, byte_offset))
+        idx = 1
+        @inbounds for out_i in 1:out_n
+            a = accelerations[idx]
+            ax = Float32(a[1])
+            ay = length(a) >= 2 ? Float32(a[2]) : 0.0f0
+            az = length(a) >= 3 ? Float32(a[3]) : 0.0f0
+            amag = sqrt(ax * ax + ay * ay + az * az)
+            unsafe_store!(dst, isfinite(amag) ? amag : 0.0f0, out_i)
+            idx += stride
+        end
+    end
+    return nothing
+end
+
 @noinline function publish_download_frame!(
     v::LiveViewer,
     @nospecialize(dl),
@@ -2509,11 +2596,13 @@ end
     rho_idx = _find_field_idx(fields, :Density)
     typ_idx = _find_field_idx(fields, :Type)
     grp_idx = _find_field_idx(fields, :GroupMarker)
+    acc_idx = _find_field_idx(fields, :Acceleration)
 
-    velocities = vel_idx > 0 ? buffers[vel_idx] : nothing
-    densities  = rho_idx > 0 ? buffers[rho_idx] : nothing
-    types      = typ_idx > 0 ? buffers[typ_idx] : nothing
-    groups     = grp_idx > 0 ? buffers[grp_idx] : nothing
+    velocities    = vel_idx > 0 ? buffers[vel_idx] : nothing
+    densities     = rho_idx > 0 ? buffers[rho_idx] : nothing
+    types         = typ_idx > 0 ? buffers[typ_idx] : nothing
+    groups        = grp_idx > 0 ? buffers[grp_idx] : nothing
+    accelerations = (acc_idx > 0 && length(buffers[acc_idx]) >= total_n) ? buffers[acc_idx] : nothing
 
     max_p = v.effective_max_particles[]
     stride = (max_p > 0 && total_n > max_p) ? cld(total_n, max_p) : 1
@@ -2548,7 +2637,8 @@ end
     end
 
     est_grid_count = grid_cells === nothing ? 0 : min(length(grid_cells), MAX_GRID_CELLS_LIVE)
-    payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + est_grid_count * sizeof(LiveGridCellRecord)
+    acc_bytes = accelerations !== nothing ? out_n * sizeof(Float32) : 0
+    payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + est_grid_count * sizeof(LiveGridCellRecord) + acc_bytes
     slot = v.slots[v.producer_idx]
     buf = _ensure_slot_capacity!(slot, payload_bytes)
 
@@ -2561,15 +2651,20 @@ end
         grid_offset = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + 1
         grid_n = _pack_grid_cells_typed!(buf, grid_offset, grid_cells, v.sim_cell_edge, MAX_GRID_CELLS_LIVE)
     end
-    actual_payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord)
+    if accelerations !== nothing
+        acc_offset = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + 1
+        _pack_acceleration_typed!(buf, acc_offset, accelerations, stride, out_n)
+    end
+    actual_payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + acc_bytes
 
     field_mask = UInt32(0)
-    velocities !== nothing && (field_mask |= FIELD_VELOCITY)
-    densities  !== nothing && (field_mask |= FIELD_DENSITY)
-    types      !== nothing && (field_mask |= FIELD_TYPE)
-    groups     !== nothing && (field_mask |= FIELD_GROUP_MARKER)
-    grid_n > 0             && (field_mask |= FIELD_GRID_CELLS)
+    velocities !== nothing    && (field_mask |= FIELD_VELOCITY)
+    densities  !== nothing    && (field_mask |= FIELD_DENSITY)
+    types      !== nothing    && (field_mask |= FIELD_TYPE)
+    groups     !== nothing    && (field_mask |= FIELD_GROUP_MARKER)
+    grid_n > 0                && (field_mask |= FIELD_GRID_CELLS)
     v.cloned_pressure_boundary && (field_mask |= FIELD_CLONED_WALL_P)
+    accelerations !== nothing && (field_mask |= FIELD_ACCELERATION)
 
     _pack_header!(
         buf, D, frame_index, iteration, out_n, total_n, stride, field_mask,
@@ -2622,10 +2717,11 @@ end
     D = length(eltype(positions))
     total_n = length(positions)
     v.sim_particle_count = total_n
-    velocities = hasproperty(SimParticles, :Velocity) ? SimParticles.Velocity : nothing
-    densities  = hasproperty(SimParticles, :Density) ? SimParticles.Density : nothing
-    types      = hasproperty(SimParticles, :Type) ? SimParticles.Type : nothing
-    groups     = hasproperty(SimParticles, :GroupMarker) ? SimParticles.GroupMarker : nothing
+    velocities    = hasproperty(SimParticles, :Velocity) ? SimParticles.Velocity : nothing
+    densities     = hasproperty(SimParticles, :Density) ? SimParticles.Density : nothing
+    types         = hasproperty(SimParticles, :Type) ? SimParticles.Type : nothing
+    groups        = hasproperty(SimParticles, :GroupMarker) ? SimParticles.GroupMarker : nothing
+    accelerations = (hasproperty(SimParticles, :Acceleration) && length(SimParticles.Acceleration) >= total_n) ? SimParticles.Acceleration : nothing
 
     max_p = v.effective_max_particles[]
     stride = (max_p > 0 && total_n > max_p) ? cld(total_n, max_p) : 1
@@ -2642,7 +2738,8 @@ end
 
     use_grid = grid_cells !== nothing && !isempty(grid_cells) && (force || v.grid_client_count[] > 0)
     est_grid_count = use_grid ? min(length(grid_cells), MAX_GRID_CELLS_LIVE) : 0
-    payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + est_grid_count * sizeof(LiveGridCellRecord)
+    acc_bytes = accelerations !== nothing ? out_n * sizeof(Float32) : 0
+    payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + est_grid_count * sizeof(LiveGridCellRecord) + acc_bytes
     slot = v.slots[v.producer_idx]
     buf = _ensure_slot_capacity!(slot, payload_bytes)
 
@@ -2656,15 +2753,20 @@ end
         grid_offset = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + 1
         grid_n = _pack_grid_cells_typed!(buf, grid_offset, grid_cells, v.sim_cell_edge, MAX_GRID_CELLS_LIVE)
     end
-    actual_payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord)
+    if accelerations !== nothing
+        acc_offset = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + 1
+        _pack_acceleration_typed!(buf, acc_offset, accelerations, stride, out_n)
+    end
+    actual_payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + acc_bytes
 
     field_mask = UInt32(0)
-    velocities !== nothing && (field_mask |= FIELD_VELOCITY)
-    densities  !== nothing && (field_mask |= FIELD_DENSITY)
-    types      !== nothing && (field_mask |= FIELD_TYPE)
-    groups     !== nothing && (field_mask |= FIELD_GROUP_MARKER)
-    grid_n > 0             && (field_mask |= FIELD_GRID_CELLS)
+    velocities !== nothing    && (field_mask |= FIELD_VELOCITY)
+    densities  !== nothing    && (field_mask |= FIELD_DENSITY)
+    types      !== nothing    && (field_mask |= FIELD_TYPE)
+    groups     !== nothing    && (field_mask |= FIELD_GROUP_MARKER)
+    grid_n > 0                && (field_mask |= FIELD_GRID_CELLS)
     v.cloned_pressure_boundary && (field_mask |= FIELD_CLONED_WALL_P)
+    accelerations !== nothing && (field_mask |= FIELD_ACCELERATION)
 
     _pack_header!(
         buf, D, frame_index, iteration, out_n, total_n, stride, field_mask,

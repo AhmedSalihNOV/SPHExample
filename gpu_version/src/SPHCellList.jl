@@ -53,9 +53,10 @@ using ..GPUPairwiseTimesteps: PairSignalPartials, predictor_reset_signal
 using ..GPUConfiguration: effective_configuration, configuration_snapshot, log_effective_configuration
 using ..GPUFloating
 using ..OpenBoundaries
+using ..SimulationRestart: RestartCheckpoint, load_restart_checkpoint, prepare_restart!
 using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_download_frame!, publish_telemetry!,
                           publish_measurement_sample!, end_simulation!, resolve_live_viewer,
-                          wait_if_paused!
+                          wait_if_paused!, build_simulation_metadata_json
 using ..Constraints: RigidBodyDynamics
 using ..SimulationResults: SimulationResult
 
@@ -1794,6 +1795,18 @@ end
     else
         return SimMetaData.SimulationTime
     end
+end
+
+function _initial_output_offset(interval::Real, initial_time::Float64)
+    initial_time <= 0.0 && return 0
+    return floor(Int, initial_time / Float64(interval) + 1e-12)
+end
+
+function _initial_output_offset(times::AbstractVector, initial_time::Float64)
+    initial_time <= 0.0 && return 0
+    tol = 1e-12 * max(1.0, abs(initial_time))
+    idx = findfirst(t -> Float64(t) > initial_time + tol, times)
+    return idx === nothing ? length(times) : idx - 1
 end
 
 @inline maybe_sync(SimMetaData) = (SimMetaData.GPUSyncTimers && CUDA.synchronize(); nothing)
@@ -4451,6 +4464,7 @@ mutable struct _RunSimArgs
     SimMotion::Union{Nothing, PrescribedMotion, MotionSystem}
     ParaviewPressureRange::Any; SimL2Policy::Union{Nothing, L2AccessPolicy}
     SimLiveViewer::Union{Nothing, LiveViewer}
+    SimRestart::Union{Nothing, RestartCheckpoint, AbstractString}
     _RunSimArgs() = new()
 end
 
@@ -4479,6 +4493,7 @@ function run_simulation!(; SimWorkspace = nothing, SimGeometry::AbstractVector,
     ParaviewPressureRange = nothing,
     SimL2Policy::Union{Nothing, L2AccessPolicy} = nothing,
     SimLiveViewer::Union{Nothing, LiveViewer} = nothing,
+    SimRestart::Union{Nothing, RestartCheckpoint, AbstractString} = nothing,
     )
     a = _RunSimArgs()
     a.SimWorkspace = SimWorkspace; a.SimGeometry = SimGeometry; a.SimMetaData = SimMetaData
@@ -4492,7 +4507,7 @@ function run_simulation!(; SimWorkspace = nothing, SimGeometry::AbstractVector,
     a.SimStateSampling = SimStateSampling; a.SimOutputClipTimes = SimOutputClipTimes
     a.SimRotation = SimRotation; a.SimMotion = SimMotion
     a.ParaviewPressureRange = ParaviewPressureRange; a.SimL2Policy = SimL2Policy
-    a.SimLiveViewer = SimLiveViewer
+    a.SimLiveViewer = SimLiveViewer; a.SimRestart = SimRestart
     return _run_simulation_body!(a)
 end
 
@@ -4501,7 +4516,12 @@ end
        SimViscosity, SimDensityDiffusion, SimTimeStepping, ParticleNormalsPath, SimMeasurements,
        SimExternalForces, SimRigidBodyDynamics, SimOpenBoundaries, SimDamping, SimDivergenceCleaning,
        SimDensityObserver, SimStateSampling, SimOutputClipTimes, SimRotation, SimMotion,
-       ParaviewPressureRange, SimL2Policy, SimLiveViewer) = a
+       ParaviewPressureRange, SimL2Policy, SimLiveViewer, SimRestart) = a
+    if SimRestart !== nothing
+        checkpoint = SimRestart isa AbstractString ? load_restart_checkpoint(SimRestart) : SimRestart
+        prepare_restart!(SimParticles, SimMetaData, checkpoint;
+            SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping)
+    end
     SimLiveViewer = resolve_live_viewer(SimLiveViewer)
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     SimGeometry isa Vector{SPHGeometry{Dimensions, FloatType}} ||
@@ -4946,6 +4966,17 @@ end
 
     initial_floating = has_floating ? floating_state(floating) : nothing
     floating_markers = [geom.GroupMarker for geom in SimGeometry if geom.Type == Floating]
+    sim_metadata_json = build_simulation_metadata_json(
+        SimGeometry, SimMetaData, SimConstants, SimKernel, SimParticles,
+        SimViscosity, SimDensityDiffusion, SimTimeStepping;
+        configuration = state.configuration,
+        gpu_buffers = gpu_buffers,
+        damping = damping,
+        paraview_pressure_range = paraview_pressure_range,
+        initial_floating = initial_floating,
+        floating_markers = floating_markers,
+        output_vars = Vector{String}(SimMetaData.OutputVariables),
+    )
     output = SetupVTKOutput(
         SimMetaData, SimParticles, SimKernel, Dimensions;
         measurements = SimMeasurements, fluid_type = Fluid,
@@ -4954,6 +4985,7 @@ end
         floating_state = initial_floating, floating_markers,
         on_measurement_sample = SimLiveViewer === nothing ? nothing :
             (t, mw) -> publish_measurement_sample!(SimLiveViewer, t, mw),
+        simulation_metadata = sim_metadata_json,
     )
 
     # Motion of the floating bodies at every output time, one row per body.
@@ -5106,9 +5138,11 @@ end
     end
 
     # Save initial state, use 1 else this cannot be used to index fid vector
-    SimMetaData.OutputIterationCounter = 1
-    output.save_particles(SimMetaData.OutputIterationCounter; body_state = initial_floating)
-    output.save_grid(SimMetaData.OutputIterationCounter, CartesianIndex{Dimensions}[], SimParticles)
+    output_offset = _initial_output_offset(SimMetaData.OutputTimes, Float64(initial_time))
+    SimMetaData.OutputIterationCounter = 1 + output_offset
+    frame_counter = 1
+    output.save_particles(frame_counter; body_state = initial_floating)
+    output.save_grid(frame_counter, CartesianIndex{Dimensions}[], SimParticles)
 
     free    = Channel{OutputDownload{Dimensions}}(length(staging))
     jobs    = Channel{OutputFrameJob{Dimensions}}(length(staging))
@@ -5227,7 +5261,8 @@ end
             end
 
             SimMetaData.OutputIterationCounter += 1
-            counter = SimMetaData.OutputIterationCounter
+            frame_counter += 1
+            counter = frame_counter
             t_out   = SimMetaData.TotalTime
             grid    = cl.grid
             if diagnostics !== nothing && (counter - 1) % SimMetaData.GPUTimestepDiagnosticsEvery == 0

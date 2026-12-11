@@ -25,9 +25,11 @@ mutable struct VTKHDFSession <: AbstractVTKHDFSession
     point_data_names::Vector{String}
     has_velocity::Bool
     has_density::Bool
+    density_field_name::String
     has_pressure::Bool
     has_type::Bool
     has_group_marker::Bool
+    has_acceleration::Bool
     pressure_only_mode::Bool
     rho0::Float64
     c0::Float64
@@ -93,6 +95,148 @@ function _h5_attr_int(obj, name::String, default::Int = 0)::Int
     raw = HDF5.read_attribute(obj, name)
     val = raw isa AbstractArray ? (isempty(raw) ? default : Int(first(raw))) : Int(raw)
     return val
+end
+
+function _parse_json_ws(s::String, i::Int, n::Int)::Int
+    @inbounds while i <= n
+        c = codeunit(s, i)
+        if c == 0x20 || c == 0x09 || c == 0x0a || c == 0x0d
+            i += 1
+        else
+            break
+        end
+    end
+    return i
+end
+
+function _parse_json_string(s::String, i::Int, n::Int)::Tuple{String, Int}
+    i += 1 # skip opening '"'
+    buf = IOBuffer()
+    @inbounds while i <= n
+        b = codeunit(s, i)
+        if b == 0x22 # '"'
+            return (String(take!(buf)), i + 1)
+        elseif b == 0x5c # '\\'
+            i += 1
+            i <= n || error("Unterminated escape in JSON string")
+            esc = codeunit(s, i)
+            if esc == 0x22; write(buf, UInt8('"')); i += 1
+            elseif esc == 0x5c; write(buf, UInt8('\\')); i += 1
+            elseif esc == 0x2f; write(buf, UInt8('/')); i += 1
+            elseif esc == 0x62; write(buf, UInt8('\b')); i += 1
+            elseif esc == 0x66; write(buf, UInt8('\f')); i += 1
+            elseif esc == 0x6e; write(buf, UInt8('\n')); i += 1
+            elseif esc == 0x72; write(buf, UInt8('\r')); i += 1
+            elseif esc == 0x74; write(buf, UInt8('\t')); i += 1
+            elseif esc == 0x75 && i + 4 <= n # \uXXXX
+                cp = parse(UInt32, s[(i + 1):(i + 4)]; base = 16)
+                write(buf, Char(cp))
+                i += 5
+            else
+                write(buf, esc)
+                i += 1
+            end
+        else
+            write(buf, b)
+            i += 1
+        end
+    end
+    error("Unterminated JSON string")
+end
+
+function _parse_json_value(s::String, i::Int, n::Int)::Tuple{Any, Int}
+    i = _parse_json_ws(s, i, n)
+    i <= n || error("Unexpected end of JSON")
+    b = @inbounds codeunit(s, i)
+    if b == 0x22 # '"'
+        return _parse_json_string(s, i, n)
+    elseif b == 0x7b # '{'
+        d = Dict{String, Any}()
+        i = _parse_json_ws(s, i + 1, n)
+        if i <= n && @inbounds(codeunit(s, i)) == 0x7d
+            return (d, i + 1)
+        end
+        while i <= n
+            i = _parse_json_ws(s, i, n)
+            k, i = _parse_json_string(s, i, n)
+            i = _parse_json_ws(s, i, n)
+            (i <= n && @inbounds(codeunit(s, i)) == 0x3a) || error("Expected ':' in JSON object")
+            v, i = _parse_json_value(s, i + 1, n)
+            d[k] = v
+            i = _parse_json_ws(s, i, n)
+            if i <= n && @inbounds(codeunit(s, i)) == 0x2c # ','
+                i += 1
+            elseif i <= n && @inbounds(codeunit(s, i)) == 0x7d # '}'
+                return (d, i + 1)
+            else
+                error("Expected ',' or '}' in JSON object")
+            end
+        end
+        error("Unterminated JSON object")
+    elseif b == 0x5b # '['
+        arr = Any[]
+        i = _parse_json_ws(s, i + 1, n)
+        if i <= n && @inbounds(codeunit(s, i)) == 0x5d
+            return (arr, i + 1)
+        end
+        while i <= n
+            v, i = _parse_json_value(s, i, n)
+            push!(arr, v)
+            i = _parse_json_ws(s, i, n)
+            if i <= n && @inbounds(codeunit(s, i)) == 0x2c # ','
+                i += 1
+            elseif i <= n && @inbounds(codeunit(s, i)) == 0x5d # ']'
+                return (arr, i + 1)
+            else
+                error("Expected ',' or ']' in JSON array")
+            end
+        end
+        error("Unterminated JSON array")
+    elseif b == 0x74 && i + 3 <= n && s[i:(i + 3)] == "true"
+        return (true, i + 4)
+    elseif b == 0x66 && i + 4 <= n && s[i:(i + 4)] == "false"
+        return (false, i + 5)
+    elseif b == 0x6e && i + 3 <= n && s[i:(i + 3)] == "null"
+        return (nothing, i + 4)
+    else
+        j = i
+        is_float = false
+        @inbounds while j <= n
+            c = codeunit(s, j)
+            if (c >= 0x30 && c <= 0x39) || c == 0x2d || c == 0x2b
+                j += 1
+            elseif c == 0x2e || c == 0x65 || c == 0x45
+                is_float = true
+                j += 1
+            else
+                break
+            end
+        end
+        num_str = s[i:(j - 1)]
+        val = is_float ? parse(Float64, num_str) : parse(Int64, num_str)
+        return (val, j)
+    end
+end
+
+function _parse_json(raw::AbstractString)
+    s = String(raw)
+    n = ncodeunits(s)
+    val, _ = _parse_json_value(s, 1, n)
+    return val
+end
+
+function _read_embedded_sim_metadata(top, pgrp)
+    raw = _h5_attr_string(top, "SPHExampleMetaData", "")
+    if isempty(raw) && pgrp !== top
+        raw = _h5_attr_string(pgrp, "SPHExampleMetaData", "")
+    end
+    isempty(raw) && return nothing
+    try
+        parsed = _parse_json(raw)
+        return parsed isa Dict{String, Any} ? parsed : nothing
+    catch
+        return nothing
+    end
 end
 
 function _h5_point_data_offset(pgrp, name::String, f1::Int, default_off::Int)::Int
@@ -761,10 +905,12 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
 
         point_data_names = haskey(pgrp, "PointData") ? collect(String, keys(pgrp["PointData"])) : String[]
         has_velocity     = "Velocity" in point_data_names
-        has_density      = "Density" in point_data_names
+        density_field_name = ("Density" in point_data_names) ? "Density" : (("Rhop" in point_data_names) ? "Rhop" : "")
+        has_density      = !isempty(density_field_name)
         has_pressure     = "Pressure" in point_data_names
         has_type         = "Type" in point_data_names
         has_group_marker = "GroupMarker" in point_data_names
+        has_acceleration = "Acceleration" in point_data_names
 
         # Read Frame 1 positions (and Type) for dimensionality, bounds, typeCounts & dx
         n1 = Int(point_counts[1])
@@ -851,8 +997,22 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
             ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
         end
 
-        dx = _estimate_dx_from_points(pts1, dimensions)
-        if meas.kernel_info !== nothing
+        embedded_meta = _read_embedded_sim_metadata(top, pgrp)
+        embedded_consts = (embedded_meta !== nothing && get(embedded_meta, "constants", nothing) isa Dict{String, Any}) ?
+            embedded_meta["constants"]::Dict{String, Any} : nothing
+
+        dx = if embedded_consts !== nothing && get(embedded_consts, "dx", nothing) isa Number
+            Float64(embedded_consts["dx"])
+        else
+            _estimate_dx_from_points(pts1, dimensions)
+        end
+        if embedded_consts !== nothing &&
+           get(embedded_consts, "h", nothing) isa Number &&
+           get(embedded_consts, "H", nothing) isa Number
+            kernel_name = string(get(embedded_consts, "kernelType", "WendlandC2"))
+            h = Float64(embedded_consts["h"])
+            H = Float64(embedded_consts["H"])
+        elseif meas.kernel_info !== nothing
             kernel_name = meas.kernel_info.kernel_name
             h = meas.kernel_info.h
             H = meas.kernel_info.H
@@ -865,7 +1025,20 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
         alphaD = _vtkhdf_alphaD(kernel_name, dimensions, h)
         eta2 = (0.01 * h)^2
 
-        eos = _infer_vtkhdf_eos(pgrp, has_density, has_pressure, has_type, point_offsets, point_counts, frame_count)
+        eos = if embedded_consts !== nothing &&
+                 get(embedded_consts, "rho0", nothing) isa Number &&
+                 get(embedded_consts, "c0", nothing) isa Number &&
+                 get(embedded_consts, "gamma", nothing) isa Number
+            (;
+                rho0 = Float64(embedded_consts["rho0"]),
+                c0 = Float64(embedded_consts["c0"]),
+                gamma = Float64(embedded_consts["gamma"]),
+                p_bg = Float64(get(embedded_consts, "backgroundPressure", 0.0)),
+                pressure_only = has_pressure && !has_density,
+            )
+        else
+            _infer_vtkhdf_eos(pgrp, has_density, has_pressure, has_type, point_offsets, point_counts, frame_count)
+        end
         m0 = eos.rho0 * dx^dimensions
 
         type_counts = (;
@@ -876,66 +1049,95 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
             Frozen = n_frozen,
         )
 
-        # Synthesize sim_init matching live viewer contract
+        # Build sim_init: prefer embedded SPHExampleMetaData when present, falling back to inferred metadata
         sim_name = first(splitext(basename(display_name)))
-        sim_init = (;
-            type = "sim_init",
-            source = "vtkhdf",
-            simulationName = sim_name,
-            saveLocation = owned_temp ? "" : dirname(filepath),
-            dimensions = dimensions,
-            floatType = "Float32",
-            positionFloatType = "Float64",
-            hostPositionFloatType = "Float64",
-            initialTime = first(times),
-            simulationTime = last(times),
-            outputSchedule = "$(frame_count) frames",
-            particleCount = n1,
-            constants = (;
-                dx = dx,
-                h = h,
-                H = H,
-                k = k_val,
-                alphaD = alphaD,
-                eta2 = eta2,
-                kernelType = kernel_name,
-                rho0 = eos.rho0,
-                c0 = eos.c0,
-                gamma = eos.gamma,
-                g = 9.81,
-                CFL = 0.2,
-                m0 = m0,
-                deltaPhi = 0.1,
-                backgroundPressure = eos.p_bg,
-            ),
-            models = (;
-                kernel = kernel_name,
-                viscosity = "VTKHDF Replay",
-                densityDiffusion = "VTKHDF Replay",
-                timeStepping = is_temporal ? "Temporal VTKHDF" : "Static VTKHDF",
-                boundaryMode = "VTKHDF",
-                clonedPressureBoundary = false,
-                shiftingMode = "None",
-                kernelOutputMode = "NoKernelOutput",
-                logMode = "NoLog",
-                variableResolution = length(unique(point_counts)) > 1,
-            ),
-            gpuConfig = nothing,
-            gpuInfo = nothing,
-            geometries = Any[],
-            typeCounts = type_counts,
-            initialBounds = (; min = bmin, max = bmax),
-            pressureRange = nothing,
-            outputVariables = point_data_names,
-            hasFloating = flt.frames !== nothing,
-            floatingMarkers = flt.markers,
-            exportGridCells = false,
-            cellEdge = H,
-            periodicity = nothing,
-            dampingZones = damping_zones,
-            measurements = meas.config,
-            viewerConfig = (; maxFps = 60.0, maxParticles = 0),
-        )
+        sim_init = if embedded_meta !== nothing
+            merged = copy(embedded_meta)
+            merged["type"] = "sim_init"
+            merged["source"] = "vtkhdf"
+            if isempty(string(get(merged, "simulationName", "")))
+                merged["simulationName"] = sim_name
+            end
+            merged["saveLocation"] = owned_temp ? "" : dirname(filepath)
+            merged["dimensions"] = dimensions
+            merged["initialTime"] = first(times)
+            merged["simulationTime"] = last(times)
+            merged["particleCount"] = n1
+            merged["typeCounts"] = type_counts
+            merged["initialBounds"] = (; min = bmin, max = bmax)
+            merged["outputVariables"] = point_data_names
+            merged["hasFloating"] = flt.frames !== nothing
+            if !isempty(flt.markers)
+                merged["floatingMarkers"] = flt.markers
+            end
+            if meas.config !== nothing
+                merged["measurements"] = meas.config
+            end
+            if !isempty(damping_zones) && get(merged, "dampingZones", nothing) === nothing
+                merged["dampingZones"] = damping_zones
+            end
+            merged["viewerConfig"] = (; maxFps = 60.0, maxParticles = 0)
+            merged
+        else
+            (;
+                type = "sim_init",
+                source = "vtkhdf",
+                simulationName = sim_name,
+                saveLocation = owned_temp ? "" : dirname(filepath),
+                dimensions = dimensions,
+                floatType = "Float32",
+                positionFloatType = "Float64",
+                hostPositionFloatType = "Float64",
+                initialTime = first(times),
+                simulationTime = last(times),
+                outputSchedule = "$(frame_count) frames",
+                particleCount = n1,
+                constants = (;
+                    dx = dx,
+                    h = h,
+                    H = H,
+                    k = k_val,
+                    alphaD = alphaD,
+                    eta2 = eta2,
+                    kernelType = kernel_name,
+                    rho0 = eos.rho0,
+                    c0 = eos.c0,
+                    gamma = eos.gamma,
+                    g = 9.81,
+                    CFL = 0.2,
+                    m0 = m0,
+                    deltaPhi = 0.1,
+                    backgroundPressure = eos.p_bg,
+                ),
+                models = (;
+                    kernel = kernel_name,
+                    viscosity = "VTKHDF Replay",
+                    densityDiffusion = "VTKHDF Replay",
+                    timeStepping = is_temporal ? "Temporal VTKHDF" : "Static VTKHDF",
+                    boundaryMode = "VTKHDF",
+                    clonedPressureBoundary = false,
+                    shiftingMode = "None",
+                    kernelOutputMode = "NoKernelOutput",
+                    logMode = "NoLog",
+                    variableResolution = length(unique(point_counts)) > 1,
+                ),
+                gpuConfig = nothing,
+                gpuInfo = nothing,
+                geometries = Any[],
+                typeCounts = type_counts,
+                initialBounds = (; min = bmin, max = bmax),
+                pressureRange = nothing,
+                outputVariables = point_data_names,
+                hasFloating = flt.frames !== nothing,
+                floatingMarkers = flt.markers,
+                exportGridCells = false,
+                cellEdge = H,
+                periodicity = nothing,
+                dampingZones = damping_zones,
+                measurements = meas.config,
+                viewerConfig = (; maxFps = 60.0, maxParticles = 0),
+            )
+        end
 
         sid = bytes2hex(sha1(string(time_ns(), ":", rand(UInt64), ":", filepath)))[1:16]
         return VTKHDFSession(
@@ -956,9 +1158,11 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
             point_data_names,
             has_velocity,
             has_density,
+            density_field_name,
             has_pressure,
             has_type,
             has_group_marker,
+            has_acceleration,
             eos.pressure_only,
             eos.rho0,
             eos.c0,
@@ -1011,7 +1215,7 @@ end
 
 function _pack_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particles::Int)::Vector{UInt8}
     f1 = frame0 + 1
-    local pts, vels, dens, pres, types, groups, total_n, sim_time
+    local pts, vels, dens, pres, types, groups, accs, total_n, sim_time
     lock(sess.lock) do
         isopen(sess.file) || error("VTKHDF session has been closed")
         pgrp = sess.file[sess.particle_group_path]
@@ -1020,18 +1224,21 @@ function _pack_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particl
         sim_time = sess.times[f1]
         pts    = _h5_read_points_slice(pgrp, off, total_n)
         vels   = sess.has_velocity ? _h5_read_vec3_slice(pgrp, "Velocity", f1, off, total_n) : nothing
-        dens   = sess.has_density ? _h5_read_1d_slice(pgrp, "Density", f1, off, total_n) : nothing
+        dens   = sess.has_density ? _h5_read_1d_slice(pgrp, sess.density_field_name, f1, off, total_n) : nothing
         pres   = sess.pressure_only_mode ? _h5_read_1d_slice(pgrp, "Pressure", f1, off, total_n) : nothing
         types  = sess.has_type ? _h5_read_1d_slice(pgrp, "Type", f1, off, total_n) : nothing
         groups = sess.has_group_marker ? _h5_read_1d_slice(pgrp, "GroupMarker", f1, off, total_n) : nothing
+        accs   = sess.has_acceleration ? _h5_read_vec3_slice(pgrp, "Acceleration", f1, off, total_n) : nothing
     end
 
     D = sess.dimensions
     n_avail = min(total_n, size(pts, 2))
     stride = (max_particles > 0 && n_avail > max_particles) ? cld(n_avail, max_particles) : 1
     out_n = n_avail == 0 ? 0 : cld(n_avail, stride)
+    has_acc = accs !== nothing && size(accs, 2) >= n_avail
+    acc_bytes = has_acc ? out_n * sizeof(Float32) : 0
 
-    buf = Vector{UInt8}(undef, SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord))
+    buf = Vector{UInt8}(undef, SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + acc_bytes)
 
     min_x = typemax(Float32); min_y = typemax(Float32); min_z = D == 3 ? typemax(Float32) : 0.0f0
     max_x = -typemax(Float32); max_y = -typemax(Float32); max_z = D == 3 ? -typemax(Float32) : 0.0f0
@@ -1117,11 +1324,28 @@ function _pack_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particl
         ((0.0f0, 0.0f0, 0.0f0), (0.0f0, 0.0f0, 0.0f0))
     end
 
+    if has_acc && out_n > 0
+        acc_start = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + 1
+        GC.@preserve buf begin
+            dst_acc = Ptr{Float32}(pointer(buf, acc_start))
+            idx = 1
+            @inbounds for out_i in 1:out_n
+                ax = Float32(accs[1, idx])
+                ay = Float32(accs[2, idx])
+                az = D == 3 ? Float32(accs[3, idx]) : 0.0f0
+                amag = sqrt(ax * ax + ay * ay + az * az)
+                unsafe_store!(dst_acc, isfinite(amag) ? amag : 0.0f0, out_i)
+                idx += stride
+            end
+        end
+    end
+
     field_mask = UInt32(0)
     has_vel && (field_mask |= FIELD_VELOCITY)
     (has_rho || has_pre) && (field_mask |= FIELD_DENSITY)
     has_typ && (field_mask |= FIELD_TYPE)
     has_grp && (field_mask |= FIELD_GROUP_MARKER)
+    has_acc && (field_mask |= FIELD_ACCELERATION)
 
     flags = UInt32(0)
     frame0 == 0 && (flags |= FRAME_FLAG_INITIAL)

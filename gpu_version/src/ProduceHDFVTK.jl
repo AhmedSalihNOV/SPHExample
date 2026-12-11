@@ -203,7 +203,8 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
     end
 
     function SaveVTKHDF(fid_vector, index, filepath, points, variable_names = String[], args...;
-                        damping_geometry = nothing, floating_frame = nothing)
+                        damping_geometry = nothing, floating_frame = nothing,
+                        simulation_metadata::Union{Nothing, String} = nothing)
         @assert length(variable_names) == length(args) "Same number of variable_names as args is necessary"
         io = h5open(filepath, "w")
         collection = nothing
@@ -212,6 +213,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         else
             collection = create_collection_root(io)
             create_block(collection, PARTICLE_BLOCK)
+        end
+        if simulation_metadata !== nothing
+            HDF5.attributes(collection === nothing ? gtop : collection)["SPHExampleMetaData"] = simulation_metadata
         end
 
         HDF5.attrs(gtop)["Version"] = [2, 3]
@@ -2371,6 +2375,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
         floating_markers::Any
         file_handles::Any
         on_measurement_sample::Any
+        simulation_metadata::Union{Nothing, String}
     end
 
     @inline _vtk_particle_filename(s::VTKOutputState, iter) = "$(s.particle_savepath)_$(lpad(iter, 6, "0")).vtkhdf"
@@ -2508,7 +2513,8 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                 end
                 SaveVTKHDF(s.file_handles.particle_files, iteration, _vtk_particle_filename(s, iteration),
                            components!(s.pos_buf, SimParticles.Position), output_vars, output_data...;
-                           damping_geometry = s.damping_geometry, floating_frame)
+                           damping_geometry = s.damping_geometry, floating_frame,
+                           simulation_metadata = s.simulation_metadata)
             elseif s.has_host_pressure || !("Pressure" in output_vars)
                 srcs = Vector{Any}(undef, length(output_vars))
                 for i in eachindex(output_vars)
@@ -2574,7 +2580,8 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                 end
                 SaveVTKHDF(s.file_handles.particle_files, iteration, _vtk_particle_filename(s, iteration),
                            s.pos_buf, output_vars, output_data...;
-                           damping_geometry = s.damping_geometry, floating_frame)
+                           damping_geometry = s.damping_geometry, floating_frame,
+                           simulation_metadata = s.simulation_metadata)
             else
                 _vtk_stage_particle_slot(s, download)
                 push!(fw.times, Float64(time))
@@ -2664,6 +2671,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             @nospecialize(floating_state = nothing),
             @nospecialize(floating_markers = Int[]),
             @nospecialize(on_measurement_sample = nothing),
+            simulation_metadata::Union{Nothing, String} = nothing,
         )
         measurement_plan = if measurements === nothing ||
                               !has_measurements(measurements)
@@ -2786,6 +2794,9 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
                 collection = create_collection_root(OutputVTKHDF)
                 create_block(collection, PARTICLE_BLOCK)
             end
+            if simulation_metadata !== nothing
+                HDF5.attributes(collection === nothing ? root : collection)["SPHExampleMetaData"] = simulation_metadata
+            end
 
             # Match small batches to a chunk. Large batches span chunks of
             # at most 1 MiB per dataset, including Float64 point positions.
@@ -2841,7 +2852,7 @@ export SaveVTKHDF, GenerateGeometryStructure, GenerateStepStructure,
             composite_output, has_host_pressure, has_floating, boundary_mode, c₀, ρ₀, p_bg,
             particle_savepath, grid_savepath, pos_buf, vec_bufs, type_buf, press_buf,
             frame_writer, grid_writer, measurement_writer, damping_writer, damping_geometry,
-            floating_root, floating_markers, file_handles, on_measurement_sample,
+            floating_root, floating_markers, file_handles, on_measurement_sample, simulation_metadata,
         )
 
         # Return interface functions and handles

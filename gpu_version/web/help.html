@@ -74,7 +74,7 @@
       margin: 10px 0;
       font-family: var(--font-mono);
       font-size: 12.5px;
-      line-height: 1.5;
+      line-height: 1.55;
       color: #d8e6f8;
     }
 
@@ -84,6 +84,55 @@
       padding: 0;
       color: inherit;
     }
+
+    .code-block {
+      background: var(--bg-input);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      margin: 12px 0;
+      overflow: hidden;
+    }
+
+    .code-block-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      background: #121b2c;
+      border-bottom: 1px solid var(--border-soft);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .code-copy-btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--text-muted);
+      border-radius: 4px;
+      padding: 2px 8px;
+      font-size: 11px;
+      font-family: var(--font-sans);
+      cursor: pointer;
+    }
+
+    .code-copy-btn:hover {
+      color: var(--text);
+      border-color: var(--accent);
+    }
+
+    .code-block pre {
+      margin: 0;
+      border: none;
+      border-radius: 0;
+      padding: 12px 14px;
+    }
+
+    .hl-kw { color: #c084fc; font-weight: 500; }
+    .hl-mod { color: #38bdf8; }
+    .hl-fn { color: #60a5fa; }
+    .hl-cm { color: #64748b; font-style: italic; }
+    .hl-op { color: #94a3b8; }
 
     /* Top Bar */
     .topbar {
@@ -474,14 +523,20 @@
           <strong>WebGPU</strong>. It also hosts the <strong>Case Builder GUI</strong> (<code>/builder.html</code>)
           and an offline <strong>.vtkhdf</strong> result player.
         </p>
-        <pre><code>using SPHExampleGPU
+        <div class="code-block">
+          <div class="code-block-header">
+            <span>julia</span>
+            <button type="button" class="code-copy-btn" data-copy-target="gettingStartedCode">Copy</button>
+          </div>
+          <pre><code id="gettingStartedCode"><span class="hl-kw">using</span> <span class="hl-mod">SPHExampleGPU</span>
 
-# Launch LiveViewer alongside a simulation
-viewer = LiveViewer()
-# Pass viewer to your simulation / RunSimulation(..., live_viewer = viewer)
+<span class="hl-cm"># Launch LiveViewer alongside a simulation</span>
+viewer <span class="hl-op">=</span> <span class="hl-fn">LiveViewer</span>()
+<span class="hl-cm"># Pass viewer to your simulation: RunSimulation(..., live_viewer = viewer)</span>
 
-# Or open the interactive Case Builder directly
-open_case_builder()</code></pre>
+<span class="hl-cm"># Or open the interactive Case Builder directly</span>
+<span class="hl-fn">launch_case_builder</span>()</code></pre>
+        </div>
         <ul>
           <li><strong>Browser requirement:</strong> A WebGPU-capable browser (Chromium / Edge / Chrome with hardware acceleration enabled).</li>
           <li><strong>Navigation:</strong> Switch freely between <a href="/">Live Viewer</a>, <a href="/builder.html">Case Builder</a>, and this Help page from the top bar.</li>
@@ -699,6 +754,21 @@ open_case_builder()</code></pre>
         input.value = "";
         applyFilter();
         input.focus();
+      });
+
+      document.querySelectorAll(".code-copy-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const target = document.getElementById(btn.dataset.copyTarget);
+          if (!target) return;
+          try {
+            await navigator.clipboard.writeText(target.textContent);
+            const prev = btn.textContent;
+            btn.textContent = "Copied!";
+            setTimeout(() => { btn.textContent = prev; }, 1400);
+          } catch (_) {
+            btn.textContent = "Select & Copy";
+          }
+        });
       });
     })();
   </script>

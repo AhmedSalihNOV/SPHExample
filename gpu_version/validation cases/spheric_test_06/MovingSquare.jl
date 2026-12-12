@@ -210,19 +210,33 @@ let
                         gp = pos[i] + off
                         n_hat = off / off_n
                         gix, giy = cell(gp)
-                        vnum = zero(SVector{2, Float64}); wden = 0.0
+                        # 1st-order MLS ghost velocity matching UpdatedMDBC.updated_ghost_velocity (Shepard fallback)
+                        A = zero(SVector(0.0, 0.0, 0.0) * SVector(0.0, 0.0, 0.0)')
+                        b1 = zero(SVector{2, Float64})
+                        b2 = zero(SVector{2, Float64})
+                        b3 = zero(SVector{2, Float64})
                         for cy in giy-1:giy+1, cx in gix-1:gix+1
                             nbs = get(fluid_cells, (cx, cy), nothing)
                             nbs === nothing && continue
                             for j in nbs
-                                d2g = sum(abs2, gp - pos[j])
+                                xij = gp - pos[j]
+                                d2g = sum(abs2, xij)
                                 0 < d2g < k64.H² || continue
-                                wg = Wᵢⱼ(k64, sqrt(d2g) * k64.h⁻¹) * (c64.m₀ / rho[j])
-                                vnum += wg * vel[j]; wden += wg
+                                q = sqrt(d2g) * k64.h⁻¹
+                                Vj = c64.m₀ / rho[j]
+                                wg = Wᵢⱼ(k64, q) * Vj
+                                gW = ∇Wᵢⱼ(k64, q, xij) * Vj
+                                xji = -xij
+                                A += SVector(wg, gW[1], gW[2]) * SVector(1.0, xji[1], xji[2])'
+                                b1 += wg * vel[j]
+                                b2 += gW[1] * vel[j]
+                                b3 += gW[2] * vel[j]
                             end
                         end
-                        if wden > 0.0
-                            dv_rel = (vnum / wden) - vel[i]
+                        if A[1, 1] > 0.0
+                            b_vel = SVector(SVector(b1[1], b2[1], b3[1]), SVector(b1[2], b2[2], b3[2]))
+                            vg = SPHExampleGPU.GPUKernels.updated_ghost_velocity(A, b_vel, dx)
+                            dv_rel = vg - vel[i]
                             dv_t = dv_rel - (dv_rel[1] * n_hat[1] + dv_rel[2] * n_hat[2]) * n_hat
                             v_visc_i = vel[i] - dv_t
                         end

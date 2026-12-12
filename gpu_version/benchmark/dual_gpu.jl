@@ -57,6 +57,9 @@ function _bench_run(dx::Float64, simtime::Float64, sim_dual)
         ExportGridCells = false,
         OpenLogFile = false,
         GPURadialInteractions = true,
+        GPUFusePredictor = true,
+        GPUFuseCorrector = true,
+        GPUUseGraph = true,
         GPUCellSubdivision = 2,
         GPUXCellSubdivision = 4,
         GPUSphericalRowClip = true,
@@ -143,8 +146,14 @@ function main()
             med_s, last_single.performance.steps, 1e3 * med_s / max(1, last_single.performance.steps))
         @printf("  Dual-GPU   median loop: %8.3f s (%d steps, %.3f ms/step) | speedup = %.2fx\n",
             med_d, last_dual.performance.steps, 1e3 * med_d / max(1, last_dual.performance.steps), speedup)
-        @printf("  Mode=%s | owned=%s | halo=%s | migrated=%d | rebalances=%d\n",
-            string(dg.transfer_mode), string(dg.final_owned_counts), string(dg.final_halo_counts),
+        @printf("  Mode=%s | fuse=(P:%s,C:%s) graph=%s (batches=%d, readbacks=%d) | owned=%s | halo=%s | migrated=%d | rebalances=%d\n",
+            string(dg.transfer_mode),
+            string(last_dual.configuration.effective.fuse_predictor),
+            string(last_dual.configuration.effective.fuse_corrector),
+            string(last_dual.configuration.effective.use_graph),
+            last_dual.configuration.execution.graph_batches,
+            last_dual.diagnostics.step_state_readbacks,
+            string(dg.final_owned_counts), string(dg.final_halo_counts),
             dg.total_migrated_particles, dg.rebalances)
         @printf("  Halo traffic=%.2f MiB (%d exchanges) | VRAM/GPU=(%.1f, %.1f) MiB | Host staging=%.2f MiB\n",
             dg.total_halo_bytes / 1024^2, dg.halo_exchanges,

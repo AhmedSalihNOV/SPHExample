@@ -367,6 +367,78 @@ end
         end
     end
 
+    @testset "Fusion (GPUFusePredictor + GPUFuseCorrector) & CUDA Graphs (zero-sync K-step batches)" begin
+        # 2D StillWedge DBC: full fusion + CUDA graph replay (both same_device and host_staged)
+        res_s, p_s, _ = _dual_run_case(still_wedge_dbc, Float32;
+            simtime = 0.02, output_each = 0.02,
+            GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+            GPUUseGraph = true, GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true)
+        res_g1, p_g1, _ = _dual_run_case(still_wedge_dbc, Float32;
+            simtime = 0.02, output_each = 0.02,
+            GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+            GPUUseGraph = true, GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true,
+            sim_dual = DualGPUConfig(devices = (0, 0), split_axis = :x, cut = 1.1, transfer_mode = :auto))
+        res_g2, p_g2, _ = _dual_run_case(still_wedge_dbc, Float32;
+            simtime = 0.02, output_each = 0.02,
+            GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+            GPUUseGraph = true, GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true,
+            sim_dual = DualGPUConfig(devices = (0, 0), split_axis = :x, cut = 1.1, transfer_mode = :host_staged))
+
+        @test res_g1.configuration.effective.fuse_predictor == true
+        @test res_g1.configuration.effective.fuse_corrector == true
+        @test res_g1.configuration.effective.use_graph == true
+        @test res_g1.configuration.execution.graph_batches > 0
+        @test res_g1.configuration.execution.graph_capture_failures == 0
+        @test res_g1.diagnostics.captured_graphs > 0
+        @test res_g1.diagnostics.step_state_readbacks < res_g1.performance.steps ÷ 5
+        @test res_g2.configuration.execution.graph_batches > 0
+        @test res_g2.configuration.execution.graph_capture_failures == 0
+        @test p_s.ID == p_g1.ID
+        @test res_s.performance.steps == res_g1.performance.steps
+        @test maximum(norm.(p_s.Position .- p_g1.Position)) < 5f-5
+        @test maximum(abs.(p_s.Density .- p_g1.Density)) < 5f-2
+        @test p_g1.Position == p_g2.Position
+        @test p_g1.Velocity == p_g2.Velocity
+        @test p_g1.Density == p_g2.Density
+
+        # UpdatedMDBC + SimpleMDBC with full fusion + CUDA Graphs
+        for BMode in (SimpleMDBC, UpdatedMDBC)
+            builder = _still_wedge_with_mode(BMode)
+            r1, pm1, _ = _dual_run_case(builder, Float32; simtime = 0.03, output_each = 0.03,
+                GPUFusePredictor = true, GPUFuseCorrector = true, GPUUseGraph = true)
+            r2, pm2, _ = _dual_run_case(builder, Float32; simtime = 0.03, output_each = 0.03,
+                GPUFusePredictor = true, GPUFuseCorrector = true, GPUUseGraph = true,
+                sim_dual = DualGPUConfig(devices = (0, 0), split_axis = :x, cut = 1.1))
+            @test r2.configuration.effective.fuse_predictor == true
+            @test r2.configuration.effective.fuse_corrector == true
+            @test r2.configuration.effective.use_graph == true
+            @test r2.configuration.execution.graph_batches > 0
+            @test r2.configuration.execution.graph_capture_failures == 0
+            @test pm1.ID == pm2.ID
+            @test maximum(norm.(pm1.Position .- pm2.Position)) < 5f-5
+            @test maximum(abs.(pm1.Density .- pm2.Density)) < 5f-2
+        end
+
+        # 3D DamBreak + SingleNeighbor with fused corrector + CUDA Graphs
+        r3_s, p3_s, _ = _dual_run_case(dambreak_3d, Float32; simtime = 0.02, output_each = 0.02,
+            time_stepping = SingleNeighborTimeStepping(),
+            GPURadialInteractions = true, GPUFuseCorrector = true, GPUUseGraph = true,
+            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true, GPUPackVelRho = true)
+        r3_d, p3_d, _ = _dual_run_case(dambreak_3d, Float32; simtime = 0.02, output_each = 0.02,
+            time_stepping = SingleNeighborTimeStepping(),
+            GPURadialInteractions = true, GPUFuseCorrector = true, GPUUseGraph = true,
+            GPUCellSubdivision = 2, GPUXCellSubdivision = 4, GPUSphericalRowClip = true, GPUPackVelRho = true,
+            sim_dual = DualGPUConfig(devices = (0, 0), transfer_mode = :host_staged))
+        @test r3_d.configuration.effective.fuse_corrector == true
+        @test r3_d.configuration.effective.use_graph == true
+        @test r3_d.configuration.execution.graph_batches > 0
+        @test r3_d.configuration.execution.graph_capture_failures == 0
+        @test r3_d.diagnostics.step_state_readbacks < r3_d.performance.steps ÷ 5
+        @test p3_s.ID == p3_d.ID
+        @test maximum(norm.(p3_s.Position .- p3_d.Position)) < 5f-5
+        @test maximum(abs.(p3_s.Density .- p3_d.Density)) < 1f-1
+    end
+
     if length(CUDA.devices()) >= 2
         @testset "Real Dual-GPU hardware (devices = (0, 1))" begin
             link_hw = benchmark_dual_gpu_link(; devices = (0, 1), bytes = 4 * 1024^2, rounds = 3)
@@ -376,16 +448,23 @@ end
 
             res1, p1, _ = _dual_run_case(dambreak_3d, Float32;
                 simtime = 0.02, output_each = 0.02,
-                GPURadialInteractions = true, GPUCellSubdivision = 2, GPUXCellSubdivision = 4,
+                GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+                GPUUseGraph = true, GPUCellSubdivision = 2, GPUXCellSubdivision = 4,
                 GPUSphericalRowClip = true, GPUPackVelRho = true)
             for tmode in (:auto, :host_staged)
                 res2, p2, _ = _dual_run_case(dambreak_3d, Float32;
                     simtime = 0.02, output_each = 0.02,
-                    GPURadialInteractions = true, GPUCellSubdivision = 2, GPUXCellSubdivision = 4,
+                    GPURadialInteractions = true, GPUFusePredictor = true, GPUFuseCorrector = true,
+                    GPUUseGraph = true, GPUCellSubdivision = 2, GPUXCellSubdivision = 4,
                     GPUSphericalRowClip = true, GPUPackVelRho = true,
                     sim_dual = DualGPUConfig(devices = nothing, transfer_mode = tmode))
                 @test res2.diagnostics.dual_gpu.devices == (0, 1)
                 @test !res2.diagnostics.dual_gpu.same_device
+                @test res2.configuration.effective.fuse_predictor == true
+                @test res2.configuration.effective.fuse_corrector == true
+                @test res2.configuration.effective.use_graph == true
+                @test res2.configuration.execution.graph_batches > 0
+                @test res2.configuration.execution.graph_capture_failures == 0
                 @test p1.ID == p2.ID
                 @test maximum(norm.(p1.Position .- p2.Position)) < 5f-5
                 @test maximum(abs.(p1.Density .- p2.Density)) < 1f-1

@@ -3793,13 +3793,14 @@ end
         if vr_out !== get(predictor_output, :vel_rho, nothing) || vr_src !== get(predictor_output, :source_vel_rho, nothing)
             predictor_output = merge(predictor_output, (; vel_rho = vr_out, source_vel_rho = vr_src))
         end
+        expected_out_n = inplace_targets isa Val{true} ? length(Position) : n
         inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho, shift_velocity)
         for output in (predictor_output.position, predictor_output.velocity, predictor_output.density,
                        predictor_output.pos_cells, predictor_output.inverse_density, predictor_output.pressure,
                        get(predictor_output, :vel_rho, nothing),
                        get(predictor_output, :shift_velocity_out, nothing))
             output === nothing && continue
-            length(output) == n || throw(DimensionMismatch("Fused predictor destinations must cover every target"))
+            length(output) == expected_out_n || throw(DimensionMismatch("Fused predictor destinations must cover every target"))
             any(input -> input !== nothing && Base.mightalias(input, output), inputs) &&
                 throw(ArgumentError("Fused predictor destinations must not alias gather inputs"))
         end
@@ -3812,16 +3813,24 @@ end
         periodicity === nothing &&
             include_gravity isa Val{false} && (FlagShift isa Val{false} || is_consistent_shifting(FlagShift)) && cleaning === nothing ||
             throw(ArgumentError("Fused corrector requires nonperiodic or periodic-image targets without classic/planar shifting, cleaning, or included gravity"))
+        expected_out_n = inplace_targets isa Val{true} ? length(Position) : n
         inputs = (Position, Velocity, Density, pos_cells, inverse_density, pressure, vel_rho, shift_velocity)
         for output in (corrector_output.position, corrector_output.velocity, corrector_output.density,
                        corrector_output.pos_cells, corrector_output.next_inverse_density, corrector_output.next_pressure,
                        corrector_output.vel_rho, get(corrector_output, :shift_velocity_out, nothing))
             output === nothing && continue
-            length(output) == n || throw(DimensionMismatch("Fused corrector destinations must cover every target"))
+            length(output) == expected_out_n || throw(DimensionMismatch("Fused corrector destinations must cover every target"))
             any(input -> input !== nothing && Base.mightalias(input, output), inputs) &&
                 throw(ArgumentError("Fused corrector destinations must not alias gather inputs"))
         end
-        corr_blocks = wall_cell_start === nothing ? cld(n * K, threads) : (cld(n * K, threads) + 1)
+        corr_blocks = if wall_cell_start === nothing
+            cld(n * K, threads)
+        elseif inplace_targets isa Val{true}
+            (target_indices === nothing ? 0 : cld(length(target_indices) * K, threads)) +
+            (wall_target_indices === nothing ? 0 : cld(length(wall_target_indices) * K, threads))
+        else
+            cld(n * K, threads) + 1
+        end
         (threads % 32 == 0 && threads <= REDUCE_THREADS) ||
             throw(ArgumentError("Fused corrector requires a whole-warp thread block size <= $REDUCE_THREADS, got $threads"))
         length(corrector_output.partials) >= corr_blocks ||
@@ -4017,16 +4026,22 @@ end
         end
 
         if skip_wall_targets && corrector_output !== nothing
-            wall_copy_blocks = max(1, cld(nw_launch, ELEMENTWISE_THREADS))
-            @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_corrector_kernel!(
-                corrector_output, n_fluid_dev, step, SimConstants, boundary_mode,
-                Int32(n), Int32(fluid_blocks), frozen_particles)
+            if nw_launch > 0 || length(corrector_output.partials) > fluid_blocks
+                wall_copy_blocks = max(1, cld(max(nw_launch, length(corrector_output.partials) - fluid_blocks), ELEMENTWISE_THREADS))
+                @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_corrector_kernel!(
+                    corrector_output, n_fluid_dev, step, SimConstants, boundary_mode,
+                    Int32(n), Int32(fluid_blocks), frozen_particles,
+                    inplace_targets isa Val{true} ? wall_target_indices : nothing)
+            end
         elseif skip_wall_targets && predictor_output !== nothing &&
                 !(predictor_output.reuse_predictors isa Val{true} && predictor_output.pos_cells === nothing && frozen_particles isa Val{false})
-            wall_copy_blocks = max(1, cld(nw_launch, ELEMENTWISE_THREADS))
-            @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_predictor_kernel!(
-                predictor_output, n_fluid_dev, step, SimConstants, boundary_mode,
-                Int32(n), frozen_particles)
+            if nw_launch > 0
+                wall_copy_blocks = max(1, cld(nw_launch, ELEMENTWISE_THREADS))
+                @cuda threads=ELEMENTWISE_THREADS blocks=wall_copy_blocks copy_cloned_wall_predictor_kernel!(
+                    predictor_output, n_fluid_dev, step, SimConstants, boundary_mode,
+                    Int32(n), frozen_particles,
+                    inplace_targets isa Val{true} ? wall_target_indices : nothing)
+            end
         elseif run_walls
             s1 = CUDA.stream()
             l2_win === nothing || set_stream_access_policy!(s1, l2_win)
@@ -5199,12 +5214,19 @@ end
 # and no Frozen particles, Fixed predictors are already initialized on rebuild and
 # `07 Updated mDBC corrector` overwrites every wall density before the corrector gather.)
 function copy_cloned_wall_predictor_kernel!(out, n_fluid_dev, step, SimConstants, boundary_mode,
-                                            n::Int32, ::Val{FrozenParticles}) where {FrozenParticles}
+                                            n::Int32, ::Val{FrozenParticles},
+                                            wall_targets = nothing) where {FrozenParticles}
     step_active(step) || return nothing
-    n_cur = step_particle_count(step, n)
-    nf = @inbounds n_fluid_dev[1]
-    i = nf + thread_index()
-    i > n_cur && return nothing
+    t = thread_index()
+    if wall_targets !== nothing
+        t > Int32(length(wall_targets)) && return nothing
+        i = @inbounds wall_targets[t]
+    else
+        n_cur = step_particle_count(step, n)
+        nf = @inbounds n_fluid_dev[1]
+        i = nf + t
+        i > n_cur && return nothing
+    end
     T = eltype(out.source_density)
     (; ρ₀, c₀, BackgroundPressure) = SimConstants
     ρ₀⁻¹ = inv(ρ₀)
@@ -5513,7 +5535,8 @@ end
 # wall densities to the accepted state (matching `final_step_kernel!`) and
 # zeroes unused trailing slots of `out.partials`.
 function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants, boundary_mode,
-                                            n::Int32, fluid_blocks::Int32, ::Val{FrozenParticles}) where {FrozenParticles}
+                                            n::Int32, fluid_blocks::Int32, ::Val{FrozenParticles},
+                                            wall_targets = nothing) where {FrozenParticles}
     step_active(step) || return nothing
     t = thread_index()
     T = eltype(out.density)
@@ -5524,10 +5547,15 @@ function copy_cloned_wall_corrector_kernel!(out, n_fluid_dev, step, SimConstants
         @inbounds out.partials[s_idx] = zero(SVector{4, T})
         s_idx += stride
     end
-    n_cur = step_particle_count(step, n)
-    nf = @inbounds n_fluid_dev[1]
-    i = nf + t
-    i > n_cur && return nothing
+    if wall_targets !== nothing
+        t > Int32(length(wall_targets)) && return nothing
+        i = @inbounds wall_targets[t]
+    else
+        n_cur = step_particle_count(step, n)
+        nf = @inbounds n_fluid_dev[1]
+        i = nf + t
+        i > n_cur && return nothing
+    end
     canonical_dst = is_canonical_vel_rho(out.vel_rho, out.velocity, out.density)
     @inbounds begin
         type = out.types[i]

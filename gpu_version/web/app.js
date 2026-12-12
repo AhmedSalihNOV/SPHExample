@@ -17,6 +17,9 @@ const SPHV_HEADER_BYTES = 96;
 const PARTICLE_STRIDE = 32;
 const GRID_CELL_STRIDE = 16;
 const UNIFORM_BYTES = 336;
+const FIELD_CLONED_WALL_P = 32;
+const FIELD_ACCELERATION = 64;
+const FIELD_DIRECT_PRESSURE = 128;
 const MAX_RING_BYTES = 160 * 1024 * 1024; // Cap browser frame ring buffer to 160 MiB
 const MAX_RING_FRAMES = 90;
 
@@ -449,19 +452,24 @@ class WebGPURenderer {
     this.uniformU32B = new Uint32Array(this.uniformDataB);
 
     this.particleBuffer = null;
+    this.particleAccBuffer = null;
+    this.particlePressureBuffer = null;
     this.particleCapacity = 0;
     this.particleCount = 0;
 
     // Optional GPU-resident frame cache (GPUBuffer per frame, bounded by gpuCacheMaxBytes)
     this.gpuCacheEnabled = false;
     this.gpuCacheMaxBytes = 128 * 1024 * 1024;
-    this.gpuFrameCache = new Map(); // frameIndex -> { buffer, bindGroup, bytes, particleCount }
+    this.gpuFrameCache = new Map(); // frameIndex -> { buffer, accBuffer, pressureBuffer, bindGroup, bytes, particleCount }
     this.gpuCacheBytes = 0;
     this.activeParticleBindGroup = null;
 
     this.particleBufferB = null;
+    this.particleAccBufferB = null;
+    this.particlePressureBufferB = null;
     this.particleCapacityB = 0;
     this.particleCountB = 0;
+    this.dummyFloatBuffer = null;
 
     this.gridCellBuffer = null;
     this.gridCellCapacity = 0;
@@ -583,12 +591,17 @@ class WebGPURenderer {
       size: UNIFORM_BYTES,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
+    this.dummyFloatBuffer = device.createBuffer({
+      size: 16,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
 
     this.particleBGL = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT | GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
         { binding: 1, visibility: GPUShaderStage.VERTEX | GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
         { binding: 3, visibility: GPUShaderStage.VERTEX | GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
+        { binding: 4, visibility: GPUShaderStage.VERTEX | GPUShaderStage.COMPUTE, buffer: { type: "read-only-storage" } },
       ],
     });
     this.cullBGL = device.createBindGroupLayout({
@@ -861,15 +874,20 @@ class WebGPURenderer {
 
   _ensureParticleCapacity(count) {
     const needed = Math.max(count, 64);
-    if (this.particleBuffer && this.particleAccBuffer && this.particleCapacity >= needed) return;
+    if (this.particleBuffer && this.particleAccBuffer && this.particlePressureBuffer && this.particleCapacity >= needed) return;
     const cap = Math.max(needed, Math.ceil(this.particleCapacity * 1.5));
     if (this.particleBuffer) this.particleBuffer.destroy();
     if (this.particleAccBuffer) this.particleAccBuffer.destroy();
+    if (this.particlePressureBuffer) this.particlePressureBuffer.destroy();
     this.particleBuffer = this.device.createBuffer({
       size: cap * PARTICLE_STRIDE,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.particleAccBuffer = this.device.createBuffer({
+      size: cap * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.particlePressureBuffer = this.device.createBuffer({
       size: cap * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
@@ -880,6 +898,7 @@ class WebGPURenderer {
         { binding: 0, resource: { buffer: this.uniformBuffer } },
         { binding: 1, resource: { buffer: this.particleBuffer } },
         { binding: 3, resource: { buffer: this.particleAccBuffer } },
+        { binding: 4, resource: { buffer: this.particlePressureBuffer } },
       ],
     });
   }
@@ -941,6 +960,8 @@ class WebGPURenderer {
   clearGpuFrameCache() {
     for (const entry of this.gpuFrameCache.values()) {
       try { entry.buffer.destroy(); } catch {}
+      if (entry.accBuffer) { try { entry.accBuffer.destroy(); } catch {} }
+      if (entry.pressureBuffer) { try { entry.pressureBuffer.destroy(); } catch {} }
     }
     this.gpuFrameCache.clear();
     this.gpuCacheBytes = 0;
@@ -959,6 +980,8 @@ class WebGPURenderer {
   clearVtkGpuFrames() {
     for (const entry of this.vtkGpuFrames.values()) {
       try { entry.buffer.destroy(); } catch {}
+      if (entry.accBuffer) { try { entry.accBuffer.destroy(); } catch {} }
+      if (entry.pressureBuffer) { try { entry.pressureBuffer.destroy(); } catch {} }
     }
     this.vtkGpuFrames.clear();
     this.vtkGpuBytes = 0;
@@ -975,32 +998,68 @@ class WebGPURenderer {
 
   preloadVtkFrame(frameIdx, frame) {
     if (!this.ready || !frame || !frame.buffer) return false;
-    const bytes = frame.particleCount * PARTICLE_STRIDE;
+    const n = frame.particleCount;
+    const bytes = n * PARTICLE_STRIDE;
     if (bytes <= 0) return true;
+    const gridBytes = (frame.gridCellCount || 0) * GRID_CELL_STRIDE;
+    const hasAcc = (frame.fieldMask & FIELD_ACCELERATION) !== 0;
+    const hasPrs = (frame.fieldMask & FIELD_DIRECT_PRESSURE) !== 0;
+    const accOffset = SPHV_HEADER_BYTES + bytes + gridBytes;
+    const accBytes = (hasAcc && accOffset + n * 4 <= frame.buffer.byteLength) ? n * 4 : 0;
+    const prsOffset = accOffset + (hasAcc ? n * 4 : 0);
+    const prsBytes = (hasPrs && prsOffset + n * 4 <= frame.buffer.byteLength) ? n * 4 : 0;
+    const totalBytes = bytes + accBytes + prsBytes;
+
     const existing = this.vtkGpuFrames.get(frameIdx);
     if (existing) {
-      if (existing.particleCount === frame.particleCount) return true;
+      if (existing.particleCount === n && existing.bytes === totalBytes) return true;
       try { existing.buffer.destroy(); } catch {}
+      if (existing.accBuffer) { try { existing.accBuffer.destroy(); } catch {} }
+      if (existing.pressureBuffer) { try { existing.pressureBuffer.destroy(); } catch {} }
       this.vtkGpuBytes -= existing.bytes;
       this.vtkGpuFrames.delete(frameIdx);
     }
-    if ((this.vtkGpuBytes + bytes) > this.vtkGpuMaxBytes) return false;
+    if ((this.vtkGpuBytes + totalBytes) > this.vtkGpuMaxBytes) return false;
     try {
       const buf = this.device.createBuffer({
         size: bytes,
         usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
       });
       this.device.queue.writeBuffer(buf, 0, frame.buffer, SPHV_HEADER_BYTES, bytes);
+      let accBuf = null;
+      if (accBytes > 0) {
+        accBuf = this.device.createBuffer({
+          size: accBytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(accBuf, 0, frame.buffer, accOffset, accBytes);
+      }
+      let prsBuf = null;
+      if (prsBytes > 0) {
+        prsBuf = this.device.createBuffer({
+          size: prsBytes,
+          usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+        });
+        this.device.queue.writeBuffer(prsBuf, 0, frame.buffer, prsOffset, prsBytes);
+      }
       const bg = this.device.createBindGroup({
         layout: this.particleBGL,
         entries: [
           { binding: 0, resource: { buffer: this.uniformBuffer } },
           { binding: 1, resource: { buffer: buf } },
-          { binding: 3, resource: { buffer: this.particleAccBuffer } },
+          { binding: 3, resource: { buffer: accBuf || this.dummyFloatBuffer } },
+          { binding: 4, resource: { buffer: prsBuf || this.dummyFloatBuffer } },
         ],
       });
-      this.vtkGpuFrames.set(frameIdx, { buffer: buf, bindGroup: bg, bytes, particleCount: frame.particleCount });
-      this.vtkGpuBytes += bytes;
+      this.vtkGpuFrames.set(frameIdx, {
+        buffer: buf,
+        accBuffer: accBuf,
+        pressureBuffer: prsBuf,
+        bindGroup: bg,
+        bytes: totalBytes,
+        particleCount: n,
+      });
+      this.vtkGpuBytes += totalBytes;
       return true;
     } catch {
       return false;
@@ -1022,67 +1081,111 @@ class WebGPURenderer {
       return;
     }
     if (!frame.buffer) return;
-    this.particleCount = frame.particleCount;
+    const n = frame.particleCount;
+    const particleBytes = n * PARTICLE_STRIDE;
+    const gridCount = frame.gridCellCount || 0;
+    const gridOffset = SPHV_HEADER_BYTES + particleBytes;
+    const hasAcc = (frame.fieldMask & FIELD_ACCELERATION) !== 0;
+    const hasPrs = (frame.fieldMask & FIELD_DIRECT_PRESSURE) !== 0;
+    const accOffset = gridOffset + gridCount * GRID_CELL_STRIDE;
+    const accBytes = (hasAcc && n > 0 && accOffset + n * 4 <= frame.buffer.byteLength) ? n * 4 : 0;
+    const prsOffset = accOffset + (hasAcc ? n * 4 : 0);
+    const prsBytes = (hasPrs && n > 0 && prsOffset + n * 4 <= frame.buffer.byteLength) ? n * 4 : 0;
+
+    this.particleCount = n;
     let usedGpuCache = false;
-    if (this.gpuCacheEnabled && frame.particleCount > 0 && Number.isInteger(frame.frameIndex)) {
+    if (this.gpuCacheEnabled && n > 0 && Number.isInteger(frame.frameIndex)) {
       const key = frame.frameIndex;
-      const bytes = frame.particleCount * PARTICLE_STRIDE;
+      const totalBytes = particleBytes + accBytes + prsBytes;
       const existing = this.gpuFrameCache.get(key);
-      if (existing && existing.particleCount === frame.particleCount) {
+      if (existing && existing.particleCount === n && existing.bytes === totalBytes) {
         // Refresh LRU order and bind directly — zero CPU->GPU upload!
         this.gpuFrameCache.delete(key);
         this.gpuFrameCache.set(key, existing);
         this.activeParticleBindGroup = existing.bindGroup;
         usedGpuCache = true;
-      } else if (bytes <= this.gpuCacheMaxBytes) {
+      } else if (totalBytes <= this.gpuCacheMaxBytes) {
         if (existing) {
           try { existing.buffer.destroy(); } catch {}
+          if (existing.accBuffer) { try { existing.accBuffer.destroy(); } catch {} }
+          if (existing.pressureBuffer) { try { existing.pressureBuffer.destroy(); } catch {} }
           this.gpuCacheBytes -= existing.bytes;
           this.gpuFrameCache.delete(key);
         }
-        while (this.gpuFrameCache.size > 0 && (this.gpuCacheBytes + bytes) > this.gpuCacheMaxBytes) {
+        while (this.gpuFrameCache.size > 0 && (this.gpuCacheBytes + totalBytes) > this.gpuCacheMaxBytes) {
           const oldestKey = this.gpuFrameCache.keys().next().value;
           const oldest = this.gpuFrameCache.get(oldestKey);
           try { oldest.buffer.destroy(); } catch {}
+          if (oldest.accBuffer) { try { oldest.accBuffer.destroy(); } catch {} }
+          if (oldest.pressureBuffer) { try { oldest.pressureBuffer.destroy(); } catch {} }
           this.gpuCacheBytes -= oldest.bytes;
           this.gpuFrameCache.delete(oldestKey);
         }
         const buf = this.device.createBuffer({
-          size: bytes,
+          size: particleBytes,
           usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
         });
-        this.device.queue.writeBuffer(buf, 0, frame.buffer, SPHV_HEADER_BYTES, bytes);
+        this.device.queue.writeBuffer(buf, 0, frame.buffer, SPHV_HEADER_BYTES, particleBytes);
+        let accBuf = null;
+        if (accBytes > 0) {
+          accBuf = this.device.createBuffer({
+            size: accBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          });
+          this.device.queue.writeBuffer(accBuf, 0, frame.buffer, accOffset, accBytes);
+        }
+        let prsBuf = null;
+        if (prsBytes > 0) {
+          prsBuf = this.device.createBuffer({
+            size: prsBytes,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+          });
+          this.device.queue.writeBuffer(prsBuf, 0, frame.buffer, prsOffset, prsBytes);
+        }
         const bg = this.device.createBindGroup({
           layout: this.particleBGL,
           entries: [
             { binding: 0, resource: { buffer: this.uniformBuffer } },
             { binding: 1, resource: { buffer: buf } },
-            { binding: 3, resource: { buffer: this.particleAccBuffer } },
+            { binding: 3, resource: { buffer: accBuf || this.dummyFloatBuffer } },
+            { binding: 4, resource: { buffer: prsBuf || this.dummyFloatBuffer } },
           ],
         });
-        this.gpuFrameCache.set(key, { buffer: buf, bindGroup: bg, bytes, particleCount: frame.particleCount });
-        this.gpuCacheBytes += bytes;
+        this.gpuFrameCache.set(key, {
+          buffer: buf,
+          accBuffer: accBuf,
+          pressureBuffer: prsBuf,
+          bindGroup: bg,
+          bytes: totalBytes,
+          particleCount: n,
+        });
+        this.gpuCacheBytes += totalBytes;
         this.activeParticleBindGroup = bg;
         usedGpuCache = true;
       }
     }
     if (!usedGpuCache) {
-      this._ensureParticleCapacity(frame.particleCount);
-      if (frame.particleCount > 0) {
+      this._ensureParticleCapacity(n);
+      if (n > 0) {
         this.device.queue.writeBuffer(
           this.particleBuffer,
           0,
           frame.buffer,
           SPHV_HEADER_BYTES,
-          frame.particleCount * PARTICLE_STRIDE
+          particleBytes
         );
+      }
+      if (accBytes > 0) {
+        this.device.queue.writeBuffer(this.particleAccBuffer, 0, frame.buffer, accOffset, accBytes);
+      }
+      if (prsBytes > 0) {
+        this.device.queue.writeBuffer(this.particlePressureBuffer, 0, frame.buffer, prsOffset, prsBytes);
       }
       this.activeParticleBindGroup = this.particleBindGroup;
     }
-    this.gridCellCount = frame.gridCellCount || 0;
+    this.gridCellCount = gridCount;
     if (this.gridCellCount > 0) {
       this._ensureGridCellCapacity(this.gridCellCount);
-      const gridOffset = SPHV_HEADER_BYTES + frame.particleCount * PARTICLE_STRIDE;
       this.device.queue.writeBuffer(
         this.gridCellBuffer,
         0,
@@ -1091,27 +1194,24 @@ class WebGPURenderer {
         this.gridCellCount * GRID_CELL_STRIDE
       );
     }
-    if ((frame.fieldMask & 64) !== 0 && frame.particleCount > 0) {
-      this._ensureParticleCapacity(frame.particleCount);
-      const accOffset = SPHV_HEADER_BYTES + frame.particleCount * PARTICLE_STRIDE + this.gridCellCount * GRID_CELL_STRIDE;
-      const accBytes = frame.particleCount * 4;
-      if (accOffset + accBytes <= frame.buffer.byteLength) {
-        this.device.queue.writeBuffer(this.particleAccBuffer, 0, frame.buffer, accOffset, accBytes);
-      }
-    }
   }
 
   _ensureParticleCapacityB(count) {
     const needed = Math.max(count, 64);
-    if (this.particleBufferB && this.particleAccBufferB && this.particleCapacityB >= needed) return;
+    if (this.particleBufferB && this.particleAccBufferB && this.particlePressureBufferB && this.particleCapacityB >= needed) return;
     const cap = Math.max(needed, Math.ceil(this.particleCapacityB * 1.5));
     if (this.particleBufferB) this.particleBufferB.destroy();
     if (this.particleAccBufferB) this.particleAccBufferB.destroy();
+    if (this.particlePressureBufferB) this.particlePressureBufferB.destroy();
     this.particleBufferB = this.device.createBuffer({
       size: cap * PARTICLE_STRIDE,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
     this.particleAccBufferB = this.device.createBuffer({
+      size: cap * 4,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+    });
+    this.particlePressureBufferB = this.device.createBuffer({
       size: cap * 4,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
@@ -1122,6 +1222,7 @@ class WebGPURenderer {
         { binding: 0, resource: { buffer: this.uniformBufferB } },
         { binding: 1, resource: { buffer: this.particleBufferB } },
         { binding: 3, resource: { buffer: this.particleAccBufferB } },
+        { binding: 4, resource: { buffer: this.particlePressureBufferB } },
       ],
     });
   }
@@ -1146,22 +1247,23 @@ class WebGPURenderer {
   }
 
   uploadFrameB(frame) {
-    if (!this.ready || !frame) return;
-    this._ensureParticleCapacityB(frame.particleCount);
-    this.particleCountB = frame.particleCount;
-    if (frame.particleCount > 0) {
+    if (!this.ready || !frame || !frame.buffer) return;
+    const n = frame.particleCount;
+    this._ensureParticleCapacityB(n);
+    this.particleCountB = n;
+    if (n > 0) {
       this.device.queue.writeBuffer(
         this.particleBufferB,
         0,
         frame.buffer,
         SPHV_HEADER_BYTES,
-        frame.particleCount * PARTICLE_STRIDE
+        n * PARTICLE_STRIDE
       );
     }
     this.gridCellCountB = frame.gridCellCount || 0;
+    const gridOffset = SPHV_HEADER_BYTES + n * PARTICLE_STRIDE;
     if (this.gridCellCountB > 0) {
       this._ensureGridCellCapacityB(this.gridCellCountB);
-      const gridOffset = SPHV_HEADER_BYTES + frame.particleCount * PARTICLE_STRIDE;
       this.device.queue.writeBuffer(
         this.gridCellBufferB,
         0,
@@ -1169,6 +1271,16 @@ class WebGPURenderer {
         gridOffset,
         this.gridCellCountB * GRID_CELL_STRIDE
       );
+    }
+    const hasAcc = (frame.fieldMask & FIELD_ACCELERATION) !== 0;
+    const hasPrs = (frame.fieldMask & FIELD_DIRECT_PRESSURE) !== 0;
+    const accOffset = gridOffset + this.gridCellCountB * GRID_CELL_STRIDE;
+    if (hasAcc && n > 0 && accOffset + n * 4 <= frame.buffer.byteLength) {
+      this.device.queue.writeBuffer(this.particleAccBufferB, 0, frame.buffer, accOffset, n * 4);
+    }
+    const prsOffset = accOffset + (hasAcc ? n * 4 : 0);
+    if (hasPrs && n > 0 && prsOffset + n * 4 <= frame.buffer.byteLength) {
+      this.device.queue.writeBuffer(this.particlePressureBufferB, 0, frame.buffer, prsOffset, n * 4);
     }
   }
 
@@ -1963,6 +2075,7 @@ function buildOverlayLines(state) {
 // Fast sampled fluid statistics directly on binary ArrayBuffer (zero copies)
 // -----------------------------------------------------------------------------
 function computeFluidSampleStats(frame, simInit, colorField) {
+  if (!frame || !frame.buffer) return null;
   const n = frame.particleCount;
   if (n === 0) return null;
   const f32 = new Float32Array(frame.buffer, SPHV_HEADER_BYTES, n * 8);
@@ -1974,11 +2087,16 @@ function computeFluidSampleStats(frame, simInit, colorField) {
   const gamma = c ? c.gamma : 7.0;
   const pBg = c ? c.backgroundPressure : 0.0;
   const is3D = frame.dimensions === 3;
-  const clonedWall = (frame.fieldMask & 32) !== 0;
-  const hasAcc = (frame.fieldMask & 64) !== 0;
+  const clonedWall = (frame.fieldMask & FIELD_CLONED_WALL_P) !== 0;
+  const hasAcc = (frame.fieldMask & FIELD_ACCELERATION) !== 0;
+  const hasDirectPressure = (frame.fieldMask & FIELD_DIRECT_PRESSURE) !== 0;
   const accOff = SPHV_HEADER_BYTES + n * PARTICLE_STRIDE + (frame.gridCellCount || 0) * GRID_CELL_STRIDE;
   const accF32 = (hasAcc && accOff + n * 4 <= frame.buffer.byteLength)
     ? new Float32Array(frame.buffer, accOff, n)
+    : null;
+  const prsOff = accOff + (hasAcc ? n * 4 : 0);
+  const prsF32 = (hasDirectPressure && prsOff + n * 4 <= frame.buffer.byteLength)
+    ? new Float32Array(frame.buffer, prsOff, n)
     : null;
 
   let fieldMin = Infinity, fieldMax = -Infinity;
@@ -1997,8 +2115,9 @@ function computeFluidSampleStats(frame, simInit, colorField) {
     const vx = f32[base + 4], vy = f32[base + 5], vz = f32[base + 6];
     const spd = Math.hypot(vx, vy, vz);
     if (spd > maxSpeed) maxSpeed = spd;
-    const ratio = Math.max(rho / Math.max(rho0, 1e-6), 0.01);
-    const prs = (c0 * c0 * rho0 / gamma) * (Math.pow(ratio, gamma) - 1.0) + pBg;
+    const prs = prsF32
+      ? prsF32[i]
+      : (c0 * c0 * rho0 / gamma) * (Math.pow(Math.max(rho / Math.max(rho0, 1e-6), 0.01), gamma) - 1.0) + pBg;
     if (prs > maxPressure) maxPressure = prs;
     if (prs < minPressure) minPressure = prs;
 
@@ -2023,9 +2142,11 @@ function computeFluidSampleStats(frame, simInit, colorField) {
       const vx = f32[base + 4], vy = f32[base + 5], vz = f32[base + 6];
       const spd = Math.hypot(vx, vy, vz);
       const isPb = ptype === 2 || ptype === 3 || ptype === 4;
-      const prs = clonedWall && isPb
-        ? c0 * c0 * (rho - rho0) + pBg
-        : (c0 * c0 * rho0 / gamma) * (Math.pow(Math.max(rho / Math.max(rho0, 1e-6), 0.01), gamma) - 1.0) + pBg;
+      const prs = prsF32
+        ? prsF32[i]
+        : (clonedWall && isPb
+          ? c0 * c0 * (rho - rho0) + pBg
+          : (c0 * c0 * rho0 / gamma) * (Math.pow(Math.max(rho / Math.max(rho0, 1e-6), 0.01), gamma) - 1.0) + pBg);
       let v = spd;
       if (colorField === 1) v = prs;
       else if (colorField === 2) v = rho;
@@ -2256,15 +2377,18 @@ function renderTick(ts) {
     typeMask &= ~(1 << 2);
   }
 
+  const curFrame = getActiveFrame();
+
   let optionBits = 0;
   if (is3D) optionBits |= 1;
-  if (appState.simInit && appState.simInit.models && appState.simInit.models.clonedPressureBoundary) optionBits |= 2;
+  if ((appState.simInit && appState.simInit.models && appState.simInit.models.clonedPressureBoundary) ||
+      (curFrame && (curFrame.fieldMask & FIELD_CLONED_WALL_P) !== 0)) optionBits |= 2;
   if (appState.shaded2D) optionBits |= 4;
   if (appState.wallMode === "ghost") optionBits |= 8;
   if (appState.sliceEnabled) optionBits |= 16;
   if (appState.neutralWalls) optionBits |= 32;
+  if (curFrame && (curFrame.fieldMask & FIELD_DIRECT_PRESSURE) !== 0) optionBits |= 64;
 
-  const curFrame = getActiveFrame();
   if (typeof updateVisualStudioOnFrame === "function") {
     updateVisualStudioOnFrame(curFrame);
   }
@@ -2331,6 +2455,10 @@ function renderTick(ts) {
     const cellEdgeB = (frameB && frameB.cellEdge > 0)
       ? frameB.cellEdge
       : ((initB && initB.cellEdge) || cellEdge);
+    let optionBitsB = baseParams.optionBits & ~(2 | 64);
+    if ((initB && initB.models && initB.models.clonedPressureBoundary) ||
+        (frameB && (frameB.fieldMask & FIELD_CLONED_WALL_P) !== 0)) optionBitsB |= 2;
+    if (frameB && (frameB.fieldMask & FIELD_DIRECT_PRESSURE) !== 0) optionBitsB |= 64;
     const paramsB = {
       ...baseParams,
       radius: dxB * appState.radiusScale,
@@ -2339,6 +2467,7 @@ function renderTick(ts) {
       c0: cB ? cB.c0 : baseParams.c0,
       gamma: cB ? cB.gamma : baseParams.gamma,
       pBg: cB ? cB.backgroundPressure : baseParams.pBg,
+      optionBits: optionBitsB,
     };
     renderer.renderCompare(
       camera,
@@ -4152,13 +4281,13 @@ function updateFieldHistogram(frame) {
   const ctx = cvs.getContext("2d");
   const W = cvs.width, H = cvs.height;
   ctx.clearRect(0, 0, W, H);
-  if (!frame || !frame.buffer || frame.nParticles <= 0) return;
+  const n = frame ? (frame.particleCount ?? frame.nParticles ?? 0) : 0;
+  if (!frame || !frame.buffer || n <= 0) return;
 
   const bins = 32;
   const counts = new Uint32Array(bins);
-  const f32 = new Float32Array(frame.buffer);
-  const u32 = new Uint32Array(frame.buffer);
-  const n = frame.nParticles;
+  const f32 = new Float32Array(frame.buffer, SPHV_HEADER_BYTES, n * 8);
+  const u32 = new Uint32Array(frame.buffer, SPHV_HEADER_BYTES, n * 8);
   const step = Math.max(1, Math.floor(n / 12000));
   const cf = appState.colorField;
   const is3D = appState.dimensions === 3;
@@ -4169,7 +4298,16 @@ function updateFieldHistogram(frame) {
   const pBg = c ? c.backgroundPressure : 0.0;
   const minV = appState.minVal;
   const denom = Math.max(appState.maxVal - minV, 1e-12);
-  const accF32 = frame.accBuffer ? new Float32Array(frame.accBuffer) : null;
+  const hasAcc = (frame.fieldMask & FIELD_ACCELERATION) !== 0;
+  const hasDirectPressure = (frame.fieldMask & FIELD_DIRECT_PRESSURE) !== 0;
+  const accOff = SPHV_HEADER_BYTES + n * PARTICLE_STRIDE + (frame.gridCellCount || 0) * GRID_CELL_STRIDE;
+  const accF32 = (hasAcc && accOff + n * 4 <= frame.buffer.byteLength)
+    ? new Float32Array(frame.buffer, accOff, n)
+    : null;
+  const prsOff = accOff + (hasAcc ? n * 4 : 0);
+  const prsF32 = (hasDirectPressure && prsOff + n * 4 <= frame.buffer.byteLength)
+    ? new Float32Array(frame.buffer, prsOff, n)
+    : null;
 
   let maxCount = 1;
   for (let i = 0; i < n; i += step) {
@@ -4178,8 +4316,12 @@ function updateFieldHistogram(frame) {
     let val = 0;
     if (cf === 0) val = Math.hypot(f32[base + 4], f32[base + 5], f32[base + 6]);
     else if (cf === 1) {
-      const ratio = Math.max(f32[base + 3] / Math.max(rho0, 1e-6), 0.01);
-      val = (c0 * c0 * rho0 / gamma) * (Math.pow(ratio, gamma) - 1.0) + pBg;
+      if (prsF32) {
+        val = prsF32[i];
+      } else {
+        const ratio = Math.max(f32[base + 3] / Math.max(rho0, 1e-6), 0.01);
+        val = (c0 * c0 * rho0 / gamma) * (Math.pow(ratio, gamma) - 1.0) + pBg;
+      }
     } else if (cf === 2) val = f32[base + 3];
     else if (cf === 3) val = f32[base + 4];
     else if (cf === 4) val = f32[base + 5];

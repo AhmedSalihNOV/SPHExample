@@ -31,6 +31,7 @@ mutable struct VTKHDFSession <: AbstractVTKHDFSession
     has_group_marker::Bool
     has_acceleration::Bool
     pressure_only_mode::Bool
+    direct_pressure_mode::Bool
     rho0::Float64
     c0::Float64
     gamma::Float64
@@ -385,12 +386,12 @@ function _infer_vtkhdf_eos(
 )
     # Case: ONLY Pressure present (no Density) -> exact linear EOS encoding
     if has_pressure && !has_density
-        return (; rho0 = 1000.0, c0 = 100.0, gamma = 1.0, p_bg = 0.0, pressure_only = true)
+        return (; rho0 = 1000.0, c0 = 100.0, gamma = 1.0, p_bg = 0.0, pressure_only = true, direct_pressure = false)
     end
 
     # Case: Neither Density nor Pressure
     if !has_density && !has_pressure
-        return (; rho0 = 1000.0, c0 = 30.0, gamma = 7.0, p_bg = 0.0, pressure_only = false)
+        return (; rho0 = 1000.0, c0 = 30.0, gamma = 7.0, p_bg = 0.0, pressure_only = false, direct_pressure = false)
     end
 
     # Collect fluid samples across up to 3 representative frames
@@ -452,7 +453,7 @@ function _infer_vtkhdf_eos(
     rho_med = _median_finite(rhos, 1000.0)
     if !has_pressure || isempty(pressures)
         rho0 = (10.0 <= rho_med <= 50000.0) ? (abs(rho_med - 1000.0) <= 50.0 ? 1000.0 : rho_med) : 1000.0
-        return (; rho0, c0 = 30.0, gamma = 7.0, p_bg = 0.0, pressure_only = false)
+        return (; rho0, c0 = 30.0, gamma = 7.0, p_bg = 0.0, pressure_only = false, direct_pressure = false)
     end
 
     # Scaled OLS fit for Tait EOS: P = B * ((rho / rho0)^7 - 1) + p_bg
@@ -470,17 +471,20 @@ function _infer_vtkhdf_eos(
 
     s_uu = 0.0
     s_uy = 0.0
+    s_yy = 0.0
     for i in 1:n_s
         du = (rhos[i] / rho_ref)^7 - u_mean
         dy = pressures[i] - y_mean
         s_uu += du * du
         s_uy += du * dy
+        s_yy += dy * dy
     end
 
     if s_uu > 1e-18
+        r2 = s_yy > 1e-12 ? (s_uy * s_uy) / (s_uu * s_yy) : 1.0
         slope = s_uy / s_uu
         intercept = y_mean - slope * u_mean
-        if slope > 0.0
+        if slope > 0.0 && r2 >= 0.90
             B = -intercept
             if B > 0.0
                 rho0 = rho_ref * (B / slope)^(1.0 / 7.0)
@@ -490,7 +494,7 @@ function _infer_vtkhdf_eos(
                     if abs(rho0 - 1000.0) < 1e-2
                         rho0 = 1000.0
                     end
-                    return (; rho0, c0, gamma = 7.0, p_bg = 0.0, pressure_only = false)
+                    return (; rho0, c0, gamma = 7.0, p_bg = 0.0, pressure_only = false, direct_pressure = false)
                 end
             end
             # Fallback for nonzero BackgroundPressure with rho0 = 1000.0
@@ -499,14 +503,14 @@ function _infer_vtkhdf_eos(
             c0_fb = sqrt(7.0 * B_fb / rho0_fb)
             p_bg_fb = intercept + B_fb
             if isfinite(c0_fb) && 0.05 <= c0_fb <= 10000.0 && isfinite(p_bg_fb)
-                return (; rho0 = rho0_fb, c0 = c0_fb, gamma = 7.0, p_bg = p_bg_fb, pressure_only = false)
+                return (; rho0 = rho0_fb, c0 = c0_fb, gamma = 7.0, p_bg = p_bg_fb, pressure_only = false, direct_pressure = false)
             end
         end
     end
 
     rho0 = (10.0 <= rho_med <= 50000.0) ? (abs(rho_med - 1000.0) <= 50.0 ? 1000.0 : rho_med) : 1000.0
     p_med = _median_finite(pressures, 0.0)
-    return (; rho0, c0 = 30.0, gamma = 7.0, p_bg = abs(p_med) > 1.0 ? p_med : 0.0, pressure_only = false)
+    return (; rho0, c0 = 30.0, gamma = 7.0, p_bg = abs(p_med) > 1.0 ? p_med : 0.0, pressure_only = false, direct_pressure = s_yy > 1e-6)
 end
 
 function _read_block_probe_names(blk, count::Int, prefix::String)::Vector{String}
@@ -1017,6 +1021,10 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
         embedded_meta = _read_embedded_sim_metadata(top, pgrp)
         embedded_consts = (embedded_meta !== nothing && get(embedded_meta, "constants", nothing) isa Dict{String, Any}) ?
             embedded_meta["constants"]::Dict{String, Any} : nothing
+        embedded_models = (embedded_meta !== nothing && get(embedded_meta, "models", nothing) isa Dict{String, Any}) ?
+            embedded_meta["models"]::Dict{String, Any} : nothing
+        is_isph_meta = embedded_models !== nothing &&
+            occursin("ISPHTimeStepping", string(get(embedded_models, "timeStepping", "")))
 
         dx = if embedded_consts !== nothing && get(embedded_consts, "dx", nothing) isa Number
             Float64(embedded_consts["dx"])
@@ -1051,7 +1059,8 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
                 c0 = Float64(embedded_consts["c0"]),
                 gamma = Float64(embedded_consts["gamma"]),
                 p_bg = Float64(get(embedded_consts, "backgroundPressure", 0.0)),
-                pressure_only = has_pressure && !has_density,
+                pressure_only = false,
+                direct_pressure = has_pressure && (is_isph_meta || !has_density),
             )
         else
             _infer_vtkhdf_eos(pgrp, has_density, has_pressure, has_type, point_offsets, point_counts, frame_count)
@@ -1181,6 +1190,7 @@ function _index_vtkhdf_file(filepath::String, display_name::String; owned_temp::
             has_group_marker,
             has_acceleration,
             eos.pressure_only,
+            eos.direct_pressure,
             eos.rho0,
             eos.c0,
             eos.gamma,
@@ -1224,6 +1234,7 @@ function _vtkhdf_session_summary(sess::VTKHDFSession)
         pointCounts = sess.point_counts,
         pointDataNames = sess.point_data_names,
         pressureOnlyMode = sess.pressure_only_mode,
+        directPressureMode = sess.direct_pressure_mode,
         simInit = sess.sim_init,
         measurementHistory = sess.measurement_history,
         floatingFrames = sess.floating_frames,
@@ -1242,7 +1253,7 @@ function _pack_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particl
         pts    = _h5_read_points_slice(pgrp, off, total_n)
         vels   = sess.has_velocity ? _h5_read_vec3_slice(pgrp, "Velocity", f1, off, total_n) : nothing
         dens   = sess.has_density ? _h5_read_1d_slice(pgrp, sess.density_field_name, f1, off, total_n) : nothing
-        pres   = sess.pressure_only_mode ? _h5_read_1d_slice(pgrp, "Pressure", f1, off, total_n) : nothing
+        pres   = (sess.pressure_only_mode || sess.direct_pressure_mode) ? _h5_read_1d_slice(pgrp, "Pressure", f1, off, total_n) : nothing
         types  = sess.has_type ? _h5_read_1d_slice(pgrp, "Type", f1, off, total_n) : nothing
         groups = sess.has_group_marker ? _h5_read_1d_slice(pgrp, "GroupMarker", f1, off, total_n) : nothing
         accs   = sess.has_acceleration ? _h5_read_vec3_slice(pgrp, "Acceleration", f1, off, total_n) : nothing
@@ -1252,10 +1263,17 @@ function _pack_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particl
     n_avail = min(total_n, size(pts, 2))
     stride = (max_particles > 0 && n_avail > max_particles) ? cld(n_avail, max_particles) : 1
     out_n = n_avail == 0 ? 0 : cld(n_avail, stride)
+    has_vel = vels !== nothing && size(vels, 2) >= n_avail
+    has_rho = dens !== nothing && length(dens) >= n_avail
+    has_pre = pres !== nothing && length(pres) >= n_avail
+    has_typ = types !== nothing && length(types) >= n_avail
+    has_grp = groups !== nothing && length(groups) >= n_avail
     has_acc = accs !== nothing && size(accs, 2) >= n_avail
+    has_direct_prs = sess.direct_pressure_mode && has_pre
     acc_bytes = has_acc ? out_n * sizeof(Float32) : 0
+    prs_bytes = has_direct_prs ? out_n * sizeof(Float32) : 0
 
-    buf = Vector{UInt8}(undef, SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + acc_bytes)
+    buf = Vector{UInt8}(undef, SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + acc_bytes + prs_bytes)
 
     min_x = typemax(Float32); min_y = typemax(Float32); min_z = D == 3 ? typemax(Float32) : 0.0f0
     max_x = -typemax(Float32); max_y = -typemax(Float32); max_z = D == 3 ? -typemax(Float32) : 0.0f0
@@ -1264,12 +1282,6 @@ function _pack_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particl
     has_active = false
     has_frozen = false
     max_v2 = 0.0f0
-
-    has_vel = vels !== nothing && size(vels, 2) >= n_avail
-    has_rho = dens !== nothing && length(dens) >= n_avail
-    has_pre = pres !== nothing && length(pres) >= n_avail
-    has_typ = types !== nothing && length(types) >= n_avail
-    has_grp = groups !== nothing && length(groups) >= n_avail
 
     start_byte = SPHV_HEADER_BYTES + 1
     GC.@preserve buf begin
@@ -1321,10 +1333,10 @@ function _pack_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particl
 
             rho = if has_rho
                 Float32(dens[idx])
-            elseif has_pre
+            elseif sess.pressure_only_mode && has_pre
                 Float32(1000.0 + Float64(pres[idx]) / 10000.0)
             else
-                1000.0f0
+                Float32(sess.rho0)
             end
 
             meta = (tcode & UInt32(0xff)) | (gcode << 8)
@@ -1351,18 +1363,24 @@ function _pack_vtkhdf_frame_binary(sess::VTKHDFSession, frame0::Int, max_particl
                 ay = Float32(accs[2, idx])
                 az = D == 3 ? Float32(accs[3, idx]) : 0.0f0
                 amag = sqrt(ax * ax + ay * ay + az * az)
-                unsafe_store!(dst_acc, isfinite(amag) ? amag : 0.0f0, out_i)
+                unsafe_store!(dst_acc, htol(isfinite(amag) ? amag : 0.0f0), out_i)
                 idx += stride
             end
         end
     end
 
+    if has_direct_prs && out_n > 0
+        prs_start = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + acc_bytes + 1
+        _pack_pressure_typed!(buf, prs_start, pres, stride, out_n)
+    end
+
     field_mask = UInt32(0)
     has_vel && (field_mask |= FIELD_VELOCITY)
-    (has_rho || has_pre) && (field_mask |= FIELD_DENSITY)
+    (has_rho || (sess.pressure_only_mode && has_pre)) && (field_mask |= FIELD_DENSITY)
     has_typ && (field_mask |= FIELD_TYPE)
     has_grp && (field_mask |= FIELD_GROUP_MARKER)
     has_acc && (field_mask |= FIELD_ACCELERATION)
+    has_direct_prs && (field_mask |= FIELD_DIRECT_PRESSURE)
 
     flags = UInt32(0)
     frame0 == 0 && (flags |= FRAME_FLAG_INITIAL)

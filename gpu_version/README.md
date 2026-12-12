@@ -5420,9 +5420,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   normals with `@builtin(frag_depth)` depth sorting in 3D, Z-up 3D orbit/pan/zoom
   and Y-up 2D orthographic pan/zoom).
 - **GPU-evaluated fields & colormaps:** Speed `‖v‖`, exact Tait/mDBC Pressure
-  `P`, Density `ρ`, velocity components, elevation, `ParticleType`, and
-  `GroupMarker` across 6 colormaps (`Turbo`, `Ocean`, `Viridis`, `Plasma`,
-  `Cool-Warm`, `Inferno`) with continuous or manual color ranging.
+  `P` (or direct per-particle PPE Pressure `P` via `FIELD_DIRECT_PRESSURE` for
+  `ISPHTimeStepping` live runs and `.vtkhdf` replay), Density `ρ`, velocity
+  components, elevation, `ParticleType`, and `GroupMarker` across 6 colormaps
+  (`Turbo`, `Ocean`, `Viridis`, `Plasma`, `Cool-Warm`, `Inferno`) with
+  continuous or manual color ranging.
 - **Cutaway & overlays:** Solid / Bayer-dithered Ghost / Hidden walls, per-type
   visibility toggles, 3D/2D axis slice box, domain bounds & reference grid,
   damping/uniform-flow boxes & cylinders, periodic boundary indicators,

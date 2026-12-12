@@ -28,7 +28,7 @@ struct Uniforms {
     // xyz = clipMax, w = pad
     clipMax: vec4<f32>,        // 256..272
     // x = typeMask, y = colorField, z = colormapId, w = optionBits
-    // optionBits: bit0=is3D, bit1=clonedWallP, bit2=shaded2D, bit3=ghostWalls, bit4=clipEnabled, bit5=highlightWallsNeutral
+    // optionBits: bit0=is3D, bit1=clonedWallP, bit2=shaded2D, bit3=ghostWalls, bit4=clipEnabled, bit5=highlightWallsNeutral, bit6=directPressure
     flags: vec4<u32>,          // 272..288
     // xyz = view-space key light direction, w = ambientBoost
     lightParams: vec4<f32>,    // 288..304
@@ -42,6 +42,7 @@ struct Uniforms {
 @group(0) @binding(1) var<storage, read> particles: array<Particle>;
 @group(0) @binding(2) var<storage, read> gridCells: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read> particleAcc: array<f32>;
+@group(0) @binding(4) var<storage, read> particlePressure: array<f32>;
 
 // -----------------------------------------------------------------------------
 // Scientific Colormaps (analytical polynomial / piecewise-smooth fits)
@@ -193,10 +194,15 @@ fn compute_pressure(rho: f32, ptype: u32, cloned_wall: bool) -> f32 {
     return p + p_bg;
 }
 
-fn eval_particle_field(p: Particle, pid: u32, ptype: u32, colorField: u32, is3D: bool, clonedWallP: bool) -> f32 {
+fn eval_particle_field(p: Particle, pid: u32, ptype: u32, colorField: u32, is3D: bool, clonedWallP: bool, directPressure: bool) -> f32 {
     switch (colorField) {
         case 0u: { return length(p.vel); }
-        case 1u: { return compute_pressure(p.rho, ptype, clonedWallP); }
+        case 1u: {
+            if (directPressure) {
+                return select(0.0, particlePressure[pid], pid < arrayLength(&particlePressure));
+            }
+            return compute_pressure(p.rho, ptype, clonedWallP);
+        }
         case 2u: { return p.rho; }
         case 3u: { return p.vel.x; }
         case 4u: { return p.vel.y; }
@@ -280,7 +286,8 @@ fn cs_cull_particles(
         let isoMode = u.extraFlags.z;
         if (visible && isoMode == 1u && ptype == 1u && u.flags.y != 7u && u.flags.y != 8u) {
             let clonedWallP = (opts & 2u) != 0u;
-            let val = eval_particle_field(p, idx, ptype, u.flags.y, is3D, clonedWallP);
+            let directPressure = (opts & 64u) != 0u;
+            let val = eval_particle_field(p, idx, ptype, u.flags.y, is3D, clonedWallP, directPressure);
             let denom = max(u.colorParams.y - u.colorParams.x, 1e-12);
             let tNorm = clamp((val - u.colorParams.x) / denom, 0.0, 1.0);
             if (tNorm < u.extraParams.y || tNorm > u.extraParams.z) {
@@ -370,6 +377,7 @@ fn vs_particle(
     let clonedWallP = (opts & 2u) != 0u;
     let ghostWalls = (opts & 8u) != 0u;
     let neutralWalls = (opts & 32u) != 0u;
+    let directPressure = (opts & 64u) != 0u;
 
     // 1 equilateral triangle circumscribing the unit circle: (-sqrt(3), -1), (+sqrt(3), -1), (0, 2)
     var corners = array<vec2<f32>, 3>(
@@ -403,7 +411,7 @@ fn vs_particle(
     } else if (neutralWalls && isFixedWall) {
         col = vec3<f32>(0.36, 0.43, 0.52);
     } else {
-        let val = eval_particle_field(p, pid, ptype, colorField, is3D, clonedWallP);
+        let val = eval_particle_field(p, pid, ptype, colorField, is3D, clonedWallP, directPressure);
         let denom = max(u.colorParams.y - u.colorParams.x, 1e-12);
         tField = clamp((val - u.colorParams.x) / denom, 0.0, 1.0);
         col = sample_colormap(cmapId, tField);

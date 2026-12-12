@@ -43,13 +43,14 @@ const SPHV_HEADER_BYTES   = 96
 const WS_MAX_HEADER_BYTES = 10 # 2 + 8 bytes for 64-bit payload length
 const MAX_GRID_CELLS_LIVE = 60_000
 
-const FIELD_VELOCITY      = UInt32(1) << 0
-const FIELD_DENSITY       = UInt32(1) << 1
-const FIELD_TYPE          = UInt32(1) << 2
-const FIELD_GROUP_MARKER  = UInt32(1) << 3
-const FIELD_GRID_CELLS    = UInt32(1) << 4
-const FIELD_CLONED_WALL_P = UInt32(1) << 5
-const FIELD_ACCELERATION  = UInt32(1) << 6
+const FIELD_VELOCITY        = UInt32(1) << 0
+const FIELD_DENSITY         = UInt32(1) << 1
+const FIELD_TYPE            = UInt32(1) << 2
+const FIELD_GROUP_MARKER    = UInt32(1) << 3
+const FIELD_GRID_CELLS      = UInt32(1) << 4
+const FIELD_CLONED_WALL_P   = UInt32(1) << 5
+const FIELD_ACCELERATION    = UInt32(1) << 6
+const FIELD_DIRECT_PRESSURE = UInt32(1) << 7
 
 const FRAME_FLAG_FINAL    = UInt32(1) << 0
 const FRAME_FLAG_INITIAL  = UInt32(1) << 1
@@ -2705,7 +2706,8 @@ end
     )
 
     # Pre-allocate triple-buffer slots for zero per-frame allocations during the run
-    base_bytes = SPHV_HEADER_BYTES + n * sizeof(LiveParticleRecord)
+    base_bytes = SPHV_HEADER_BYTES + n * sizeof(LiveParticleRecord) +
+        (hasproperty(SimParticles, :Pressure) ? n * sizeof(Float32) : 0)
     for s in v.slots
         _ensure_slot_capacity!(s, base_bytes)
     end
@@ -2783,7 +2785,27 @@ function _pack_acceleration_typed!(
             ay = length(a) >= 2 ? Float32(a[2]) : 0.0f0
             az = length(a) >= 3 ? Float32(a[3]) : 0.0f0
             amag = sqrt(ax * ax + ay * ay + az * az)
-            unsafe_store!(dst, isfinite(amag) ? amag : 0.0f0, out_i)
+            unsafe_store!(dst, htol(isfinite(amag) ? amag : 0.0f0), out_i)
+            idx += stride
+        end
+    end
+    return nothing
+end
+
+function _pack_pressure_typed!(
+    buf::Vector{UInt8},
+    byte_offset::Int,
+    pressures::AbstractVector,
+    stride::Int,
+    out_n::Int,
+)
+    out_n <= 0 && return nothing
+    GC.@preserve buf begin
+        dst = Ptr{Float32}(pointer(buf, byte_offset))
+        idx = 1
+        @inbounds for out_i in 1:out_n
+            p = Float32(pressures[idx])
+            unsafe_store!(dst, htol(isfinite(p) ? p : 0.0f0), out_i)
             idx += stride
         end
     end
@@ -2832,12 +2854,14 @@ end
     typ_idx = _find_field_idx(fields, :Type)
     grp_idx = _find_field_idx(fields, :GroupMarker)
     acc_idx = _find_field_idx(fields, :Acceleration)
+    prs_idx = _find_field_idx(fields, :Pressure)
 
     velocities    = vel_idx > 0 ? buffers[vel_idx] : nothing
     densities     = rho_idx > 0 ? buffers[rho_idx] : nothing
     types         = typ_idx > 0 ? buffers[typ_idx] : nothing
     groups        = grp_idx > 0 ? buffers[grp_idx] : nothing
     accelerations = (acc_idx > 0 && length(buffers[acc_idx]) >= total_n) ? buffers[acc_idx] : nothing
+    pressures     = (prs_idx > 0 && length(buffers[prs_idx]) >= total_n) ? buffers[prs_idx] : nothing
 
     max_p = v.effective_max_particles[]
     stride = (max_p > 0 && total_n > max_p) ? cld(total_n, max_p) : 1
@@ -2873,7 +2897,8 @@ end
 
     est_grid_count = grid_cells === nothing ? 0 : min(length(grid_cells), MAX_GRID_CELLS_LIVE)
     acc_bytes = accelerations !== nothing ? out_n * sizeof(Float32) : 0
-    payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + est_grid_count * sizeof(LiveGridCellRecord) + acc_bytes
+    prs_bytes = pressures !== nothing ? out_n * sizeof(Float32) : 0
+    payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + est_grid_count * sizeof(LiveGridCellRecord) + acc_bytes + prs_bytes
     slot = v.slots[v.producer_idx]
     buf = _ensure_slot_capacity!(slot, payload_bytes)
 
@@ -2890,7 +2915,11 @@ end
         acc_offset = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + 1
         _pack_acceleration_typed!(buf, acc_offset, accelerations, stride, out_n)
     end
-    actual_payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + acc_bytes
+    if pressures !== nothing
+        prs_offset = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + acc_bytes + 1
+        _pack_pressure_typed!(buf, prs_offset, pressures, stride, out_n)
+    end
+    actual_payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + acc_bytes + prs_bytes
 
     field_mask = UInt32(0)
     velocities !== nothing    && (field_mask |= FIELD_VELOCITY)
@@ -2900,6 +2929,7 @@ end
     grid_n > 0                && (field_mask |= FIELD_GRID_CELLS)
     v.cloned_pressure_boundary && (field_mask |= FIELD_CLONED_WALL_P)
     accelerations !== nothing && (field_mask |= FIELD_ACCELERATION)
+    pressures  !== nothing    && (field_mask |= FIELD_DIRECT_PRESSURE)
 
     _pack_header!(
         buf, D, frame_index, iteration, out_n, total_n, stride, field_mask,
@@ -2957,6 +2987,7 @@ end
     types         = hasproperty(SimParticles, :Type) ? SimParticles.Type : nothing
     groups        = hasproperty(SimParticles, :GroupMarker) ? SimParticles.GroupMarker : nothing
     accelerations = (hasproperty(SimParticles, :Acceleration) && length(SimParticles.Acceleration) >= total_n) ? SimParticles.Acceleration : nothing
+    pressures     = (hasproperty(SimParticles, :Pressure) && length(SimParticles.Pressure) >= total_n) ? SimParticles.Pressure : nothing
 
     max_p = v.effective_max_particles[]
     stride = (max_p > 0 && total_n > max_p) ? cld(total_n, max_p) : 1
@@ -2974,7 +3005,8 @@ end
     use_grid = grid_cells !== nothing && !isempty(grid_cells) && (force || v.grid_client_count[] > 0)
     est_grid_count = use_grid ? min(length(grid_cells), MAX_GRID_CELLS_LIVE) : 0
     acc_bytes = accelerations !== nothing ? out_n * sizeof(Float32) : 0
-    payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + est_grid_count * sizeof(LiveGridCellRecord) + acc_bytes
+    prs_bytes = pressures !== nothing ? out_n * sizeof(Float32) : 0
+    payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + est_grid_count * sizeof(LiveGridCellRecord) + acc_bytes + prs_bytes
     slot = v.slots[v.producer_idx]
     buf = _ensure_slot_capacity!(slot, payload_bytes)
 
@@ -2992,7 +3024,11 @@ end
         acc_offset = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + 1
         _pack_acceleration_typed!(buf, acc_offset, accelerations, stride, out_n)
     end
-    actual_payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + acc_bytes
+    if pressures !== nothing
+        prs_offset = WS_MAX_HEADER_BYTES + SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + acc_bytes + 1
+        _pack_pressure_typed!(buf, prs_offset, pressures, stride, out_n)
+    end
+    actual_payload_bytes = SPHV_HEADER_BYTES + out_n * sizeof(LiveParticleRecord) + grid_n * sizeof(LiveGridCellRecord) + acc_bytes + prs_bytes
 
     field_mask = UInt32(0)
     velocities !== nothing    && (field_mask |= FIELD_VELOCITY)
@@ -3002,6 +3038,7 @@ end
     grid_n > 0                && (field_mask |= FIELD_GRID_CELLS)
     v.cloned_pressure_boundary && (field_mask |= FIELD_CLONED_WALL_P)
     accelerations !== nothing && (field_mask |= FIELD_ACCELERATION)
+    pressures  !== nothing    && (field_mask |= FIELD_DIRECT_PRESSURE)
 
     _pack_header!(
         buf, D, frame_index, iteration, out_n, total_n, stride, field_mask,

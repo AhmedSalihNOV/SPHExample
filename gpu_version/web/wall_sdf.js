@@ -490,6 +490,7 @@ export function interpolateWallSdfFields(mesh, frame, simInit, colorField, opts 
   const is3D = mesh.is3D;
   const clonedWall = (frame.fieldMask & 32) !== 0;
   const hasAcc = (frame.fieldMask & 64) !== 0;
+  const hasDirectPressure = (frame.fieldMask & 128) !== 0;
   const eos = {
     rho0: kp.rho0,
     c0: kp.c0,
@@ -502,6 +503,10 @@ export function interpolateWallSdfFields(mesh, frame, simInit, colorField, opts 
   const accOffset = SPHV_HEADER_BYTES + frame.particleCount * 32 + (frame.gridCellCount || 0) * 16;
   const accF32 = (hasAcc && accOffset + frame.particleCount * 4 <= frame.buffer.byteLength)
     ? new Float32Array(frame.buffer, accOffset, frame.particleCount)
+    : null;
+  const prsOffset = accOffset + (hasAcc ? frame.particleCount * 4 : 0);
+  const prsF32 = (hasDirectPressure && prsOffset + frame.particleCount * 4 <= frame.buffer.byteLength)
+    ? new Float32Array(frame.buffer, prsOffset, frame.particleCount)
     : null;
 
   // Build compact spatial hash over Fluid particles (and Moving/Floating if needed)
@@ -585,7 +590,7 @@ export function interpolateWallSdfFields(mesh, frame, simInit, colorField, opts 
                 if (colorField === 0) {
                   val = Math.hypot(f32[pb + 4], f32[pb + 5], is3D ? f32[pb + 6] : 0);
                 } else if (colorField === 1) {
-                  val = computePressure(rho, 1, eos, clonedWall);
+                  val = prsF32 ? prsF32[p] : computePressure(rho, 1, eos, clonedWall);
                 } else if (colorField === 2) {
                   val = rho;
                 } else if (colorField === 3) {

@@ -450,6 +450,13 @@ export function evaluateKernelProbe(frame, simInit, queryPos, options = {}) {
   const m0 = kp.m0;
   const zRange = D === 3 ? 1 : 0;
 
+  const hasAcc = (frame.fieldMask & 64) !== 0;
+  const hasDirectPressure = (frame.fieldMask & 128) !== 0;
+  const prsOffset = SPHV_HEADER_BYTES + grid.count * 32 + (frame.gridCellCount || 0) * 16 + (hasAcc ? grid.count * 4 : 0);
+  const prsF32 = (hasDirectPressure && frame.buffer && prsOffset + grid.count * 4 <= frame.buffer.byteLength)
+    ? new Float32Array(frame.buffer, prsOffset, grid.count)
+    : null;
+
   let weightSum = 0.0;
   let shepardSum = 0.0;
   let rawDensity = 0.0;
@@ -513,7 +520,7 @@ export function evaluateKernelProbe(frame, simInit, queryPos, options = {}) {
                     const invRho = 1.0 / rho;
                     const w = W * invRho;
                     const vol = m0 * invRho;
-                    const pVal = computeParticlePressure(rho, ptype, kp);
+                    const pVal = prsF32 ? prsF32[idx] : computeParticlePressure(rho, ptype, kp);
                     const vx = f32[b + 4];
                     const vy = f32[b + 5];
                     const vz = D === 3 ? f32[b + 6] : 0.0;

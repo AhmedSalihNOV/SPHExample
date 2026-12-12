@@ -5138,14 +5138,18 @@ end
     has_floating && _run_log_floating!(os, SimMetaData.TotalTime, initial_floating)
 
     # When LiveViewer is active, ensure Velocity, Density, Type, and GroupMarker
-    # are included in device-to-host staging downloads without altering the
-    # OutputVariables written to VTKHDF. Zero-viewer runs keep download_fields untouched.
+    # (plus Pressure for ISPH) are included in device-to-host staging downloads
+    # without altering the OutputVariables written to VTKHDF. Zero-viewer runs
+    # keep download_fields untouched.
     if SimLiveViewer !== nothing
         want_live = any(==(Moving), SimParticles.Type) ?
             (:Velocity, :Density, :Type, :GroupMarker, :Acceleration) :
             (:Velocity, :Density, :Type, :GroupMarker)
         live_extras = Symbol[f for f in want_live
                              if hasproperty(gpu, f) && !isempty(getproperty(gpu, f))]
+        if isph_state !== nothing
+            push!(live_extras, :Pressure)
+        end
         download_fields = Tuple(unique(vcat(collect(download_fields), live_extras)))
     end
 

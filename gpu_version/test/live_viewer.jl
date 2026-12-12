@@ -236,6 +236,8 @@ end
             wgsl_src = String(r_wgsl.body)
             @test occursin("vs_particle", wgsl_src)
             @test occursin("fs_particle", wgsl_src)
+            @test occursin("particlePressure", wgsl_src)
+            @test occursin("directPressure", wgsl_src)
             @test !occursin("    meta: u32", wgsl_src)
 
             r_css = _http_get("127.0.0.1", st.port, "/styles.css")
@@ -389,6 +391,7 @@ end
                 # Origin shift (+5, +2) must be unshifted back into world coordinates!
                 @test final_hdr.bmin[1] >= 4.9f0
                 @test final_hdr.bmin[2] >= 1.9f0
+                @test (final_hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_DIRECT_PRESSURE) == 0
                 acc_bytes = (final_hdr.field_mask & UInt32(64)) != 0 ? Int(final_hdr.particle_count) * 4 : 0
                 @test length(last(received_bin)) == 96 + Int(final_hdr.particle_count) * 32 + Int(final_hdr.grid_cell_count) * 16 + acc_bytes
             finally
@@ -1563,6 +1566,252 @@ end
                 @test _parse_sphv_header(fa2.body).particle_count == length(pts_a)
             finally
                 close(v)
+            end
+        end
+
+        @testset "ISPHTimeStepping FIELD_DIRECT_PRESSURE live streaming, slim OutputVariables & VTKHDF replay" begin
+            @test SPHExampleGPU.LiveViewerModule.FIELD_DIRECT_PRESSURE == UInt32(128)
+
+            function _decode_direct_pressures(payload::Vector{UInt8})
+                hdr = _parse_sphv_header(payload)
+                n = Int(hdr.particle_count)
+                g = Int(hdr.grid_cell_count)
+                has_acc = (hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_ACCELERATION) != 0
+                has_prs = (hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_DIRECT_PRESSURE) != 0
+                acc_bytes = has_acc ? n * 4 : 0
+                prs_bytes = has_prs ? n * 4 : 0
+                @test length(payload) == 96 + n * 32 + g * 16 + acc_bytes + prs_bytes
+                has_prs || return Float32[]
+                prs_off = 96 + n * 32 + g * 16 + acc_bytes
+                return Float32[ltoh(x) for x in reinterpret(Float32, @view payload[(prs_off + 1):(prs_off + prs_bytes)])]
+            end
+
+            # 1. Host packing unit test: non-finite sanitization, Acceleration + Pressure ordering & striding
+            v_unit = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                sp_u = StructArray((;
+                    Position = SVector{2, Float64}[SVector(0.0, 0.0), SVector(0.1, 0.0), SVector(0.2, 0.0), SVector(0.3, 0.0)],
+                    Velocity = SVector{2, Float32}[SVector(0.0f0, 0.0f0) for _ in 1:4],
+                    Density = Float32[1000, 1000, 1000, 1000],
+                    Acceleration = SVector{2, Float32}[SVector(3.0f0, 4.0f0), SVector(0.0f0, 2.0f0), SVector(1.0f0, 0.0f0), SVector(0.0f0, 0.0f0)],
+                    Pressure = Float32[1250.5f0, -30.0f0, NaN32, 4200.25f0],
+                    Type = ParticleType[Fluid, Fluid, Fixed, Fluid],
+                    GroupMarker = UInt[1, 1, 2, 1],
+                ))
+                SPHExampleGPU.LiveViewerModule.publish_host_frame!(v_unit, sp_u;
+                    frame_index = 1, iteration = 1, sim_time = 0.0, dt = 1e-3,
+                    wall_time = 0.0, force = true)
+                sleep(0.05)
+                ws_u = _ws_connect("127.0.0.1", live_viewer_stats(v_unit).port)
+                try
+                    _ws_read_frame(ws_u.sock) # hello
+                    fr = _ws_read_frame(ws_u.sock)
+                    @test fr.opcode == 0x02
+                    hdr = _parse_sphv_header(fr.payload)
+                    @test (hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_ACCELERATION) != 0
+                    @test (hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_DIRECT_PRESSURE) != 0
+                    prs = _decode_direct_pressures(fr.payload)
+                    @test prs == Float32[1250.5f0, -30.0f0, 0.0f0, 4200.25f0]
+                    # Density in LiveParticleRecord must remain untouched (~1000)
+                    recs = reinterpret(SPHExampleGPU.LiveViewerModule.LiveParticleRecord, fr.payload[97:(96 + 4 * 32)])
+                    @test all(r -> r.rho == 1000.0f0, recs)
+                finally
+                    close(ws_u.sock)
+                end
+            finally
+                close(v_unit)
+            end
+
+            # 2. Full 2D GPU ISPH hydrostatic tank: live streaming (Grid + Acc + DirectPressure) + VTKHDF replay
+            dx = 0.05
+            h = 1.5 * dx
+            nx, ny = 12, 10
+            walls = SVector{2, Float64}[]
+            fluid = SVector{2, Float64}[]
+            for j in -3:(ny + 4), i in -3:(nx + 2)
+                p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+                if j < 0 || i < 0 || i >= nx
+                    j <= ny + 2 && push!(walls, p)
+                elseif j < ny
+                    push!(fluid, p)
+                end
+            end
+
+            function _run_isph_live_case(out_vars::Vector{String}, export_grid::Bool)
+                dir = mktempdir()
+                geoms = [
+                    SPHGeometry{2, Float32}(fluid; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+                    SPHGeometry{2, Float32}(walls; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+                ]
+                ts = ISPHTimeStepping(
+                    rtol = 1e-4,
+                    maxiter = 200,
+                    free_surface = true,
+                    free_surface_threshold = 0.75,
+                    density_invariant = true,
+                    density_relaxation = 0.01,
+                    boundary_pressure_bc = :adami,
+                    shifting_strength = 0.2,
+                    fixed_dt = 0.005,
+                )
+                meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                    SimulationName = "ISPHLiveTest",
+                    SaveLocation = dir,
+                    SimulationTime = 0.04,
+                    OutputTimes = 0.02,
+                    OutputVariables = out_vars,
+                    ExportSingleVTKHDF = true,
+                    ExportGridCells = export_grid,
+                    VisualizeInParaview = false,
+                    OpenLogFile = false,
+                    GPUClipTimeStepToOutput = true,
+                    GPUAsyncOutput = true,
+                    GPUDeterministicSort = true,
+                    TimeSteppingMode = ts,
+                )
+                consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+                kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+                logger = SimulationLogger(dir)
+                sp = AllocateDataStructures(geoms, meta)
+                v = LiveViewer(; port = 0, open_browser = false, keep_alive = true, max_fps = 60.0, retain_frames = true)
+                received_text = String[]
+                received_bin = Vector{UInt8}[]
+                port = live_viewer_stats(v).port
+                ws = _ws_connect("127.0.0.1", port)
+                _ws_read_frame(ws.sock) # hello
+                _ws_send_masked_text(ws.sock, "{\"type\":\"config\",\"paused\":false,\"sendGrid\":$(export_grid ? "true" : "false"),\"maxFps\":60}")
+                sleep(0.05)
+                reader = @async begin
+                    while isopen(ws.sock)
+                        fr = try _ws_read_frame(ws.sock) catch; break end
+                        fr.opcode == 0x01 && push!(received_text, String(fr.payload))
+                        fr.opcode == 0x02 && push!(received_bin, fr.payload)
+                        fr.opcode == 0x08 && break
+                    end
+                end
+                res = RunSimulation(
+                    SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimLogger = logger, SimParticles = sp, SimKernel = kernel,
+                    SimViscosity = Laminar(ν₀ = 0.01),
+                    SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = ts,
+                    SimLiveViewer = v,
+                )
+                isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                t0 = time()
+                while !any(s -> occursin("\"type\":\"sim_end\"", s), received_text) && (time() - t0) < 3.0
+                    sleep(0.02)
+                end
+                close(ws.sock)
+                wait(reader)
+                return (; dir, res, sp, v, received_text, received_bin)
+            end
+
+            # Case A: Full OutputVariables (Density, Pressure, Velocity, Acceleration, Type, GroupMarker) + GridCells
+            case_a = _run_isph_live_case(["Density", "Pressure", "Velocity", "Acceleration", "Type", "GroupMarker"], true)
+            mid_prs_a = Float32[]
+            try
+                @test case_a.res.termination_reason == :completed
+                @test any(s -> occursin("\"type\":\"sim_init\"", s) && occursin("ISPHTimeStepping", s), case_a.received_text)
+                @test length(case_a.received_bin) >= 3 # initial + mid-run download + final
+
+                # Every streamed frame (initial, mid-run download, final) carries FIELD_DIRECT_PRESSURE
+                for payload in case_a.received_bin
+                    hdr = _parse_sphv_header(payload)
+                    @test (hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_DIRECT_PRESSURE) != 0
+                    @test (hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_ACCELERATION) != 0
+                    prs = _decode_direct_pressures(payload)
+                    @test length(prs) == Int(hdr.particle_count)
+                    @test all(isfinite, prs)
+                end
+
+                # Final frame matches host SimParticles.Pressure bit-for-bit & carries non-zero PPE pressure field
+                final_payload = last(case_a.received_bin)
+                final_hdr = _parse_sphv_header(final_payload)
+                @test (final_hdr.flags & UInt32(1)) != 0 # FRAME_FLAG_FINAL
+                final_prs = _decode_direct_pressures(final_payload)
+                @test final_prs == Float32.(case_a.sp.Pressure)
+                @test maximum(abs, final_prs) > 100.0f0
+                @test maximum(final_prs) - minimum(final_prs) > 100.0f0
+
+                # Mid-run download frame (retained frame index 1 -> t = 0.02 s) matches VTKHDF frame 1 Pressure bit-for-bit
+                port = live_viewer_stats(case_a.v).port
+                r_mid = _http_get("127.0.0.1", port, "/api/live/frame?index=1")
+                @test occursin("200 OK", r_mid.status)
+                mid_hdr = _parse_sphv_header(r_mid.body)
+                @test (mid_hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_DIRECT_PRESSURE) != 0
+                mid_prs_a = _decode_direct_pressures(r_mid.body)
+                @test maximum(abs, mid_prs_a) > 100.0f0
+
+                # VTKHDF replay of the ISPH archive sets directPressureMode = true & streams FIELD_DIRECT_PRESSURE
+                h5path = joinpath(case_a.dir, "ISPHLiveTest.vtkhdf")
+                @test isfile(h5path)
+                ep = replace(h5path, "\\" => "\\\\")
+                r_open = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/open";
+                    body = "{\"path\":\"$(ep)\"}", content_type = "application/json")
+                @test occursin("200 OK", r_open.status)
+                open_str = String(copy(r_open.body))
+                @test occursin("\"directPressureMode\":true", open_str)
+                @test occursin("\"pressureOnlyMode\":false", open_str)
+                sid = SPHExampleGPU.LiveViewerModule._json_extract_string(open_str, "sessionId")
+                r_f1 = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid)&frame=1")
+                @test occursin("200 OK", r_f1.status)
+                @test _decode_direct_pressures(r_f1.body) == mid_prs_a
+                r_last = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid)&frame=2")
+                @test occursin("200 OK", r_last.status)
+                vtk_hdr = _parse_sphv_header(r_last.body)
+                @test (vtk_hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_DIRECT_PRESSURE) != 0
+                vtk_prs = _decode_direct_pressures(r_last.body)
+                @test vtk_prs == Float32.(case_a.sp.Pressure)
+            finally
+                close(case_a.v)
+            end
+
+            # Case B: Slim ISPH OutputVariables (["Velocity", "Density"] — NO "Pressure") still streams
+            # FIELD_DIRECT_PRESSURE to LiveViewer without adding Pressure to VTKHDF PointData!
+            case_b = _run_isph_live_case(["Velocity", "Density"], false)
+            try
+                @test case_b.res.termination_reason == :completed
+                port = live_viewer_stats(case_b.v).port
+                r_mid = _http_get("127.0.0.1", port, "/api/live/frame?index=1")
+                @test occursin("200 OK", r_mid.status)
+                mid_hdr = _parse_sphv_header(r_mid.body)
+                @test (mid_hdr.field_mask & SPHExampleGPU.LiveViewerModule.FIELD_DIRECT_PRESSURE) != 0
+                mid_prs_b = _decode_direct_pressures(r_mid.body)
+                @test mid_prs_b == mid_prs_a
+
+                h5path = joinpath(case_b.dir, "ISPHLiveTest.vtkhdf")
+                h5open(h5path, "r") do f
+                    pkeys = sort(collect(keys(f["VTKHDF/PointData"])))
+                    @test pkeys == ["Density", "Velocity"]
+                end
+            finally
+                close(case_b.v)
+            end
+
+            # Case C: Constant-density + varying-pressure VTKHDF WITHOUT embedded metadata -> auto directPressureMode
+            dir_c = mktempdir()
+            raw_isph_path = joinpath(dir_c, "raw_isph_no_meta.vtkhdf")
+            pts_c = [SVector{3, Float64}(i * 0.05, j * 0.05, 0.0) for j in 0:3 for i in 0:3]
+            rho_c = fill(1000.0f0, length(pts_c))
+            prs_c = Float32[9810.0f0 * (0.2f0 - Float32(p[2])) for p in pts_c]
+            typ_c = fill(Int8(1), length(pts_c))
+            SaveVTKHDF(raw_isph_path, pts_c, ["Density", "Pressure", "Type"], rho_c, prs_c, typ_c)
+            v_c = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                port = live_viewer_stats(v_c).port
+                ep = replace(raw_isph_path, "\\" => "\\\\")
+                r_c = _http_request("127.0.0.1", port, "POST", "/api/vtkhdf/open";
+                    body = "{\"path\":\"$(ep)\"}", content_type = "application/json")
+                @test occursin("200 OK", r_c.status)
+                s_c = String(copy(r_c.body))
+                @test occursin("\"directPressureMode\":true", s_c)
+                sid_c = SPHExampleGPU.LiveViewerModule._json_extract_string(s_c, "sessionId")
+                rf_c = _http_get("127.0.0.1", port, "/api/vtkhdf/frame?id=$(sid_c)&frame=0")
+                @test occursin("200 OK", rf_c.status)
+                @test _decode_direct_pressures(rf_c.body) == prs_c
+            finally
+                close(v_c)
             end
         end
     end

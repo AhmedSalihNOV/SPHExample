@@ -3,31 +3,35 @@
 # without a dead zero slot for `b[1, 2]`, saving a register and log2(K) warp shuffles.
 struct UpdatedMDBCRHS{D, N, T}
     density::SVector{N, T}
-    velocity::SVector{D, T}
+    velocity::SVector{D, SVector{N, T}}
 end
 @inline Base.zero(::Type{UpdatedMDBCRHS{D, N, T}}) where {D, N, T} =
-    UpdatedMDBCRHS{D, N, T}(zero(SVector{N, T}), zero(SVector{D, T}))
+    UpdatedMDBCRHS{D, N, T}(zero(SVector{N, T}), SVector{D, SVector{N, T}}(ntuple(_ -> zero(SVector{N, T}), Val(D))))
 @inline lanes_sum(rhs::UpdatedMDBCRHS{D, N, T}, ::Val{K}) where {D, N, T, K} =
-    UpdatedMDBCRHS{D, N, T}(lanes_sum(rhs.density, Val(K)), lanes_sum(rhs.velocity, Val(K)))
+    UpdatedMDBCRHS{D, N, T}(lanes_sum(rhs.density, Val(K)),
+        SVector{D, SVector{N, T}}(ntuple(c -> lanes_sum(rhs.velocity[c], Val(K)), Val(D))))
 
-@inline function mdbc_accumulate(b::SVector{N, T}, mass, W, grad, VW, velocity, j) where {N, T}
+@inline function mdbc_accumulate(b::SVector{N, T}, mass, W, grad, VW, V, velocity, j) where {N, T}
     return b + SVector{N, T}(mass * W, (mass * grad)...)
 end
 
-@inline function mdbc_accumulate(b::UpdatedMDBCRHS{D, N, T}, mass, W, grad, VW, velocity, j) where {D, N, T}
-    @inbounds return UpdatedMDBCRHS{D, N, T}(
-        b.density + SVector{N, T}(mass * W, (mass * grad)...),
-        b.velocity + VW * velocity[j],
-    )
-end
-@inline function mdbc_accumulate_vel(b::UpdatedMDBCRHS{D, N, T}, mass, W, grad, VW, vⱼ) where {D, N, T}
+@inline function mdbc_accumulate(b::UpdatedMDBCRHS{D, N, T}, mass, W, grad, VW, V, velocity, j) where {D, N, T}
+    @inbounds vⱼ = velocity[j]
+    w_col = SVector{N, T}(VW, (V * grad)...)
     return UpdatedMDBCRHS{D, N, T}(
         b.density + SVector{N, T}(mass * W, (mass * grad)...),
-        b.velocity + VW * vⱼ,
+        SVector{D, SVector{N, T}}(ntuple(c -> b.velocity[c] + w_col * vⱼ[c], Val(D))),
     )
 end
-@inline mdbc_accumulate_vel(b::SVector{N, T}, mass, W, grad, VW, vⱼ) where {N, T} =
-    mdbc_accumulate(b, mass, W, grad, VW, nothing, Int32(0))
+@inline function mdbc_accumulate_vel(b::UpdatedMDBCRHS{D, N, T}, mass, W, grad, VW, V, vⱼ) where {D, N, T}
+    w_col = SVector{N, T}(VW, (V * grad)...)
+    return UpdatedMDBCRHS{D, N, T}(
+        b.density + SVector{N, T}(mass * W, (mass * grad)...),
+        SVector{D, SVector{N, T}}(ntuple(c -> b.velocity[c] + w_col * vⱼ[c], Val(D))),
+    )
+end
+@inline mdbc_accumulate_vel(b::SVector{N, T}, mass, W, grad, VW, V, vⱼ) where {N, T} =
+    mdbc_accumulate(b, mass, W, grad, VW, V, nothing, Int32(0))
 
 @inline boundary_slot(::Nothing, types, i) = Int32(0)
 @inline function boundary_slot(data, types, i)
@@ -246,6 +250,79 @@ end
     return isfinite(density) && density > zero(T) ? density : reference_density
 end
 
+@inline function updated_ghost_velocity(A::SMatrix{3, 3, T}, b_vel::SVector{2, SVector{3, T}}, dx = one(T)) where {T}
+    weight = A[1, 1]
+    if !(isfinite(weight) && weight > zero(T))
+        return zero(SVector{2, T})
+    end
+    @inbounds bx, by = b_vel[1], b_vel[2]
+    shep = SVector{2, T}(bx[1] / weight, by[1] / weight)
+    if weight >= T(0.1)
+        d, adj = _mdbc_det_and_adjugate(A)
+        if abs(d) >= T(0.001)
+            inv_d = inv(d)
+            condition = (dx^2 * mdbc_matrix_norm(A) * mdbc_matrix_norm(adj)) * abs(inv_d)
+            if isfinite(condition) && condition <= T(50)
+                @inbounds begin
+                    vx = muladd(adj[1, 1], bx[1], muladd(adj[1, 2], bx[2], adj[1, 3] * bx[3])) * inv_d
+                    vy = muladd(adj[1, 1], by[1], muladd(adj[1, 2], by[2], adj[1, 3] * by[3])) * inv_d
+                end
+                if isfinite(vx) && isfinite(vy)
+                    return SVector{2, T}(vx, vy)
+                end
+            end
+        end
+    end
+    return shep
+end
+
+@inline function updated_ghost_velocity(A::SMatrix{4, 4, T}, b_vel::SVector{3, SVector{4, T}}, dx = one(T)) where {T}
+    weight = A[1, 1]
+    if !(isfinite(weight) && weight > zero(T))
+        return zero(SVector{3, T})
+    end
+    @inbounds bx, by, bz = b_vel[1], b_vel[2], b_vel[3]
+    shep = SVector{3, T}(bx[1] / weight, by[1] / weight, bz[1] / weight)
+    if weight >= T(0.1)
+        d, minors = _mdbc_det_and_minors(A)
+        if abs(d) >= T(0.001)
+            adj = _mdbc_adjugate_from_minors(A, minors)
+            inv_d = inv(d)
+            condition = (dx^2 * mdbc_matrix_norm(A) * mdbc_matrix_norm(adj)) * abs(inv_d)
+            if isfinite(condition) && condition <= T(50)
+                @inbounds begin
+                    vx = muladd(adj[1, 1], bx[1], muladd(adj[1, 2], bx[2], muladd(adj[1, 3], bx[3], adj[1, 4] * bx[4]))) * inv_d
+                    vy = muladd(adj[1, 1], by[1], muladd(adj[1, 2], by[2], muladd(adj[1, 3], by[3], adj[1, 4] * by[4]))) * inv_d
+                    vz = muladd(adj[1, 1], bz[1], muladd(adj[1, 2], bz[2], muladd(adj[1, 3], bz[3], adj[1, 4] * bz[4]))) * inv_d
+                end
+                if isfinite(vx) && isfinite(vy) && isfinite(vz)
+                    return SVector{3, T}(vx, vy, vz)
+                end
+            end
+        end
+    end
+    return shep
+end
+
+@inline function updated_ghost_velocity(A::SMatrix{N, N, T}, b_vel::SVector{D, SVector{N, T}}, dx = one(T)) where {N, D, T}
+    weight = A[1, 1]
+    if !(isfinite(weight) && weight > zero(T))
+        return zero(SVector{D, T})
+    end
+    shep = SVector{D, T}(ntuple(c -> b_vel[c][1] / weight, Val(D)))
+    if weight >= T(0.1) && abs(det(A)) >= T(0.001)
+        inverse = inv(A)
+        condition = dx^2 * mdbc_matrix_norm(A) * mdbc_matrix_norm(inverse)
+        if isfinite(condition) && condition <= T(50)
+            v = SVector{D, T}(ntuple(c -> (inverse * b_vel[c])[1], Val(D)))
+            if all(isfinite, v)
+                return v
+            end
+        end
+    end
+    return shep
+end
+
 @inline function cloned_boundary_state(density, normal, displacement, gravity, acceleration, c₀, ρ₀)
     # Momentum balance gives grad(P) = rho0 * (gravity - wall acceleration).
     # displacement is xb - xg: a submerged bottom wall has greater pressure.
@@ -409,7 +486,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         diff = ghost_cache !== nothing ? ghost_cache.diff[owner] : SVector{D, T}(Position[i] - gp)
         ρ, pressure = cloned_boundary_state(density, normal, diff,
                                             gravity, acceleration, c₀, ρ₀)
-        ghost_velocity = active ? (b.velocity / A_mat[1, 1]) : zero(normal)
+        ghost_velocity = active ? updated_ghost_velocity(A_mat, b.velocity, SimConstants.dx) : zero(normal)
         wall_velocity = Velocity[i]
         if NormalImpedance && active
             pressure += approaching_wall_pressure(wall_velocity, ghost_velocity, normal, c₀, ρ₀)

@@ -4202,9 +4202,9 @@ end
                 VⱼWᵢⱼ = Vⱼ * Wᵢⱼ
 
                 if Velocity !== nothing && vel_rho !== nothing
-                    b = mdbc_accumulate_vel(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, vⱼ)
+                    b = mdbc_accumulate_vel(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Vⱼ, vⱼ)
                 else
-                    b = mdbc_accumulate(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Velocity, j)
+                    b = mdbc_accumulate(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Vⱼ, Velocity, j)
                 end
 
                 A = _mdbc_accum_sym(A, VⱼWᵢⱼ, Vⱼ * radial_factor, xᵢⱼ)
@@ -4239,14 +4239,13 @@ end
                 Vⱼ    = divide_by_density(m₀, InvDensity, j, ρⱼ)
                 VⱼWᵢⱼ = Vⱼ * Wᵢⱼ
 
-                if Velocity !== nothing && vel_rho !== nothing
-                    b = mdbc_accumulate_vel(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, vⱼ)
-                else
-                    b = mdbc_accumulate(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Velocity, j)
-                end
-
                 xⱼᵢ          = -xᵢⱼ
                 first_column = SVector{DP, T}(VⱼWᵢⱼ, (Vⱼ * ∇ᵢWᵢⱼ)...)
+                if Velocity !== nothing && vel_rho !== nothing
+                    b = mdbc_accumulate_vel(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Vⱼ, vⱼ)
+                else
+                    b = mdbc_accumulate(b, m₀, Wᵢⱼ, ∇ᵢWᵢⱼ, VⱼWᵢⱼ, Vⱼ, Velocity, j)
+                end
                 A += first_column * SVector{DP, T}(one(T), xⱼᵢ...)'
             end
         end

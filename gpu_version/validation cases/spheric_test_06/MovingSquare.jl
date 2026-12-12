@@ -108,7 +108,7 @@ let
     SimMetaData = SimulationMetaData{
         Dimensions,
         FloatType,
-        ConsistentShifting,
+        typeof(ConsistentShifting(0.5; strength = 2.0, repulsion = 0.2, free_surface = false)),
         NoKernelOutput,
         boundary_mode,
         StoreLog,
@@ -183,7 +183,7 @@ let
             pf = zero(SVector{2, Float64})
             vf = zero(pf)
             # Reconstruct moving-square center for UpdatedMDBC tangential no-slip velocity mirroring.
-            mirror_tangent = boundary_mode <: SPHExampleGPU.SimulationMetaDataConfiguration.ClonedPressureBoundary
+            mirror_tangent = SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
             bc_sum = zero(SVector{2, Float64})
             bc_cnt = 0
             if mirror_tangent

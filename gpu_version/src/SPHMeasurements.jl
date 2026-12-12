@@ -1,14 +1,16 @@
 module SPHMeasurements
 
 using HDF5
+using LinearAlgebra: det
 using ..HDF5Append: extend! as _extend!, extend_columns! as _extend_columns!,
     append_slice! as _append!, append_columns! as _append_columns!
 using ..SimulationEquations: EquationOfStateGamma7
 using ..SPHKernels: SPHKernelInstance, Wᵢⱼ
 using ..PeriodicBoundaries: PeriodicBox, wrap_periodic_position
-using StaticArrays: SVector
+using StaticArrays: SVector, SMatrix
 
-export MeasurementProbe, WaterColumnProbe, FreeSurfaceDomain, MeasurementConfig
+export MeasurementProbe, WaterColumnProbe, FreeSurfaceDomain, MeasurementConfig,
+    mdbc_surface_stress_force
 
 """
     MeasurementProbe(name, location; trajectory = nothing)
@@ -1162,6 +1164,123 @@ function flush_measurements!(writer::MeasurementWriter)
     writer.frames_written += count
     writer.pending = 0
     return writer
+end
+
+"""
+    mdbc_surface_stress_force(positions, velocities, densities, types, markers,
+                              ghost_normals, body_marker, kernel, constants;
+                              dynamic_viscosity, fluid_type = 1, body_type = nothing)
+
+Integrate the fluid pressure and viscous stress tensor
+``\\mathbf{F} = \\int_{\\partial\\Omega} (-p\\mathbf{I} + \\mu(\\nabla\\mathbf{v} + \\nabla\\mathbf{v}^T))\\cdot\\hat{\\mathbf{n}}\\,dS``
+over the wall surface reconstructed from mDBC boundary-to-ghost displacement
+vectors `ghost_normals` (`x_g - x_b`).
+
+Each first-layer boundary particle (`0 < ||n_b|| < 2 * dx`) defines a wall
+surface point `x_w = x_b + 0.5 * n_b`, outward unit normal
+`n_hat = n_b / ||n_b||` pointing into the fluid, and surface area element
+`dS = dx^(D - 1)`. The fluid velocity gradient `∇v(x_w)` is evaluated from
+fluid neighbors within `kernel.H` using 1st-order Moving Least Squares (MLS).
+
+Returns `(pressure_force, viscous_force, surface_count)`.
+"""
+function mdbc_surface_stress_force(
+    positions::AbstractVector{<:SVector{D}},
+    velocities::AbstractVector{<:SVector{D}},
+    densities::AbstractVector,
+    types::AbstractVector,
+    markers::AbstractVector,
+    ghost_normals::AbstractVector{<:SVector{D}},
+    body_marker,
+    kernel::SPHKernelInstance{D},
+    constants;
+    dynamic_viscosity::Real,
+    fluid_type = 1,
+    body_type = nothing,
+) where {D}
+    n = length(positions)
+    length(velocities) == n || throw(DimensionMismatch("velocities length must match positions"))
+    length(densities) == n || throw(DimensionMismatch("densities length must match positions"))
+    length(types) == n || throw(DimensionMismatch("types length must match positions"))
+    length(markers) == n || throw(DimensionMismatch("markers length must match positions"))
+    length(ghost_normals) == n || throw(DimensionMismatch("ghost_normals length must match positions"))
+
+    dx = Float64(constants.dx)
+    H = Float64(kernel.H)
+    H2 = H * H
+    inv_h = Float64(kernel.h⁻¹)
+    m0 = Float64(constants.m₀)
+    c0 = Float64(constants.c₀)
+    rho0 = Float64(constants.ρ₀)
+    inv_rho0 = inv(rho0)
+    bg_p = hasproperty(constants, :BackgroundPressure) ? Float64(constants.BackgroundPressure) : 0.0
+    mu = Float64(dynamic_viscosity)
+    dS = dx^(D - 1)
+    fluid_code = Int(fluid_type)
+    body_code = body_type === nothing ? nothing : Int(body_type)
+
+    cell_of(x) = ntuple(d -> floor(Int, Float64(x[d]) / H), Val(D))
+    fluid_cells = Dict{NTuple{D, Int}, Vector{Int}}()
+    for j in eachindex(types)
+        if Int(types[j]) == fluid_code
+            push!(get!(() -> Int[], fluid_cells, cell_of(positions[j])), j)
+        end
+    end
+
+    N = D + 1
+    neighbor_offsets = CartesianIndices(ntuple(_ -> -1:1, Val(D)))
+    fp = zero(SVector{D, Float64})
+    fv = zero(SVector{D, Float64})
+    surface_count = 0
+
+    for i in eachindex(types)
+        markers[i] == body_marker || continue
+        (body_code === nothing || Int(types[i]) == body_code) || continue
+        off = SVector{D, Float64}(ghost_normals[i])
+        off_n = sqrt(sum(abs2, off))
+        (1e-12 < off_n < 2.0 * dx) || continue
+
+        surface_count += 1
+        n_hat = off / off_n
+        xw = SVector{D, Float64}(positions[i]) + 0.5 * off
+
+        pi = EquationOfStateGamma7(Float64(densities[i]), c0, rho0, inv_rho0, bg_p)
+        fp += (-pi * n_hat) * dS
+
+        base_cell = cell_of(xw)
+        M = zero(SMatrix{N, N, Float64})
+        R = zero(SMatrix{N, D, Float64})
+        for dcell in neighbor_offsets
+            c = ntuple(d -> base_cell[d] + dcell[d], Val(D))
+            nbs = get(fluid_cells, c, nothing)
+            nbs === nothing && continue
+            for j in nbs
+                dxj = SVector{D, Float64}(positions[j]) - xw
+                d2 = sum(abs2, dxj)
+                (0.0 < d2 < H2) || continue
+                q = sqrt(d2) * inv_h
+                wj = Float64(Wᵢⱼ(kernel, q)) * (m0 / Float64(densities[j]))
+                p = SVector{N, Float64}(1.0, dxj...)
+                vj = SVector{D, Float64}(velocities[j])
+                M += wj * (p * p')
+                R += wj * (p * vj')
+            end
+        end
+
+        if abs(det(M)) > 1e-24
+            sol = inv(M) * R
+            # sol[k + 1, a] = ∂v_a / ∂x_k, so grad_v[a, k] = sol[k + 1, a]
+            grad_v = SMatrix{D, D, Float64}(ntuple(idx -> begin
+                a = mod1(idx, D)
+                k = cld(idx, D)
+                sol[k + 1, a]
+            end, Val(D * D)))
+            tau = mu * (grad_v + grad_v')
+            fv += (tau * n_hat) * dS
+        end
+    end
+
+    return (pressure_force = fp, viscous_force = fv, surface_count = surface_count)
 end
 
 end

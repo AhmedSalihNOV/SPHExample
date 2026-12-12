@@ -674,5 +674,57 @@ function measurement_output_tests(SPH)
                       [1 1 1; 1 1 1]
             end
         end
+
+        @testset "mDBC surface stress-tensor force" begin
+            dx_s = 0.05
+            c_s = SPH.SimulationConstants{Float64}(2; dx = dx_s, ρ₀ = 1000.0, g = 0.0, c₀ = 100.0)
+            k_s = SPH.SPHKernelInstance{2, Float64}(SPH.WendlandC2(); h = sqrt(2) * dx_s)
+            mu_s = 10.0
+            shear_rate = 3.5
+            nx_s = 10
+            L_s = nx_s * dx_s
+            rho_wall = 1001.0
+            p_wall = SPH.EquationOfStateGamma7(rho_wall, c_s.c₀, c_s.ρ₀, inv(c_s.ρ₀), 0.0)
+
+            pos_s = SVector{2, Float64}[]
+            vel_s = SVector{2, Float64}[]
+            rho_s = Float64[]
+            typ_s = Int[]
+            mrk_s = Int[]
+            nrm_s = SVector{2, Float64}[]
+
+            # Two boundary layers below y = 0; only layer 1 (y = -0.5*dx) should be integrated.
+            for j in (-2, -1), i in 0:(nx_s - 1)
+                x = (i + 0.5) * dx_s
+                y = (j + 0.5) * dx_s
+                push!(pos_s, SVector(x, y))
+                push!(vel_s, SVector(0.0, 0.0))
+                push!(rho_s, rho_wall)
+                push!(typ_s, Int(SPH.Fixed))
+                push!(mrk_s, 3)
+                push!(nrm_s, SVector(0.0, -2.0 * y))
+            end
+            # Fluid above y = 0 with exact linear shear u(y) = shear_rate * y.
+            for j in 0:5, i in -3:(nx_s + 2)
+                x = (i + 0.5) * dx_s
+                y = (j + 0.5) * dx_s
+                push!(pos_s, SVector(x, y))
+                push!(vel_s, SVector(shear_rate * y, 0.0))
+                push!(rho_s, c_s.ρ₀)
+                push!(typ_s, Int(SPH.Fluid))
+                push!(mrk_s, 2)
+                push!(nrm_s, SVector(0.0, 0.0))
+            end
+
+            res = SPH.mdbc_surface_stress_force(
+                pos_s, vel_s, rho_s, typ_s, mrk_s, nrm_s, 3, k_s, c_s;
+                dynamic_viscosity = mu_s, fluid_type = SPH.Fluid, body_type = SPH.Fixed,
+            )
+            @test res.surface_count == nx_s
+            @test isapprox(res.viscous_force[1], mu_s * shear_rate * L_s; rtol = 1e-10)
+            @test isapprox(res.viscous_force[2], 0.0; atol = 1e-10)
+            @test isapprox(res.pressure_force[1], 0.0; atol = 1e-10)
+            @test isapprox(res.pressure_force[2], -p_wall * L_s; rtol = 1e-10)
+        end
     end
 end

@@ -64,7 +64,7 @@ module SPHExampleGPU
 
     using .SPHMeasurements
     export SPHMeasurements, MeasurementProbe, WaterColumnProbe,
-           FreeSurfaceDomain, MeasurementConfig
+           FreeSurfaceDomain, MeasurementConfig, mdbc_surface_stress_force
 
     using .SPHKernels
     export SPHKernel, AbstractWendlandKernel, SPHKernelInstance, WendlandC0, WendlandC2, WendlandC4, WendlandC6, WendlandCM05, WendlandCM04, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction

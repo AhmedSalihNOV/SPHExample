@@ -1192,7 +1192,7 @@ function mdbc_surface_stress_force(
     markers::AbstractVector,
     ghost_normals::AbstractVector{<:SVector{D}},
     body_marker,
-    kernel::SPHKernelInstance{D},
+    kernel::SPHKernelInstance{<:Any, D},
     constants;
     dynamic_viscosity::Real,
     fluid_type = 1,

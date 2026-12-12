@@ -1172,11 +1172,16 @@ export class MeasurementsPanel {
     const names = this._probeNamesForCategory(cat);
     if (h.times.length === 0 || names.length === 0) return;
 
+    const is3D = this.dimensions === 3;
     const cols = ["time", "sampled"];
     if (cat === "velocity") {
       for (const n of names) {
         const safe = n.replace(/,/g, "_");
-        cols.push(`${safe}_vx`, `${safe}_vy`, `${safe}_vz`, `${safe}_speed`);
+        if (is3D) {
+          cols.push(`${safe}_vx`, `${safe}_vy`, `${safe}_vz`, `${safe}_speed`);
+        } else {
+          cols.push(`${safe}_vx`, `${safe}_vy`, `${safe}_speed`);
+        }
       }
     } else {
       for (const n of names) cols.push(n.replace(/,/g, "_"));
@@ -1193,12 +1198,20 @@ export class MeasurementsPanel {
         for (let p = 0; p < names.length; p++) {
           const v = arr[p] || [NaN, NaN, NaN];
           const spd = extractVelComponent(v, "mag");
-          row.push(
-            Number.isFinite(v[0]) ? v[0] : "",
-            Number.isFinite(v[1]) ? v[1] : "",
-            Number.isFinite(v[2]) ? v[2] : "",
-            Number.isFinite(spd) ? spd : ""
-          );
+          if (is3D) {
+            row.push(
+              Number.isFinite(v[0]) ? v[0] : "",
+              Number.isFinite(v[1]) ? v[1] : "",
+              Number.isFinite(v[2]) ? v[2] : "",
+              Number.isFinite(spd) ? spd : ""
+            );
+          } else {
+            row.push(
+              Number.isFinite(v[0]) ? v[0] : "",
+              Number.isFinite(v[1]) ? v[1] : "",
+              Number.isFinite(spd) ? spd : ""
+            );
+          }
         }
       } else if (cat === "waterColumn") {
         const arr = h.waterColumn[f] || [];

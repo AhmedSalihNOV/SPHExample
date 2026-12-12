@@ -2530,6 +2530,9 @@ function syncDimensionUI(dimensions) {
   if (typeof lineProbeManager !== "undefined" && lineProbeManager) {
     lineProbeManager.setDimensions(dimensions);
   }
+  if (typeof forceDiagram !== "undefined" && forceDiagram) {
+    forceDiagram.setDimensions(dimensions);
+  }
 }
 
 function populateMetadata(init, { fitCamera = true } = {}) {

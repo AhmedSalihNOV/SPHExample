@@ -489,7 +489,7 @@ export class LineProbeController {
       const vzItem = this.propMenuEl.querySelector('.line-probe-prop-item[data-prop-key="vz"]');
       if (vzItem) vzItem.style.display = is3D ? "" : "none";
     }
-    this._updateToolbar();
+    this._syncToolbar();
   }
 
   _setPropMenuOpen(open) {
@@ -852,6 +852,10 @@ export class LineProbeController {
   }
 
   toggleProperty(propKey) {
+    if (this.dimensions !== 3 && propKey === "vz") {
+      this._syncToolbar();
+      return;
+    }
     const line = this.getSelectedLine();
     const current = normalizeLineProperties(
       line ? line.properties || line.property : this.defaultProperties,
@@ -872,6 +876,10 @@ export class LineProbeController {
   }
 
   setProperty(propKey) {
+    if (this.dimensions !== 3 && propKey === "vz") {
+      this._syncToolbar();
+      return;
+    }
     this.setProperties([propKey]);
   }
 

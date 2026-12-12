@@ -142,6 +142,7 @@ export class ForceDiagramPanel {
     this.history = new Map(); // id -> { times:[], net:[], fluid:[], gravity:[], spring:[], constraint:[] }
 
     // Display options
+    this.dimensions = 3;
     this.showIn3D = true;
     this.showComponents = true;
     this.showVelocity = true;
@@ -158,6 +159,43 @@ export class ForceDiagramPanel {
 
     this.hoverTime = null;
     this._bindDOM();
+  }
+
+  setDimensions(dimensions) {
+    this.dimensions = dimensions === 2 ? 2 : 3;
+    const is3D = this.dimensions === 3;
+    if (this.planeSelect) {
+      for (const opt of this.planeSelect.options) {
+        const isZPlane = opt.value !== "XY";
+        opt.hidden = !is3D && isZPlane;
+        opt.disabled = !is3D && isZPlane;
+      }
+      if (!is3D && this.plane !== "XY") {
+        this.plane = "XY";
+        this.planeSelect.value = "XY";
+      }
+    }
+    if (this.chartModeSelect) {
+      const dirOpt = this.chartModeSelect.querySelector('option[value="directions"]');
+      if (dirOpt) {
+        dirOpt.textContent = is3D ? "Chart: Fx / Fy / Fz / |F|" : "Chart: Fx / Fy / |F|";
+      }
+    }
+    if (this.chk3D && this.chk3D.nextElementSibling) {
+      this.chk3D.nextElementSibling.textContent = is3D ? "3D Arrows" : "2D Arrows";
+    }
+    if (this.chkComp && this.chkComp.nextElementSibling) {
+      this.chkComp.nextElementSibling.textContent = is3D ? "X/Y/Z Legs" : "X/Y Legs";
+    }
+    if (this.tableBody) {
+      const table = this.tableBody.closest("table");
+      const fzHeader = table ? table.querySelector("thead th:nth-child(4)") : null;
+      if (fzHeader) fzHeader.style.display = is3D ? "" : "none";
+    }
+    if (this.drawerOpen) {
+      this.renderTable();
+      this.renderChart();
+    }
   }
 
   _bindDOM() {
@@ -645,36 +683,39 @@ export class ForceDiagramPanel {
 
   renderTable() {
     if (!this.tableBody) return;
+    const is3D = this.dimensions === 3;
     const obj = this._getSelected();
     if (!obj) {
-      this.tableBody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:12px;">No object selected</td></tr>`;
+      this.tableBody.innerHTML = `<tr><td colspan="${is3D ? 5 : 4}" class="muted" style="text-align:center;padding:12px;">No object selected</td></tr>`;
       if (this.summaryEl) this.summaryEl.textContent = "";
       return;
     }
 
     if (this.summaryEl) {
       const massStr = obj.mass ? ` · m = ${fmtForce(obj.mass)} kg` : "";
-      const vmag = norm3(obj.velocity);
+      const vmag = is3D ? norm3(obj.velocity) : Math.hypot(obj.velocity[0], obj.velocity[1]);
       this.summaryEl.textContent = `${obj.kind} Grp ${obj.groupMarker}${massStr} · |v| = ${vmag.toFixed(3)} m/s`;
     }
 
     let maxAbs = 1e-9;
     for (const m of CONTRIBUTION_META) {
       const v = obj.contributions[m.key];
-      maxAbs = Math.max(maxAbs, Math.abs(v[0]), Math.abs(v[1]), Math.abs(v[2]), norm3(v));
+      const mag = is3D ? norm3(v) : Math.hypot(v[0], v[1]);
+      maxAbs = Math.max(maxAbs, Math.abs(v[0]), Math.abs(v[1]), is3D ? Math.abs(v[2]) : 0, mag);
     }
 
     let html = "";
     for (const m of CONTRIBUTION_META) {
       const v = obj.contributions[m.key];
-      const mag = norm3(v);
+      const mag = is3D ? norm3(v) : Math.hypot(v[0], v[1]);
       const pct = Math.min(100, (mag / maxAbs) * 100);
       const rowCls = m.key === "net" ? "force-row-net" : "";
+      const fzCell = is3D ? `<td class="num">${fmtForce(v[2])}</td>` : "";
       html += `<tr class="${rowCls}">
         <td><span class="force-dot" style="background:${m.color}"></span>${m.label}</td>
         <td class="num">${fmtForce(v[0])}</td>
         <td class="num">${fmtForce(v[1])}</td>
-        <td class="num">${fmtForce(v[2])}</td>
+        ${fzCell}
         <td class="num">
           <div class="force-bar-cell">
             <span>${fmtForce(mag)}</span>
@@ -685,13 +726,22 @@ export class ForceDiagramPanel {
     }
     // Torque summary row
     const tq = obj.torque;
-    html += `<tr class="force-row-torque">
-      <td><span class="force-dot" style="background:#e879f9"></span>Torque (N·m)</td>
-      <td class="num">${fmtForce(tq[0])}</td>
-      <td class="num">${fmtForce(tq[1])}</td>
-      <td class="num">${fmtForce(tq[2])}</td>
-      <td class="num">${fmtForce(norm3(tq))}</td>
-    </tr>`;
+    if (is3D) {
+      html += `<tr class="force-row-torque">
+        <td><span class="force-dot" style="background:#e879f9"></span>Torque (N·m)</td>
+        <td class="num">${fmtForce(tq[0])}</td>
+        <td class="num">${fmtForce(tq[1])}</td>
+        <td class="num">${fmtForce(tq[2])}</td>
+        <td class="num">${fmtForce(norm3(tq))}</td>
+      </tr>`;
+    } else {
+      html += `<tr class="force-row-torque">
+        <td><span class="force-dot" style="background:#e879f9"></span>Torque τz (N·m)</td>
+        <td class="num muted">—</td>
+        <td class="num muted">—</td>
+        <td class="num">${fmtForce(tq[2])}</td>
+      </tr>`;
+    }
 
     this.tableBody.innerHTML = html;
   }
@@ -732,16 +782,19 @@ export class ForceDiagramPanel {
     const tMax = Math.max(times[times.length - 1], tMin + 1e-6);
 
     // Build series list
+    const is3D = this.dimensions === 3;
     const series = [];
     if (this.chartMode === "directions") {
       series.push({ label: "Fx", color: DIR_COLORS.x.hex, vals: hist.net.map((v) => v[0]) });
       series.push({ label: "Fy", color: DIR_COLORS.y.hex, vals: hist.net.map((v) => v[1]) });
-      series.push({ label: "Fz", color: DIR_COLORS.z.hex, vals: hist.net.map((v) => v[2]) });
-      series.push({ label: "|F|", color: DIR_COLORS.mag.hex, vals: hist.net.map((v) => norm3(v)) });
+      if (is3D) {
+        series.push({ label: "Fz", color: DIR_COLORS.z.hex, vals: hist.net.map((v) => v[2]) });
+      }
+      series.push({ label: "|F|", color: DIR_COLORS.mag.hex, vals: hist.net.map((v) => (is3D ? norm3(v) : Math.hypot(v[0], v[1]))) });
     } else {
       for (const m of CONTRIBUTION_META) {
         if (!this.enabledContribs[m.key]) continue;
-        series.push({ label: m.label.split(" ")[0], color: m.color, vals: hist[m.key].map((v) => norm3(v)) });
+        series.push({ label: m.label.split(" ")[0], color: m.color, vals: hist[m.key].map((v) => (is3D ? norm3(v) : Math.hypot(v[0], v[1]))) });
       }
     }
 

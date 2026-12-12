@@ -62,7 +62,8 @@ end
     scheme = meta.TimeSteppingMode::ISPHTimeStepping
     HourGlass = meta.HourGlass
     threads = Int(meta.GPUInteractionThreads)
-    per = cl.periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, T}, cl.periodicity)
+    TP = eltype(eltype(gpu.Position))
+    per = cl.periodicity === nothing ? nothing : convert(AbstractPeriodicBoundary{D, TP}, cl.periodicity)
     floats = floating !== nothing && floating.active
     has_ext = external_forces !== nothing && !isempty(external_forces)
     has_damp = damping !== nothing && !isempty(damping)

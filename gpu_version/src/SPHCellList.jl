@@ -204,7 +204,7 @@ canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T
 
 origin_shift_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
-    meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
+    meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
 
 function compute_position_origin(positions::AbstractVector{SVector{D, TP}}) where {D, TP}
     isempty(positions) && return zero(SVector{D, Float64})
@@ -4685,8 +4685,6 @@ end
     SimMotion === nothing || !(BMode === SimpleMDBC) ||
         validate_simple_mdbc_motion(SimMotion, BMode)
     validate_periodic_motion(SimMotion, SimMetaData.Periodicity)
-    use_origin_shift = origin_shift_enabled(SimMetaData) &&
-        (SimStateSampling === nothing || sample_floating)
     damping = prepare_damping(SimDamping, Val(Dimensions))
     SimMetaData.GPUTimestepDiagnosticsEvery >= 0 || throw(ArgumentError("GPUTimestepDiagnosticsEvery must be nonnegative"))
     SimulationLoggerConfiguration.start_runtime!(SimLogger, SimMetaData.TotalTime)
@@ -4717,6 +4715,8 @@ end
     (; HourGlass) = SimMetaData
 
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    use_origin_shift = origin_shift_enabled(SimMetaData) &&
+        (SimStateSampling === nothing || sample_floating)
     if SimTimeStepping isa DualSPHysicsSymplectic
         (BMode === NoMDBC && KMode === NoKernelOutput &&
             SimKernel.kernel isa WendlandC2 && SimViscosity isa Union{ArtificialViscosity,Laminar} &&

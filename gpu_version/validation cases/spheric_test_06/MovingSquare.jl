@@ -119,7 +119,8 @@ let
         SimulationTime = 8.0,
         OutputTimes = 0.02,
         OutputVariables = ["Density", "Pressure", "Velocity", "Type", "GroupMarker"],
-        GPUDoublePosition = true,
+        # Origin-shifted Float32 positions (GPUOriginShift = true default) resolve motion across the tank.
+        GPUDoublePosition = false,
         GPUTensileInstabilityControl = true,
         ExportSingleVTKHDF = true,
         VisualizeInParaview = false,

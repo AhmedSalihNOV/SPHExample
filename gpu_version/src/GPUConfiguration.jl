@@ -99,7 +99,7 @@ end
     position_type = position_float_type(meta)
     is_isph = meta.TimeSteppingMode isa ISPHTimeStepping
     origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
-        meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !is_isph
+        meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
     use_symmetric = !is_isph && meta.GPUSymmetricInteractions && !meta.GPUTensileInstabilityControl && options.radial && symmetric_supported &&
         T === Float32 && position_type === Float32 && D in (2, 3) &&
         S === NoShifting && K === NoKernelOutput && (B === NoMDBC || B === SimpleMDBC) &&

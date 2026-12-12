@@ -81,16 +81,15 @@ end
     ax = per.axis
     lo = T(per.lower)
     hi = T(per.upper)
-    len = hi - lo
     tr = SVector{D, T}(per.translation)
     if img == Int32(2)
         if xi[ax] - lo <= H
-            return (true, setindex(tr, len, ax))
+            return (true, -tr)
         end
         return (false, zero(SVector{D, T}))
     else
         if hi - xi[ax] <= H
-            return (true, setindex(-tr, -len, ax))
+            return (true, tr)
         end
         return (false, zero(SVector{D, T}))
     end
@@ -203,9 +202,11 @@ function isph_sps_strain_kernel!(
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds begin
-        xi = SVector{D, T}(Position[i])
+        xi = Position[i]
         vi = Velocity[i]
     end
+    H_p = TP(SimKernel.H)
+    Hinv_p = TP(SimKernel.H⁻¹)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
@@ -214,17 +215,17 @@ function isph_sps_strain_kernel!(
     g = zero(SMatrix{D, D, T})
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
-        ok, sh = _periodic_shift(xi, SimKernel.H, per, img)
+        ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, SimKernel.H⁻¹)
+        c = _cell_index_for(xq, grid, Hinv_p)
         for dz in dz_lo:dz_hi
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
-                    xij = xq - SVector{D, T}(Position[j])
+                    xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
@@ -270,9 +271,11 @@ function isph_viscous_kernel!(
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds begin
-        xi = SVector{D, T}(Position[i])
+        xi = Position[i]
         vi = Velocity[i]
     end
+    H_p = TP(SimKernel.H)
+    Hinv_p = TP(SimKernel.H⁻¹)
     use_sps = visc isa LaminarSPS && length(nu_sps) == length(Position)
     nu_i = use_sps ? (@inbounds nu_sps[i]) : zero(T)
     nx = grid.dims[1]
@@ -283,10 +286,10 @@ function isph_viscous_kernel!(
     av = is_fluid ? grav : zero(SVector{D, T})
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
-        ok, sh = _periodic_shift(xi, SimKernel.H, per, img)
+        ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, SimKernel.H⁻¹)
+        c = _cell_index_for(xq, grid, Hinv_p)
         for dz in dz_lo:dz_hi
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
@@ -298,7 +301,7 @@ function isph_viscous_kernel!(
                     if !is_fluid && ptj != Int32(Fluid)
                         continue
                     end
-                    xij = xq - SVector{D, T}(Position[j])
+                    xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
@@ -393,9 +396,11 @@ function ppe_rhs_kernel!(
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds begin
-        xi = SVector{D, T}(Position[i])
+        xi = Position[i]
         vi = Velocity[i]
     end
+    H_p = TP(SimKernel.H)
+    Hinv_p = TP(SimKernel.H⁻¹)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
@@ -407,17 +412,17 @@ function ppe_rhs_kernel!(
     w_sum = (detect_fs || density_inv || update_density) ? vol0 * Wᵢⱼ(SimKernel, zero(T)) : one(T)
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
-        ok, sh = _periodic_shift(xi, SimKernel.H, per, img)
+        ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, SimKernel.H⁻¹)
+        c = _cell_index_for(xq, grid, Hinv_p)
         for dz in dz_lo:dz_hi
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
-                    xij = xq - SVector{D, T}(Position[j])
+                    xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
@@ -489,9 +494,11 @@ function ppe_apply_kernel!(
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds begin
-        xi = SVector{D, T}(Position[i])
+        xi = Position[i]
         pi = x[i]
     end
+    H_p = TP(SimKernel.H)
+    Hinv_p = TP(SimKernel.H⁻¹)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
@@ -500,10 +507,10 @@ function ppe_apply_kernel!(
     acc = gauge * pi
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
-        ok, sh = _periodic_shift(xi, SimKernel.H, per, img)
+        ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, SimKernel.H⁻¹)
+        c = _cell_index_for(xq, grid, Hinv_p)
         for dz in dz_lo:dz_hi
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
@@ -511,7 +518,7 @@ function ppe_apply_kernel!(
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
                     Int32(ParticleType[j]) == Int32(Fluid) || continue
-                    xij = xq - SVector{D, T}(Position[j])
+                    xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
@@ -550,7 +557,9 @@ function adami_wall_pressure_kernel!(
     end
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
-    @inbounds xi = SVector{D, T}(Position[i])
+    @inbounds xi = Position[i]
+    H_p = TP(SimKernel.H)
+    Hinv_p = TP(SimKernel.H⁻¹)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
@@ -559,17 +568,17 @@ function adami_wall_pressure_kernel!(
     den = zero(T)
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
-        ok, sh = _periodic_shift(xi, SimKernel.H, per, img)
+        ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, SimKernel.H⁻¹)
+        c = _cell_index_for(xq, grid, Hinv_p)
         for dz in dz_lo:dz_hi
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
                 for j in jlo:jhi
                     Int32(ParticleType[j]) == Int32(Fluid) || continue
-                    xij = xq - SVector{D, T}(Position[j])
+                    xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
@@ -622,9 +631,11 @@ function ppe_project_kernel!(
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds begin
-        xi = SVector{D, T}(Position[i])
+        xi = Position[i]
         pi = Pressure[i]
     end
+    H_p = TP(SimKernel.H)
+    Hinv_p = TP(SimKernel.H⁻¹)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
@@ -633,10 +644,10 @@ function ppe_project_kernel!(
     ap = zero(SVector{D, T})
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
-        ok, sh = _periodic_shift(xi, SimKernel.H, per, img)
+        ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, SimKernel.H⁻¹)
+        c = _cell_index_for(xq, grid, Hinv_p)
         for dz in dz_lo:dz_hi
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
@@ -647,7 +658,7 @@ function ppe_project_kernel!(
                     if !is_fluid && ptj != Int32(Fluid)
                         continue
                     end
-                    xij = xq - SVector{D, T}(Position[j])
+                    xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
@@ -795,8 +806,10 @@ function isph_shift_kernel!(
     end
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
-    @inbounds xi = SVector{D, T}(Position[i])
+    @inbounds xi = Position[i]
     vi = do_vel ? (@inbounds Velocity[i]) : zero(SVector{D, T})
+    H_p = TP(SimKernel.H)
+    Hinv_p = TP(SimKernel.H⁻¹)
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
@@ -810,10 +823,10 @@ function isph_shift_kernel!(
     G = zero(SMatrix{D, D, T})
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
-        ok, sh = _periodic_shift(xi, SimKernel.H, per, img)
+        ok, sh = _periodic_shift(xi, H_p, per, img)
         ok || continue
         xq = xi + sh
-        c = _cell_index_for(xq, grid, SimKernel.H⁻¹)
+        c = _cell_index_for(xq, grid, Hinv_p)
         for dz in dz_lo:dz_hi
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
@@ -821,7 +834,7 @@ function isph_shift_kernel!(
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
                     ptj = Int32(ParticleType[j])
-                    xij = xq - SVector{D, T}(Position[j])
+                    xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹

@@ -109,6 +109,41 @@ end
         SPHKernelInstance{3, Float64}(WendlandC2(); dx = 0.02), diff, visc; particle_count = 1000)
     @test cfg_f64.effective.origin_shift == false
     @test isempty(cfg_f64.fallbacks)
+
+    # Enabled by default for ISPHTimeStepping on Float32 (nonperiodic and periodic)
+    m_isph = SimulationMetaData{2, Float32}(SimulationName = "ISPHShift", SaveLocation = tempdir(),
+        TimeSteppingMode = ISPHTimeStepping())
+    @test m_isph.GPUOriginShift == true
+    @test position_float_type(m_isph) === Float32
+    @test host_position_float_type(m_isph) === Float64
+    k2 = SPHKernelInstance{2, Float32}(WendlandC2(); dx = 0.02f0)
+    cfg_isph = SPHExampleGPU.GPUConfiguration.effective_configuration(m_isph, k2, ZeroDensityDiffusion(), Laminar(ν₀ = 0.01); particle_count = 1000)
+    @test cfg_isph.effective.origin_shift == true
+    @test cfg_isph.effective.position_type === Float32
+    @test cfg_isph.effective.pair_coordinates === :origin_shifted
+    @test !any(f -> f.option === :GPUOriginShift, cfg_isph.fallbacks)
+
+    m_isph_per = SimulationMetaData{2, Float32}(SimulationName = "ISPHPer", SaveLocation = tempdir(),
+        TimeSteppingMode = ISPHTimeStepping(),
+        Periodicity = PeriodicBox{2}((0.0, 0.0), (1.0, 1.0)))
+    cfg_isph_per = SPHExampleGPU.GPUConfiguration.effective_configuration(m_isph_per, k2, ZeroDensityDiffusion(), Laminar(ν₀ = 0.01); particle_count = 1000)
+    @test cfg_isph_per.effective.origin_shift == true
+    @test cfg_isph_per.effective.pair_coordinates === :periodic_origin_shifted
+    @test !any(f -> f.option === :GPUOriginShift, cfg_isph_per.fallbacks)
+
+    m_isph_dbl = SimulationMetaData{2, Float32}(SimulationName = "ISPHDbl", SaveLocation = tempdir(),
+        TimeSteppingMode = ISPHTimeStepping(), GPUDoublePosition = true)
+    cfg_isph_dbl = SPHExampleGPU.GPUConfiguration.effective_configuration(m_isph_dbl, k2, ZeroDensityDiffusion(), Laminar(ν₀ = 0.01); particle_count = 1000)
+    @test cfg_isph_dbl.effective.origin_shift == false
+    @test cfg_isph_dbl.effective.position_type === Float64
+    @test !any(f -> f.option === :GPUOriginShift, cfg_isph_dbl.fallbacks)
+
+    m_isph_off = SimulationMetaData{2, Float32}(SimulationName = "ISPHOff", SaveLocation = tempdir(),
+        TimeSteppingMode = ISPHTimeStepping(), GPUOriginShift = false)
+    cfg_isph_off = SPHExampleGPU.GPUConfiguration.effective_configuration(m_isph_off, k2, ZeroDensityDiffusion(), Laminar(ν₀ = 0.01); particle_count = 1000)
+    @test cfg_isph_off.effective.origin_shift == false
+    @test cfg_isph_off.effective.pair_coordinates === :absolute
+    @test !any(f -> f.option === :GPUOriginShift, cfg_isph_off.fallbacks)
 end
 
 @testset "GPUOriginShift saves VRAM vs GPUDoublePosition on 3D Float32" begin
@@ -308,6 +343,273 @@ end
         SimDensityDiffusion = LinearDensityDiffusion(), SimTimeStepping = SymplecticTimeStepping())
     @test res_leg.configuration.effective.origin_shift == false
     @test res_leg.configuration.effective.pair_coordinates === :absolute
+end
+
+@testset "GPUOriginShift baseline in ISPHTimeStepping (2D/3D, periodic, probes, auxiliaries)" begin
+    function sort_isph_by_id(p)
+        ord = sortperm(p.ID)
+        return p.Position[ord], p.Velocity[ord], p.Pressure[ord]
+    end
+
+    # 1. VRAM savings in 2D and 3D under ISPHTimeStepping
+    for (D, min_saved) in ((2, 24), (3, 40))
+        pts = D == 2 ?
+            vec([SVector{2, Float64}(10_000.0 + 0.02 * i, 20_000.0 + 0.02 * j) for i in 0:31, j in 0:31]) :
+            vec([SVector{3, Float64}(10_000.0 + 0.02 * i, 20_000.0 + 0.02 * j, 5_000.0 + 0.02 * k) for i in 0:9, j in 0:9, k in 0:9])
+        n = length(pts)
+        geom = [SPHGeometry{D, Float32}(pts; Density = 1000.0f0, GroupMarker = 1, Type = Fluid)]
+        kernel = SPHKernelInstance{D, Float32}(WendlandC2(); dx = 0.02f0)
+        consts = SimulationConstants{Float32}(D; dx = 0.02f0, c₀ = 10.0f0)
+        function isph_live_bytes(; double_pos, origin_shift)
+            meta = SimulationMetaData{D, Float32}(SimulationName = "ISPHMem", SaveLocation = tempdir(),
+                GPUDoublePosition = double_pos, GPUOriginShift = origin_shift,
+                GPUCompactBuffers = true, TimeSteppingMode = ISPHTimeStepping())
+            host = AllocateDataStructures(geom, meta)
+            gpu = upload_particles(host, meta)
+            cl = CellListWorkspace{D, position_float_type(meta)}(n; partitioned = false)
+            sup = GPUSupportArrays{D, Float32}(gpu, meta; kernel)
+            @test uses_pos_cells(sup) == double_pos
+            SPHExampleGPU.SPHCellList.rebuild_cell_list!(gpu, cl, kernel.H⁻¹; support = sup, constants = consts, kernel)
+            CUDA.synchronize()
+            return SPHExampleGPU.SimulationLoggerConfiguration.device_buffer_bytes((gpu, sup))
+        end
+        b_dbl = isph_live_bytes(; double_pos = true, origin_shift = false)
+        b_shf = isph_live_bytes(; double_pos = false, origin_shift = true)
+        @test (b_dbl - b_shf) / n >= min_saved
+    end
+
+    # 2. Far-offset 2D ISPH: hydrostatic free-surface + Adami BC + probes + grid export + motion + damping + ext force + floating
+    offset2 = SVector{2, Float64}(50_000.0, 120_000.0)
+    dx2 = 0.05
+    h2 = 1.5 * dx2
+    nx2, ny2 = 14, 10
+    walls2 = SVector{2, Float64}[]
+    fluid2 = SVector{2, Float64}[]
+    mov2 = SVector{2, Float64}[]
+    flt2 = SVector{2, Float64}[]
+    for j in -3:(ny2 + 3), i in -3:(nx2 + 2)
+        p = offset2 + SVector((i + 0.5) * dx2, (j + 0.5) * dx2)
+        if j < 0 || i < 0 || i >= nx2
+            j <= ny2 + 2 && push!(walls2, p)
+        elseif 2 <= i <= 3 && 3 <= j <= 4
+            push!(mov2, p)
+        elseif 9 <= i <= 10 && 6 <= j <= 7
+            push!(flt2, p)
+        elseif j < ny2
+            push!(fluid2, p)
+        end
+    end
+    consts2 = SimulationConstants{Float32}(2; dx = dx2, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+    kernel2 = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h2))
+    scheme2 = ISPHTimeStepping(
+        rtol = 1e-4, maxiter = 200, free_surface = true, free_surface_threshold = 0.80,
+        density_invariant = true, density_relaxation = 0.01,
+        boundary_pressure_bc = :adami, shifting_strength = 0.2, fixed_dt = 0.005,
+    )
+
+    function run_isph_2d(; double_pos = false, origin_shift = true, preset_ts = true)
+        dir = mktempdir()
+        geoms = [
+            SPHGeometry{2, Float32}(fluid2; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+            SPHGeometry{2, Float32}(walls2; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+            SPHGeometry{2, Float32}(mov2; Density = 1000.0f0, GroupMarker = 3, Type = Moving),
+            SPHGeometry{2, Float32}(flt2; Density = 500.0f0, GroupMarker = 4, Type = Floating,
+                Floating = FloatingDetails{Float32}(RelativeWeight = 0.5f0,
+                    Springs = (LinearSpring{2, Float32}(
+                        Anchor = Tuple(offset2 + SVector(0.5, 0.7)),
+                        Attachment = Tuple(offset2 + SVector(0.5, 0.35)),
+                        Stiffness = 10.0f0, Damping = 0.1f0),))),
+        ]
+        motion = PrescribedMotion(3;
+            translation = SampledTrajectory([0.0, 0.1], [SVector(0.0, 0.0), SVector(0.04, 0.0)];
+                velocities = [SVector(0.4, 0.0), SVector(0.4, 0.0)]))
+        damp = DampingZone(Tuple(offset2 + SVector(0.55, 0.0)), Tuple(offset2 + SVector(0.7, 0.0)); rate = 2.0)
+        eforce = ExternalForce{2, Float32}(1; times = [0.0f0, 1.0f0],
+            angular_acceleration = [0.2f0, 0.2f0], center = Tuple(offset2 + SVector(0.35, 0.25)))
+        probes = MeasurementConfig(
+            pressure_probes = [MeasurementProbe("BottomCenter", offset2 + SVector(0.35, 0.075))],
+        )
+        meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+            SimulationName = "ISPHShift2D", SaveLocation = dir,
+            SimulationTime = 0.02, OutputTimes = 0.01,
+            OutputVariables = ["Density", "Pressure", "Velocity", "Acceleration", "ID", "Type", "GroupMarker"],
+            ExportSingleVTKHDF = true, ExportGridCells = true,
+            GPUBoundaryForces = true, GPUClipTimeStepToOutput = true,
+            VisualizeInParaview = false, OpenLogFile = false,
+            GPUDoublePosition = double_pos, GPUOriginShift = origin_shift,
+            TimeSteppingMode = preset_ts ? scheme2 : SymplecticTimeStepping(),
+        )
+        sp = AllocateDataStructures(geoms, meta)
+        logger = SimulationLogger(dir)
+        res = RunSimulation(;
+            SimGeometry = geoms, SimMetaData = meta, SimConstants = consts2,
+            SimLogger = logger, SimParticles = sp, SimKernel = kernel2,
+            SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
+            SimTimeStepping = scheme2, SimMotion = motion, SimDamping = damp,
+            SimExternalForces = eforce, SimMeasurements = probes,
+        )
+        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+        return res, dir
+    end
+
+    r2_dbl, dir2_dbl = run_isph_2d(; double_pos = true, origin_shift = false)
+    r2_shf, dir2_shf = run_isph_2d(; double_pos = false, origin_shift = true, preset_ts = true)
+    r2_shf_kw, _ = run_isph_2d(; double_pos = false, origin_shift = true, preset_ts = false)
+
+    @test r2_shf.configuration.effective.origin_shift == true
+    @test r2_shf.configuration.effective.position_type === Float32
+    @test r2_shf.configuration.effective.pair_coordinates === :origin_shifted
+    @test !any(f -> f.option === :GPUOriginShift, r2_shf.configuration.fallbacks)
+    @test r2_shf_kw.configuration.effective.origin_shift == true
+    @test r2_shf.performance.steps == r2_dbl.performance.steps
+
+    p_d, v_d, pr_d = sort_isph_by_id(r2_dbl.final_state.particles)
+    p_s, v_s, pr_s = sort_isph_by_id(r2_shf.final_state.particles)
+    p_k, v_k, pr_k = sort_isph_by_id(r2_shf_kw.final_state.particles)
+
+    @test maximum(norm.(p_s .- p_d)) < 5e-5
+    @test maximum(norm.(v_s .- v_d)) < 5e-3
+    @test maximum(abs.(pr_s .- pr_d)) < 10.0
+    @test maximum(norm.(p_k .- p_s)) < 1e-6
+    @test maximum(norm.(v_k .- v_s)) < 1e-5
+    @test maximum(abs.(pr_k .- pr_s)) < 1.0
+
+    # Unshifted Float32 degrades badly at (50_000, 120_000) m (~0.008 m Float32 ULP vs dx = 0.05 m)
+    r2_off, _ = run_isph_2d(; double_pos = false, origin_shift = false, preset_ts = true)
+    @test r2_off.configuration.effective.origin_shift == false
+    p_o, _, _ = sort_isph_by_id(r2_off.final_state.particles)
+    @test maximum(norm.(p_o .- p_d)) > 50 * maximum(norm.(p_s .- p_d))
+
+    # World-space floating centers, VTKHDF points, GridCells, _Floating.csv, and Pressure probe
+    @test norm(r2_shf.final_state.floating.center[1] - r2_dbl.final_state.floating.center[1]) < 5e-5
+    @test r2_shf.final_state.floating.center[1][1] > 49_990.0
+    @test r2_shf.final_state.floating.center[1][2] > 119_990.0
+    csv_cols = split(readlines(joinpath(dir2_shf, "ISPHShift2D_Floating.csv"))[end], ',')
+    @test parse(Float64, csv_cols[4]) > 49_990.0
+    @test parse(Float64, csv_cols[5]) > 119_990.0
+
+    vtk_d = read_vtkhdf_last_points(joinpath(dir2_dbl, "ISPHShift2D.vtkhdf"))
+    vtk_s = read_vtkhdf_last_points(joinpath(dir2_shf, "ISPHShift2D.vtkhdf"))
+    @test mean(vtk_s[1, :]) ≈ mean(vtk_d[1, :]) atol = 1e-4
+    @test mean(vtk_s[2, :]) ≈ mean(vtk_d[2, :]) atol = 1e-4
+    @test mean(vtk_s[1, :]) > 49_990.0 && mean(vtk_s[2, :]) > 119_990.0
+
+    h5open(joinpath(dir2_shf, "ISPHShift2D_GridCells.vtkhdf"), "r") do f
+        gpts = read(f["VTKHDF/Points"])
+        @test minimum(gpts[1, :]) > 49_990.0
+        @test minimum(gpts[2, :]) > 119_990.0
+    end
+
+    p_probe_d = h5open(joinpath(dir2_dbl, "ISPHShift2D.vtkhdf"), "r") do f
+        read(f["VTKHDF/PressureProbes/PointData/Pressure"])[end]
+    end
+    p_probe_s = h5open(joinpath(dir2_shf, "ISPHShift2D.vtkhdf"), "r") do f
+        read(f["VTKHDF/PressureProbes/PointData/Pressure"])[end]
+    end
+    @test isfinite(p_probe_s) && p_probe_s > 2000.0
+    @test abs(p_probe_s - p_probe_d) < 10.0
+
+    # 3. Far-offset 2D PeriodicBox ISPH
+    offset_p = SVector{2, Float64}(30_000.0, -45_000.0)
+    dxp = 0.1
+    hp = 1.5 * dxp
+    fluid_p = vec([offset_p + SVector((i + 0.5) * dxp, (j + 0.5) * dxp) for j in 0:9, i in 0:9])
+    vels_p = [SVector(Float32(sin(2pi * (x[1] - offset_p[1])) * cos(2pi * (x[2] - offset_p[2]))),
+                      Float32(-cos(2pi * (x[1] - offset_p[1])) * sin(2pi * (x[2] - offset_p[2])))) for x in fluid_p]
+    constsp = SimulationConstants{Float32}(2; dx = dxp, ρ₀ = 1000.0, g = 0.0, c₀ = 10.0)
+    kernelp = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(hp))
+    function run_isph_periodic(; double_pos = false, origin_shift = true)
+        dir = mktempdir()
+        geoms = [SPHGeometry{2, Float32}(fluid_p; Density = 1000.0f0, GroupMarker = 1, Type = Fluid)]
+        meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+            SimulationName = "ISPHPerShift", SaveLocation = dir,
+            SimulationTime = 0.02, OutputTimes = 0.02,
+            OutputVariables = ["Pressure", "Velocity", "ID"],
+            ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+            GPUClipTimeStepToOutput = true,
+            GPUDoublePosition = double_pos, GPUOriginShift = origin_shift,
+            Periodicity = PeriodicBox{2}(Tuple(offset_p), Tuple(offset_p + SVector(1.0, 1.0))),
+        )
+        sp = AllocateDataStructures(geoms, meta)
+        sp.Velocity .= vels_p
+        logger = SimulationLogger(dir)
+        res = RunSimulation(;
+            SimGeometry = geoms, SimMetaData = meta, SimConstants = constsp,
+            SimLogger = logger, SimParticles = sp, SimKernel = kernelp,
+            SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
+            SimTimeStepping = ISPHTimeStepping(rtol = 1e-4, maxiter = 100, fixed_dt = 0.005),
+        )
+        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+        return res
+    end
+    rp_dbl = run_isph_periodic(; double_pos = true, origin_shift = false)
+    rp_shf = run_isph_periodic(; double_pos = false, origin_shift = true)
+    @test rp_shf.configuration.effective.origin_shift == true
+    @test rp_shf.configuration.effective.pair_coordinates === :periodic_origin_shifted
+    pp_d, vp_d, prp_d = sort_isph_by_id(rp_dbl.final_state.particles)
+    pp_s, vp_s, prp_s = sort_isph_by_id(rp_shf.final_state.particles)
+    @test maximum(norm.(pp_s .- pp_d)) < 1e-5
+    @test maximum(norm.(vp_s .- vp_d)) < 5e-4
+    @test maximum(abs.(prp_s .- prp_d)) < 1.0
+
+    # 4. Far-offset 3D ISPH free-surface gravity box
+    offset3 = SVector{3, Float64}(100_000.0, -80_000.0, 25_000.0)
+    dx3 = 0.1
+    h3 = 1.5 * dx3
+    nx3, ny3, nz3 = 5, 5, 5
+    walls3 = SVector{3, Float64}[]
+    fluid3 = SVector{3, Float64}[]
+    for k in -2:(nz3 + 1), j in -2:(ny3 + 1), i in -2:(nx3 + 1)
+        p = offset3 + SVector((i + 0.5) * dx3, (j + 0.5) * dx3, (k + 0.5) * dx3)
+        if k < 0 || i < 0 || i >= nx3 || j < 0 || j >= ny3
+            k <= nz3 && push!(walls3, p)
+        elseif k < nz3
+            push!(fluid3, p)
+        end
+    end
+    consts3 = SimulationConstants{Float32}(3; dx = dx3, ρ₀ = 1000.0, g = 9.81, c₀ = 10.0)
+    kernel3 = SPHKernelInstance{3, Float32}(WendlandC2(); h = Float32(h3))
+    function run_isph_3d(; double_pos = false, origin_shift = true)
+        dir = mktempdir()
+        geoms = [
+            SPHGeometry{3, Float32}(fluid3; Density = 1000.0f0, GroupMarker = 1, Type = Fluid),
+            SPHGeometry{3, Float32}(walls3; Density = 1000.0f0, GroupMarker = 2, Type = Fixed),
+        ]
+        meta = SimulationMetaData{3, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+            SimulationName = "ISPHShift3D", SaveLocation = dir,
+            SimulationTime = 0.02, OutputTimes = 0.02,
+            OutputVariables = ["Pressure", "Velocity", "ID", "Type"],
+            ExportSingleVTKHDF = true, VisualizeInParaview = false, OpenLogFile = false,
+            GPUClipTimeStepToOutput = true,
+            GPUDoublePosition = double_pos, GPUOriginShift = origin_shift,
+        )
+        sp = AllocateDataStructures(geoms, meta)
+        logger = SimulationLogger(dir)
+        res = RunSimulation(;
+            SimGeometry = geoms, SimMetaData = meta, SimConstants = consts3,
+            SimLogger = logger, SimParticles = sp, SimKernel = kernel3,
+            SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = ZeroDensityDiffusion(),
+            SimTimeStepping = ISPHTimeStepping(
+                rtol = 1e-4, maxiter = 120, free_surface = true,
+                density_invariant = true, boundary_pressure_bc = :adami, fixed_dt = 0.005,
+            ),
+        )
+        isopen(logger.LoggerIo) && close(logger.LoggerIo)
+        return res, dir
+    end
+    r3_dbl, _ = run_isph_3d(; double_pos = true, origin_shift = false)
+    r3_shf, dir3_shf = run_isph_3d(; double_pos = false, origin_shift = true)
+    @test r3_shf.configuration.effective.origin_shift == true
+    @test r3_shf.configuration.effective.position_type === Float32
+    p3_d, v3_d, pr3_d = sort_isph_by_id(r3_dbl.final_state.particles)
+    p3_s, v3_s, pr3_s = sort_isph_by_id(r3_shf.final_state.particles)
+    @test maximum(norm.(p3_s .- p3_d)) < 5e-5
+    @test maximum(norm.(v3_s .- v3_d)) < 5e-3
+    @test maximum(abs.(pr3_s .- pr3_d)) < 15.0
+    pts3 = read_vtkhdf_last_points(joinpath(dir3_shf, "ISPHShift3D.vtkhdf"))
+    @test abs(mean(pts3[1, :]) - 100_000.0) < 5.0
+    @test abs(mean(pts3[2, :]) + 80_000.0) < 5.0
+    @test abs(mean(pts3[3, :]) - 25_000.0) < 5.0
 end
 
 end # module

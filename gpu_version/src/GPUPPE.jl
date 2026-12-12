@@ -676,39 +676,138 @@ function ppe_project_kernel!(
 end
 
 # -----------------------------------------------------------------------------
-# 7. Free-Surface-Safe Lind et al. (2012) Fickian Shifting Kernel
+# 7. Free-Surface-Safe 2nd-Order Lind et al. (2012) Fickian Shifting Kernel
 # -----------------------------------------------------------------------------
+
+@inline _zero_sym_b(::Val{2}, ::Type{T}) where {T} = SVector{3, T}(zero(T), zero(T), zero(T))
+@inline _zero_sym_b(::Val{3}, ::Type{T}) where {T} = SVector{6, T}(zero(T), zero(T), zero(T), zero(T), zero(T), zero(T))
+
+@inline function _accum_sym_b(B::SVector{3, T}, x::SVector{2, T}, g_vol::SVector{2, T}) where {T}
+    return SVector{3, T}(
+        B[1] - x[1] * g_vol[1],
+        B[2] - T(0.5) * (x[1] * g_vol[2] + x[2] * g_vol[1]),
+        B[3] - x[2] * g_vol[2],
+    )
+end
+
+@inline function _accum_sym_b(B::SVector{6, T}, x::SVector{3, T}, g_vol::SVector{3, T}) where {T}
+    return SVector{6, T}(
+        B[1] - x[1] * g_vol[1],
+        B[2] - T(0.5) * (x[1] * g_vol[2] + x[2] * g_vol[1]),
+        B[3] - T(0.5) * (x[1] * g_vol[3] + x[3] * g_vol[1]),
+        B[4] - x[2] * g_vol[2],
+        B[5] - T(0.5) * (x[2] * g_vol[3] + x[3] * g_vol[2]),
+        B[6] - x[3] * g_vol[3],
+    )
+end
+
+@inline function _sym_min_eigenvalue(B::SVector{3, T}) where {T}
+    m = T(0.5) * (B[1] + B[3])
+    d = T(0.5) * (B[1] - B[3])
+    return m - sqrt(d * d + B[2] * B[2])
+end
+
+@inline function _sym_min_eigenvalue(B::SVector{6, T}) where {T}
+    b11, b12, b13, b22, b23, b33 = B[1], B[2], B[3], B[4], B[5], B[6]
+    p1 = b12 * b12 + b13 * b13 + b23 * b23
+    if p1 <= T(1e-12)
+        return min(b11, min(b22, b33))
+    end
+    q = (b11 + b22 + b33) / T(3)
+    d11 = b11 - q
+    d22 = b22 - q
+    d33 = b33 - q
+    p2 = d11 * d11 + d22 * d22 + d33 * d33 + T(2) * p1
+    p = sqrt(p2 / T(6))
+    inv_p = inv(p)
+    k11 = d11 * inv_p
+    k12 = b12 * inv_p
+    k13 = b13 * inv_p
+    k22 = d22 * inv_p
+    k23 = b23 * inv_p
+    k33 = d33 * inv_p
+    detK = k11 * (k22 * k33 - k23 * k23) -
+           k12 * (k12 * k33 - k23 * k13) +
+           k13 * (k12 * k23 - k22 * k13)
+    r = clamp(T(0.5) * detK, -one(T), one(T))
+    phi = acos(r) / T(3)
+    return q + T(2) * p * cos(phi + T(2 * pi / 3))
+end
+
+@inline function _sym_solve_or_fallback(B::SVector{3, T}, rhs::SVector{2, T}, min_eig::T) where {T}
+    _sym_min_eigenvalue(B) >= min_eig || return rhs
+    detB = B[1] * B[3] - B[2] * B[2]
+    abs(detB) > T(1e-6) || return rhs
+    inv_det = inv(detB)
+    return SVector{2, T}(
+        (B[3] * rhs[1] - B[2] * rhs[2]) * inv_det,
+        (-B[2] * rhs[1] + B[1] * rhs[2]) * inv_det,
+    )
+end
+
+@inline function _sym_solve_or_fallback(B::SVector{6, T}, rhs::SVector{3, T}, min_eig::T) where {T}
+    _sym_min_eigenvalue(B) >= min_eig || return rhs
+    b11, b12, b13, b22, b23, b33 = B[1], B[2], B[3], B[4], B[5], B[6]
+    c11 = b22 * b33 - b23 * b23
+    c12 = b13 * b23 - b12 * b33
+    c13 = b12 * b23 - b13 * b22
+    c22 = b11 * b33 - b13 * b13
+    c23 = b12 * b13 - b11 * b23
+    c33 = b11 * b22 - b12 * b12
+    detB = b11 * c11 + b12 * c12 + b13 * c13
+    abs(detB) > T(1e-6) || return rhs
+    inv_det = inv(detB)
+    return SVector{3, T}(
+        (c11 * rhs[1] + c12 * rhs[2] + c13 * rhs[3]) * inv_det,
+        (c12 * rhs[1] + c22 * rhs[2] + c23 * rhs[3]) * inv_det,
+        (c13 * rhs[1] + c23 * rhs[2] + c33 * rhs[3]) * inv_det,
+    )
+end
 
 function isph_shift_kernel!(
     Shift::CuDeviceVector{SVector{D, T}},
+    VelShift,
     free_surface::CuDeviceVector{UInt8},
     Position::CuDeviceVector{SVector{D, TP}},
+    Velocity,
     ParticleType::CuDeviceVector,
     CellStart::CuDeviceVector{Int32},
     gridarg,
     SimKernel::SPHKernelInstance{<:Any, D, T},
     m0::T,
     rho0::T,
+    dx_nom::T,
     shift_coeff::T,
     max_shift::T,
     use_fs::Bool,
+    wall_normal_proj::Bool,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
+    do_vel = (Velocity !== nothing) && (VelShift !== nothing)
     @inbounds if Int32(ParticleType[i]) != Int32(Fluid) || (use_fs && free_surface[i] != UInt8(0))
         Shift[i] = zero(SVector{D, T})
+        if do_vel
+            VelShift[i] = zero(SVector{D, T})
+        end
         return nothing
     end
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds xi = SVector{D, T}(Position[i])
+    vi = do_vel ? (@inbounds Velocity[i]) : zero(SVector{D, T})
     nx = grid.dims[1]
     ny = D == 3 ? grid.dims[2] : Int32(1)
     dz_lo = D == 3 ? Int32(-R) : Int32(0)
     dz_hi = D == 3 ? Int32(R) : Int32(0)
     vol0 = m0 / rho0
     gradC = zero(SVector{D, T})
+    wall_dir = zero(SVector{D, T})
+    d2_wall_min = SimKernel.H²
+    xij_wall_min = zero(SVector{D, T})
+    B = _zero_sym_b(Val(D), T)
+    G = zero(SMatrix{D, D, T})
     nimg = _periodic_shift_count(per)
     @inbounds for img in Int32(1):nimg
         ok, sh = _periodic_shift(xi, SimKernel.H, per, img)
@@ -721,27 +820,71 @@ function isph_shift_kernel!(
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
+                    ptj = Int32(ParticleType[j])
                     xij = xq - SVector{D, T}(Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
-                    gradC += vol0 * ∇Wᵢⱼ(SimKernel, q, xij)
+                    g_vol = vol0 * ∇Wᵢⱼ(SimKernel, q, xij)
+                    gradC += g_vol
+                    if wall_normal_proj && ptj != Int32(Fluid)
+                        wall_dir += g_vol
+                        if d2 < d2_wall_min
+                            d2_wall_min = d2
+                            xij_wall_min = xij
+                        end
+                    end
+                    if do_vel
+                        B = _accum_sym_b(B, xij, g_vol)
+                        dv = Velocity[j] - vi
+                        G += dv * g_vol'
+                    end
                 end
             end
         end
     end
     dx_s = -shift_coeff * gradC
+    # Clearance-aware solid-wall normal projection: wall_dir = ∑_{j∈wall} Vⱼ ∇ᵢWᵢⱼ
+    # points into the solid boundary and d_n = -dot(xᵢ - x_{j_min}, n̂_w) is the
+    # perpendicular distance to the nearest solid wall-particle plane. Clamping
+    # inward normal shifting to max(0, d_n - Δx) enforces exact tangential shifting
+    # (δxᵢ ⋅ n̂_w = 0) for wall-adjacent particles (d_n ≤ Δx) without ratcheting
+    # deeper fluid rows (d_n > Δx) or blocking restorative outward shifts when
+    # fluid is compressed against an advancing Moving/Floating boundary.
+    if wall_normal_proj
+        w2 = dot(wall_dir, wall_dir)
+        if w2 > T(1e-12) * (SimKernel.h⁻¹ * SimKernel.h⁻¹)
+            nw = wall_dir * (one(T) / sqrt(w2))
+            dn = dot(dx_s, nw)
+            if dn > zero(T)
+                d_n_wall = -dot(xij_wall_min, nw)
+                dn_max = max(zero(T), d_n_wall - dx_nom)
+                if dn > dn_max
+                    dx_s = dx_s - (dn - dn_max) * nw
+                end
+            end
+        end
+    end
     n2 = sum(abs2, dx_s)
     if n2 > max_shift * max_shift
         dx_s = dx_s * (max_shift / sqrt(n2))
     end
     @inbounds Shift[i] = dx_s
+    if do_vel
+        # 2nd-order Taylor velocity remap (Xu et al. 2009 Eq. 31; Lind et al. 2012 Eq. 25):
+        # vᵢ' = vᵢ + (∇vᵢ) ⋅ δxᵢ with Bonet-Lok renormalized gradient Gᵢ Bᵢ⁻¹ when Bᵢ is
+        # well-conditioned (exact for linear velocity fields even on disordered particles).
+        dv_s = n2 > zero(T) ? (G * _sym_solve_or_fallback(B, dx_s, T(0.25))) : zero(SVector{D, T})
+        @inbounds VelShift[i] = dv_s
+    end
     return nothing
 end
 
 function isph_apply_shift_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
+    Velocity,
     Shift::CuDeviceVector{SVector{D, T}},
+    VelShift,
     ParticleType::CuDeviceVector,
     per,
 ) where {D, T, TP}
@@ -749,6 +892,9 @@ function isph_apply_shift_kernel!(
     i <= length(Position) || return nothing
     @inbounds if Int32(ParticleType[i]) == Int32(Fluid)
         Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(Shift[i]), per)
+        if Velocity !== nothing && VelShift !== nothing
+            Velocity[i] = Velocity[i] + VelShift[i]
+        end
     end
     return nothing
 end
@@ -940,21 +1086,66 @@ function launch_ppe_project!(
     return nothing
 end
 
+"""
+    launch_isph_shift!(Shift, VelShift, ws, Position, Velocity, ParticleType,
+                       CellStart, grid, SimKernel, m0, rho0, shift_coeff, max_shift;
+                       free_surface = false, velocity_correction = true,
+                       wall_normal_projection = true, periodicity = nothing,
+                       threads = 128)
+
+Compute and apply 2nd-order accurate Lind et al. (2012) Fickian particle
+shifting for ISPH fluid particles: shifts `Position` by `δxᵢ = -shift_coeff ∇Cᵢ`
+(zeroed on free-surface particles when `free_surface = true`, with
+clearance-aware solid wall-normal projection near boundary particles when
+`wall_normal_projection = true` so inward normal shifting cannot cross inside
+nominal wall clearance `Δx = (m₀/ρ₀)^(1/D)`, and magnitude clamping
+`‖δxᵢ‖ ≤ max_shift`) and remaps `Velocity` via the 1st-order Taylor expansion
+`vᵢ ← vᵢ + (∇vᵢ) ⋅ δxᵢ` using the Bonet-Lok renormalized gradient `Gᵢ Bᵢ⁻¹`
+when well-conditioned (2nd-order `O(‖δxᵢ‖²)` accurate).
+"""
+function launch_isph_shift!(
+    Shift, VelShift, ws::PPEWorkspace{T}, Position, Velocity, ParticleType, CellStart, grid,
+    SimKernel::SPHKernelInstance{<:Any, D, T}, m0::T, rho0::T, shift_coeff::T, max_shift::T;
+    free_surface::Bool = false,
+    velocity_correction::Bool = true,
+    wall_normal_projection::Bool = true,
+    periodicity = nothing,
+    threads::Int = 128,
+) where {D, T}
+    n = length(Position)
+    blocks = cld(n, threads)
+    vol0_f64 = Float64(m0) / Float64(rho0)
+    dx_nom = T(D == 2 ? sqrt(vol0_f64) : cbrt(vol0_f64))
+    vel_arg = (velocity_correction && Velocity !== nothing) ? Velocity : nothing
+    vshift_arg = vel_arg === nothing ? nothing : (VelShift === nothing ? similar(Velocity) : VelShift)
+    @cuda threads=threads blocks=blocks isph_shift_kernel!(
+        Shift, vshift_arg, ws.free_surface, Position, vel_arg, ParticleType, CellStart, grid,
+        SimKernel, m0, rho0, dx_nom, shift_coeff, max_shift, free_surface, wall_normal_projection,
+        periodicity,
+    )
+    @cuda threads=threads blocks=blocks isph_apply_shift_kernel!(
+        Position, vel_arg, Shift, vshift_arg, ParticleType, periodicity,
+    )
+    return nothing
+end
+
+# Backward-compatible 11-arg signature without positional `VelShift`/`Velocity`.
 function launch_isph_shift!(
     Shift, ws::PPEWorkspace{T}, Position, ParticleType, CellStart, grid,
     SimKernel, m0::T, rho0::T, shift_coeff::T, max_shift::T;
-    free_surface::Bool = false, periodicity = nothing, threads::Int = 128,
+    Velocity = nothing,
+    VelShift = nothing,
+    free_surface::Bool = false,
+    velocity_correction::Bool = Velocity !== nothing,
+    wall_normal_projection::Bool = true,
+    periodicity = nothing,
+    threads::Int = 128,
 ) where {T}
-    n = length(Position)
-    blocks = cld(n, threads)
-    @cuda threads=threads blocks=blocks isph_shift_kernel!(
-        Shift, ws.free_surface, Position, ParticleType, CellStart, grid,
-        SimKernel, m0, rho0, shift_coeff, max_shift, free_surface, periodicity,
+    return launch_isph_shift!(
+        Shift, VelShift, ws, Position, Velocity, ParticleType, CellStart, grid,
+        SimKernel, m0, rho0, shift_coeff, max_shift;
+        free_surface, velocity_correction, wall_normal_projection, periodicity, threads,
     )
-    @cuda threads=threads blocks=blocks isph_apply_shift_kernel!(
-        Position, Shift, ParticleType, periodicity,
-    )
-    return nothing
 end
 
 """

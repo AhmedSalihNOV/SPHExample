@@ -238,8 +238,10 @@ grid export, ParaView, and LiveViewer.
 - `density_invariant = false`: Add Asai et al. (2012) density-error source term
   `-α (ρ₀ - ρ*) / Δt²` to the PPE RHS to prevent long-term volume drift.
 - `density_relaxation = 0.01`: Blending factor `α` when `density_invariant = true`.
-- `shifting_strength = 0.5`: Free-surface-safe Lind et al. (2012) Fickian
-  shifting coefficient (`δx = -strength * h² ∇C`; set `0.0` to disable).
+- `shifting_strength = 0.5`: Free-surface-safe 2nd-order Lind et al. (2012)
+  Fickian shifting coefficient (`δx = -strength * h² ∇C` with clearance-aware
+  wall-normal projection near solid boundaries and Taylor velocity remap
+  `vᵢ ← vᵢ + (∇vᵢ) ⋅ δxᵢ`; set `0.0` to disable).
 - `max_shift_fraction = 0.05`: Maximum shift distance per step in units of `dx`.
 - `cfl_convective = 0.1`: Convective CFL (`Δt ≤ cfl_convective * dx / U_max`).
 - `cfl_viscous = 0.125`: Viscous CFL (`Δt ≤ cfl_viscous * h² / ν_eff`).

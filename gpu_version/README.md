@@ -5473,8 +5473,10 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `SimRotation`, `GPUFloating`, `Periodicity`, free-surface Dirichlet `p = 0`
   detection (`free_surface = true`), Asai et al. (2012) density-invariant hybrid
   RHS (`density_invariant = true`), Adami et al. (2012) wall pressure
-  extrapolation (`boundary_pressure_bc = :adami`), free-surface-safe Lind et al.
-  (2012) Fickian shifting, direct VTKHDF `Pressure` export, checkpoint/VTKHDF
+  extrapolation (`boundary_pressure_bc = :adami`), free-surface-safe 2nd-order
+  Lind et al. (2012) Fickian shifting (Taylor velocity remap
+  `vᵢ += (∇vᵢ) ⋅ δxᵢ` with Bonet-Lok renormalized gradients and clearance-aware
+  wall-normal projection near boundaries), direct VTKHDF `Pressure` export, checkpoint/VTKHDF
   restart pressure warm-start, and `SimMeasurements`
   pressure probes — with zero WCSPH memory overhead. On SPHERIC Test 06
   (`MovingSquare`, `Re = 100`, `dx = 0.025 m`), `ISPHTimeStepping` reaches

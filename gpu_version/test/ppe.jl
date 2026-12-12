@@ -1,5 +1,8 @@
 using Test
 using CUDA
+using LinearAlgebra: norm
+using Random: MersenneTwister
+using Statistics: mean
 using StaticArrays
 using SPHExampleGPU
 using SPHExampleGPU.GPUCellGrid: CellListWorkspace, update_cell_list!
@@ -361,6 +364,209 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test res.final_state.iteration >= 5
         @test all(x -> all(isfinite, x), sp.Position)
         @test all(v -> all(isfinite, v), sp.Velocity)
+    end
+
+    @testset "2nd-order Taylor velocity correction on ISPH shifting (2D/3D, Float32/Float64)" begin
+        for D in (2, 3), T in (Float32, Float64)
+            rng = MersenneTwister(42)
+            dx = T(0.1)
+            h = T(1.5) * dx
+            kernel = SPHKernelInstance{D, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(D; dx = dx, ρ₀ = T(1000.0), c₀ = T(10.0))
+            N = D == 2 ? 12 : 7
+            pos = SVector{D, T}[]
+            ptype = Int32[]
+            if D == 2
+                for j in -3:(N + 2), i in -3:(N + 2)
+                    is_f = (0 <= i < N) && (0 <= j < N)
+                    jit = is_f ? SVector{2, T}(T(0.18 * (rand(rng) - 0.5)) * dx, T(0.18 * (rand(rng) - 0.5)) * dx) : zero(SVector{2, T})
+                    push!(pos, SVector{2, T}((i + T(0.5)) * dx, (j + T(0.5)) * dx) + jit)
+                    push!(ptype, is_f ? Int32(Fluid) : Int32(Fixed))
+                end
+            else
+                for k in -2:(N + 1), j in -2:(N + 1), i in -2:(N + 1)
+                    is_f = (0 <= i < N) && (0 <= j < N) && (0 <= k < N)
+                    jit = is_f ? SVector{3, T}(T(0.18 * (rand(rng) - 0.5)) * dx, T(0.18 * (rand(rng) - 0.5)) * dx, T(0.18 * (rand(rng) - 0.5)) * dx) : zero(SVector{3, T})
+                    push!(pos, SVector{3, T}((i + T(0.5)) * dx, (j + T(0.5)) * dx, (k + T(0.5)) * dx) + jit)
+                    push!(ptype, is_f ? Int32(Fluid) : Int32(Fixed))
+                end
+            end
+            A = D == 2 ? SMatrix{2, 2, T}(T(1.3), T(-0.7), T(2.1), T(-1.3)) :
+                         SMatrix{3, 3, T}(T(1.2), T(-0.5), T(0.4), T(0.8), T(-0.9), T(0.3), T(-0.6), T(0.7), T(-0.3))
+            v0 = D == 2 ? SVector{2, T}(T(0.4), T(-0.2)) : SVector{3, T}(T(0.4), T(-0.2), T(0.1))
+            vel = [v0 + A * p for p in pos]
+            n = length(pos)
+            grid_ws = CellListWorkspace{D, T}(n)
+            d_pos0 = CuArray(pos); d_vel0 = CuArray(vel); d_pt0 = CuArray(ptype)
+            d_pos_s = similar(d_pos0); d_vel_s = similar(d_vel0); d_pt_s = similar(d_pt0)
+            update_cell_list!(grid_ws, d_pos0, kernel.H⁻¹, (d_pos0, d_vel0, d_pt0), (d_pos_s, d_vel_s, d_pt_s))
+            ws = PPEWorkspace{T}(n)
+            d_sh = CUDA.zeros(SVector{D, T}, n)
+            d_vsh = CUDA.zeros(SVector{D, T}, n)
+            sc = T(0.5) * h * h
+            ms = T(0.1) * dx
+
+            # 1st-order (no velocity correction) vs 2nd-order Taylor correction
+            dp0 = copy(d_pos_s); dv0 = copy(d_vel_s)
+            launch_isph_shift!(d_sh, d_vsh, ws, dp0, dv0, d_pt_s, grid_ws.CellStart, grid_ws.grid_dev,
+                kernel, consts.m₀, consts.ρ₀, sc, ms; velocity_correction = false)
+            dp1 = copy(d_pos_s); dv1 = copy(d_vel_s)
+            launch_isph_shift!(d_sh, d_vsh, ws, dp1, dv1, d_pt_s, grid_ws.CellStart, grid_ws.grid_dev,
+                kernel, consts.m₀, consts.ρ₀, sc, ms; velocity_correction = true)
+
+            hp0 = Array(dp0); hv0 = Array(dv0)
+            hp1 = Array(dp1); hv1 = Array(dv1)
+            hp_ref = Array(d_pos_s); hv_ref = Array(d_vel_s); hpt = Array(d_pt_s)
+            fidx = findall(==(Int32(Fluid)), hpt)
+            widx = findall(!=(Int32(Fluid)), hpt)
+            err_no_corr = maximum(norm(hv0[k] - (v0 + A * hp0[k])) for k in fidx)
+            err_taylor = maximum(norm(hv1[k] - (v0 + A * hp1[k])) for k in fidx)
+            @test err_no_corr > T(1e-3)
+            @test err_taylor < (T === Float32 ? 1e-5 : 1e-12)
+            # Non-fluid particles must stay bit-exact unchanged
+            @test all(k -> hp1[k] == hp_ref[k] && hv1[k] == hv_ref[k], widx)
+        end
+
+        # Backward-compatible 11-arg signature shifts positions without requiring Velocity
+        dx = 0.1f0; h = 1.5f0 * dx
+        kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = h)
+        consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0f0, c₀ = 10.0f0)
+        pos_b = [SVector{2, Float32}((i + 0.5f0 + (i == 4 && j == 4 ? 0.2f0 : 0.0f0)) * dx, (j + 0.5f0) * dx) for j in 0:7, i in 0:7] |> vec
+        pt_b = fill(Int32(Fluid), length(pos_b))
+        d_pb = CuArray(pos_b); d_ptb = CuArray(pt_b)
+        d_pbs = similar(d_pb); d_ptbs = similar(d_ptb)
+        gws = CellListWorkspace{2, Float32}(length(pos_b))
+        update_cell_list!(gws, d_pb, kernel.H⁻¹, (d_pb, d_ptb), (d_pbs, d_ptbs))
+        d_pb_before = copy(d_pbs)
+        ws_b = PPEWorkspace{Float32}(length(pos_b))
+        d_shb = CUDA.zeros(SVector{2, Float32}, length(pos_b))
+        launch_isph_shift!(d_shb, ws_b, d_pbs, d_ptbs, gws.CellStart, gws.grid_dev,
+            kernel, consts.m₀, consts.ρ₀, 0.5f0 * h * h, 0.1f0 * dx)
+        @test maximum(norm, Array(d_pbs) .- Array(d_pb_before)) > 1e-4
+
+        # Spatial refinement on smooth nonlinear periodic Taylor-Green field: +2 orders with Taylor remap
+        v_tg(x) = SVector{2, Float64}(sin(2pi * x[1]) * cos(2pi * x[2]), -cos(2pi * x[1]) * sin(2pi * x[2]))
+        rmses = Dict{Bool, Vector{Float64}}(false => Float64[], true => Float64[])
+        for vc in (false, true), N in (16, 32, 64)
+            dx_n = 1.0 / N; h_n = 1.5 * dx_n
+            kn = SPHKernelInstance{2, Float64}(WendlandC2(); h = h_n)
+            cn = SimulationConstants{Float64}(2; dx = dx_n, ρ₀ = 1000.0, c₀ = 10.0)
+            per_n = PeriodicBox{2}((0.0, 0.0), (1.0, 1.0))
+            pts = [SVector{2, Float64}((i + 0.5 + 0.2 * sin(2pi * (i + 0.5) / N)) * dx_n,
+                                       (j + 0.5 + 0.2 * cos(2pi * (j + 0.5) / N)) * dx_n)
+                   for j in 0:(N - 1), i in 0:(N - 1)] |> vec
+            vels = [v_tg(p) for p in pts]
+            pt = fill(Int32(Fluid), length(pts))
+            g = CellListWorkspace{2, Float64}(length(pts))
+            dp = CuArray(pts); dv = CuArray(vels); dpt = CuArray(pt)
+            dps = similar(dp); dvs = similar(dv); dpts = similar(dpt)
+            update_cell_list!(g, dp, kn.H⁻¹, (dp, dv, dpt), (dps, dvs, dpts))
+            w = PPEWorkspace{Float64}(length(pts))
+            sh = CUDA.zeros(SVector{2, Float64}, length(pts))
+            vsh = CUDA.zeros(SVector{2, Float64}, length(pts))
+            launch_isph_shift!(sh, vsh, w, dps, dvs, dpts, g.CellStart, g.grid_dev,
+                kn, cn.m₀, cn.ρ₀, 0.5 * h_n * h_n, 0.2 * dx_n;
+                velocity_correction = vc, periodicity = per_n)
+            hp = Array(dps); hv = Array(dvs)
+            push!(rmses[vc], sqrt(mean(sum(abs2, hv[k] - v_tg(hp[k])) for k in eachindex(hp))))
+        end
+        order_1st = log2(rmses[false][2] / rmses[false][3])
+        order_2nd = log2(rmses[true][2] / rmses[true][3])
+        @test order_2nd > order_1st + 1.5
+        @test rmses[true][3] < 0.01 * rmses[false][3]
+    end
+
+    @testset "Clearance-aware wall-normal projection near boundaries (2D & 3D)" begin
+        for D in (2, 3)
+            T = Float32
+            dx = T(0.05)
+            h = T(1.5) * dx
+            kernel = SPHKernelInstance{D, T}(WendlandC2(); h = h)
+            consts = SimulationConstants{T}(D; dx = dx, ρ₀ = T(1000.0), c₀ = T(10.0))
+            pos = SVector{D, T}[]
+            ptype = Int32[]
+            if D == 2
+                # Thin 1-layer floor at j=-1 creates raw shift into wall (-y); perturb (i=6, j=0) in x
+                for j in -1:8, i in 0:12
+                    xoff = (j == 0 && i == 6) ? T(0.25) * dx : zero(T)
+                    push!(pos, SVector{2, T}((i + T(0.5)) * dx + xoff, (j + T(0.5)) * dx))
+                    push!(ptype, j >= 0 ? Int32(Fluid) : Int32(Fixed))
+                end
+            else
+                for k in -1:6, j in 0:8, i in 0:8
+                    xoff = (k == 0 && i == 4 && j == 4) ? T(0.25) * dx : zero(T)
+                    push!(pos, SVector{3, T}((i + T(0.5)) * dx + xoff, (j + T(0.5)) * dx, (k + T(0.5)) * dx))
+                    push!(ptype, k >= 0 ? Int32(Fluid) : Int32(Fixed))
+                end
+            end
+            vel = [D == 2 ? SVector{2, T}(T(5) * p[2], zero(T)) : SVector{3, T}(T(5) * p[3], zero(T), zero(T)) for p in pos]
+            n = length(pos)
+            gws = CellListWorkspace{D, T}(n)
+            dp0 = CuArray(pos); dv0 = CuArray(vel); dpt0 = CuArray(ptype)
+            dps = similar(dp0); dvs = similar(dv0); dpts = similar(dpt0)
+            update_cell_list!(gws, dp0, kernel.H⁻¹, (dp0, dv0, dpt0), (dps, dvs, dpts))
+            ws = PPEWorkspace{T}(n)
+            d_sh = CUDA.zeros(SVector{D, T}, n)
+            d_vsh = CUDA.zeros(SVector{D, T}, n)
+            target = D == 2 ? SVector{2, T}(T(6.75) * dx, T(0.5) * dx) : SVector{3, T}(T(4.75) * dx, T(4.5) * dx, T(0.5) * dx)
+            hp_ref = Array(dps)
+            idx = argmin([norm(hp_ref[k] - target) for k in eachindex(hp_ref)])
+
+            dp_raw = copy(dps); dv_raw = copy(dvs)
+            launch_isph_shift!(d_sh, d_vsh, ws, dp_raw, dv_raw, dpts, gws.CellStart, gws.grid_dev,
+                kernel, consts.m₀, consts.ρ₀, T(0.5) * h * h, T(0.1) * dx;
+                velocity_correction = true, wall_normal_projection = false)
+            sh_raw = Array(d_sh)[idx]
+
+            dp_prj = copy(dps); dv_prj = copy(dvs)
+            launch_isph_shift!(d_sh, d_vsh, ws, dp_prj, dv_prj, dpts, gws.CellStart, gws.grid_dev,
+                kernel, consts.m₀, consts.ρ₀, T(0.5) * h * h, T(0.1) * dx;
+                velocity_correction = true, wall_normal_projection = true)
+            sh_prj = Array(d_sh)[idx]
+            v_prj = Array(dv_prj)[idx]
+            p_prj = Array(dp_prj)[idx]
+
+            # Raw shift dives into the thin floor; projection kills inward normal shift while keeping tangential shift
+            @test sh_raw[D] < -1e-3
+            @test abs(sh_prj[D]) < 1e-4 * abs(sh_raw[D]) + 1e-5
+            @test abs(sh_prj[1]) > 1e-3
+            # Remapped Couette velocity matches exact linear shear at shifted position
+            v_exact_prj = D == 2 ? SVector{2, T}(T(5) * p_prj[2], zero(T)) : SVector{3, T}(T(5) * p_prj[3], zero(T), zero(T))
+            @test norm(v_prj - v_exact_prj) < 1e-4
+        end
+
+        # Compressed particle (d_n = 0.7 dx) next to a full wall keeps restorative outward shift (+y)
+        dx = 0.05f0; h = 1.5f0 * dx
+        kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = h)
+        consts = SimulationConstants{Float32}(2; dx = dx, ρ₀ = 1000.0f0, c₀ = 10.0f0)
+        pos_c = SVector{2, Float32}[]; pt_c = Int32[]
+        for j in -3:8, i in 0:12
+            y = (j == 0 && i == 6) ? 0.2f0 * dx : (j + 0.5f0) * dx # 0.7 dx from j=-1 wall at -0.5 dx
+            push!(pos_c, SVector{2, Float32}((i + 0.5f0) * dx, y))
+            push!(pt_c, j >= 0 ? Int32(Fluid) : Int32(Fixed))
+        end
+        vel_c = [SVector{2, Float32}(2.0f0 * p[2], 0.0f0) for p in pos_c]
+        gws_c = CellListWorkspace{2, Float32}(length(pos_c))
+        dpc = CuArray(pos_c); dvc = CuArray(vel_c); dptc = CuArray(pt_c)
+        dpcs = similar(dpc); dvcs = similar(dvc); dptcs = similar(dptc)
+        update_cell_list!(gws_c, dpc, kernel.H⁻¹, (dpc, dvc, dptc), (dpcs, dvcs, dptcs))
+        wsc = PPEWorkspace{Float32}(length(pos_c))
+        d_shc = CUDA.zeros(SVector{2, Float32}, length(pos_c))
+        d_vshc = CUDA.zeros(SVector{2, Float32}, length(pos_c))
+        hp_c0 = Array(dpcs)
+        ic = argmin([norm(hp_c0[k] - SVector{2, Float32}(6.5f0 * dx, 0.2f0 * dx)) for k in eachindex(hp_c0)])
+        launch_isph_shift!(d_shc, d_vshc, wsc, dpcs, dvcs, dptcs, gws_c.CellStart, gws_c.grid_dev,
+            kernel, consts.m₀, consts.ρ₀, 0.5f0 * h * h, 0.1f0 * dx;
+            velocity_correction = true, wall_normal_projection = true)
+        @test Array(d_shc)[ic][2] > 1e-3
+        # Free-surface marked particle gets zero position and zero velocity shift
+        fill!(wsc.free_surface, UInt8(1))
+        dp_fs0 = copy(dpcs); dv_fs0 = copy(dvcs)
+        launch_isph_shift!(d_shc, d_vshc, wsc, dpcs, dvcs, dptcs, gws_c.CellStart, gws_c.grid_dev,
+            kernel, consts.m₀, consts.ρ₀, 0.5f0 * h * h, 0.1f0 * dx;
+            free_surface = true, velocity_correction = true, wall_normal_projection = true)
+        @test Array(dpcs) == Array(dp_fs0)
+        @test Array(dvcs) == Array(dv_fs0)
     end
 end
 

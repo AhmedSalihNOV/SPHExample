@@ -213,8 +213,11 @@ end
                 )
             end
             if do_shift
+                # Reuse `isph_state.acc_proj` as the Taylor velocity-remap scratch buffer
+                # (its lifetime ended in `launch_isph_corrector_update!` above).
                 GPUPPE.launch_isph_shift!(
-                    isph_state.shift, isph_state.ppe, gpu.Position, gpu.Type,
+                    isph_state.shift, isph_state.acc_proj, isph_state.ppe,
+                    gpu.Position, gpu.Velocity, gpu.Type,
                     cl.CellStart, cl.grid_dev, kernel, T(constants.m₀), T(constants.ρ₀),
                     shift_coeff, max_shift;
                     free_surface = scheme.free_surface,

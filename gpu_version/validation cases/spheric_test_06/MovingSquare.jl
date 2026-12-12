@@ -15,7 +15,7 @@ let
     FloatType = Float32
 
     reynolds = 100            # Benchmark Reynolds number: 50, 100, or 150
-    dx = 0.0125               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
+    dx = 0.025               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
     boundary_mode = DBCPlus        # NoMDBC, SimpleMDBC, DBCPlus (mDBC VEL0, no mirroring overshoot), or UpdatedMDBC
     open_paraview = true      # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
@@ -182,29 +182,36 @@ let
             end
             pf = zero(SVector{2, Float64})
             vf = zero(pf)
-            # Reconstruct moving-square center for UpdatedMDBC tangential no-slip velocity mirroring.
+            # Reconstruct moving-square center for mDBC normals and UpdatedMDBC tangential no-slip velocity mirroring.
             mirror_tangent = SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
             bc_sum = zero(SVector{2, Float64})
             bc_cnt = 0
-            if mirror_tangent
-                for i in eachindex(types)
-                    if markers[i] == Square.GroupMarker && types[i] == Int(Moving)
-                        bc_sum += pos[i]
-                        bc_cnt += 1
-                    end
+            for i in eachindex(types)
+                if markers[i] == Square.GroupMarker && types[i] == Int(Moving)
+                    bc_sum += pos[i]
+                    bc_cnt += 1
                 end
             end
             bc_cur = bc_cnt > 0 ? bc_sum / bc_cnt : body_center
+            ghost_normals = [zero(SVector{2, Float64}) for _ in eachindex(types)]
+            for i in eachindex(types)
+                (markers[i] == Square.GroupMarker && types[i] == Int(Moving)) || continue
+                rel = pos[i] - bc_cur
+                gap = body_size / 2 - abs.(rel)
+                ghost_normals[i] = SVector(ntuple(d -> isapprox(gap[d], minimum(gap); atol = 1e-10) ?
+                    2 * (rel[d] >= 0 ? 1 : -1) * gap[d] : 0.0, 2))
+            end
+            surf = mdbc_surface_stress_force(
+                pos, vel, rho, types, markers, ghost_normals, Square.GroupMarker, k64, c64;
+                dynamic_viscosity = c64.ρ₀ / reynolds, fluid_type = Fluid, body_type = Moving,
+            )
             for i in eachindex(types)
                 (markers[i] == Square.GroupMarker && types[i] == Int(Moving)) || continue
                 ix, iy = cell(pos[i])
                 pi = EquationOfStateGamma7(rho[i], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
                 v_visc_i = vel[i]
                 if mirror_tangent
-                    rel = pos[i] - bc_cur
-                    gap = body_size / 2 - abs.(rel)
-                    off = SVector(ntuple(d -> isapprox(gap[d], minimum(gap); atol = 1e-10) ?
-                        2 * (rel[d] >= 0 ? 1 : -1) * gap[d] : 0.0, 2))
+                    off = ghost_normals[i]
                     off_n = sqrt(sum(abs2, off))
                     if off_n > 1e-12
                         gp = pos[i] + off
@@ -259,7 +266,13 @@ let
                 end
             end
             scale = -2.0 / (c64.ρ₀ * body_size[1])
-            push!(drag_rows, (; time = times[frame], cd_pressure = scale * pf[1], cd_viscous = scale * vf[1]))
+            push!(drag_rows, (;
+                time = times[frame],
+                cd_pressure = scale * pf[1],
+                cd_viscous = scale * vf[1],
+                cd_pressure_surface = scale * surf.pressure_force[1],
+                cd_viscous_surface = scale * surf.viscous_force[1],
+            ))
         end
     end
     n = round(Int, body_size[1] / dx)

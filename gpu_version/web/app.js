@@ -2508,41 +2508,27 @@ function renderKV(containerId, pairs) {
   }
 }
 
-function syncDimensionControls(dimensions) {
+function syncDimensionUI(dimensions) {
   const is3D = dimensions === 3;
-  const sliceZ = $("sliceAxisZ");
-  if (sliceZ) sliceZ.style.display = is3D ? "" : "none";
+  const sliceAxisZ = $("sliceAxisZ");
+  if (sliceAxisZ) sliceAxisZ.style.display = is3D ? "" : "none";
   const depthRow = $("probeDepthRow");
   if (depthRow) depthRow.style.display = is3D ? "" : "none";
-
-  const selColor = $("selColorField");
-  if (selColor) {
-    const vzOpt = selColor.querySelector('option[value="5"]');
-    if (vzOpt) {
-      vzOpt.hidden = !is3D;
-      vzOpt.disabled = !is3D;
+  const selColorField = $("selColorField");
+  if (selColorField) {
+    const velZOpt = selColorField.querySelector('option[value="5"]');
+    if (velZOpt) {
+      velZOpt.hidden = !is3D;
+      velZOpt.disabled = !is3D;
     }
     if (!is3D && appState.colorField === 5) {
       appState.colorField = 0;
-      selColor.value = "0";
-      updateColorbarLegend();
-      const activeFrame = getActiveFrame();
-      if (activeFrame && activeFrame.buffer) {
-        const stats = computeFluidSampleStats(activeFrame, appState.simInit, appState.colorField);
-        if (stats) {
-          appState.minVal = 0;
-          appState.maxVal = stats.fieldMax;
-          $("inpMinVal").value = appState.minVal.toPrecision(4);
-          $("inpMaxVal").value = appState.maxVal.toPrecision(4);
-          updateColorbarLegend();
-        }
-      }
-      if (activeFrame) updateWallSdfForFrame(activeFrame);
+      selColorField.value = "0";
+      updateColorbarUI();
     }
   }
-
-  if (lineProbe && typeof lineProbe.setDimensions === "function") {
-    lineProbe.setDimensions(dimensions);
+  if (typeof lineProbeManager !== "undefined" && lineProbeManager) {
+    lineProbeManager.setDimensions(dimensions);
   }
 }
 
@@ -2552,7 +2538,7 @@ function populateMetadata(init, { fitCamera = true } = {}) {
   appState.dimensions = init.dimensions || 3;
   $("simName").textContent = init.simulationName || "SPH Simulation";
   $("dimBadge").textContent = `${appState.dimensions}D · ${init.floatType || "Float32"}`;
-  syncDimensionControls(appState.dimensions);
+  syncDimensionUI(appState.dimensions);
 
   const c = init.constants || {};
   const dx = Number.isFinite(c.dx) && c.dx > 0 ? c.dx : 0.02;
@@ -3048,7 +3034,7 @@ function handleVtkhdfFrameReady(frame, idx, session) {
     const asp = canvasEl ? canvasEl.clientWidth / Math.max(canvasEl.clientHeight, 1) : 1.4;
     camera.fitBounds(appState.domainMin, appState.domainMax, appState.dimensions === 3, asp, getCurrentDx());
     $("dimBadge").textContent = `${appState.dimensions}D · VTKHDF`;
-    syncDimensionControls(appState.dimensions);
+    syncDimensionUI(appState.dimensions);
     appState.linesDirty = true;
   }
 

@@ -419,6 +419,7 @@ export class LineProbeController {
     this.defaultProperties = ["speed"];
     this.defaultProperty = "speed";
     this.defaultMode = "spline";
+    this.dimensions = 3;
     this.fluidOnly = true;
     this.supportScale = 1.0;
     this._lastFrame = null;
@@ -465,6 +466,30 @@ export class LineProbeController {
         this.clear();
       });
     }
+  }
+
+  setDimensions(dimensions) {
+    this.dimensions = dimensions === 2 ? 2 : 3;
+    const is3D = this.dimensions === 3;
+    if (!is3D) {
+      this.defaultProperties = this.defaultProperties.filter((k) => k !== "vz");
+      if (this.defaultProperties.length === 0) this.defaultProperties = ["speed"];
+      if (this.defaultProperty === "vz") this.defaultProperty = this.defaultProperties[0];
+      for (const line of this.lines) {
+        if (Array.isArray(line.properties)) {
+          line.properties = line.properties.filter((k) => k !== "vz");
+          if (line.properties.length === 0) line.properties = ["speed"];
+        }
+        if (line.property === "vz") {
+          line.property = Array.isArray(line.properties) ? line.properties[0] : "speed";
+        }
+      }
+    }
+    if (this.propMenuEl) {
+      const vzItem = this.propMenuEl.querySelector('.line-probe-prop-item[data-prop-key="vz"]');
+      if (vzItem) vzItem.style.display = is3D ? "" : "none";
+    }
+    this._updateToolbar();
   }
 
   _setPropMenuOpen(open) {
@@ -515,43 +540,6 @@ export class LineProbeController {
       label.appendChild(text);
       label.appendChild(unit);
       this.propMenuEl.appendChild(label);
-    }
-    this._syncPropMenuDimensions();
-  }
-
-  setDimensions(dimensions) {
-    this.dimensions = dimensions === 2 ? 2 : 3;
-    this._syncPropMenuDimensions();
-    if (this.dimensions !== 3) {
-      let changed = false;
-      if (Array.isArray(this.defaultProperties) && this.defaultProperties.includes("vz")) {
-        this.defaultProperties = this.defaultProperties.filter((k) => k !== "vz");
-        if (this.defaultProperties.length === 0) this.defaultProperties = ["speed"];
-        changed = true;
-      }
-      for (const line of this.lines) {
-        if (Array.isArray(line.properties) && line.properties.includes("vz")) {
-          line.properties = line.properties.filter((k) => k !== "vz");
-          if (line.properties.length === 0) line.properties = ["speed"];
-          line.property = line.properties[0];
-          changed = true;
-        }
-      }
-      if (changed) {
-        this._updateToolbar();
-        this.onChange();
-      }
-    }
-  }
-
-  _syncPropMenuDimensions() {
-    if (!this.propMenuEl) return;
-    const is3D = this.dimensions !== 2;
-    const item = this.propMenuEl.querySelector('.line-probe-prop-item[data-prop-key="vz"]');
-    if (item) {
-      item.style.display = is3D ? "" : "none";
-      const cb = item.querySelector("input[type='checkbox']");
-      if (cb) cb.disabled = !is3D;
     }
   }
 
@@ -1146,16 +1134,20 @@ export class LineProbeController {
       }
     }
     if (this.propMenuEl) {
+      const is3D = this.dimensions === 3;
       const selectedSet = new Set(selProps);
       const onlyOne = selectedSet.size <= 1;
       const items = this.propMenuEl.querySelectorAll(".line-probe-prop-item");
       for (const item of items) {
         const key = item.dataset.propKey;
+        if (key === "vz") {
+          item.style.display = is3D ? "" : "none";
+        }
         const cb = item.querySelector('input[type="checkbox"]');
         if (!cb) continue;
         const checked = selectedSet.has(key);
         cb.checked = checked;
-        cb.disabled = onlyOne && checked;
+        cb.disabled = (!is3D && key === "vz") || (onlyOne && checked);
         item.classList.toggle("checked", checked);
         item.classList.toggle("locked", onlyOne && checked);
       }

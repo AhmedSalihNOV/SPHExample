@@ -223,6 +223,22 @@ export class MeasurementsPanel {
     };
   }
 
+  _syncVelComponentOptions() {
+    const is3D = this.dimensions === 3;
+    const selVel = document.getElementById("selMeasVelComp");
+    if (selVel) {
+      const vzOpt = selVel.querySelector('option[value="vz"]');
+      if (vzOpt) {
+        vzOpt.hidden = !is3D;
+        vzOpt.disabled = !is3D;
+      }
+      if (!is3D && this.velComponent === "vz") {
+        this.velComponent = "mag";
+        selVel.value = "mag";
+      }
+    }
+  }
+
   restoreState(snap) {
     if (!snap) return;
     this.simName = snap.simName;
@@ -238,31 +254,16 @@ export class MeasurementsPanel {
         freeSurface: new Set(snap.selectedIndices.freeSurface),
       };
     }
+    this._syncVelComponentOptions();
     this._updateBadgesAndTabs();
     this._renderChips();
     this.drawChart();
     this.onOverlayChange(true);
   }
 
-  _syncVelComponentOptions() {
-    const is3D = this.dimensions === 3;
-    const selVel = document.getElementById("selMeasVelComp");
-    if (!selVel) return;
-    const vzOpt = selVel.querySelector('option[value="vz"]');
-    if (vzOpt) {
-      vzOpt.hidden = !is3D;
-      vzOpt.disabled = !is3D;
-    }
-    if (!is3D && this.velComponent === "vz") {
-      this.velComponent = "mag";
-      selVel.value = "mag";
-    }
-  }
-
   reset(simName = "simulation", dimensions = 3) {
     this.simName = simName;
     this.dimensions = dimensions;
-    this._syncVelComponentOptions();
     this.measurements = null;
     this.history = this._emptyHistory();
     this.selectedIndices = {
@@ -272,6 +273,7 @@ export class MeasurementsPanel {
       freeSurface: new Set(),
     };
     this.hoverInfo = null;
+    this._syncVelComponentOptions();
     this._updateBadgesAndTabs();
     this._renderChips();
     this.drawChart();
@@ -291,8 +293,8 @@ export class MeasurementsPanel {
   setMetadata(measurements, simName, dimensions) {
     if (simName) this.simName = simName;
     if (dimensions) this.dimensions = dimensions;
-    this._syncVelComponentOptions();
     this.measurements = measurements || null;
+    this._syncVelComponentOptions();
     this._initDefaultSelections();
     this._pickBestCategory();
     this._updateBadgesAndTabs();

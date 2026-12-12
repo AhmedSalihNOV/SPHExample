@@ -192,6 +192,61 @@ end
         moved = translate(Multi([r, square((5, 5), 1)]), (1, 0))
         @test drawn_area(moved) ≈ 3
         @test_throws ArgumentError mirror(r; direction = (0, 0))
+
+        # Scaling 2D shapes (uniform and non-uniform) around origin and arbitrary point.
+        @test same_drawn_vertices(scale(r, 2), rectangle((0, 0), 4, 2))
+        @test same_drawn_vertices(scale(r, (3, 2)), rectangle((0, 0), 6, 2))
+        @test same_drawn_vertices(scale(r, 2; origin = (1, 0.5)), rectangle((-1, -0.5), 4, 2))
+        @test same_drawn_vertices(scale(r, (2, 3); origin = (2, 1)), rectangle((-2, -2), 4, 3))
+        @test scale([(1, 1), (2, 3)], 2; origin = (1, 1)) == [(1.0, 1.0), (3.0, 5.0)]
+        scaled_multi = scale(Multi([r, square((5, 5), 1)]), 2; origin = (1, 1))
+        @test drawn_area(scaled_multi) ≈ 12
+        @test_throws ArgumentError scale(r, 0)
+        @test_throws ArgumentError scale(r, -1)
+        @test_throws ArgumentError scale(r, (2, 0))
+        @test_throws ArgumentError scale(r, NaN)
+        @test_throws ArgumentError rotate(r, Inf)
+
+        # Scaling and rotating 3D ExtrudedPolygon around a selected point.
+        p = prism(r, 1.0, 3.0)
+        p_uniform = scale(p, 2; origin = (1, 0.5, 2.0))
+        @test same_drawn_vertices(p_uniform.base, rectangle((-1, -0.5), 4, 2))
+        @test (p_uniform.bottom, p_uniform.top) == (0.0, 4.0)
+        p_xy = scale(p, (2, 3); origin = (1, 0.5))
+        @test same_drawn_vertices(p_xy.base, rectangle((-1, -1), 4, 3))
+        @test (p_xy.bottom, p_xy.top) == (1.0, 3.0)
+        p_xyz = scale(p, (2, 1, 0.5); origin = (0, 0, 1.0))
+        @test same_drawn_vertices(p_xyz.base, rectangle((0, 0), 4, 1))
+        @test (p_xyz.bottom, p_xyz.top) == (1.0, 2.0)
+        p_rot = rotate(p, π; origin = (1, 0.5, 2.0))
+        @test same_drawn_vertices(p_rot.base, r)
+        @test (p_rot.bottom, p_rot.top) == (1.0, 3.0)
+        @test_throws ArgumentError scale(p, (1, 2, 0))
+
+        # Scaling and rotating 3D PolygonSurface around a selected point and axis.
+        surf = PolygonSurface([(1, 0, 0), (2, 0, 0), (1, 1, 0), (1, 0, 1)],
+                              [[1, 2, 3], [1, 2, 4], [2, 3, 4], [1, 3, 4]])
+        surf_s = scale(surf, (2, 3, 4); origin = (1, 0, 0))
+        @test surf_s.points == [SVector(1.0, 0.0, 0.0), SVector(3.0, 0.0, 0.0),
+                                SVector(1.0, 3.0, 0.0), SVector(1.0, 0.0, 4.0)]
+        surf_r = rotate(surf, π / 2; origin = (1, 0, 0), axis = (0, 1, 0))
+        @test all(isapprox.(surf_r.points,
+                            [SVector(1.0, 0.0, 0.0), SVector(1.0, 0.0, -1.0),
+                             SVector(1.0, 1.0, 0.0), SVector(2.0, 0.0, 0.0)]; atol = 1e-12))
+        @test_throws ArgumentError rotate(surf, π / 2; axis = (0, 0, 0))
+
+        # Translating, scaling, and rotating 3D TriangleSurface around a selected point.
+        v1, v2, v3, v4 = SVector(0.0, 0.0, 0.0), SVector(1.0, 0.0, 0.0),
+                         SVector(0.0, 1.0, 0.0), SVector(0.0, 0.0, 1.0)
+        tet = TriangleSurface([(v1, v3, v2), (v1, v2, v4), (v2, v3, v4), (v3, v1, v4)])
+        tet_t = translate(tet, (1, 2, 3))
+        @test signed_distance(tet_t, (1.1, 2.1, 3.1)) < 0
+        tet_s = scale(tet, 2; origin = (1, 0, 0))
+        @test tet_s.nodes[1].lower ≈ SVector(-1.0, 0.0, 0.0)
+        @test tet_s.nodes[1].upper ≈ SVector(1.0, 2.0, 2.0)
+        tet_r = rotate(tet, π / 2; origin = (1, 0, 0), axis = (0, 0, 1))
+        @test tet_r.nodes[1].lower ≈ SVector(0.0, -1.0, 0.0)
+        @test tet_r.nodes[1].upper ≈ SVector(1.0, 0.0, 1.0)
     end
 
     @testset "sampling drawn shapes" begin

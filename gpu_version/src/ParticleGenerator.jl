@@ -24,6 +24,9 @@ using StaticArrays
 using ..SimulationGeometry: ParticleType, Fluid
 using ..PolygonDrawing: ExtrudedPolygon, normalized_rings, layer_points,
                         shapes_signed_distance
+using ..STLDiscretization: TriangleSurface, signed_distance as stl_signed_distance,
+                           nearest_surface as stl_nearest_surface,
+                           inside_surface as stl_inside_surface
 
 const PolygonGeometry = Union{PolyArea, Multi}
 const GeometryUnion   = Union{Tuple, AbstractVector}
@@ -337,6 +340,9 @@ function geometry_signed_distance(geometry::ExtrudedPolygon, x)
     return -hypot(min(across, 0.0), min(along, 0.0))
 end
 
+geometry_signed_distance(geometry::TriangleSurface, x) =
+    -stl_signed_distance(geometry, x)
+
 geometry_signed_distance(geometry::GeometryUnion, x) =
     maximum(part -> geometry_signed_distance(part, x), geometry)
 
@@ -355,6 +361,9 @@ function geometry_bounds(geometry::ExtrudedPolygon)
     return SVector(lo[1], lo[2], geometry.bottom), SVector(hi[1], hi[2], geometry.top)
 end
 
+geometry_bounds(geometry::TriangleSurface) =
+    (geometry.nodes[1].lower, geometry.nodes[1].upper)
+
 function geometry_bounds(geometry::GeometryUnion)
     isempty(geometry) && throw(ArgumentError("a union of geometries cannot be empty"))
     bounds = map(geometry_bounds, collect(geometry))
@@ -366,6 +375,7 @@ geometry_bounds(geometry) = unsupported_geometry(geometry)
 
 geometry_dim(geometry::PolygonGeometry) = embeddim(geometry)
 geometry_dim(::ExtrudedPolygon)         = 3
+geometry_dim(::TriangleSurface)         = 3
 function geometry_dim(geometry::GeometryUnion)
     isempty(geometry) && throw(ArgumentError("a union of geometries cannot be empty"))
     dims = unique(geometry_dim(part) for part in geometry)
@@ -377,7 +387,7 @@ geometry_dim(geometry) = unsupported_geometry(geometry)
 
 unsupported_geometry(geometry) =
     throw(ArgumentError("particle regions must be a PolyArea, a Multi of PolyAreas, " *
-                        "an ExtrudedPolygon or a tuple or vector of those; got " *
+                        "an ExtrudedPolygon, a TriangleSurface or a tuple or vector of those; got " *
                         "$(typeof(geometry))"))
 
 """
@@ -918,6 +928,24 @@ function generate_mdbc_ghosts(geometry, positions::AbstractVector, dx::Real;
                   _Vec3(Float64(domain_bounds[2][1]), Float64(domain_bounds[2][2]), Float64(domain_bounds[2][3]))
         fl_lo3  = fluid_bounds === nothing ? nothing :
                   _Vec3(Float64(fluid_bounds[1][1]), Float64(fluid_bounds[1][2]), Float64(fluid_bounds[1][3]))
+
+        if geometry isa TriangleSurface
+            shift_dist = shift_f * dx_f
+            for i in 1:n
+                p3 = _Vec3(Float64(positions[i][1]), Float64(positions[i][2]), Float64(positions[i][3]))
+                dist, surf = stl_nearest_surface(geometry, p3)
+                inside = stl_inside_surface(geometry, p3)
+                if dist > 1e-12
+                    n_out = inside ? (surf - p3) / dist : (p3 - surf) / dist
+                else
+                    n_out = _Vec3(0.0, 0.0, 1.0)
+                end
+                g = inside ? (p3 + 2.0 * (dist + shift_dist) * n_out) : (surf + 2.0 * shift_dist * n_out)
+                ghost_points[i] = g
+                ghost_normals[i] = g - p3
+            end
+            return (; ghost_points, ghost_normals)
+        end
 
         parts = _extruded_parts_3d(geometry)
         cfgs = [_prism_3d_config(part, dx_f, mode, fluid_geometries, dom_lo3, dom_hi3, fl_lo3,

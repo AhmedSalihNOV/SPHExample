@@ -16,8 +16,8 @@ Meshes `Point`s; lengths are plain numbers (metres) and angles are in radians
   places the wall relative to the drawn path along its normal, `offset` moves
   it further along that normal.
 * `offset_polygon` grows or shrinks a shape, `arc` returns points on a circular
-  arc for `polyline` and `polygon`, and `translate`, `rotate` and `mirror`
-  move shapes.
+  arc for `polyline` and `polygon`, and `translate`, `rotate`, `scale` and
+  `mirror` transform shapes.
 * `prism` extrudes a 2D shape along `z` for 3D particle regions.
 * `PolygonSurface` describes explicit 3D polygon faces for surface export.
 
@@ -29,14 +29,15 @@ throws an `ArgumentError` instead of returning an invalid polygon.
 
 export polygon, triangle, rectangle, square, regular_polygon, circle, arc,
        line, polyline, outline, offset_polygon,
-       translate, rotate, mirror,
+       translate, rotate, scale, mirror,
        ExtrudedPolygon, PolygonSurface, prism
 
-using LinearAlgebra: dot, norm
+using LinearAlgebra: cross, dot, norm
 using Meshes
 using StaticArrays
 
 const Vec2 = SVector{2, Float64}
+const Vec3 = SVector{3, Float64}
 const Ring = Vector{Vec2}
 
 """
@@ -65,7 +66,15 @@ end
 
 function translate(shape::PolygonSurface, displacement)
     length(displacement) == 3 || throw(DimensionMismatch("surface translation requires three components"))
-    return PolygonSurface(shape.points .+ Ref(SVector{3,Float64}(displacement)), shape.faces)
+    return PolygonSurface(shape.points .+ Ref(as_vec3(displacement)), shape.faces)
+end
+
+function rotate(shape::PolygonSurface, angle::Real; origin = (0.0, 0.0, 0.0), axis = (0.0, 0.0, 1.0))
+    return PolygonSurface(rotate_points_3d(shape.points, angle, as_vec3(origin), as_vec3(axis)), shape.faces)
+end
+
+function scale(shape::PolygonSurface, factor; origin = (0.0, 0.0, 0.0))
+    return PolygonSurface(scale_points_3d(shape.points, scale_factors_3d(factor), as_vec3(origin)), shape.faces)
 end
 
 #  Points and rings
@@ -74,6 +83,15 @@ as_vec2(p::Point) = as_vec2(Meshes.ustrip.(to(p)))
 function as_vec2(p)
     length(p) == 2 || throw(ArgumentError("expected a 2D point, got $(repr(p))"))
     x = Vec2(Float64(p[1]), Float64(p[2]))
+    all(isfinite, x) ||
+        throw(ArgumentError("point coordinates must be finite, got $(repr(p))"))
+    return x
+end
+
+as_vec3(p::Point) = as_vec3(Meshes.ustrip.(to(p)))
+function as_vec3(p)
+    length(p) == 3 || throw(ArgumentError("expected a 3D point, got $(repr(p))"))
+    x = Vec3(Float64(p[1]), Float64(p[2]), Float64(p[3]))
     all(isfinite, x) ||
         throw(ArgumentError("point coordinates must be finite, got $(repr(p))"))
     return x
@@ -543,10 +561,62 @@ offset_polygon(points, distance::Real; kwargs...) =
 
 #  Transformations
 
+function scale_factors_2d(factor::Real)
+    s = Float64(factor)
+    (isfinite(s) && s > 0) || throw(ArgumentError("scale factor must be finite and positive, got $factor"))
+    return Vec2(s, s)
+end
+function scale_factors_2d(factor)
+    length(factor) == 2 || throw(ArgumentError("expected a scalar or 2D scale factor, got $(repr(factor))"))
+    s = Vec2(Float64(factor[1]), Float64(factor[2]))
+    all(x -> isfinite(x) && x > 0, s) ||
+        throw(ArgumentError("scale factors must be finite and positive, got $(repr(factor))"))
+    return s
+end
+
+function scale_factors_3d(factor::Real)
+    s = Float64(factor)
+    (isfinite(s) && s > 0) || throw(ArgumentError("scale factor must be finite and positive, got $factor"))
+    return Vec3(s, s, s)
+end
+function scale_factors_3d(factor)
+    length(factor) == 3 || throw(ArgumentError("expected a scalar or 3D scale factor, got $(repr(factor))"))
+    s = Vec3(Float64(factor[1]), Float64(factor[2]), Float64(factor[3]))
+    all(x -> isfinite(x) && x > 0, s) ||
+        throw(ArgumentError("scale factors must be finite and positive, got $(repr(factor))"))
+    return s
+end
+
+function scale_points(points, factors::Vec2, origin::Vec2)
+    return [origin + Vec2(factors[1] * (p[1] - origin[1]), factors[2] * (p[2] - origin[2]))
+            for p in points]
+end
+
+function scale_points_3d(points, factors::Vec3, origin::Vec3)
+    return [origin + Vec3(factors[1] * (p[1] - origin[1]),
+                          factors[2] * (p[2] - origin[2]),
+                          factors[3] * (p[3] - origin[3]))
+            for p in points]
+end
+
 function rotate_points(points, angle, origin::Vec2)
+    isfinite(angle) || throw(ArgumentError("rotation angle must be finite, got $angle"))
     s, c = sincospi(angle / π)                   # exact for quarter turns
     return [origin + Vec2(c * d[1] - s * d[2], s * d[1] + c * d[2])
             for d in (p - origin for p in points)]
+end
+
+function rotate_points_3d(points, angle::Real, origin::Vec3, axis::Vec3)
+    isfinite(angle) || throw(ArgumentError("rotation angle must be finite, got $angle"))
+    anorm = norm(axis)
+    anorm > 0 || throw(ArgumentError("the rotation axis must be non zero"))
+    k = axis / anorm
+    s, c = sincospi(angle / π)                   # exact for quarter turns
+    omc = 1.0 - c
+    return [begin
+        d = p - origin
+        origin + c * d + s * cross(k, d) + omc * dot(k, d) * k
+    end for p in points]
 end
 
 function reflect_points(points, origin::Vec2, direction::Vec2)
@@ -564,8 +634,9 @@ map_shape(f, points)          = as_tuple.(f(Vec2[as_vec2(p) for p in points]))
 """
     translate(shape, displacement)
 
-`shape` (a `PolyArea`, `Multi`, vertex list or `ExtrudedPolygon`) moved by
-`displacement`; give three components to also move a prism along `z`.
+`shape` (a `PolyArea`, `Multi`, vertex list, `ExtrudedPolygon`,
+`PolygonSurface` or `TriangleSurface`) moved by `displacement`; give three
+components to also move a prism along `z`.
 """
 function translate(shape, displacement)
     d = as_vec2(displacement)
@@ -574,12 +645,26 @@ end
 
 """
     rotate(shape, angle; origin = (0, 0))
+    rotate(shape, angle; origin = (0, 0, 0), axis = (0, 0, 1))
 
-`shape` turned counter clockwise by `angle` (radians) about `origin`; prisms
-turn about the vertical axis through `origin`.
+`shape` turned counter clockwise by `angle` (radians) about `origin`. Prisms
+turn about the vertical axis through `origin` (2D or 3D). 3D surfaces
+(`PolygonSurface`, `TriangleSurface`) turn about `axis` through 3D `origin`.
 """
 rotate(shape, angle::Real; origin = (0.0, 0.0)) =
     map_shape(points -> rotate_points(points, angle, as_vec2(origin)), shape)
+
+"""
+    scale(shape, factor; origin = (0, 0))
+    scale(shape, factor; origin = (0, 0, 0))
+
+`shape` scaled about `origin` by a positive scalar `factor` or per-axis factors
+`(sx, sy)` (2D) / `(sx, sy, sz)` (3D). For `ExtrudedPolygon`, a scalar scales
+all three axes, a 2-tuple scales the base only, and a 3-tuple scales all three
+axes independently.
+"""
+scale(shape, factor; origin = (0.0, 0.0)) =
+    map_shape(points -> scale_points(points, scale_factors_2d(factor), as_vec2(origin)), shape)
 
 """
     mirror(shape; origin = (0, 0), direction = (0, 1))
@@ -819,6 +904,38 @@ function translate(shape::ExtrudedPolygon, displacement)
     base = translate(shape.base, (displacement[1], displacement[2]))
     return prism(base, shape.bottom + dz, shape.top + dz)
 end
+
+function rotate(shape::ExtrudedPolygon, angle::Real; origin = (0.0, 0.0))
+    length(origin) in (2, 3) ||
+        throw(ArgumentError("a prism rotates about a 2D or 3D origin"))
+    o2 = as_vec2((origin[1], origin[2]))
+    return prism(rotate(shape.base, angle; origin = o2), shape.bottom, shape.top)
+end
+
+function scale(shape::ExtrudedPolygon, factor; origin = (0.0, 0.0, 0.0))
+    length(origin) in (2, 3) ||
+        throw(ArgumentError("a prism scales about a 2D or 3D origin"))
+    o2 = as_vec2((origin[1], origin[2]))
+    oz = length(origin) == 3 ? Float64(origin[3]) : 0.0
+    isfinite(oz) || throw(ArgumentError("origin coordinates must be finite, got $(repr(origin))"))
+    if factor isa Real
+        s = scale_factors_3d(factor)
+        return prism(scale(shape.base, (s[1], s[2]); origin = o2),
+                     oz + s[3] * (shape.bottom - oz),
+                     oz + s[3] * (shape.top - oz))
+    elseif length(factor) == 2
+        s = scale_factors_2d(factor)
+        return prism(scale(shape.base, s; origin = o2), shape.bottom, shape.top)
+    elseif length(factor) == 3
+        s = scale_factors_3d(factor)
+        return prism(scale(shape.base, (s[1], s[2]); origin = o2),
+                     oz + s[3] * (shape.bottom - oz),
+                     oz + s[3] * (shape.top - oz))
+    else
+        throw(ArgumentError("expected a scalar, 2D or 3D scale factor, got $(repr(factor))"))
+    end
+end
+
 map_shape(f, shape::ExtrudedPolygon) =
     prism(map_shape(f, shape.base), shape.bottom, shape.top)
 

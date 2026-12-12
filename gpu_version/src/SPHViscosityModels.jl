@@ -3,7 +3,7 @@ module SPHViscosityModels
 using StaticArrays, LinearAlgebra
 using ..AuxiliaryFunctions: llvm_assume
 
-export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, LaminarSPS, compute_viscosity
+export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, MonaghanGingold, LaminarSPS, compute_viscosity
 
 """
     abstract type SPHViscosity end
@@ -66,6 +66,30 @@ function Laminar(; ν₀ = nothing, ν = nothing, nu = nothing)
 end
 
 """
+    MonaghanGingold(ν₀ = 1e-6)
+    MonaghanGingold(; ν₀ = 1e-6)
+    MonaghanGingold(; ν = 1e-6)
+    MonaghanGingold(; nu = 1e-6)
+
+Monaghan & Gingold (1983) / Marrone et al. (2013) pairwise laminar viscosity
+with radial velocity projection and dimensional factor `K = 2(D + 2)` (`8` in
+2D, `10` in 3D), preserving exact linear and angular momentum.
+"""
+struct MonaghanGingold <: SPHViscosity
+    ν₀::Float64
+    function MonaghanGingold(ν₀::Real)
+        isfinite(ν₀) && ν₀ >= 0 || throw(ArgumentError("ν₀ must be finite and nonnegative"))
+        return new(Float64(ν₀))
+    end
+end
+
+function MonaghanGingold(; ν₀ = nothing, ν = nothing, nu = nothing)
+    count(!isnothing, (ν₀, ν, nu)) <= 1 || throw(ArgumentError("Specify only one of `ν₀`, `ν`, or `nu`"))
+    val = ν₀ !== nothing ? ν₀ : ν !== nothing ? ν : nu !== nothing ? nu : 1e-6
+    return MonaghanGingold(val)
+end
+
+"""
     LaminarSPS(ν₀ = 1e-6; SmagorinskyConstant = 0.12, BlinConstant = 0.0066)
     LaminarSPS(; ν₀ = 1e-6, SmagorinskyConstant = 0.12, BlinConstant = 0.0066)
     LaminarSPS(; ν = 1e-6, SmagorinskyConstant = 0.12, BlinConstant = 0.0066)
@@ -107,6 +131,10 @@ struct _DeviceLaminar{T<:AbstractFloat} <: SPHViscosity
     ν₀::T
 end
 
+struct _DeviceMonaghanGingold{T<:AbstractFloat} <: SPHViscosity
+    ν₀::T
+end
+
 struct _DeviceLaminarSPS{T<:AbstractFloat} <: SPHViscosity
     ν₀::T
     SmagorinskyConstant::T
@@ -115,12 +143,15 @@ end
 
 const ArtificialViscosityLike = Union{ArtificialViscosity, _DeviceArtificialViscosity}
 const LaminarLike = Union{Laminar, _DeviceLaminar}
+const MonaghanGingoldLike = Union{MonaghanGingold, _DeviceMonaghanGingold}
 const LaminarSPSLike = Union{LaminarSPS, _DeviceLaminarSPS}
 
 @inline device_viscosity(::Type{T}, v::ArtificialViscosity) where {T<:AbstractFloat} =
     _DeviceArtificialViscosity{T}(T(v.α), T(v.boundary_factor))
 @inline device_viscosity(::Type{T}, v::Laminar) where {T<:AbstractFloat} =
     _DeviceLaminar{T}(T(v.ν₀))
+@inline device_viscosity(::Type{T}, v::MonaghanGingold) where {T<:AbstractFloat} =
+    _DeviceMonaghanGingold{T}(T(v.ν₀))
 @inline device_viscosity(::Type{T}, v::LaminarSPS) where {T<:AbstractFloat} =
     _DeviceLaminarSPS{T}(T(v.ν₀), T(v.SmagorinskyConstant), T(v.BlinConstant))
 @inline device_viscosity(::Type{T}, v::SPHViscosity) where {T<:AbstractFloat} = v
@@ -175,7 +206,7 @@ end
     return zero(xᵢⱼ), zero(xᵢⱼ)
 end
 
-# Laminar viscosity formulation.
+# Laminar viscosity formulation (Morris et al. 1997).
 @inline function compute_viscosity(model::LaminarLike, SimKernel, SimConstants, SimParticles,
                                    xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j,
                                    invdᵢⱼ²η² = one(eltype(ρᵢ)) / (d² + SimKernel.η²))
@@ -185,6 +216,21 @@ end
 
     term = (4 * m₀ * ν₀ * dot(xᵢⱼ, ∇ᵢWᵢⱼ)) * invdᵢⱼ²η² / (ρᵢ + ρⱼ)
     return term * vᵢⱼ, -term * vᵢⱼ
+end
+
+# Monaghan & Gingold (1983) / Marrone et al. (2013) laminar viscosity:
+# Π_ij = (2 * K * m₀ * ν₀ / (ρᵢ + ρⱼ)) * ((vᵢⱼ ⋅ xᵢⱼ) / (d² + η²)) * ∇ᵢWᵢⱼ, K = 2(D + 2).
+@inline function compute_viscosity(model::MonaghanGingoldLike, SimKernel, SimConstants, SimParticles,
+                                   xᵢⱼ, vᵢⱼ, ∇ᵢWᵢⱼ, d², ρᵢ, ρⱼ, ρᵢ⁻¹, ρⱼ⁻¹, i, j,
+                                   invdᵢⱼ²η² = one(eltype(ρᵢ)) / (d² + SimKernel.η²))
+    (; m₀) = SimConstants
+    T = typeof(m₀)
+    ν₀ = T(model.ν₀)
+    K = T(2 * (length(xᵢⱼ) + 2))
+
+    coeff = (T(2) * K * m₀ * ν₀) * (dot(vᵢⱼ, xᵢⱼ) * invdᵢⱼ²η²) / (ρᵢ + ρⱼ)
+    Π = coeff * ∇ᵢWᵢⱼ
+    return Π, -Π
 end
 
 @inline radial_viscosity(::ZeroViscosity, kernel, constants, x, v, gradient, ρᵢ, ρⱼ, inverse_distance) = zero(x)

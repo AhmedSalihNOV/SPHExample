@@ -69,6 +69,41 @@ end
     @test_throws ArgumentError Laminar(ν₀ = 1e-6, nu = 1e-6)
     @test_throws ArgumentError Laminar(ν = 1e-6, nu = 1e-6)
 
+    @test MonaghanGingold() === MonaghanGingold(1e-6)
+    @test MonaghanGingold(0.01).ν₀ === 0.01
+    @test MonaghanGingold(ν₀ = 0.02).ν₀ === 0.02
+    @test MonaghanGingold(ν = 0.03).ν₀ === 0.03
+    @test MonaghanGingold(nu = 0.04).ν₀ === 0.04
+    @test MonaghanGingold(0).ν₀ === 0.0
+    @test_throws ArgumentError MonaghanGingold(-1e-6)
+    @test_throws ArgumentError MonaghanGingold(Inf)
+    @test_throws ArgumentError MonaghanGingold(ν₀ = 1e-6, nu = 1e-6)
+
+    for D in (2, 3)
+        dx = 0.05
+        c = SimulationConstants{Float64}(D; dx = dx, ρ₀ = 1000.0, g = 0.0, c₀ = 100.0)
+        k = SPHKernelInstance{D, Float64}(WendlandC2(); h = 2.0 * dx)
+        nu = 0.01
+        m_mg = MonaghanGingold(nu)
+        r = ceil(Int, k.H / dx) + 1
+        acc_mg = zero(SPHExampleGPU.SVector{D, Float64})
+        for idx in CartesianIndices(ntuple(_ -> -r:r, Val(D)))
+            all(iszero, Tuple(idx)) && continue
+            xj = SPHExampleGPU.SVector{D, Float64}(ntuple(d -> idx[d] * dx, Val(D)))
+            xij = -xj
+            d2 = sum(abs2, xij)
+            (0 < d2 < k.H²) || continue
+            gW = ∇Wᵢⱼ(k, sqrt(d2) * k.h⁻¹, xij)
+            vj = SPHExampleGPU.SVector{D, Float64}(ntuple(d -> d == 1 ? 0.5 * xj[2]^2 : 0.0, Val(D)))
+            vij = -vj
+            p_mg, q_mg = compute_viscosity(m_mg, k, c, nothing, xij, vij, gW, d2, c.ρ₀, c.ρ₀, inv(c.ρ₀), inv(c.ρ₀), 1, 2)
+            @test p_mg == -q_mg
+            acc_mg += p_mg
+        end
+        @test isapprox(acc_mg[1], nu; rtol = 0.05)
+        @test all(d -> isapprox(acc_mg[d], 0.0; atol = 1e-12), 2:D)
+    end
+
     @test LaminarSPS() === LaminarSPS(1e-6, 0.12, 0.0066)
     @test LaminarSPS(5e-5).ν₀ === 5e-5
     @test LaminarSPS(nu = 5e-5, SmagorinskyConstant = 0.15, BlinConstant = 0.005) === LaminarSPS(5e-5, 0.15, 0.005)

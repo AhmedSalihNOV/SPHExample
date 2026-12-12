@@ -70,7 +70,7 @@ module SPHExampleGPU
     export SPHKernel, AbstractWendlandKernel, SPHKernelInstance, WendlandC0, WendlandC2, WendlandC4, WendlandC6, WendlandCM05, WendlandCM04, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction
 
     using .SPHViscosityModels
-    export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, LaminarSPS, compute_viscosity
+    export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, MonaghanGingold, LaminarSPS, compute_viscosity
 
     using .SPHDensityDiffusionModels
     export SPHDensityDiffusion, ZeroDensityDiffusion, ZeroGravityLinearDensityDiffusion, LinearDensityDiffusion, ZeroGravityComplexDensityDiffusion, ComplexDensityDiffusion, TaylorComplexDensityDiffusion, FourtakasDensityDiffusion, TaylorFourtakasDensityDiffusion, AntuonoDensityDiffusion, compute_density_diffusion

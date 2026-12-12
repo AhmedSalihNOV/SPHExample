@@ -67,7 +67,7 @@ module SPHExampleGPU
            FreeSurfaceDomain, MeasurementConfig
 
     using .SPHKernels
-    export SPHKernel, SPHKernelInstance, WendlandC2, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction
+    export SPHKernel, AbstractWendlandKernel, SPHKernelInstance, WendlandC0, WendlandC2, WendlandC4, WendlandC6, WendlandCM05, WendlandCM04, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction
 
     using .SPHViscosityModels
     export SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, LaminarSPS, compute_viscosity

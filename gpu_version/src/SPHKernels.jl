@@ -3,13 +3,19 @@ module SPHKernels
 using LinearAlgebra
 using Base: @kwdef
 
-export SPHKernel, SPHKernelInstance, WendlandC2, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction
+export SPHKernel, AbstractWendlandKernel, SPHKernelInstance, WendlandC0, WendlandC2, WendlandC4, WendlandC6, WendlandCM05, WendlandCM04, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction
 
 # Abstract type for SPH Kernels
 abstract type SPHKernel end
+abstract type AbstractWendlandKernel <: SPHKernel end
 
 # Specific kernel types
-struct WendlandC2  <: SPHKernel end
+struct WendlandC0   <: AbstractWendlandKernel end
+struct WendlandC2   <: AbstractWendlandKernel end
+struct WendlandC4   <: AbstractWendlandKernel end
+struct WendlandC6   <: AbstractWendlandKernel end
+struct WendlandCM05 <: AbstractWendlandKernel end
+struct WendlandCM04 <: AbstractWendlandKernel end
 
 struct CubicSpline{T<:AbstractFloat} <: SPHKernel 
     eps::T
@@ -17,9 +23,19 @@ end
 CubicSpline{T}() where {T} = CubicSpline{T}(one(T))
 
 # Internal normalization constant functions
-# For this Wendland C2 function, there is not a 1D constant
-@inline _αD(::Type{WendlandC2}, ::Val{2}, h) = 7 / (4 * π * h^2)
-@inline _αD(::Type{WendlandC2}, ::Val{3}, h) = 21 / (16 * π * h^3)
+# Classic and missing/generalized Wendland kernels (Wissing et al. 2026, A&A)
+@inline _αD(::Type{WendlandC0},   ::Val{2}, h) = 3 / (2 * π * h^2)
+@inline _αD(::Type{WendlandC0},   ::Val{3}, h) = 15 / (16 * π * h^3)
+@inline _αD(::Type{WendlandC2},   ::Val{2}, h) = 7 / (4 * π * h^2)
+@inline _αD(::Type{WendlandC2},   ::Val{3}, h) = 21 / (16 * π * h^3)
+@inline _αD(::Type{WendlandC4},   ::Val{2}, h) = 9 / (4 * π * h^2)
+@inline _αD(::Type{WendlandC4},   ::Val{3}, h) = 495 / (256 * π * h^3)
+@inline _αD(::Type{WendlandC6},   ::Val{2}, h) = 39 / (14 * π * h^2)
+@inline _αD(::Type{WendlandC6},   ::Val{3}, h) = 1365 / (512 * π * h^3)
+@inline _αD(::Type{WendlandCM05}, ::Val{2}, h) = 15 / (8 * π * h^2)
+@inline _αD(::Type{WendlandCM05}, ::Val{3}, h) = 35 / (8 * π^2 * h^3)
+@inline _αD(::Type{WendlandCM04}, ::Val{2}, h) = 1.267309034853346 / (π * h^2)
+@inline _αD(::Type{WendlandCM04}, ::Val{3}, h) = 0.803418635821051 / (π * h^3)
 
 @inline _αD(::Type{CubicSpline{T}}, ::Val{1}, h) where {T} = 2 / (3 * h)
 @inline _αD(::Type{CubicSpline{T}}, ::Val{2}, h) where {T} = 10 / (7 * π * h^2)
@@ -77,6 +93,40 @@ function SPHKernelInstance{D,T}(
 end
 
 # Kernel Evaluation Functions
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC0}, q::T) where {T}
+    (; αD) = kernel
+    s = muladd(-q, T(1//2), one(T))
+    return αD * (s * s)
+end
+
+@inline function radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC0}, q::T, dᵢⱼ::T) where {T}
+    (; h⁻¹, αD, η²) = kernel
+    s = muladd(-q, T(1//2), one(T))
+    return -αD * s * h⁻¹ / (dᵢⱼ + η²)
+end
+
+@inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC0}, q::T, xᵢⱼ, dᵢⱼ) where {T} =
+    radial_gradient_factor(kernel, q, dᵢⱼ) * xᵢⱼ
+
+@inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC0}, q::T, xᵢⱼ) where {T} =
+    ∇Wᵢⱼ(kernel, q, xᵢⱼ, norm(xᵢⱼ))
+
+@inline function kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandC0}, q::T, dᵢⱼ::T) where {T}
+    (; h⁻¹, αD, η²) = kernel
+    s = muladd(-q, T(1//2), one(T))
+    value = αD * (s * s)
+    factor = -αD * s * h⁻¹ / (dᵢⱼ + η²)
+    return value, factor
+end
+
+@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:WendlandC0}, q::T, xᵢⱼ, dᵢⱼ) where {T}
+    value, factor = kernel_value_and_radial_factor(kernel, q, dᵢⱼ)
+    return value, factor * xᵢⱼ
+end
+
+@inline kernel_value_and_gradient(kernel::SPHKernelInstance{<:WendlandC0}, q::T, xᵢⱼ) where {T} =
+    kernel_value_and_gradient(kernel, q, xᵢⱼ, norm(xᵢⱼ))
+
 @inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC2}, q::T) where {T}
     (; αD) = kernel
     # (1 - q/2)^4 * (2q + 1) with two squarings and two fused multiply-adds
@@ -85,7 +135,7 @@ end
     return αD * s² * s² * muladd(T(2), q, one(T))
 end
 
-@inline has_radial_gradient(::SPHKernelInstance{<:Union{WendlandC2, CubicSpline}}) = true
+@inline has_radial_gradient(::SPHKernelInstance{<:Union{AbstractWendlandKernel, CubicSpline}}) = true
 @inline has_radial_gradient(::Any) = false
 
 @inline function radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC2}, q::T) where {T}
@@ -100,6 +150,186 @@ end
     radial_gradient_factor(kernel, q)
 
 @inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC2}, q, xᵢⱼ) = radial_gradient_factor(kernel, q) * xᵢⱼ
+
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC4}, q::T) where {T}
+    (; αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁶ = s² * s² * s²
+    return αD * s⁶ * muladd(muladd(T(35//3), u, T(6)), u, one(T))
+end
+
+@inline function radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC4}, q::T) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁵ = s² * s² * s
+    return -αD * T(14//3) * (h⁻¹ * h⁻¹) * s⁵ * muladd(T(5), u, one(T))
+end
+@inline radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC4}, q, dᵢⱼ) =
+    radial_gradient_factor(kernel, q)
+
+@inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC4}, q, xᵢⱼ) = radial_gradient_factor(kernel, q) * xᵢⱼ
+
+@inline function kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandC4}, q::T) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁵ = s² * s² * s
+    value = αD * (s⁵ * s) * muladd(muladd(T(35//3), u, T(6)), u, one(T))
+    factor = -αD * T(14//3) * (h⁻¹ * h⁻¹) * s⁵ * muladd(T(5), u, one(T))
+    return value, factor
+end
+@inline kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandC4}, q, dᵢⱼ) =
+    kernel_value_and_radial_factor(kernel, q)
+
+@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:WendlandC4}, q, xᵢⱼ)
+    value, factor = kernel_value_and_radial_factor(kernel, q)
+    return value, factor * xᵢⱼ
+end
+
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC6}, q::T) where {T}
+    (; αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁴ = s² * s²
+    s⁸ = s⁴ * s⁴
+    poly = muladd(muladd(muladd(T(32), u, T(25)), u, T(8)), u, one(T))
+    return αD * s⁸ * poly
+end
+
+@inline function radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC6}, q::T) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁷ = s² * s² * s² * s
+    return -αD * T(11//2) * (h⁻¹ * h⁻¹) * s⁷ * muladd(muladd(T(16), u, T(7)), u, one(T))
+end
+@inline radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandC6}, q, dᵢⱼ) =
+    radial_gradient_factor(kernel, q)
+
+@inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC6}, q, xᵢⱼ) = radial_gradient_factor(kernel, q) * xᵢⱼ
+
+@inline function kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandC6}, q::T) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁷ = s² * s² * s² * s
+    poly = muladd(muladd(muladd(T(32), u, T(25)), u, T(8)), u, one(T))
+    value = αD * (s⁷ * s) * poly
+    factor = -αD * T(11//2) * (h⁻¹ * h⁻¹) * s⁷ * muladd(muladd(T(16), u, T(7)), u, one(T))
+    return value, factor
+end
+@inline kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandC6}, q, dᵢⱼ) =
+    kernel_value_and_radial_factor(kernel, q)
+
+@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:WendlandC6}, q, xᵢⱼ)
+    value, factor = kernel_value_and_radial_factor(kernel, q)
+    return value, factor * xᵢⱼ
+end
+
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandCM05}, q::T) where {T}
+    (; αD) = kernel
+    u = q * T(1//2)
+    valid = (u > zero(T)) & (u < one(T))
+    u_safe = ifelse(valid, u, T(1//2))
+    u² = u_safe * u_safe
+    rt = sqrt(one(T) - u²)
+    val = muladd(T(6.5), u², one(T)) * rt + T(1.5) * u² * (T(4) + u²) * log(u_safe / (one(T) + rt))
+    return αD * ifelse(u <= zero(T), one(T), ifelse(u >= one(T), zero(T), val))
+end
+
+@inline function radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandCM05}, q::T) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    valid = (u > zero(T)) & (u < one(T))
+    u_safe = ifelse(valid, u, T(1//2))
+    u² = u_safe * u_safe
+    rt = sqrt(one(T) - u²)
+    raw = αD * T(1//4) * (h⁻¹ * h⁻¹) * (T(18) * rt + T(6) * (T(2) + u²) * log(u_safe / (one(T) + rt)))
+    return ifelse(valid, raw, zero(T))
+end
+@inline radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandCM05}, q, dᵢⱼ) =
+    radial_gradient_factor(kernel, q)
+
+@inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandCM05}, q, xᵢⱼ) = radial_gradient_factor(kernel, q) * xᵢⱼ
+
+@inline function kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandCM05}, q::T) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    valid = (u > zero(T)) & (u < one(T))
+    u_safe = ifelse(valid, u, T(1//2))
+    u² = u_safe * u_safe
+    rt = sqrt(one(T) - u²)
+    lg = log(u_safe / (one(T) + rt))
+    val = muladd(T(6.5), u², one(T)) * rt + T(1.5) * u² * (T(4) + u²) * lg
+    value = αD * ifelse(u <= zero(T), one(T), ifelse(u >= one(T), zero(T), val))
+    raw_factor = αD * T(1//4) * (h⁻¹ * h⁻¹) * (T(18) * rt + T(6) * (T(2) + u²) * lg)
+    return value, ifelse(valid, raw_factor, zero(T))
+end
+@inline kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandCM05}, q, dᵢⱼ) =
+    kernel_value_and_radial_factor(kernel, q)
+
+@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:WendlandCM05}, q, xᵢⱼ)
+    value, factor = kernel_value_and_radial_factor(kernel, q)
+    return value, factor * xᵢⱼ
+end
+
+# Polynomial fit to the generalized Wendland CM04 (k = 0.4) kernel (Wissing et al. 2026)
+const _CM04_C2 = -9.773733989502986
+const _CM04_C3 =  36.472298906510574
+const _CM04_C4 = -80.827902870567655
+const _CM04_C5 =  87.165353870914714
+const _CM04_C6 = -36.216454758730606
+
+const _CM04_D0 = 2 * _CM04_C2 - 6.0
+const _CM04_D1 = 3 * _CM04_C3 - 4 * _CM04_C2
+const _CM04_D2 = 4 * _CM04_C4 - 5 * _CM04_C3
+const _CM04_D3 = 5 * _CM04_C5 - 6 * _CM04_C4
+const _CM04_D4 = 6 * _CM04_C6 - 7 * _CM04_C5
+const _CM04_D5 = -8 * _CM04_C6
+
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandCM04}, q::T) where {T}
+    (; αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    poly = muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, T(_CM04_C6), T(_CM04_C5)), T(_CM04_C4)), T(_CM04_C3)), T(_CM04_C2)), T(2)), one(T))
+    return αD * (s * s) * poly
+end
+
+@inline function radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandCM04}, q::T) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    dpoly = muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, T(_CM04_D5), T(_CM04_D4)), T(_CM04_D3)), T(_CM04_D2)), T(_CM04_D1)), T(_CM04_D0))
+    return αD * T(1//4) * (h⁻¹ * h⁻¹) * s * dpoly
+end
+@inline radial_gradient_factor(kernel::SPHKernelInstance{<:WendlandCM04}, q, dᵢⱼ) =
+    radial_gradient_factor(kernel, q)
+
+@inline ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandCM04}, q, xᵢⱼ) = radial_gradient_factor(kernel, q) * xᵢⱼ
+
+@inline function kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandCM04}, q::T) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    poly = muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, T(_CM04_C6), T(_CM04_C5)), T(_CM04_C4)), T(_CM04_C3)), T(_CM04_C2)), T(2)), one(T))
+    dpoly = muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, T(_CM04_D5), T(_CM04_D4)), T(_CM04_D3)), T(_CM04_D2)), T(_CM04_D1)), T(_CM04_D0))
+    return αD * (s * s) * poly, αD * T(1//4) * (h⁻¹ * h⁻¹) * s * dpoly
+end
+@inline kernel_value_and_radial_factor(kernel::SPHKernelInstance{<:WendlandCM04}, q, dᵢⱼ) =
+    kernel_value_and_radial_factor(kernel, q)
+
+@inline function kernel_value_and_gradient(kernel::SPHKernelInstance{<:WendlandCM04}, q, xᵢⱼ)
+    value, factor = kernel_value_and_radial_factor(kernel, q)
+    return value, factor * xᵢⱼ
+end
 
 @inline function Wᵢⱼ(kernel::SPHKernelInstance{<:CubicSpline}, q::T) where {T}
     (; αD) = kernel
@@ -178,7 +408,7 @@ end
 #---------------------------------------------------------------
 # Tensile Corrections for specific kernels
 #---------------------------------------------------------------
-@inline function tensile_correction(instance::SPHKernelInstance{<:WendlandC2}, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx)
+@inline function tensile_correction(instance::SPHKernelInstance{<:AbstractWendlandKernel}, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx)
      return zero(eltype(q))
 end
 

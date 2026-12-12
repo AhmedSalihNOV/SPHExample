@@ -4,13 +4,19 @@ using LinearAlgebra
 using FastPow
 using Base: @kwdef
 
-export SPHKernel, SPHKernelInstance, WendlandC2, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction
+export SPHKernel, AbstractWendlandKernel, SPHKernelInstance, WendlandC0, WendlandC2, WendlandC4, WendlandC6, WendlandCM05, WendlandCM04, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction
 
 # Abstract type for SPH Kernels
 abstract type SPHKernel end
+abstract type AbstractWendlandKernel <: SPHKernel end
 
 # Specific kernel types
-struct WendlandC2  <: SPHKernel end
+struct WendlandC0   <: AbstractWendlandKernel end
+struct WendlandC2   <: AbstractWendlandKernel end
+struct WendlandC4   <: AbstractWendlandKernel end
+struct WendlandC6   <: AbstractWendlandKernel end
+struct WendlandCM05 <: AbstractWendlandKernel end
+struct WendlandCM04 <: AbstractWendlandKernel end
 
 struct CubicSpline{T<:AbstractFloat} <: SPHKernel 
     eps::T
@@ -18,9 +24,19 @@ end
 CubicSpline{T}() where {T} = CubicSpline{T}(one(T))
 
 # Internal normalization constant functions
-# For this Wendland C2 function, there is not a 1D constant
-@inline _αD(::Type{WendlandC2}, ::Val{2}, h) = 7 / (4 * π * h^2)
-@inline _αD(::Type{WendlandC2}, ::Val{3}, h) = 21 / (16 * π * h^3)
+# Classic and missing/generalized Wendland kernels (Wissing et al. 2026, A&A)
+@inline _αD(::Type{WendlandC0},   ::Val{2}, h) = 3 / (2 * π * h^2)
+@inline _αD(::Type{WendlandC0},   ::Val{3}, h) = 15 / (16 * π * h^3)
+@inline _αD(::Type{WendlandC2},   ::Val{2}, h) = 7 / (4 * π * h^2)
+@inline _αD(::Type{WendlandC2},   ::Val{3}, h) = 21 / (16 * π * h^3)
+@inline _αD(::Type{WendlandC4},   ::Val{2}, h) = 9 / (4 * π * h^2)
+@inline _αD(::Type{WendlandC4},   ::Val{3}, h) = 495 / (256 * π * h^3)
+@inline _αD(::Type{WendlandC6},   ::Val{2}, h) = 39 / (14 * π * h^2)
+@inline _αD(::Type{WendlandC6},   ::Val{3}, h) = 1365 / (512 * π * h^3)
+@inline _αD(::Type{WendlandCM05}, ::Val{2}, h) = 15 / (8 * π * h^2)
+@inline _αD(::Type{WendlandCM05}, ::Val{3}, h) = 35 / (8 * π^2 * h^3)
+@inline _αD(::Type{WendlandCM04}, ::Val{2}, h) = 1.267309034853346 / (π * h^2)
+@inline _αD(::Type{WendlandCM04}, ::Val{3}, h) = 0.803418635821051 / (π * h^3)
 
 @inline _αD(::Type{CubicSpline{T}}, ::Val{1}, h) where {T} = 2 / (3 * h)
 @inline _αD(::Type{CubicSpline{T}}, ::Val{2}, h) where {T} = 10 / (7 * π * h^2)
@@ -72,6 +88,19 @@ function SPHKernelInstance{D,T}(
 end
 
 # Kernel Evaluation Functions
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC0}, q::T) where {T}
+    (; αD) = kernel
+    s = one(T) - q * T(1//2)
+    return αD * s * s
+end
+
+@inline function ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC0}, q::T, xᵢⱼ) where {T}
+    (; h⁻¹, αD, η²) = kernel
+    s = one(T) - q * T(1//2)
+    dWdr = -αD * s * h⁻¹
+    return dWdr * xᵢⱼ / (norm(xᵢⱼ) + η²)
+end
+
 @inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC2}, q::T) where {T}
     (; αD) = kernel
     return αD * (1 - q/2)^4 * (2q + 1)
@@ -83,6 +112,103 @@ end
     # denom = (q * h + η²)
     # factor = αD * 5 * (q - 2)^3 * q / (8 * h * denom)
     factor = αD * 5 * (q - 2)^3 / (8 * h * h)
+    return factor * xᵢⱼ
+end
+
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC4}, q::T) where {T}
+    (; αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁶ = s² * s² * s²
+    return αD * s⁶ * muladd(muladd(T(35//3), u, T(6)), u, one(T))
+end
+
+@inline function ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC4}, q::T, xᵢⱼ) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁵ = s² * s² * s
+    factor = -αD * T(14//3) * (h⁻¹ * h⁻¹) * s⁵ * muladd(T(5), u, one(T))
+    return factor * xᵢⱼ
+end
+
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC6}, q::T) where {T}
+    (; αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁴ = s² * s²
+    s⁸ = s⁴ * s⁴
+    poly = muladd(muladd(muladd(T(32), u, T(25)), u, T(8)), u, one(T))
+    return αD * s⁸ * poly
+end
+
+@inline function ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandC6}, q::T, xᵢⱼ) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    s² = s * s
+    s⁷ = s² * s² * s² * s
+    factor = -αD * T(11//2) * (h⁻¹ * h⁻¹) * s⁷ * muladd(muladd(T(16), u, T(7)), u, one(T))
+    return factor * xᵢⱼ
+end
+
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandCM05}, q::T) where {T}
+    (; αD) = kernel
+    u = q * T(1//2)
+    if u <= zero(T)
+        return αD
+    elseif u >= one(T)
+        return zero(T)
+    end
+    u² = u * u
+    rt = sqrt(one(T) - u²)
+    val = muladd(T(6.5), u², one(T)) * rt + T(1.5) * u² * (T(4) + u²) * log(u / (one(T) + rt))
+    return αD * val
+end
+
+@inline function ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandCM05}, q::T, xᵢⱼ) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    if u <= zero(T) || u >= one(T)
+        return zero(xᵢⱼ)
+    end
+    u² = u * u
+    rt = sqrt(one(T) - u²)
+    factor = αD * T(1//4) * (h⁻¹ * h⁻¹) * (T(18) * rt + T(6) * (T(2) + u²) * log(u / (one(T) + rt)))
+    return factor * xᵢⱼ
+end
+
+# Polynomial fit to the generalized Wendland CM04 (k = 0.4) kernel (Wissing et al. 2026)
+const _CM04_C2 = -9.773733989502986
+const _CM04_C3 =  36.472298906510574
+const _CM04_C4 = -80.827902870567655
+const _CM04_C5 =  87.165353870914714
+const _CM04_C6 = -36.216454758730606
+
+const _CM04_D0 = 2 * _CM04_C2 - 6.0
+const _CM04_D1 = 3 * _CM04_C3 - 4 * _CM04_C2
+const _CM04_D2 = 4 * _CM04_C4 - 5 * _CM04_C3
+const _CM04_D3 = 5 * _CM04_C5 - 6 * _CM04_C4
+const _CM04_D4 = 6 * _CM04_C6 - 7 * _CM04_C5
+const _CM04_D5 = -8 * _CM04_C6
+
+@inline function Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandCM04}, q::T) where {T}
+    (; αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    poly = muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, T(_CM04_C6), T(_CM04_C5)), T(_CM04_C4)), T(_CM04_C3)), T(_CM04_C2)), T(2)), one(T))
+    return αD * (s * s) * poly
+end
+
+@inline function ∇Wᵢⱼ(kernel::SPHKernelInstance{<:WendlandCM04}, q::T, xᵢⱼ) where {T}
+    (; h⁻¹, αD) = kernel
+    u = q * T(1//2)
+    s = one(T) - u
+    dpoly = muladd(u, muladd(u, muladd(u, muladd(u, muladd(u, T(_CM04_D5), T(_CM04_D4)), T(_CM04_D3)), T(_CM04_D2)), T(_CM04_D1)), T(_CM04_D0))
+    factor = αD * T(1//4) * (h⁻¹ * h⁻¹) * s * dpoly
     return factor * xᵢⱼ
 end
 
@@ -118,7 +244,7 @@ end
 #---------------------------------------------------------------
 # Tensile Corrections for specific kernels
 #---------------------------------------------------------------
-@inline function tensile_correction(instance::SPHKernelInstance{<:WendlandC2}, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx)
+@inline function tensile_correction(instance::SPHKernelInstance{<:AbstractWendlandKernel}, Pᵢ, ρᵢ, Pⱼ, ρⱼ, q, dx)
      return zero(eltype(q))
 end
 

@@ -11,10 +11,21 @@ mutable struct ISPHRuntimeState{D, T}
     initialized::Bool
 end
 
-function allocate_isph_state(@nospecialize(gpu::GPUParticles{D, T}), @nospecialize(viscosity)) where {D, T}
+function allocate_isph_state(
+    @nospecialize(gpu::GPUParticles{D, T}),
+    @nospecialize(viscosity);
+    @nospecialize(initial_pressure = nothing),
+) where {D, T}
     n = length(gpu)
     ppe = GPUPPE.PPEWorkspace{T}(n; sps = viscosity isa LaminarSPS)
-    pressure = CUDA.zeros(T, n)
+    pressure = if initial_pressure === nothing
+        CUDA.zeros(T, n)
+    else
+        length(initial_pressure) == n || throw(DimensionMismatch(
+            "Initial ISPH pressure length ($(length(initial_pressure))) must match particle count ($n).",
+        ))
+        eltype(initial_pressure) === T ? CuVector{T}(initial_pressure) : CuVector{T}(T.(initial_pressure))
+    end
     pressure_scratch = CUDA.zeros(T, n)
     acc_proj = CUDA.zeros(SVector{D, T}, n)
     shift = CUDA.zeros(SVector{D, T}, n)

@@ -3,6 +3,7 @@ using SPHExampleGPU
 using CUDA
 using StaticArrays
 using LinearAlgebra
+using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
 
 function _build_restart_dambreak_case(save_dir::AbstractString;
     T::Type = Float32,
@@ -90,6 +91,97 @@ function _compare_particles_by_id(p1, p2)
     return (; max_pos_diff, max_vel_diff, max_rho_diff)
 end
 
+function _build_restart_isph_case(save_dir::AbstractString;
+    T::Type = Float32,
+    sim_time::Float64 = 0.04,
+    output_each::Float64 = 0.02,
+    fixed_dt::Float64 = 0.002,
+    maxiter::Int = 200,
+    rtol::Float64 = 1e-4,
+    output_vars::Vector{String} = ["Density", "Pressure", "Velocity", "ID", "Type", "GroupMarker"],
+    preallocate_pressure::Bool = true,
+)
+    dx = 0.05
+    h = 1.5 * dx
+    nx, ny = 10, 8
+    walls = SVector{2, Float64}[]
+    fluid = SVector{2, Float64}[]
+    for j in -3:(ny + 3), i in -3:(nx + 2)
+        p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+        if j < 0 || i < 0 || i >= nx
+            j <= ny + 1 && push!(walls, p)
+        elseif j < ny
+            push!(fluid, p)
+        end
+    end
+    SimGeometry = SPHGeometry{2, T}[
+        SPHGeometry{2, T}(fluid; Density = T(1000.0), GroupMarker = 1, Type = Fluid),
+        SPHGeometry{2, T}(walls; Density = T(1000.0), GroupMarker = 2, Type = Fixed),
+    ]
+    scheme = ISPHTimeStepping(
+        rtol = rtol,
+        maxiter = maxiter,
+        free_surface = true,
+        free_surface_threshold = 0.75,
+        density_invariant = false,
+        boundary_pressure_bc = :adami,
+        shifting_strength = 0.0,
+        fixed_dt = fixed_dt,
+    )
+    meta_kwargs = (
+        SimulationName = "RestartISPH2D",
+        SaveLocation = String(save_dir),
+        SimulationTime = sim_time,
+        OutputEach = output_each,
+        OutputVariables = copy(output_vars),
+        ExportSingleVTKHDF = true,
+        VisualizeInParaview = false,
+        OpenLogFile = false,
+        GPUClipTimeStepToOutput = true,
+        GPUAsyncOutput = false,
+    )
+    SimMetaData = if preallocate_pressure
+        SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(; meta_kwargs..., TimeSteppingMode = scheme)
+    else
+        SimulationMetaData{2, T, NoShifting, NoKernelOutput, NoMDBC, NoLog}(; meta_kwargs...)
+    end
+    SimConstants = SimulationConstants{T}(2; dx = T(dx), ρ₀ = T(1000.0), g = T(9.81), c₀ = T(10.0))
+    SimKernel = SPHKernelInstance{2, T}(WendlandC2(); h = T(h))
+    SimParticles = AllocateDataStructures(SimGeometry, SimMetaData)
+    SimLogger = SimulationLogger(String(save_dir))
+    return (;
+        SimGeometry,
+        SimMetaData,
+        SimConstants,
+        SimKernel,
+        SimLogger,
+        SimParticles,
+        SimViscosity = Laminar(ν₀ = T(0.01)),
+        SimDensityDiffusion = ZeroDensityDiffusion(),
+        SimTimeStepping = scheme,
+    )
+end
+
+function _compare_isph_particles_by_id(p1, p2)
+    base = _compare_particles_by_id(p1, p2)
+    idx2 = Dict{Int, Int}(Int(id) => j for (j, id) in enumerate(p2.ID))
+    max_p_diff = 0.0
+    for (i, id) in enumerate(p1.ID)
+        j = idx2[Int(id)]
+        max_p_diff = max(max_p_diff, abs(Float64(p1.Pressure[i]) - Float64(p2.Pressure[j])))
+    end
+    return merge(base, (; max_p_diff))
+end
+
+function _read_vtkhdf_frame_pressure(vtk_path::AbstractString, step::Int)
+    return h5open(String(vtk_path), "r") do f
+        root = haskey(f, "VTKHDF/Particles") ? f["VTKHDF/Particles"] : f["VTKHDF"]
+        npts = Int(read(root["NumberOfPoints"])[step])
+        off = Int(read(root["Steps/PointOffsets"])[step])
+        return read(root["PointData/Pressure"])[(off + 1):(off + npts)]
+    end
+end
+
 @testset "Simulation restart" begin
     if !CUDA.functional()
         @warn "Skipping GPU simulation restart tests because CUDA is not functional."
@@ -158,6 +250,7 @@ end
             res_restart = RunSimulation(; restart_case..., SimRestart = ckpt_vtk)
             @test res_restart.termination_reason == :completed
             @test isapprox(res_restart.final_state.time, t_end; atol = 1e-6)
+            @test !hasproperty(res_restart.final_state.particles, :Pressure)
 
             diffs = _compare_particles_by_id(res_ref.final_state.particles, res_restart.final_state.particles)
             dx = Float64(ref_case.SimConstants.dx)
@@ -202,6 +295,149 @@ end
             # SimulationTime < checkpoint.time
             c_time = _build_restart_dambreak_case(mktempdir(); sim_time = 0.01)
             @test_throws ArgumentError RunSimulation(; c_time..., SimRestart = ckpt)
+        end
+
+        @testset "ISPH restart warm-starts Pressure from VTKHDF and HDF5 checkpoints" begin
+            t_end = 0.04
+            t_split = 0.02
+
+            # 1. Uninterrupted ISPH reference run: 0 -> t_end
+            dir_ref = mktempdir()
+            ref_case = _build_restart_isph_case(dir_ref; sim_time = t_end, output_each = t_split)
+            res_ref = RunSimulation(; ref_case...)
+            @test res_ref.termination_reason == :completed
+            @test isapprox(res_ref.final_state.time, t_end; atol = 1e-6)
+
+            vtk_path = joinpath(dir_ref, "RestartISPH2D.vtkhdf")
+            @test isfile(vtk_path)
+
+            # 2. Load VTKHDF frame 2 (t = 0.02) and verify PointData/Pressure is reloaded
+            ckpt_vtk = load_restart_checkpoint(vtk_path; step = 2)
+            @test isapprox(ckpt_vtk.time, t_split; atol = 1e-5)
+            @test hasproperty(ckpt_vtk.particles, :Pressure)
+            raw_p_frame2 = _read_vtkhdf_frame_pressure(vtk_path, 2)
+            @test any(!iszero, raw_p_frame2)
+            @test ckpt_vtk.particles.Pressure == raw_p_frame2
+
+            # 3. Restart from VTKHDF even when SimParticles did not preallocate :Pressure
+            dir_vtk_restart = mktempdir()
+            vtk_case = _build_restart_isph_case(dir_vtk_restart; sim_time = t_end, output_each = t_split,
+                preallocate_pressure = false)
+            @test !hasproperty(vtk_case.SimParticles, :Pressure)
+            res_vtk = RunSimulation(; vtk_case..., SimRestart = ckpt_vtk)
+            @test res_vtk.termination_reason == :completed
+            @test isapprox(res_vtk.final_state.time, t_end; atol = 1e-6)
+            @test hasproperty(res_vtk.final_state.particles, :Pressure)
+
+            # Initial output frame of restarted run must preserve restored Pressure (not zero)
+            restart_vtk_path = joinpath(dir_vtk_restart, "RestartISPH2D.vtkhdf")
+            @test _read_vtkhdf_frame_pressure(restart_vtk_path, 1) == raw_p_frame2
+
+            diffs_vtk = _compare_isph_particles_by_id(res_ref.final_state.particles, res_vtk.final_state.particles)
+            dx = Float64(ref_case.SimConstants.dx)
+            @test diffs_vtk.max_pos_diff < 1e-3 * dx
+            @test diffs_vtk.max_vel_diff < 5e-3
+            @test diffs_vtk.max_p_diff < 50.0
+
+            # 4. Direct proof that step 1 warm-starts PCG (fewer iterations than cold Pressure = 0)
+            function _one_step_pcg_iters(use_warm_pressure::Bool)
+                c = _build_restart_isph_case(mktempdir(); sim_time = 0.022, output_each = 0.022)
+                prepare_restart!(c.SimParticles, c.SimMetaData, ckpt_vtk;
+                    SimConstants = c.SimConstants, SimKernel = c.SimKernel,
+                    SimViscosity = c.SimViscosity, SimDensityDiffusion = c.SimDensityDiffusion,
+                    SimTimeStepping = c.SimTimeStepping)
+                c.SimMetaData.TimeSteppingMode = c.SimTimeStepping
+                c.SimMetaData.OutputIterationCounter = 1 + SPHExampleGPU.SPHCellList._initial_output_offset(
+                    c.SimMetaData.OutputTimes, Float64(c.SimMetaData.TotalTime))
+                gpu = upload_particles(c.SimParticles, c.SimMetaData)
+                cl = SPHExampleGPU.GPUCellGrid.CellListWorkspace{2, Float32}(length(gpu))
+                sup = SPHExampleGPU.SPHCellList.GPUSupportArrays{2, Float32}(gpu, c.SimMetaData; kernel = c.SimKernel)
+                motion = SPHExampleGPU.SPHCellList.MotionArrays(c.SimGeometry, c.SimParticles)
+                state = SPHExampleGPU.GPUStepState.StepState{Float32}(; time = c.SimMetaData.TotalTime,
+                    iteration = c.SimMetaData.Iteration, dx = 1.0f0 + c.SimKernel.h)
+                isph_st = SPHExampleGPU.SPHCellList.allocate_isph_state(gpu, c.SimViscosity;
+                    initial_pressure = use_warm_pressure ? c.SimParticles.Pressure : nothing)
+                SPHExampleGPU.SPHCellList.isph_simulation_loop!(
+                    c.SimViscosity, c.SimKernel, c.SimMetaData, c.SimConstants,
+                    gpu, cl, sup, motion, nothing, nothing, nothing, nothing,
+                    state, isph_st,
+                )
+                return isph_st.ppe.total_pcg_iters
+            end
+            warm_iters = _one_step_pcg_iters(true)
+            cold_iters = _one_step_pcg_iters(false)
+            @test warm_iters < cold_iters
+
+            # 5. End-to-end RunSimulation step-1 check with maxiter = 1: warm-start vastly beats cold-start
+            t_one_step = 0.022
+            c_ref1 = _build_restart_isph_case(mktempdir(); sim_time = t_one_step, output_each = t_one_step, maxiter = 200)
+            res_ref1 = RunSimulation(; c_ref1..., SimRestart = ckpt_vtk)
+            c_warm1 = _build_restart_isph_case(mktempdir(); sim_time = t_one_step, output_each = t_one_step, maxiter = 1)
+            res_warm1 = RunSimulation(; c_warm1..., SimRestart = ckpt_vtk)
+            cold_fields = NamedTuple{Tuple(k for k in keys(ckpt_vtk.particles) if k !== :Pressure)}(
+                Tuple(getproperty(ckpt_vtk.particles, k) for k in keys(ckpt_vtk.particles) if k !== :Pressure),
+            )
+            ckpt_cold = RestartCheckpoint(ckpt_vtk.time, ckpt_vtk.iteration, ckpt_vtk.timestep,
+                ckpt_vtk.base_parameters, cold_fields, ckpt_vtk.floating)
+            c_cold1 = _build_restart_isph_case(mktempdir(); sim_time = t_one_step, output_each = t_one_step, maxiter = 1)
+            res_cold1 = RunSimulation(; c_cold1..., SimRestart = ckpt_cold)
+            @test res_ref1.performance.steps == 1
+            @test res_warm1.performance.steps == 1
+            @test res_cold1.performance.steps == 1
+            warm_err = _compare_isph_particles_by_id(res_ref1.final_state.particles, res_warm1.final_state.particles).max_p_diff
+            cold_err = _compare_isph_particles_by_id(res_ref1.final_state.particles, res_cold1.final_state.particles).max_p_diff
+            @test warm_err < 0.25 * cold_err
+
+            # 6. HDF5 RestartCheckpoint capture/save/load preserves Pressure at arbitrary mid-run time
+            t_mid = 0.026
+            dir_h5_1 = mktempdir()
+            h5_case1 = _build_restart_isph_case(dir_h5_1; sim_time = t_mid, output_each = t_split)
+            res_h5_1 = RunSimulation(; h5_case1...)
+            ckpt_h5 = capture_restart_checkpoint(res_h5_1;
+                SimMetaData = h5_case1.SimMetaData,
+                SimConstants = h5_case1.SimConstants,
+                SimKernel = h5_case1.SimKernel,
+                SimViscosity = h5_case1.SimViscosity,
+                SimDensityDiffusion = h5_case1.SimDensityDiffusion,
+                SimTimeStepping = h5_case1.SimTimeStepping,
+            )
+            @test hasproperty(ckpt_h5.particles, :Pressure)
+            @test any(!iszero, ckpt_h5.particles.Pressure)
+            h5_path = joinpath(dir_h5_1, "isph_checkpoint.h5")
+            save_restart_checkpoint(h5_path, ckpt_h5)
+            ckpt_h5_loaded = load_restart_checkpoint(h5_path)
+            @test hasproperty(ckpt_h5_loaded.particles, :Pressure)
+            @test ckpt_h5_loaded.particles.Pressure == res_h5_1.final_state.particles.Pressure
+
+            dir_h5_2 = mktempdir()
+            h5_case2 = _build_restart_isph_case(dir_h5_2; sim_time = t_end, output_each = t_split)
+            res_h5_2 = RunSimulation(; h5_case2..., SimRestart = h5_path)
+            @test res_h5_2.termination_reason == :completed
+            diffs_h5 = _compare_isph_particles_by_id(res_ref.final_state.particles, res_h5_2.final_state.particles)
+            @test diffs_h5.max_pos_diff < 1e-3 * dx
+            @test diffs_h5.max_vel_diff < 5e-3
+            @test diffs_h5.max_p_diff < 50.0
+
+            # 7. Edge cases: stale Pressure zeroed when checkpoint lacks Pressure,
+            #    and Pressure-only VTKHDF (no Density) still infers float_type
+            c_stale = _build_restart_isph_case(mktempdir(); sim_time = t_end, output_each = t_split)
+            fill!(c_stale.SimParticles.Pressure, 1234.5f0)
+            prepare_restart!(c_stale.SimParticles, c_stale.SimMetaData, ckpt_cold;
+                SimConstants = c_stale.SimConstants, SimKernel = c_stale.SimKernel,
+                SimViscosity = c_stale.SimViscosity, SimDensityDiffusion = c_stale.SimDensityDiffusion,
+                SimTimeStepping = c_stale.SimTimeStepping)
+            @test all(iszero, c_stale.SimParticles.Pressure)
+
+            dir_nodens = mktempdir()
+            nodens_case = _build_restart_isph_case(dir_nodens; sim_time = t_split, output_each = t_split,
+                output_vars = ["Pressure", "Velocity", "ID", "Type", "GroupMarker"])
+            RunSimulation(; nodens_case...)
+            ckpt_nodens = load_restart_checkpoint(joinpath(dir_nodens, "RestartISPH2D.vtkhdf"))
+            @test hasproperty(ckpt_nodens.particles, :Pressure)
+            @test !hasproperty(ckpt_nodens.particles, :Density)
+            @test ckpt_nodens.base_parameters.float_type == "Float32"
+            c_f64 = _build_restart_isph_case(mktempdir(); T = Float64, sim_time = t_end, output_each = t_split)
+            @test_throws ArgumentError RunSimulation(; c_f64..., SimRestart = ckpt_nodens)
         end
     end
 end

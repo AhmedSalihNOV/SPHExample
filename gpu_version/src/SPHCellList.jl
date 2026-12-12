@@ -4582,13 +4582,16 @@ end
             SimRotation, SimMotion, SimWorkspace, ParaviewPressureRange, SimL2Policy,
             SimLiveViewer, SimRestart)
     end
+    Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
+    if SimTimeStepping isa ISPHTimeStepping && !hasproperty(SimParticles, :Pressure)
+        SimParticles = StructArray(merge(StructArrays.components(SimParticles), (; Pressure = zeros(FloatType, length(SimParticles)))))
+    end
     if SimRestart !== nothing
         checkpoint = SimRestart isa AbstractString ? load_restart_checkpoint(SimRestart) : SimRestart
         prepare_restart!(SimParticles, SimMetaData, checkpoint;
             SimConstants, SimKernel, SimViscosity, SimDensityDiffusion, SimTimeStepping)
     end
     SimLiveViewer = resolve_live_viewer(SimLiveViewer)
-    Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     SimGeometry isa Vector{SPHGeometry{Dimensions, FloatType}} ||
         throw(MethodError(run_simulation!, (SimGeometry, SimMetaData)))
 
@@ -4714,9 +4717,6 @@ end
     (; HourGlass) = SimMetaData
 
     SimMetaData.TimeSteppingMode = SimTimeStepping
-    if SimTimeStepping isa ISPHTimeStepping && !hasproperty(SimParticles, :Pressure)
-        SimParticles = StructArray(merge(StructArrays.components(SimParticles), (; Pressure = zeros(FloatType, length(SimParticles)))))
-    end
     if SimTimeStepping isa DualSPHysicsSymplectic
         (BMode === NoMDBC && KMode === NoKernelOutput &&
             SimKernel.kernel isa WendlandC2 && SimViscosity isa Union{ArtificialViscosity,Laminar} &&
@@ -5130,7 +5130,8 @@ end
     os.output_finalized = false
     os.live_viewer = SimLiveViewer
     isph_state = if SimTimeStepping isa ISPHTimeStepping
-        allocate_isph_state(gpu, SimViscosity)
+        allocate_isph_state(gpu, SimViscosity;
+            initial_pressure = hasproperty(SimParticles, :Pressure) ? SimParticles.Pressure : nothing)
     else
         nothing
     end

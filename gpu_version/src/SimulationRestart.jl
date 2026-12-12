@@ -78,7 +78,7 @@ end
 
 function _copy_particle_snapshot(SimParticles::StructArray)
     fields = Dict{Symbol, Any}()
-    for name in (:Position, :Velocity, :Density, :ID, :Type, :GroupMarker,
+    for name in (:Position, :Velocity, :Density, :Pressure, :ID, :Type, :GroupMarker,
                  :GhostPoints, :GhostNormals, :Acceleration, :dρdt)
         if hasproperty(SimParticles, name)
             arr = getproperty(SimParticles, name)
@@ -332,8 +332,8 @@ function _load_vtkhdf_restart(file::HDF5.File; step::Union{Nothing, Int} = nothi
     pos = _matrix_to_svector(pts_3d[1:dims, :], Val(dims))
 
     fields = Dict{Symbol, Any}(:Position => pos)
-    for (name, sym) in (("Velocity", :Velocity), ("Density", :Density), ("ID", :ID),
-                        ("Type", :Type), ("GroupMarker", :GroupMarker),
+    for (name, sym) in (("Velocity", :Velocity), ("Density", :Density), ("Pressure", :Pressure),
+                        ("ID", :ID), ("Type", :Type), ("GroupMarker", :GroupMarker),
                         ("GhostPoints", :GhostPoints), ("GhostNormals", :GhostNormals))
         haskey(pd, name) || continue
         ds = pd[name]
@@ -346,7 +346,8 @@ function _load_vtkhdf_restart(file::HDF5.File; step::Union{Nothing, Int} = nothi
         end
     end
 
-    float_type_str = haskey(fields, :Density) ? string(eltype(fields[:Density])) : nothing
+    float_type_str = haskey(fields, :Density) ? string(eltype(fields[:Density])) :
+                     haskey(fields, :Pressure) ? string(eltype(fields[:Pressure])) : nothing
     base_params = (
         dimensions = nothing,
         float_type = float_type_str,
@@ -504,7 +505,7 @@ function prepare_restart!(
         isempty(dst) && continue
         _restore_svector_field!(dst, src)
     end
-    for name in (:Density, :ID, :Type, :GroupMarker, :dρdt)
+    for name in (:Density, :Pressure, :ID, :Type, :GroupMarker, :dρdt)
         hasproperty(p, name) && hasproperty(SimParticles, name) || continue
         dst = getproperty(SimParticles, name)
         src = getproperty(p, name)
@@ -515,6 +516,9 @@ function prepare_restart!(
             v = src[i]
             dst[i] = v isa T ? v : T(v)
         end
+    end
+    if hasproperty(SimParticles, :Pressure) && !hasproperty(p, :Pressure)
+        fill!(SimParticles.Pressure, zero(eltype(SimParticles.Pressure)))
     end
 
     FloatType = typeof(SimMetaData).parameters[2]

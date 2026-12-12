@@ -15,8 +15,8 @@ let
     FloatType = Float32
 
     reynolds = 100            # Benchmark Reynolds number: 50, 100, or 150
-    dx = 0.025               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
-    boundary_mode = UpdatedMDBC    # NoMDBC, SimpleMDBC, or UpdatedMDBC
+    dx = 0.0125               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
+    boundary_mode = DBCPlus        # NoMDBC, SimpleMDBC, DBCPlus (mDBC VEL0, no mirroring overshoot), or UpdatedMDBC
     open_paraview = true      # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 

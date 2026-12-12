@@ -516,6 +516,43 @@ export class LineProbeController {
       label.appendChild(unit);
       this.propMenuEl.appendChild(label);
     }
+    this._syncPropMenuDimensions();
+  }
+
+  setDimensions(dimensions) {
+    this.dimensions = dimensions === 2 ? 2 : 3;
+    this._syncPropMenuDimensions();
+    if (this.dimensions !== 3) {
+      let changed = false;
+      if (Array.isArray(this.defaultProperties) && this.defaultProperties.includes("vz")) {
+        this.defaultProperties = this.defaultProperties.filter((k) => k !== "vz");
+        if (this.defaultProperties.length === 0) this.defaultProperties = ["speed"];
+        changed = true;
+      }
+      for (const line of this.lines) {
+        if (Array.isArray(line.properties) && line.properties.includes("vz")) {
+          line.properties = line.properties.filter((k) => k !== "vz");
+          if (line.properties.length === 0) line.properties = ["speed"];
+          line.property = line.properties[0];
+          changed = true;
+        }
+      }
+      if (changed) {
+        this._updateToolbar();
+        this.onChange();
+      }
+    }
+  }
+
+  _syncPropMenuDimensions() {
+    if (!this.propMenuEl) return;
+    const is3D = this.dimensions !== 2;
+    const item = this.propMenuEl.querySelector('.line-probe-prop-item[data-prop-key="vz"]');
+    if (item) {
+      item.style.display = is3D ? "" : "none";
+      const cb = item.querySelector("input[type='checkbox']");
+      if (cb) cb.disabled = !is3D;
+    }
   }
 
   hasLine() {

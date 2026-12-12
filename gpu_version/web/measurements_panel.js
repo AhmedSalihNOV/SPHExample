@@ -244,9 +244,25 @@ export class MeasurementsPanel {
     this.onOverlayChange(true);
   }
 
+  _syncVelComponentOptions() {
+    const is3D = this.dimensions === 3;
+    const selVel = document.getElementById("selMeasVelComp");
+    if (!selVel) return;
+    const vzOpt = selVel.querySelector('option[value="vz"]');
+    if (vzOpt) {
+      vzOpt.hidden = !is3D;
+      vzOpt.disabled = !is3D;
+    }
+    if (!is3D && this.velComponent === "vz") {
+      this.velComponent = "mag";
+      selVel.value = "mag";
+    }
+  }
+
   reset(simName = "simulation", dimensions = 3) {
     this.simName = simName;
     this.dimensions = dimensions;
+    this._syncVelComponentOptions();
     this.measurements = null;
     this.history = this._emptyHistory();
     this.selectedIndices = {
@@ -275,6 +291,7 @@ export class MeasurementsPanel {
   setMetadata(measurements, simName, dimensions) {
     if (simName) this.simName = simName;
     if (dimensions) this.dimensions = dimensions;
+    this._syncVelComponentOptions();
     this.measurements = measurements || null;
     this._initDefaultSelections();
     this._pickBestCategory();

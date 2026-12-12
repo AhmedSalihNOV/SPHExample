@@ -165,10 +165,11 @@ def make_chart_view(layout, anchor, reynolds, component, histories, reference_re
     view.LegendFontSize = 9
 
     surface_column = f"cd_{component}_surface"
-    for n, reader, history_path in histories:
+    for n, reader, _ in histories:
         display = Show(reader, view, "XYChartRepresentation")
         display.UseIndexForXAxis = 0
         display.XArrayName = "time"
+        history_path = Path(reader.FileName[0])
         with history_path.open(newline="", encoding="utf-8") as stream:
             fieldnames = csv.DictReader(stream).fieldnames or []
         color = RESOLUTION_COLORS.get(n, (0.28, 0.48, 0.72))

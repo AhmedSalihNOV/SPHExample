@@ -743,15 +743,210 @@ function _build_density_diffusion(root, spec::AbstractDict)
     throw(ArgumentError("Unsupported density diffusion model '$dtype'"))
 end
 
+function _get_any(d::AbstractDict, keys::Tuple{Vararg{String}})
+    for k in keys
+        v = get(d, k, nothing)
+        v !== nothing && return (k, v)
+    end
+    return ("", nothing)
+end
+
+function _get_f64_any(d::AbstractDict, keys::Tuple{Vararg{String}}, default::Float64)::Float64
+    k, v = _get_any(d, keys)
+    (v === nothing || v == "") && return default
+    val = Float64(v)
+    isfinite(val) || throw(ArgumentError("Field '$k' must be finite, got $v"))
+    return val
+end
+
+function _get_int_any(d::AbstractDict, keys::Tuple{Vararg{String}}, default::Int)::Int
+    k, v = _get_any(d, keys)
+    (v === nothing || v == "") && return default
+    val = Float64(v)
+    isfinite(val) || throw(ArgumentError("Field '$k' must be finite, got $v"))
+    return round(Int, val)
+end
+
+function _get_bool_any(d::AbstractDict, keys::Tuple{Vararg{String}}, default::Bool)::Bool
+    _, v = _get_any(d, keys)
+    v === nothing && return default
+    return Bool(v)
+end
+
+function _get_str_any(d::AbstractDict, keys::Tuple{Vararg{String}}, default::String)::String
+    _, v = _get_any(d, keys)
+    (v === nothing || v == "") && return default
+    return string(v)
+end
+
+function _resolve_time_stepping_name(spec::AbstractDict)::String
+    raw = get(spec, "timeStepping", "SymplecticTimeStepping")
+    ts = if raw isa AbstractDict
+        _get_str(raw, "type", "SymplecticTimeStepping")
+    elseif raw === nothing
+        "SymplecticTimeStepping"
+    else
+        strip(String(raw))
+    end
+    ts in (
+        "SymplecticTimeStepping",
+        "SingleNeighborTimeStepping",
+        "RK4TimeStepping",
+        "DualSPHysicsSymplectic",
+        "ISPHTimeStepping",
+    ) || throw(ArgumentError("Unsupported time stepping mode '$ts'"))
+    return ts
+end
+
+function _parse_isph_symbol(raw::AbstractString, field::String, allowed::Tuple{Vararg{Symbol}})::Symbol
+    cleaned = lowercase(strip(raw))
+    startswith(cleaned, ":") && (cleaned = cleaned[2:end])
+    sym = Symbol(cleaned)
+    sym in allowed || throw(ArgumentError("Unsupported ISPH $field '$raw'; expected one of $allowed"))
+    return sym
+end
+
+function _parse_isph_spec(spec::AbstractDict)
+    raw_isph = get(spec, "isph", nothing)
+    d = if raw_isph isa AbstractDict
+        raw_isph
+    else
+        raw_ts = get(spec, "timeStepping", nothing)
+        raw_ts isa AbstractDict ? raw_ts : Dict{String, Any}()
+    end
+
+    rtol = _get_f64_any(d, ("rtol",), 1e-3)
+    rtol > 0.0 || throw(ArgumentError("ISPH rtol must be positive, got $rtol"))
+    maxiter = _get_int_any(d, ("maxiter", "maxIter"), 150)
+    maxiter >= 1 || throw(ArgumentError("ISPH maxiter must be >= 1, got $maxiter"))
+    gauge = _get_f64_any(d, ("gauge",), 1e-6)
+    gauge >= 0.0 || throw(ArgumentError("ISPH gauge must be nonnegative, got $gauge"))
+
+    free_surface = _get_bool_any(d, ("free_surface", "freeSurface"), false)
+    free_surface_threshold = _get_f64_any(d, ("free_surface_threshold", "freeSurfaceThreshold"), 0.75)
+    free_surface_threshold > 0.0 || throw(ArgumentError("ISPH free_surface_threshold must be positive, got $free_surface_threshold"))
+
+    density_invariant = _get_bool_any(d, ("density_invariant", "densityInvariant"), false)
+    density_relaxation = _get_f64_any(d, ("density_relaxation", "densityRelaxation"), 0.01)
+    density_relaxation >= 0.0 || throw(ArgumentError("ISPH density_relaxation must be nonnegative, got $density_relaxation"))
+
+    shifting_strength = _get_f64_any(d, ("shifting_strength", "shiftingStrength"), 0.5)
+    shifting_strength >= 0.0 || throw(ArgumentError("ISPH shifting_strength must be nonnegative, got $shifting_strength"))
+    max_shift_fraction = _get_f64_any(d, ("max_shift_fraction", "maxShiftFraction"), 0.05)
+    max_shift_fraction >= 0.0 || throw(ArgumentError("ISPH max_shift_fraction must be nonnegative, got $max_shift_fraction"))
+
+    cfl_convective = _get_f64_any(d, ("cfl_convective", "cflConvective"), 0.1)
+    cfl_convective > 0.0 || throw(ArgumentError("ISPH cfl_convective must be positive, got $cfl_convective"))
+    cfl_viscous = _get_f64_any(d, ("cfl_viscous", "cflViscous"), 0.125)
+    cfl_viscous > 0.0 || throw(ArgumentError("ISPH cfl_viscous must be positive, got $cfl_viscous"))
+    cfl_force = _get_f64_any(d, ("cfl_force", "cflForce"), 0.25)
+    cfl_force > 0.0 || throw(ArgumentError("ISPH cfl_force must be positive, got $cfl_force"))
+
+    _, raw_fixed_dt = _get_any(d, ("fixed_dt", "fixedDt"))
+    fixed_dt = if raw_fixed_dt === nothing || raw_fixed_dt == ""
+        nothing
+    else
+        v = Float64(raw_fixed_dt)
+        (isfinite(v) && v > 0.0) || throw(ArgumentError("ISPH fixed_dt must be finite and positive, got $raw_fixed_dt"))
+        v
+    end
+
+    _, raw_max_dt = _get_any(d, ("max_dt", "maxDt"))
+    max_dt = if raw_max_dt === nothing || raw_max_dt == ""
+        Inf
+    else
+        v = Float64(raw_max_dt)
+        (!isnan(v) && v > 0.0) || throw(ArgumentError("ISPH max_dt must be positive, got $raw_max_dt"))
+        v
+    end
+
+    pressure_gradient = _parse_isph_symbol(
+        _get_str_any(d, ("pressure_gradient", "pressureGradient"), "symmetric"),
+        "pressure_gradient",
+        (:symmetric, :difference),
+    )
+    boundary_pressure_bc = _parse_isph_symbol(
+        _get_str_any(d, ("boundary_pressure_bc", "boundaryPressureBC", "boundaryPressureBc"), "neumann"),
+        "boundary_pressure_bc",
+        (:neumann, :adami),
+    )
+
+    return (;
+        rtol, maxiter, gauge,
+        free_surface, free_surface_threshold,
+        density_invariant, density_relaxation,
+        shifting_strength, max_shift_fraction,
+        cfl_convective, cfl_viscous, cfl_force,
+        fixed_dt, max_dt,
+        pressure_gradient, boundary_pressure_bc,
+    )
+end
+
 function _build_time_stepping(root, spec::AbstractDict)
     SM = root.SimulationMetaDataConfiguration
-    ts = _get_str(spec, "timeStepping", "SymplecticTimeStepping")
+    ts = _resolve_time_stepping_name(spec)
     ts == "SymplecticTimeStepping"     && return SM.SymplecticTimeStepping()
     ts == "SingleNeighborTimeStepping" && return SM.SingleNeighborTimeStepping()
     ts == "RK4TimeStepping"            && return SM.RK4TimeStepping()
     ts == "DualSPHysicsSymplectic"     && return SM.DualSPHysicsSymplectic()
-    ts == "ISPHTimeStepping"           && return SM.ISPHTimeStepping()
+    if ts == "ISPHTimeStepping"
+        p = _parse_isph_spec(spec)
+        return SM.ISPHTimeStepping(;
+            rtol = p.rtol,
+            maxiter = p.maxiter,
+            gauge = p.gauge,
+            free_surface = p.free_surface,
+            free_surface_threshold = p.free_surface_threshold,
+            density_invariant = p.density_invariant,
+            density_relaxation = p.density_relaxation,
+            shifting_strength = p.shifting_strength,
+            max_shift_fraction = p.max_shift_fraction,
+            cfl_convective = p.cfl_convective,
+            cfl_viscous = p.cfl_viscous,
+            cfl_force = p.cfl_force,
+            fixed_dt = p.fixed_dt,
+            max_dt = p.max_dt,
+            pressure_gradient = p.pressure_gradient,
+            boundary_pressure_bc = p.boundary_pressure_bc,
+        )
+    end
     throw(ArgumentError("Unsupported time stepping mode '$ts'"))
+end
+
+function _format_time_stepping_code(spec::AbstractDict)::String
+    ts = _resolve_time_stepping_name(spec)
+    ts != "ISPHTimeStepping" && return "$(ts)()"
+    p = _parse_isph_spec(spec)
+    lines = String[
+        "rtol = $(_fmt_num(p.rtol))",
+        "maxiter = $(p.maxiter)",
+        "free_surface = $(p.free_surface)",
+    ]
+    abs(p.free_surface_threshold - 0.75) > 1e-12 &&
+        push!(lines, "free_surface_threshold = $(_fmt_num(p.free_surface_threshold))")
+    push!(lines, "density_invariant = $(p.density_invariant)")
+    abs(p.density_relaxation - 0.01) > 1e-12 &&
+        push!(lines, "density_relaxation = $(_fmt_num(p.density_relaxation))")
+    push!(lines, "boundary_pressure_bc = :$(p.boundary_pressure_bc)")
+    p.pressure_gradient !== :symmetric &&
+        push!(lines, "pressure_gradient = :$(p.pressure_gradient)")
+    abs(p.shifting_strength - 0.5) > 1e-12 &&
+        push!(lines, "shifting_strength = $(_fmt_num(p.shifting_strength))")
+    abs(p.max_shift_fraction - 0.05) > 1e-12 &&
+        push!(lines, "max_shift_fraction = $(_fmt_num(p.max_shift_fraction))")
+    abs(p.gauge - 1e-6) > 1e-15 &&
+        push!(lines, "gauge = $(_fmt_num(p.gauge))")
+    abs(p.cfl_convective - 0.1) > 1e-12 &&
+        push!(lines, "cfl_convective = $(_fmt_num(p.cfl_convective))")
+    abs(p.cfl_viscous - 0.125) > 1e-12 &&
+        push!(lines, "cfl_viscous = $(_fmt_num(p.cfl_viscous))")
+    abs(p.cfl_force - 0.25) > 1e-12 &&
+        push!(lines, "cfl_force = $(_fmt_num(p.cfl_force))")
+    p.fixed_dt !== nothing &&
+        push!(lines, "fixed_dt = $(_fmt_num(p.fixed_dt))")
+    isfinite(p.max_dt) &&
+        push!(lines, "max_dt = $(_fmt_num(p.max_dt))")
+    return "ISPHTimeStepping(\n        " * join(lines, ",\n        ") * ",\n    )"
 end
 
 function _build_measurements(root, spec::AbstractDict, dims::Int)
@@ -832,6 +1027,8 @@ function _estimate_vram_bytes(total_n::Int, bound_n::Int, dims::Int, ::Type{T},
     end
     if ts_str == "RK4TimeStepping"
         per_particle += (dims + 2) * S
+    elseif ts_str == "ISPHTimeStepping"
+        per_particle += (10 + 2 * dims) * S + 1
     end
     bytes = Int64(total_n) * Int64(per_particle)
     if bmode_str != "NoMDBC" && bound_n > 0
@@ -961,7 +1158,8 @@ function discretize_builder_case(spec::AbstractDict)
     bmode_str = _get_str(spec, "boundaryMode", "NoMDBC")
     _resolve_boundary_mode(root, bmode_str) # validate
     shift_str = _get_str(spec, "shiftingMode", "NoShifting")
-    ts_str = _get_str(spec, "timeStepping", "SymplecticTimeStepping")
+    ts_str = _resolve_time_stepping_name(spec)
+    _build_time_stepping(root, spec) # validate timeStepping & ISPH parameters
     gpu_cfg = get(spec, "gpu", Dict{String, Any}())
     gpu_cfg isa AbstractDict || (gpu_cfg = Dict{String, Any}())
     double_pos = _get_bool(gpu_cfg, "doublePosition", false)
@@ -1378,7 +1576,8 @@ function generate_case_script(spec::AbstractDict)::String
 
     bmode_str = _get_str(spec, "boundaryMode", "NoMDBC")
     shift_str = _get_str(spec, "shiftingMode", "NoShifting")
-    ts_str    = _get_str(spec, "timeStepping", "SymplecticTimeStepping")
+    ts_str    = _resolve_time_stepping_name(spec)
+    ts_expr   = _format_time_stepping_code(spec)
 
     vd = get(spec, "viscosity", Dict{String, Any}())
     vd isa AbstractDict || (vd = Dict{String, Any}())
@@ -1688,7 +1887,10 @@ function generate_case_script(spec::AbstractDict)::String
     println(io)
     println(io, "    SimViscosity = $(visc_expr)")
     println(io, "    SimDensityDiffusion = $(dtype)()")
-    println(io, "    SimTimeStepping = $(ts_str)()")
+    println(io, "    SimTimeStepping = $(ts_expr)")
+    if ts_str == "ISPHTimeStepping"
+        println(io, "    SimMetaData.TimeSteppingMode = SimTimeStepping")
+    end
     println(io)
     println(io, "    mkpath(SimMetaData.SaveLocation)")
     println(io, "    CleanUpSimulationFolder(SimMetaData.SaveLocation)")
@@ -2170,6 +2372,7 @@ function _build_simulation_objects(spec::AbstractDict)
         SimulationTime = sim_time,
         OutputTimes = out_times,
         OutputVariables = out_vars,
+        TimeSteppingMode = sim_ts,
         GPUCellSubdivision = max(1, _get_int(gpu_cfg, "cellSubdivision", 1)),
         GPUXCellSubdivision = max(1, _get_int(gpu_cfg, "xCellSubdivision", 4)),
         GPUUseGraph = _get_bool(gpu_cfg, "useGraph", true),

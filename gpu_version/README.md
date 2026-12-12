@@ -5453,7 +5453,8 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   discretization (`PolygonDrawing` + `ParticleGenerator`), hydrostatic pressure,
   mDBC ghost normals (with per-shape `auto`/`both`/`inward`/`outward`/`left`/`right`
   direction control), and estimated GPU VRAM; configure all physics, kernel,
-  boundary, shifting, time-stepping, and GPU parameters; export clean
+  boundary, shifting, time-stepping (including `ISPHTimeStepping` PPE controls),
+  and GPU parameters; export clean
   validation-case-style `.jl` scripts; or launch simulations directly on the GPU
   into LiveViewer.
 - **Universal simulation support:** Works across uniform-resolution, two-level

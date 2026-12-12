@@ -296,6 +296,128 @@ end
         @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed_res.args)
     end
 
+    @testset "ISPHTimeStepping Controls, Validation & Script Export" begin
+        by_id = Dict(t["id"] => t["spec"] for t in CB.builder_templates())
+
+        # Default ISPH parameters when `isph` sub-object is omitted
+        spec_def = deepcopy(by_id["dam_break_2d"])
+        spec_def["timeStepping"] = "ISPHTimeStepping"
+        built_def = CB._build_simulation_objects(spec_def)
+        @test built_def.sim_ts isa SPHExampleGPU.ISPHTimeStepping
+        @test built_def.sim_meta.TimeSteppingMode === built_def.sim_ts
+        @test built_def.sim_ts.rtol ≈ 1e-3
+        @test built_def.sim_ts.maxiter == 150
+        @test built_def.sim_ts.free_surface === false
+        @test built_def.sim_ts.density_invariant === false
+        @test built_def.sim_ts.boundary_pressure_bc === :neumann
+        @test built_def.sim_ts.pressure_gradient === :symmetric
+        sp_def = SPHExampleGPU.AllocateDataStructures(built_def.sim_geometries, built_def.sim_meta)
+        @test hasproperty(sp_def, :Pressure)
+
+        # Custom snake_case ISPH parameters (as emitted by builder.js)
+        spec_isph = deepcopy(by_id["dam_break_2d"])
+        spec_isph["timeStepping"] = "ISPHTimeStepping"
+        spec_isph["isph"] = Dict{String, Any}(
+            "rtol" => 1e-4,
+            "maxiter" => 200,
+            "free_surface" => true,
+            "free_surface_threshold" => 0.8,
+            "density_invariant" => true,
+            "density_relaxation" => 0.02,
+            "boundary_pressure_bc" => "adami",
+            "pressure_gradient" => "difference",
+            "shifting_strength" => 0.25,
+            "max_shift_fraction" => 0.03,
+        )
+        built_isph = CB._build_simulation_objects(spec_isph)
+        ts = built_isph.sim_ts
+        @test ts isa SPHExampleGPU.ISPHTimeStepping
+        @test ts.rtol ≈ 1e-4
+        @test ts.maxiter == 200
+        @test ts.free_surface === true
+        @test ts.free_surface_threshold ≈ 0.8
+        @test ts.density_invariant === true
+        @test ts.density_relaxation ≈ 0.02
+        @test ts.boundary_pressure_bc === :adami
+        @test ts.pressure_gradient === :difference
+        @test ts.shifting_strength ≈ 0.25
+        @test ts.max_shift_fraction ≈ 0.03
+
+        # CamelCase aliases & dict-form timeStepping also accepted
+        spec_camel = deepcopy(by_id["dam_break_2d"])
+        spec_camel["timeStepping"] = Dict{String, Any}(
+            "type" => "ISPHTimeStepping",
+            "rtol" => 5e-4,
+            "freeSurface" => true,
+            "densityInvariant" => true,
+            "boundaryPressureBC" => ":adami",
+        )
+        ts_camel = CB._build_time_stepping(SPHExampleGPU, spec_camel)
+        @test ts_camel.rtol ≈ 5e-4
+        @test ts_camel.free_surface === true
+        @test ts_camel.density_invariant === true
+        @test ts_camel.boundary_pressure_bc === :adami
+
+        # Discretize accounts for ISPH VRAM and validates parameters
+        disc_wcsph = CB.discretize_builder_case(by_id["dam_break_2d"])
+        disc_isph = CB.discretize_builder_case(spec_isph)
+        @test disc_isph["estimatedVramBytes"] > disc_wcsph["estimatedVramBytes"]
+
+        # Generated Julia script emits ISPHTimeStepping(...) with all configured knobs
+        s_isph = CB.generate_case_script(spec_isph)
+        @test occursin("SimTimeStepping = ISPHTimeStepping(", s_isph)
+        @test occursin("rtol = 0.0001", s_isph)
+        @test occursin("maxiter = 200", s_isph)
+        @test occursin("free_surface = true", s_isph)
+        @test occursin("free_surface_threshold = 0.8", s_isph)
+        @test occursin("density_invariant = true", s_isph)
+        @test occursin("density_relaxation = 0.02", s_isph)
+        @test occursin("boundary_pressure_bc = :adami", s_isph)
+        @test occursin("pressure_gradient = :difference", s_isph)
+        @test occursin("shifting_strength = 0.25", s_isph)
+        @test occursin("max_shift_fraction = 0.03", s_isph)
+        @test occursin("SimMetaData.TimeSteppingMode = SimTimeStepping", s_isph)
+        parsed_isph = Meta.parseall(s_isph)
+        @test parsed_isph.head == :toplevel
+        @test !any(ex -> ex isa Expr && (ex.head == :error || ex.head == :incomplete), parsed_isph.args)
+
+        # HTTP export_script and discretize routes handle ISPH specs and reject invalid params
+        r_exp = _http_call("POST", "/api/builder/export_script", CB._encode_json(spec_isph))
+        @test r_exp.handled && occursin("200 OK", r_exp.status)
+        @test occursin("boundary_pressure_bc = :adami", CB.parse_json(r_exp.body)["script"])
+
+        for (field, bad_val) in (
+            ("rtol", 0.0),
+            ("rtol", -1e-3),
+            ("maxiter", 0),
+            ("boundary_pressure_bc", "invalid_bc"),
+            ("pressure_gradient", "invalid_grad"),
+            ("free_surface_threshold", 0.0),
+            ("density_relaxation", -0.1),
+            ("shifting_strength", -0.5),
+            ("max_shift_fraction", -0.01),
+        )
+            bad = deepcopy(spec_isph)
+            bad["isph"][field] = bad_val
+            @test_throws ArgumentError CB._build_time_stepping(SPHExampleGPU, bad)
+            @test_throws ArgumentError CB.discretize_builder_case(bad)
+            r_bad = _http_call("POST", "/api/builder/export_script", CB._encode_json(bad))
+            @test r_bad.handled && occursin("400 Bad Request", r_bad.status)
+        end
+
+        # Verify web UI assets expose ISPHTimeStepping dropdown option and knobs
+        html_src = read(normpath(joinpath(@__DIR__, "..", "web", "builder.html")), String)
+        js_src   = read(normpath(joinpath(@__DIR__, "..", "web", "builder.js")), String)
+        @test occursin("value=\"ISPHTimeStepping\"", html_src)
+        for id in ("isphFields", "selIsphBoundaryBC", "selIsphPressureGrad",
+                   "inpIsphRtol", "inpIsphMaxiter", "chkIsphFreeSurface",
+                   "inpIsphFsThreshold", "chkIsphDensityInvariant",
+                   "inpIsphDensityRelax", "inpIsphShiftStrength", "inpIsphMaxShift")
+            @test occursin("id=\"$(id)\"", html_src)
+            @test occursin("\"$(id)\"", js_src)
+        end
+    end
+
     @testset "Per-shape mDBC normalMode (both / inward / outward / left / right)" begin
         dx = 0.02
         base_spec = Dict{String, Any}(
@@ -754,6 +876,69 @@ endsolid unit_box
                 @test length(res_particles) > 0
             finally
                 isdir(script_out_dir) && rm(script_out_dir; recursive = true, force = true)
+            end
+
+            # Verify ISPHTimeStepping Case Builder live run & generated script on GPU
+            isph_live_dir = joinpath(@__DIR__, "_case_builder_isph_gpu_smoke")
+            isph_viewer = LiveViewer(; port = 0, open_browser = false, keep_alive = true)
+            try
+                isph_spec = deepcopy(by_id["dam_break_2d"])
+                isph_spec["dx"] = 0.05
+                isph_spec["simulationTime"] = 0.01
+                isph_spec["outputTimes"] = 0.005
+                isph_spec["boundaryMode"] = "NoMDBC"
+                isph_spec["viscosity"] = Dict{String, Any}("type" => "Laminar", "nu0" => 0.01)
+                isph_spec["timeStepping"] = "ISPHTimeStepping"
+                isph_spec["isph"] = Dict{String, Any}(
+                    "rtol" => 1e-3,
+                    "maxiter" => 80,
+                    "free_surface" => true,
+                    "density_invariant" => true,
+                    "boundary_pressure_bc" => "adami",
+                )
+                isph_spec["saveLocation"] = isph_live_dir
+                res_isph = CB.run_builder_case!(isph_viewer, isph_spec)
+                @test res_isph["started"] === true
+                task = lock(CB.BUILDER_RUN_STATE.lock) do
+                    CB.BUILDER_RUN_STATE.task
+                end
+                task !== nothing && wait(task)
+                st = CB.builder_run_status()
+                @test st["running"] === false
+                @test st["lastError"] === nothing
+                vstats = live_viewer_stats(isph_viewer)
+                @test vstats.frames_published >= 2
+                @test vstats.status == "completed"
+            finally
+                close(isph_viewer)
+                isdir(isph_live_dir) && rm(isph_live_dir; recursive = true, force = true)
+            end
+
+            isph_script_dir = joinpath(@__DIR__, "_case_builder_isph_script_smoke")
+            try
+                isph_spec = deepcopy(by_id["dam_break_2d"])
+                isph_spec["dx"] = 0.05
+                isph_spec["simulationTime"] = 0.005
+                isph_spec["outputTimes"] = 0.005
+                isph_spec["boundaryMode"] = "NoMDBC"
+                isph_spec["viscosity"] = Dict{String, Any}("type" => "Laminar", "nu0" => 0.01)
+                isph_spec["timeStepping"] = "ISPHTimeStepping"
+                isph_spec["isph"] = Dict{String, Any}(
+                    "rtol" => 1e-3,
+                    "maxiter" => 80,
+                    "free_surface" => true,
+                    "density_invariant" => true,
+                    "boundary_pressure_bc" => "adami",
+                )
+                isph_spec["saveLocation"] = isph_script_dir
+                isph_script = replace(CB.generate_case_script(isph_spec), "open_live_viewer = true" => "open_live_viewer = false")
+                exec_mod = Module(:_GeneratedISPHScriptExecTest)
+                res_particles = Base.include_string(exec_mod, isph_script, "GeneratedISPHDamBreak2D.jl")
+                @test length(res_particles) > 0
+                @test hasproperty(res_particles, :Pressure)
+                @test all(isfinite, res_particles.Pressure)
+            finally
+                isdir(isph_script_dir) && rm(isph_script_dir; recursive = true, force = true)
             end
         end
     end

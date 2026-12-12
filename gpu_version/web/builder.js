@@ -137,6 +137,41 @@
     liveRunning: false,
   };
 
+  function defaultIsphSpec() {
+    return {
+      rtol: 1e-3,
+      maxiter: 150,
+      free_surface: false,
+      free_surface_threshold: 0.75,
+      density_invariant: false,
+      density_relaxation: 0.01,
+      boundary_pressure_bc: "neumann",
+      pressure_gradient: "symmetric",
+      shifting_strength: 0.5,
+      max_shift_fraction: 0.05,
+    };
+  }
+
+  function ensureIsphSpec(sp = state.spec) {
+    const d = defaultIsphSpec();
+    if (!sp.isph || typeof sp.isph !== "object") {
+      sp.isph = d;
+      return sp.isph;
+    }
+    const isph = sp.isph;
+    if (isph.rtol == null) isph.rtol = d.rtol;
+    if (isph.maxiter == null) isph.maxiter = isph.maxIter ?? d.maxiter;
+    if (isph.free_surface == null) isph.free_surface = Boolean(isph.freeSurface ?? d.free_surface);
+    if (isph.free_surface_threshold == null) isph.free_surface_threshold = isph.freeSurfaceThreshold ?? d.free_surface_threshold;
+    if (isph.density_invariant == null) isph.density_invariant = Boolean(isph.densityInvariant ?? d.density_invariant);
+    if (isph.density_relaxation == null) isph.density_relaxation = isph.densityRelaxation ?? d.density_relaxation;
+    if (isph.boundary_pressure_bc == null) isph.boundary_pressure_bc = isph.boundaryPressureBC ?? isph.boundaryPressureBc ?? d.boundary_pressure_bc;
+    if (isph.pressure_gradient == null) isph.pressure_gradient = isph.pressureGradient ?? d.pressure_gradient;
+    if (isph.shifting_strength == null) isph.shifting_strength = isph.shiftingStrength ?? d.shifting_strength;
+    if (isph.max_shift_fraction == null) isph.max_shift_fraction = isph.maxShiftFraction ?? d.max_shift_fraction;
+    return isph;
+  }
+
   function makeDefaultSpec() {
     return {
       simulationName: "DamBreak2D",
@@ -168,6 +203,7 @@
       densityDiffusion: { type: "LinearDensityDiffusion" },
       shiftingMode: "NoShifting",
       timeStepping: "SymplecticTimeStepping",
+      isph: defaultIsphSpec(),
       gpu: {
         cellSubdivision: 1,
         xCellSubdivision: 4,
@@ -4631,6 +4667,19 @@
     $("selShifting").value = sp.shiftingMode || "NoShifting";
     $("selTimeStepping").value = sp.timeStepping || "SymplecticTimeStepping";
 
+    const isph = sp.isph || defaultIsphSpec();
+    $("selIsphBoundaryBC").value = isph.boundary_pressure_bc ?? isph.boundaryPressureBC ?? isph.boundaryPressureBc ?? "neumann";
+    $("selIsphPressureGrad").value = isph.pressure_gradient ?? isph.pressureGradient ?? "symmetric";
+    $("inpIsphRtol").value = isph.rtol ?? 1e-3;
+    $("inpIsphMaxiter").value = isph.maxiter ?? isph.maxIter ?? 150;
+    $("chkIsphFreeSurface").checked = Boolean(isph.free_surface ?? isph.freeSurface ?? false);
+    $("inpIsphFsThreshold").value = isph.free_surface_threshold ?? isph.freeSurfaceThreshold ?? 0.75;
+    $("chkIsphDensityInvariant").checked = Boolean(isph.density_invariant ?? isph.densityInvariant ?? false);
+    $("inpIsphDensityRelax").value = isph.density_relaxation ?? isph.densityRelaxation ?? 0.01;
+    $("inpIsphShiftStrength").value = isph.shifting_strength ?? isph.shiftingStrength ?? 0.5;
+    $("inpIsphMaxShift").value = isph.max_shift_fraction ?? isph.maxShiftFraction ?? 0.05;
+    updateTimeSteppingFieldsVisibility();
+
     // GPU
     const g = sp.gpu || {};
     $("inpCellSub").value = g.cellSubdivision ?? 1;
@@ -4721,6 +4770,13 @@
     $("viscArtificialFields").classList.toggle("hidden", vtype !== "ArtificialViscosity");
     $("viscLaminarFields").classList.toggle("hidden", vtype !== "Laminar" && vtype !== "LaminarSPS");
     $("viscSpsExtra").classList.toggle("hidden", vtype !== "LaminarSPS");
+  }
+
+  function updateTimeSteppingFieldsVisibility() {
+    const isIsph = $("selTimeStepping").value === "ISPHTimeStepping";
+    $("isphFields").classList.toggle("hidden", !isIsph);
+    $("rowIsphFsThreshold").classList.toggle("hidden", !(isIsph && $("chkIsphFreeSurface").checked));
+    $("rowIsphDensityRelax").classList.toggle("hidden", !(isIsph && $("chkIsphDensityInvariant").checked));
   }
 
   function updateOutputVariablesUI() {
@@ -4829,7 +4885,42 @@
 
     wire("selDensityDiff", (e) => { state.spec.densityDiffusion = { type: e.value }; }, false);
     wire("selShifting", (e) => { state.spec.shiftingMode = e.value; }, true);
-    wire("selTimeStepping", (e) => { state.spec.timeStepping = e.value; }, true);
+    wire("selTimeStepping", (e) => {
+      state.spec.timeStepping = e.value;
+      if (e.value === "ISPHTimeStepping") ensureIsphSpec();
+      updateTimeSteppingFieldsVisibility();
+    }, true);
+    const parseNonNeg = (raw, fallback) => {
+      const s = String(raw).trim();
+      if (s === "") return fallback;
+      const v = Number(s);
+      return (Number.isFinite(v) && v >= 0) ? v : fallback;
+    };
+    const parsePos = (raw, fallback) => {
+      const s = String(raw).trim();
+      if (s === "") return fallback;
+      const v = Number(s);
+      return (Number.isFinite(v) && v > 0) ? v : fallback;
+    };
+    wire("selIsphBoundaryBC", (e) => { ensureIsphSpec().boundary_pressure_bc = e.value; }, false);
+    wire("selIsphPressureGrad", (e) => { ensureIsphSpec().pressure_gradient = e.value; }, false);
+    wire("inpIsphRtol", (e) => { ensureIsphSpec().rtol = parsePos(e.value, 1e-3); }, false);
+    wire("inpIsphMaxiter", (e) => {
+      const v = parsePos(e.value, 150);
+      ensureIsphSpec().maxiter = Math.max(1, Math.round(v));
+    }, false);
+    wire("chkIsphFreeSurface", (e) => {
+      ensureIsphSpec().free_surface = e.checked;
+      updateTimeSteppingFieldsVisibility();
+    }, false);
+    wire("inpIsphFsThreshold", (e) => { ensureIsphSpec().free_surface_threshold = parsePos(e.value, 0.75); }, false);
+    wire("chkIsphDensityInvariant", (e) => {
+      ensureIsphSpec().density_invariant = e.checked;
+      updateTimeSteppingFieldsVisibility();
+    }, false);
+    wire("inpIsphDensityRelax", (e) => { ensureIsphSpec().density_relaxation = parseNonNeg(e.value, 0.01); }, false);
+    wire("inpIsphShiftStrength", (e) => { ensureIsphSpec().shifting_strength = parseNonNeg(e.value, 0.5); }, false);
+    wire("inpIsphMaxShift", (e) => { ensureIsphSpec().max_shift_fraction = parseNonNeg(e.value, 0.05); }, false);
 
     wire("inpCellSub", (e) => { state.spec.gpu.cellSubdivision = Math.max(1, Math.round(Number(e.value) || 1)); }, true);
     wire("inpXCellSub", (e) => { state.spec.gpu.xCellSubdivision = Math.max(1, Math.round(Number(e.value) || 4)); }, false);
@@ -5367,7 +5458,9 @@
               const sug = res?.suggestedParams || {};
               if (sug.timeStepping) {
                 state.spec.timeStepping = sug.timeStepping;
+                if (sug.timeStepping === "ISPHTimeStepping") ensureIsphSpec();
                 $("selTimeStepping").value = sug.timeStepping;
+                updateTimeSteppingFieldsVisibility();
               }
               state.spec.gpu = state.spec.gpu || {};
               if (sug.GPUCellSubdivision != null) {

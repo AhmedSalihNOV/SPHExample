@@ -394,7 +394,7 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
                               ::Val{MirrorViscosity}, ::Val{NormalImpedance}, floating_state = nothing,
                               fluid_only::Val = Val(false), vel_rho = nothing,
                               cell_overflow = nothing, sph_clip::Val = Val(false), ghost_cache = nothing,
-                              owner_subset = nothing) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance}
+                              owner_subset = nothing, ::Val{FreeSlip} = Val(false)) where {T, D, TP, K, Compact, MirrorViscosity, NormalImpedance, FreeSlip}
     step_active(step) || return nothing
     grid = load_grid(gridarg)
     t = thread_index()
@@ -515,8 +515,14 @@ function updated_mdbc_kernel!(Density::AbstractVector{T}, Position::AbstractVect
         data.velocity[state_slot] = wall_velocity
         # Project out only the mirrored relative normal velocity so co-moving
         # normal wall translation stays Galilean invariant in viscosity.
-        data.tangent_velocity[state_slot] = active && MirrorViscosity ?
-            mirrored - dot(mirrored - wall_velocity, normal) * normal : wall_velocity
+        data.tangent_velocity[state_slot] = if active && MirrorViscosity
+            mirrored - dot(mirrored - wall_velocity, normal) * normal
+        elseif active && FreeSlip
+            dv_g = ghost_velocity - wall_velocity
+            wall_velocity + (dv_g - dot(dv_g, normal) * normal)
+        else
+            wall_velocity
+        end
         ghost_cache === nothing && (ParticleType[i] == Moving || ParticleType[i] == Floating) && (GhostPoints[slot] = gp)
     end
     return nothing
@@ -529,6 +535,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                                fraction = 0.0,
                                compact_ghosts::Val = Val(false), inverse_density = nothing, pressure = nothing,
                                periodicity = nothing, periodic_bounds = nothing, mirror_viscosity::Bool = true,
+                               free_slip::Bool = false,
                                normal_impedance::Bool = false, floating_state = nothing, fluid_only::Val = Val(false),
                                vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false),
                                ghost_cache = nothing, hybrid_ghost_cache::Val = Val(false), l2_policy = nothing,
@@ -561,13 +568,13 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                 CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
                 inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
                 Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
-                spherical_row_clip, ghost_cache, nothing)
+                spherical_row_clip, ghost_cache, nothing, Val(free_slip))
         end
         dyn_raw_args = (Density, Position, pairs, Velocity, GhostPoints, GhostNormals, GhostIndex, ParticleType,
             CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
             inverse_density, pressure, lanes, compact_ghosts, Int32(ndyn), periodicity, periodic_bounds,
             Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
-            spherical_row_clip, nothing, ghost_cache.dynamic_owners)
+            spherical_row_clip, nothing, ghost_cache.dynamic_owners, Val(free_slip))
         dyn_dev_args = map(CUDA.cudaconvert, dyn_raw_args)
         k_dyn = @cuda launch=false updated_mdbc_kernel!(dyn_dev_args...)
         with_l2_window(s2, l2_win) do
@@ -583,7 +590,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
             CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
             inverse_density, pressure, lanes, compact_ghosts, Int32(n), periodicity, periodic_bounds,
             Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
-            spherical_row_clip, ghost_cache, nothing)
+            spherical_row_clip, ghost_cache, nothing, Val(free_slip))
         if has_dyn
             ndyn = length(ghost_cache.dynamic_owners)
             @cuda threads=threads blocks=cld(ndyn * K, threads) updated_mdbc_kernel!(
@@ -591,7 +598,7 @@ function launch_updated_mdbc!(Density, Position, Velocity, GhostPoints, GhostNor
                 CellStart, grid, step, SimKernel, SimConstants, data, motion, groups, prescribed_motion, slot,
                 inverse_density, pressure, lanes, compact_ghosts, Int32(ndyn), periodicity, periodic_bounds,
                 Val(mirror_viscosity), Val(normal_impedance), floating_state, fluid_only, vel_rho, cell_overflow,
-                spherical_row_clip, nothing, ghost_cache.dynamic_owners)
+                spherical_row_clip, nothing, ghost_cache.dynamic_owners, Val(free_slip))
         end
     end
     return nothing

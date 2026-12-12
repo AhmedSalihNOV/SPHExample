@@ -6,7 +6,7 @@ using TimerOutputs
 
 export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShifting, ConsistentShifting,
        KernelOutputMode, NoKernelOutput, StoreKernelOutput,
-       MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, ClonedPressureBoundary,
+       MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, FreeSlipMDBC, ClonedPressureBoundary,
        LogMode, NoLog, StoreLog,
        TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, RK4TimeStepping, DualSPHysicsSymplectic,
        OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, SLIM_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
@@ -134,12 +134,24 @@ velocity for viscosity. Requires ghost points and normals.
 struct UpdatedMDBCWithImpedance <: ClonedPressureBoundary end
 
 """
+    FreeSlipMDBC
+
+mDBC boundary mode matching DualSPHysics `SlipMode = 3 (FREE_SLIP)`:
+reconstructs wall pressure from 1st-order MLS ghost interpolation with
+gravity/prescribed-acceleration cloning, keeps physical normal wall velocity
+for continuity, and sets tangential boundary velocity equal to the fluid ghost
+velocity (`v_t,b = v_t,ghost`) for zero tangential viscous shear.
+"""
+struct FreeSlipMDBC <: ClonedPressureBoundary end
+
+"""
 UpdatedMDBC with one-sided normal contact forces near the reflected surface.
 Fluid and floating neighbors receive equal and opposite pair forces.
 """
 struct UpdatedMDBCNoPenetration <: ClonedPressureBoundary end
 
 @inline mirror_wall_viscosity(mode) = mode isa Union{UpdatedMDBC,UpdatedMDBCWithImpedance,UpdatedMDBCNoPenetration}
+@inline free_slip_wall_viscosity(mode) = mode isa FreeSlipMDBC
 @inline normal_wall_impedance(mode) = mode isa Union{DBCPlusImpedance,UpdatedMDBCWithImpedance}
 
 abstract type LogMode end

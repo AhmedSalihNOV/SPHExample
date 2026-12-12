@@ -24,7 +24,7 @@ using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, Periodic
     periodic_min_span, periodic_inside, shift_periodic_origin, periodic_image_factor
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
-using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, normal_wall_impedance,
+using ..SimulationMetaDataConfiguration: periodic_images_enabled, mirror_wall_viscosity, free_slip_wall_viscosity, normal_wall_impedance,
     is_planar_shifting, is_consistent_shifting, is_concentration_shifting, shifting_fraction, host_position_float_type
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
@@ -2422,6 +2422,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             compact_ghosts = Val(gpu.BoundarySlot !== nothing), inverse_density = inv_density,
             pressure = pressure_cache, periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             mirror_viscosity = mirror_wall_viscosity(boundary_mode),
+            free_slip = free_slip_wall_viscosity(boundary_mode),
             normal_impedance = normal_wall_impedance(boundary_mode), floating_state = floating_mdbc_state(ctx, half; fraction),
             fluid_only, vel_rho, cell_overflow, spherical_row_clip, ghost_cache, hybrid_ghost_cache, l2_policy, wall_dispatch)
     else

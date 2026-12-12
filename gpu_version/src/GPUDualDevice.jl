@@ -39,7 +39,7 @@ using ..SimulationEquations
 using ..SimulationGeometry
 using ..AuxiliaryFunctions
 using ..SimulationMetaDataConfiguration
-using ..SimulationMetaDataConfiguration: mirror_wall_viscosity, normal_wall_impedance,
+using ..SimulationMetaDataConfiguration: mirror_wall_viscosity, free_slip_wall_viscosity, normal_wall_impedance,
     is_planar_shifting, is_consistent_shifting, is_concentration_shifting, host_position_float_type
 using ..SimulationConstantsConfiguration
 using ..SimulationLoggerConfiguration
@@ -2412,6 +2412,7 @@ function _run_dual_mdbc!(ranks::Tuple{DualRankState, DualRankState},
                         compact_ghosts = Val(r.gpu.BoundarySlot !== nothing),
                         inverse_density = inv_d, pressure = p_c,
                         mirror_viscosity = mirror_wall_viscosity(boundary_mode),
+                        free_slip = free_slip_wall_viscosity(boundary_mode),
                         normal_impedance = normal_wall_impedance(boundary_mode),
                         fluid_only = Val(r.cl.partitioned), vel_rho = vr,
                         cell_overflow = cell_ov, spherical_row_clip = sph_clip)
@@ -3100,6 +3101,7 @@ function _dual_capture_step_graphs!(ranks::Tuple{DualRankState{D, T}, DualRankSt
                                     compact_ghosts = Val(r.gpu.BoundarySlot !== nothing),
                                     inverse_density = inv_d, pressure = p_c,
                                     mirror_viscosity = mirror_wall_viscosity(boundary_mode),
+                                    free_slip = free_slip_wall_viscosity(boundary_mode),
                                     normal_impedance = normal_wall_impedance(boundary_mode),
                                     fluid_only = Val(r.cl.partitioned), vel_rho = vr,
                                     cell_overflow = cell_ov, spherical_row_clip = opts.sph_clip)

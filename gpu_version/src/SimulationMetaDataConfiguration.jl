@@ -8,7 +8,7 @@ export SimulationMetaData, UpdateMetaData!, ShiftingMode, NoShifting, PlanarShif
        KernelOutputMode, NoKernelOutput, StoreKernelOutput,
        MDBCMode, NoMDBC, SimpleMDBC, UpdatedMDBC, UpdatedMDBCWithImpedance, UpdatedMDBCNoPenetration, DBCPlus, DBCPlusImpedance, FreeSlipMDBC, ClonedPressureBoundary,
        LogMode, NoLog, StoreLog,
-       TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, RK4TimeStepping, DualSPHysicsSymplectic,
+       TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, RK4TimeStepping, DualSPHysicsSymplectic, ISPHTimeStepping,
        OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, SLIM_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
 
 # CPU-compatible mode types mirror the CPU package. They select code paths at compile
@@ -209,6 +209,66 @@ Base.@kwdef struct DualSPHysicsSymplectic <: TimeSteppingMode
     cache_periodic_queries::Bool = false
     periodic_images::Bool = true
     respect_stability_limits::Bool = false
+end
+
+"""
+    ISPHTimeStepping(; rtol = 1e-3, maxiter = 150, ...)
+
+Matrix-free GPU Incompressible SPH (ISPH) projection time integrator solving the
+Pressure Poisson Equation (Cummins & Rudman 1999; Lind et al. 2012; Asai et al.
+2012) directly on `GPUCellGrid` via warm-started Jacobi-Preconditioned Conjugate
+Gradient (PCG).
+
+Supports 2D and 3D geometries, `Float32` and `Float64`, all SPH kernels and
+viscosity models (`ZeroViscosity`, `Laminar`, `MonaghanGingold`,
+`ArtificialViscosity`, `LaminarSPS`), gravity, `SimExternalForces`, `SimDamping`,
+`SimMotion` / `SimRotation`, `GPUFloating` rigid bodies, `Periodicity`,
+`SimMeasurements` (including direct PPE pressure probes), VTKHDF output,
+grid export, ParaView, and LiveViewer.
+
+# Keywords
+- `rtol = 1e-3`: Relative PCG residual tolerance `‖r‖₂ / ‖b‖₂`.
+- `maxiter = 150`: Maximum PCG iterations per timestep.
+- `gauge = 1e-6`: Small SPD diagonal shift for closed all-Neumann domains.
+- `free_surface = false`: Enable Dirichlet `p = 0` free-surface detection
+  (`∑ Vⱼ Wᵢⱼ < free_surface_threshold`) for open-surface flows (dam breaks,
+  sloshing, waves). Keep `false` for closed-tank flows (moving square, cavity).
+- `free_surface_threshold = 0.75`: Normalized kernel-sum threshold for
+  free-surface classification when `free_surface = true`.
+- `density_invariant = false`: Add Asai et al. (2012) density-error source term
+  `-α (ρ₀ - ρ*) / Δt²` to the PPE RHS to prevent long-term volume drift.
+- `density_relaxation = 0.01`: Blending factor `α` when `density_invariant = true`.
+- `shifting_strength = 0.5`: Free-surface-safe Lind et al. (2012) Fickian
+  shifting coefficient (`δx = -strength * h² ∇C`; set `0.0` to disable).
+- `max_shift_fraction = 0.05`: Maximum shift distance per step in units of `dx`.
+- `cfl_convective = 0.1`: Convective CFL (`Δt ≤ cfl_convective * dx / U_max`).
+- `cfl_viscous = 0.125`: Viscous CFL (`Δt ≤ cfl_viscous * h² / ν_eff`).
+- `cfl_force = 0.25`: Force/gravity CFL (`Δt ≤ cfl_force * sqrt(h / a_max)`).
+- `fixed_dt = nothing`: Optional fixed timestep overriding adaptive CFL.
+- `max_dt = Inf`: Optional upper cap on adaptive timestep.
+- `pressure_gradient = :symmetric`: Pressure gradient operator (`:symmetric`
+  uses `pᵢ + pⱼ` for exact Newton's 3rd law; `:difference` uses `pⱼ - pᵢ`).
+- `boundary_pressure_bc = :neumann`: Wall pressure condition (`:neumann` sets
+  `p_wall = p_fluid`; `:adami` extrapolates fluid pressure + hydrostatic/wall
+  acceleration per Adami et al. 2012).
+"""
+Base.@kwdef struct ISPHTimeStepping <: TimeSteppingMode
+    rtol::Float64 = 1e-3
+    maxiter::Int = 150
+    gauge::Float64 = 1e-6
+    free_surface::Bool = false
+    free_surface_threshold::Float64 = 0.75
+    density_invariant::Bool = false
+    density_relaxation::Float64 = 0.01
+    shifting_strength::Float64 = 0.5
+    max_shift_fraction::Float64 = 0.05
+    cfl_convective::Float64 = 0.1
+    cfl_viscous::Float64 = 0.125
+    cfl_force::Float64 = 0.25
+    fixed_dt::Union{Nothing, Float64} = nothing
+    max_dt::Float64 = Inf
+    pressure_gradient::Symbol = :symmetric
+    boundary_pressure_bc::Symbol = :neumann
 end
 
 """
@@ -820,6 +880,7 @@ end
 function periodic_images_enabled(meta::SimulationMetaData{D,T,S,K,B}, kernel=nothing) where {D,T,S,K,B}
     mode = meta.TimeSteppingMode
     return meta.GPUPeriodicImages && meta.Periodicity !== nothing && B === NoMDBC &&
+        !(mode isa ISPHTimeStepping) &&
         (!(mode isa DualSPHysicsSymplectic) || (mode.periodic_images && !mode.cache_periodic_queries)) &&
         (kernel === nothing || periodic_min_span(meta.Periodicity) > 2kernel.H)
 end

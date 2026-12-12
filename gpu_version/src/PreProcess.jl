@@ -8,7 +8,7 @@ using StaticArrays
 using StructArrays
 
 using ..SimulationGeometry
-using ..SimulationMetaDataConfiguration: SimulationMetaData, StoreKernelOutput, NoMDBC, position_float_type, host_position_float_type
+using ..SimulationMetaDataConfiguration: SimulationMetaData, StoreKernelOutput, NoMDBC, ISPHTimeStepping, position_float_type, host_position_float_type
 
 function metadata_storage_type(::Type{N}, ::Type{W}, values) where {N <: Integer, W <: Integer}
     return sizeof(N) < sizeof(W) && all(x -> typemin(N) <= x <= typemax(N), values) ? N : W
@@ -56,7 +56,8 @@ function AllocateDataStructures(SimGeometry::Vector{<:SPHGeometry{Dimensions, Fl
         cells = !compact || SimMetaData.ExportGridCells,
         kernel_output = !compact || KMode === StoreKernelOutput,
         ghost_data = !compact || BMode !== NoMDBC || has_geom_ghosts,
-        compact_metadata = compact && SimMetaData.VariableResolution === nothing)
+        compact_metadata = compact && SimMetaData.VariableResolution === nothing,
+        pressure = SimMetaData.TimeSteppingMode isa ISPHTimeStepping)
 end
 
 function AllocateDataStructures(SimGeometry::Vector{<:SPHGeometry{Dimensions, FloatType}};
@@ -64,7 +65,8 @@ function AllocateDataStructures(SimGeometry::Vector{<:SPHGeometry{Dimensions, Fl
                                 cells::Bool = true,
                                 kernel_output::Bool = true,
                                 ghost_data::Bool = true,
-                                compact_metadata::Bool = false) where {Dimensions, FloatType, TP}
+                                compact_metadata::Bool = false,
+                                pressure::Bool = false) where {Dimensions, FloatType, TP}
     Position    = Vector{SVector{Dimensions, TP}}()
     Density     = Vector{FloatType}()
     Types       = Vector{ParticleType}()
@@ -113,6 +115,7 @@ function AllocateDataStructures(SimGeometry::Vector{<:SPHGeometry{Dimensions, Fl
         Acceleration = Acceleration,
         Velocity = Velocity,
         Density = Density,
+        (pressure ? (Pressure = zeros(FloatType, NumberOfPoints),) : ())...,
         ID = ids_col,
         Type = Types,
         GroupMarker = groups_col,

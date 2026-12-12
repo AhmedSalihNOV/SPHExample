@@ -48,6 +48,7 @@ using ..PrescribedMotions: PrescribedMotion, MotionSystem, combine_motions,
     validate_periodic_motion, validate_simple_mdbc_motion
 using ..MotionStageSampling: MotionStageSampler
 using ..GPUCellGrid
+using ..GPUPPE
 using ..GPUKernels
 using ..GPUPairwiseTimesteps: PairSignalPartials, predictor_reset_signal
 using ..GPUConfiguration: effective_configuration, configuration_snapshot, log_effective_configuration
@@ -60,6 +61,7 @@ using ..LiveViewerModule: LiveViewer, begin_simulation!, publish_download_frame!
 using ..Constraints: RigidBodyDynamics
 using ..SimulationResults: SimulationResult
 
+import StructArrays
 import StructArrays: StructArray
 
 #---------------------------------------------------------------
@@ -189,20 +191,20 @@ end
 
 canonical_pos4_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackPosition && D == 3 && position_float_type(meta) === Float32 && meta.VariableResolution === nothing &&
-    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
 canonical_vel_rho_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUPackVelRho && D == 3 && T === Float32 &&
-    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
 canonical_vel_rho_p_enabled(meta::SimulationMetaData{D, T, S, K, B}) where {D, T, S, K, B} =
     meta.GPUPackVelRhoP && D == 2 && T === Float32 && (B === NoMDBC || B === SimpleMDBC) &&
     meta.Periodicity === nothing && meta.VariableResolution === nothing &&
-    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+    !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
 origin_shift_enabled(meta::SimulationMetaData{D, T}) where {D, T} =
     meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
-    meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
+    meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !(meta.TimeSteppingMode isa ISPHTimeStepping)
 
 function compute_position_origin(positions::AbstractVector{SVector{D, TP}}) where {D, TP}
     isempty(positions) && return zero(SVector{D, Float64})
@@ -666,10 +668,10 @@ function OutputDownload{D}(fields, buffers, cid, ghost_index, floating, memory, 
 end
 
 function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = nothing,
-                        gpu_grid::Bool = false) where {D}
+                        gpu_grid::Bool = false, extra_pressure = nothing) where {D}
     names = Symbol[:Position, fields...]
     length(names) <= 8 * sizeof(UInt) || throw(ArgumentError("Too many particle fields for the output download mask."))
-    foreach(f -> require_particle_field(gpu, f), fields)
+    foreach(f -> (f === :Pressure && extra_pressure !== nothing) || require_particle_field(gpu, f), fields)
     stage_pos4 = has_canonical_pos4(gpu)
     stage_vr = has_canonical_vel_rho(gpu) && any(f -> f in (:Velocity, :Density), names)
     stage_ar = has_canonical_acc_rate(gpu) && (:Acceleration in names)
@@ -698,6 +700,8 @@ function OutputDownload(gpu::GPUParticles{D}, fields; cells::Bool, floating = no
             VelRhoRhoView(vel_rho)
         elseif stage_ar && f === :Acceleration
             AccRateAccView(acc_rate)
+        elseif f === :Pressure && extra_pressure !== nothing
+            pinned(eltype(extra_pressure), length(extra_pressure))
         else
             pinned(eltype(getproperty(gpu, f)), length(getproperty(gpu, f)))
         end
@@ -785,7 +789,8 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
                            grid::Union{Nothing, CellGrid{D}} = nothing,
                            H = nothing, export_scale = nothing,
                            export_grid::Bool = false,
-                           async_output::Bool = false) where {D}
+                           async_output::Bool = false,
+                           extra_pressure = nothing) where {D}
     dl.floating !== nothing && floating === nothing &&
         throw(ArgumentError("This output frame requires floating-body state when enqueuing its download."))
     reuse_order = rebuild_count !== nothing && dl.rebuild_count === rebuild_count
@@ -794,7 +799,9 @@ function enqueue_download!(dl::OutputDownload{D}, gpu::GPUParticles{D}; floating
     while !iszero(pending)
         i = trailing_zeros(pending) + 1
         f = dl.fields[i]
-        if (dl.pos4 === nothing || f !== :Position) &&
+        if f === :Pressure && extra_pressure !== nothing
+            copy_async!(dl.buffers[i], extra_pressure)
+        elseif (dl.pos4 === nothing || f !== :Position) &&
                 (dl.vel_rho === nothing || !(f in (:Velocity, :Density))) &&
                 (dl.acc_rate === nothing || f !== :Acceleration)
             GC.@preserve dl _copy_gpu_field_async!(dl, i, f, gpu)
@@ -3437,7 +3444,7 @@ mutable struct _SimLoopArgs
     logger::Any; diagnostics::Any; divergence_cleaning::Any; density_observer::Any
     output_clip_times::Any; sample_deadline::Float64; clip_to_sample::Bool
     pair_signal::Any; pipeline::Any; stationary_walls::Bool
-    ghost_cache::Any; wall_dispatch::Any; l2_policy::Any; rk4_state::Any
+    ghost_cache::Any; wall_dispatch::Any; l2_policy::Any; rk4_state::Any; isph_state::Any
     _SimLoopArgs() = new()
 end
 
@@ -3495,7 +3502,8 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
                         divergence_cleaning = nothing, density_observer = nothing, output_clip_times = nothing,
                         sample_deadline = Inf, clip_to_sample::Bool = false, pair_signal = sup.PairSignal,
                         pipeline::Union{Nothing, OutputPipeline} = nothing, stationary_walls::Bool = false,
-                        ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing, rk4_state = nothing) where {Dimensions, FloatType}
+                        ghost_cache = nothing, wall_dispatch = nothing, l2_policy = nothing, rk4_state = nothing,
+                        isph_state = nothing) where {Dimensions, FloatType}
     if state.reuse_loop_context && state.primed && state.cached_loop_state isa _CachedLoopState{FloatType}
         return _simulation_loop_cached!(
             state.cached_loop_state::_CachedLoopState{FloatType}, state, SimMetaData, gpu, cl,
@@ -3511,7 +3519,7 @@ function SimulationLoop(SimDensityDiffusion::SPHDensityDiffusion, SimViscosity::
     a.output_clip_times = output_clip_times; a.sample_deadline = Float64(sample_deadline)
     a.clip_to_sample = clip_to_sample; a.pair_signal = pair_signal; a.pipeline = pipeline
     a.stationary_walls = stationary_walls; a.ghost_cache = ghost_cache; a.wall_dispatch = wall_dispatch
-    a.l2_policy = l2_policy; a.rk4_state = rk4_state
+    a.l2_policy = l2_policy; a.rk4_state = rk4_state; a.isph_state = isph_state
     return _simulation_loop_body!(a)
 end
 
@@ -3757,7 +3765,7 @@ end
     (; SimDensityDiffusion, SimViscosity, SimKernel, SimConstants, gpu, cl, sup, red, motion,
        floating, external_forces, damping, rotation, open_boundary, logger, diagnostics, divergence_cleaning,
        density_observer, output_clip_times, sample_deadline, clip_to_sample, pair_signal,
-       stationary_walls, ghost_cache, wall_dispatch, l2_policy, rk4_state) = a
+       stationary_walls, ghost_cache, wall_dispatch, l2_policy, rk4_state, isph_state) = a
     Dimensions, FloatType, SMode, KMode, BMode, LMode = typeof(SimMetaData).parameters
     validate_shifting(SMode, SimMetaData.TimeSteppingMode, SimMetaData.VariableResolution)
     if divergence_cleaning !== nothing
@@ -3770,6 +3778,12 @@ end
     if SimMetaData.TimeSteppingMode isa DualSPHysicsSymplectic
         return dual_simulation_loop!(SimDensityDiffusion, SimViscosity, SimKernel,
             SimMetaData, SimConstants, gpu, cl, sup, rotation, state, damping; sample_deadline)
+    end
+    if SimMetaData.TimeSteppingMode isa ISPHTimeStepping
+        st = isph_state === nothing ? allocate_isph_state(gpu, SimViscosity) : isph_state
+        return isph_simulation_loop!(SimViscosity, SimKernel, SimMetaData, SimConstants,
+            gpu, cl, sup, motion, rotation, floating, external_forces, damping,
+            state, st; logger, sample_deadline)
     end
     HourGlass = SimMetaData.HourGlass
     h = SimKernel.h
@@ -4059,6 +4073,7 @@ end
 #---------------------------------------------------------------
 
 include("GPUDualSymplecticDriver.jl")
+include("GPUISPHDriver.jl")
 
 function run_variable_resolution end
 function run_dual_gpu end
@@ -4205,6 +4220,7 @@ mutable struct _RunOutputState
     output_streams_closed::Bool
     output_finalized::Bool
     live_viewer::Union{Nothing, LiveViewer}
+    isph_state::Any
     _RunOutputState() = new()
 end
 
@@ -4240,7 +4256,8 @@ function _run_enqueue_frame!(os::_RunOutputState, @nospecialize(dl))
         rebuild_count = os.reuse_output_order ? os.cl.nrebuilds : nothing,
         occ_ws = os.occ_ws, grid = os.cl.grid, H = os.SimKernel.H,
         export_scale = os.export_scale, export_grid = os.current_grid_due,
-        async_output = os.SimMetaData.GPUAsyncOutput)
+        async_output = os.SimMetaData.GPUAsyncOutput,
+        extra_pressure = os.isph_state === nothing ? nothing : os.isph_state.pressure)
 end
 
 @inline function _live_publish_collector!(os::_RunOutputState, @nospecialize(dl), @nospecialize(job::OutputFrameJob))
@@ -4697,6 +4714,9 @@ end
     (; HourGlass) = SimMetaData
 
     SimMetaData.TimeSteppingMode = SimTimeStepping
+    if SimTimeStepping isa ISPHTimeStepping && !hasproperty(SimParticles, :Pressure)
+        SimParticles = StructArray(merge(StructArrays.components(SimParticles), (; Pressure = zeros(FloatType, length(SimParticles)))))
+    end
     if SimTimeStepping isa DualSPHysicsSymplectic
         (BMode === NoMDBC && KMode === NoKernelOutput &&
             SimKernel.kernel isa WendlandC2 && SimViscosity isa Union{ArtificialViscosity,Laminar} &&
@@ -4728,8 +4748,12 @@ end
         for var in vars
             sym = Symbol(var)
             if sym === :Pressure
-                push!(fields, :Density)
-                BMode <: ClonedPressureBoundary && push!(fields, :Type)
+                if SimTimeStepping isa ISPHTimeStepping
+                    push!(fields, :Pressure)
+                else
+                    push!(fields, :Density)
+                    BMode <: ClonedPressureBoundary && push!(fields, :Type)
+                end
             else
                 push!(fields, sym)
             end
@@ -4799,7 +4823,7 @@ end
     if SimMetaData.Periodicity !== nothing
         p = SimMetaData.Periodicity
         periodic_min_span(p) > 2SimKernel.H || throw(ArgumentError("Periodic interval must exceed twice the kernel support radius"))
-        if p isa PeriodicBox && !periodic_images_enabled(SimMetaData, SimKernel)
+        if p isa PeriodicBox && !periodic_images_enabled(SimMetaData, SimKernel) && !(SimTimeStepping isa ISPHTimeStepping)
             throw(ArgumentError("PeriodicBox requires GPUPeriodicImages = true and NoMDBC"))
         end
         for i in eachindex(SimParticles.Position)
@@ -4851,6 +4875,7 @@ end
                 SMode === NoShifting && KMode === NoKernelOutput && (BMode === NoMDBC || BMode === SimpleMDBC) &&
                 SimMetaData.Periodicity === nothing && SimMetaData.VariableResolution === nothing &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) &&
+                !(SimTimeStepping isa ISPHTimeStepping) &&
                 !SimMetaData.GPUSparseGrid &&
                 SimExternalForces === nothing && SimRotation === nothing && SimMotion === nothing &&
                 SimOpenBoundaries === nothing && SimDivergenceCleaning === nothing &&
@@ -4858,6 +4883,7 @@ end
                 !any(g -> g.Type == Floating, SimGeometry)
             partitioned = SimMetaData.GPUPartitionedCellList && SimMetaData.VariableResolution === nothing &&
                 !(SimTimeStepping isa DualSPHysicsSymplectic) &&
+                !(SimTimeStepping isa ISPHTimeStepping) &&
                 !(Dimensions == 2 && symmetric_pre) &&
                 !(Dimensions == 2 && BMode === NoMDBC && SimMetaData.GPUBoundaryForces) &&
                 SimDensityObserver === nothing &&
@@ -4868,7 +4894,7 @@ end
                 shift_periodic_origin(SimMetaData.Periodicity, gpu.origin)
             end
             sparse = SimMetaData.GPUSparseGrid && Dimensions == 3 && SimMetaData.VariableResolution === nothing &&
-                !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.Periodicity === nothing &&
+                !(SimTimeStepping isa DualSPHysicsSymplectic) && !(SimTimeStepping isa ISPHTimeStepping) && SimMetaData.Periodicity === nothing &&
                 SimRigidBodyDynamics === nothing && SimOpenBoundaries === nothing && SimDensityObserver === nothing
             cl     = CellListWorkspace{Dimensions, PositionType}(NumberOfPoints;
                          reach = SimMetaData.GPUCellSubdivision, x_reach = SimMetaData.GPUXCellSubdivision,
@@ -5103,6 +5129,12 @@ end
     os.output_streams_closed = false
     os.output_finalized = false
     os.live_viewer = SimLiveViewer
+    isph_state = if SimTimeStepping isa ISPHTimeStepping
+        allocate_isph_state(gpu, SimViscosity)
+    else
+        nothing
+    end
+    os.isph_state = isph_state
     has_floating && _run_log_floating!(os, SimMetaData.TotalTime, initial_floating)
 
     # When LiveViewer is active, ensure Velocity, Density, Type, and GroupMarker
@@ -5122,7 +5154,8 @@ end
     # SimParticles and consumes queued frames in order. Staging buffers return
     # before any HDF5 work; backpressure occurs only when the host queue fills.
     staging = OutputDownload{Dimensions}[OutputDownload(gpu, download_fields; cells = false,
-                                         gpu_grid = SimMetaData.ExportGridCells, floating)
+                                         gpu_grid = SimMetaData.ExportGridCells, floating,
+                                         extra_pressure = isph_state === nothing ? nothing : isph_state.pressure)
                                          for _ in 1:(SimMetaData.GPUAsyncOutput ? OUTPUT_STAGING_FRAMES : 1)]
     prototype = first(staging)
     measurement_fields = isempty(measurement_raw) ?
@@ -5211,6 +5244,7 @@ end
     pipeline = if SimMetaData.GPUAsyncOutput && !SimMetaData.GPUSyncTimers && !SimMetaData.GPUClipTimeStepToOutput &&
             SimStateSampling === nothing && SimOutputClipTimes === nothing && diagnostics === nothing &&
             SimDensityObserver === nothing && !(SimTimeStepping isa DualSPHysicsSymplectic) &&
+            !(SimTimeStepping isa ISPHTimeStepping) &&
             open_boundary === nothing && !has_floating && cl.periodicity === nothing &&
             sup.PeriodicImages === nothing
         OutputPipeline(state, _OutputAcquireFn(os), _OutputEnqueueFn(os), _OutputReleaseFn(os))
@@ -5258,7 +5292,7 @@ end
     end
     state.reuse_loop_context = SimStateSampling === nothing && SimDensityObserver === nothing &&
         cl.periodicity === nothing && sup.PeriodicImages === nothing &&
-        !(SimTimeStepping isa DualSPHysicsSymplectic)
+        !(SimTimeStepping isa DualSPHysicsSymplectic) && !(SimTimeStepping isa ISPHTimeStepping)
     state.cached_loop_state = nothing
     try
         diagnostic_path = joinpath(SimMetaData.SaveLocation, SimMetaData.SimulationName * "_Timestep.csv")
@@ -5287,7 +5321,7 @@ end
                                                                  floating = floating, external_forces, damping = device_damping, divergence_cleaning, rotation, open_boundary, logger = SimLogger, diagnostics,
                                                                  density_observer = SimDensityObserver, output_clip_times = SimOutputClipTimes,
                                                                  sample_deadline, clip_to_sample = sample_floating, pair_signal, pipeline, stationary_walls, ghost_cache, wall_dispatch,
-                                                                 l2_policy = active_l2_policy, rk4_state)
+                                                                 l2_policy = active_l2_policy, rk4_state, isph_state)
             accepted_time = SimMetaData.TotalTime
             if sample_index <= length(sample_times) && accepted_time >= sample_deadline
                 if sample_floating
@@ -5300,7 +5334,7 @@ end
                 end
             end
             if sample_deadline < frame_deadline
-                frame_reached = SimTimeStepping isa DualSPHysicsSymplectic ? accepted_time >= frame_deadline :
+                frame_reached = (SimTimeStepping isa DualSPHysicsSymplectic || SimTimeStepping isa ISPHTimeStepping) ? accepted_time >= frame_deadline :
                     GPUStepState.output_time_reached(accepted_time, frame_deadline, SimMetaData.GPUClipTimeStepToOutput)
                 frame_reached || continue
             end
@@ -5380,6 +5414,9 @@ end
                 @timeit HourGlass "13d Final Download From GPU" begin
                     download_particles!(SimParticles, gpu, host_cell_grid(cl);
                         cells = hasproperty(SimParticles, :Cells) && cl.nrebuilds > 0)
+                    if isph_state !== nothing && hasproperty(SimParticles, :Pressure)
+                        _download!(SimParticles.Pressure, isph_state.pressure)
+                    end
                     final_floating = has_floating ? floating_state(floating) : nothing
                 end
             end

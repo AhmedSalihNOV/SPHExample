@@ -15,7 +15,8 @@ using ..SimulationMetaDataConfiguration:
     SymplecticTimeStepping,
     SingleNeighborTimeStepping,
     RK4TimeStepping,
-    DualSPHysicsSymplectic
+    DualSPHysicsSymplectic,
+    ISPHTimeStepping
 using ..SimulationConstantsConfiguration: SimulationConstants
 using ..SPHKernels: SPHKernelInstance
 using ..SimulationGeometry: SPHGeometry, ParticleType, Fluid, Fixed, Moving, Floating
@@ -88,6 +89,8 @@ function _timestepping_name(ts::TimeSteppingMode)::String
         return "RK4TimeStepping"
     elseif ts isa DualSPHysicsSymplectic
         return "DualSPHysicsSymplectic"
+    elseif ts isa ISPHTimeStepping
+        return "ISPHTimeStepping"
     else
         return "SymplecticTimeStepping"
     end
@@ -100,6 +103,8 @@ function _resolve_timestepping(name::String, fallback::TimeSteppingMode)::TimeSt
         return RK4TimeStepping()
     elseif name == "DualSPHysicsSymplectic"
         return fallback isa DualSPHysicsSymplectic ? fallback : DualSPHysicsSymplectic()
+    elseif name == "ISPHTimeStepping"
+        return fallback isa ISPHTimeStepping ? fallback : ISPHTimeStepping()
     elseif name == "SymplecticTimeStepping"
         return SymplecticTimeStepping()
     end

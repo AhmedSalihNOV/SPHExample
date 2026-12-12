@@ -16,7 +16,8 @@ let
 
     reynolds = 100            # Benchmark Reynolds number: 50, 100, or 150
     dx = 0.025               # Particle spacing [m] (must divide 10 m, 5 m, and 1 m)
-    boundary_mode = UpdatedMDBC        # NoMDBC, SimpleMDBC, DBCPlus (mDBC VEL0, no mirroring overshoot), or UpdatedMDBC
+    use_isph = get(ENV, "SPH_ISPH", "true") == "true" # Matrix-free GPU ISPH (PPE) vs WCSPH
+    boundary_mode = use_isph ? NoMDBC : UpdatedMDBC # NoMDBC for ISPH; NoMDBC/SimpleMDBC/DBCPlus/UpdatedMDBC for WCSPH
     open_paraview = true      # Open particles + drag comparison charts in ParaView
     open_live_viewer = get(ENV, "SPH_LIVE_VIEWER", "false") == "true"
 
@@ -28,14 +29,14 @@ let
         dx = dx,
         ρ₀ = 1000.0,
         g = 0.0,
-        c₀ = 160.0,
+        c₀ = use_isph ? 10.0 : 160.0,
         δᵩ = 0.1,
         CFL = 0.2,
     )
 
     SimKernel = SPHKernelInstance{Dimensions, FloatType}(
         WendlandC2();
-        h = FloatType(2.0 * sqrt(2) * dx),
+        h = FloatType((use_isph ? 1.5 : 2.0 * sqrt(2)) * dx),
     )
 
     nx, ny = round.(Int, tank_size ./ dx)
@@ -135,6 +136,8 @@ let
     SimParticles = AllocateDataStructures(SimulationGeometry, SimMetaData)
     SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName) : nothing
 
+    SimTimeStepping = use_isph ? ISPHTimeStepping(rtol = 1e-3, maxiter = 150, shifting_strength = 0.5, max_shift_fraction = 0.05) : RK4TimeStepping()
+
     try
         RunSimulation(
             SimGeometry = SimulationGeometry,
@@ -144,8 +147,8 @@ let
             SimParticles = SimParticles,
             SimKernel = SimKernel,
             SimViscosity = SimViscosity,
-            SimDensityDiffusion = SimDensityDiffusion,
-            SimTimeStepping = RK4TimeStepping(),
+            SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : SimDensityDiffusion,
+            SimTimeStepping = SimTimeStepping,
             SimMotion = SquareMotion,
             SimLiveViewer = SimLiveViewer,
         )
@@ -173,6 +176,7 @@ let
             pos = [SVector{2, Float64}(x[1], x[2]) for x in eachcol(root["Points"][:, cols])]
             vel = [SVector{2, Float64}(v[1], v[2]) for v in eachcol(root["PointData/Velocity"][:, cols])]
             rho = Float64.(root["PointData/Density"][cols])
+            prs = haskey(root, "PointData/Pressure") ? Float64.(root["PointData/Pressure"][cols]) : nothing
             types = root["PointData/Type"][cols]
             markers = root["PointData/GroupMarker"][cols]
             fluid_cells = Dict{Tuple{Int, Int}, Vector{Int}}()
@@ -183,7 +187,7 @@ let
             pf = zero(SVector{2, Float64})
             vf = zero(pf)
             # Reconstruct moving-square center for UpdatedMDBC tangential no-slip velocity mirroring.
-            mirror_tangent = SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
+            mirror_tangent = !use_isph && SPHExampleGPU.SimulationMetaDataConfiguration.mirror_wall_viscosity(boundary_mode())
             bc_sum = zero(SVector{2, Float64})
             bc_cnt = 0
             if mirror_tangent
@@ -198,7 +202,7 @@ let
             for i in eachindex(types)
                 (markers[i] == Square.GroupMarker && types[i] == Int(Moving)) || continue
                 ix, iy = cell(pos[i])
-                pi = EquationOfStateGamma7(rho[i], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
+                pi = prs !== nothing ? prs[i] : EquationOfStateGamma7(rho[i], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
                 v_visc_i = vel[i]
                 if mirror_tangent
                     rel = pos[i] - bc_cur
@@ -250,8 +254,9 @@ let
                         d2 = sum(abs2, sep)
                         0 < d2 < k64.H² || continue
                         grad = ∇Wᵢⱼ(k64, sqrt(d2) * k64.h⁻¹, sep)
-                        pj = EquationOfStateGamma7(rho[j], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
-                        pf += -c64.m₀^2 * (pi + pj) / (rho[i] * rho[j]) * grad
+                        pj = prs !== nothing ? prs[j] : EquationOfStateGamma7(rho[j], c64.c₀, c64.ρ₀, inv(c64.ρ₀), c64.BackgroundPressure)
+                        p_pair = use_isph ? (2.0 * pj) : (pi + pj)
+                        pf += -c64.m₀^2 * p_pair / (rho[i] * rho[j]) * grad
                         visc, _ = compute_viscosity(SimViscosity, k64, c64, nothing, sep,
                             v_visc_i - vel[j], grad, d2, rho[i], rho[j], inv(rho[i]), inv(rho[j]), 1, 2)
                         vf += c64.m₀ * visc

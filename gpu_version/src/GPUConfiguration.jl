@@ -97,9 +97,10 @@ end
     lanes = meta.VariableResolution !== nothing ? 1 : meta.GPULanesPerParticle <= 0 ? choose_lanes(particle_count, Val(D)) : meta.GPULanesPerParticle
     mdbc = mdbc_launch_shape(meta, lanes)
     position_type = position_float_type(meta)
+    is_isph = meta.TimeSteppingMode isa ISPHTimeStepping
     origin_shift = meta.GPUOriginShift && T === Float32 && !meta.GPUDoublePosition && !meta.GPULegacyTimestep &&
-        meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic)
-    use_symmetric = meta.GPUSymmetricInteractions && !meta.GPUTensileInstabilityControl && options.radial && symmetric_supported &&
+        meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) && !is_isph
+    use_symmetric = !is_isph && meta.GPUSymmetricInteractions && !meta.GPUTensileInstabilityControl && options.radial && symmetric_supported &&
         T === Float32 && position_type === Float32 && D in (2, 3) &&
         S === NoShifting && K === NoKernelOutput && (B === NoMDBC || B === SimpleMDBC) &&
         meta.Periodicity === nothing && meta.VariableResolution === nothing &&
@@ -149,7 +150,8 @@ end
                 (meta.GPUPeriodicCellCoordinates ? :periodic_cell_relative : (origin_shift ? :periodic_origin_shifted : :translated_absolute)) :
             position_type === T ? (origin_shift ? :origin_shifted : :absolute) : :cell_relative,
         time_stepping = typeof(meta.TimeSteppingMode), boundary_mode = B, shifting_mode = S,
-        timestep_criterion = meta.TimeSteppingMode isa DualSPHysicsSymplectic ? :reference_pairwise :
+        timestep_criterion = is_isph ? :isph_cfl :
+            meta.TimeSteppingMode isa DualSPHysicsSymplectic ? :reference_pairwise :
             meta.GPULegacyTimestep ? :legacy_absolute_position : :pairwise_signal,
         reference_step_parameters = meta.TimeSteppingMode isa DualSPHysicsSymplectic ?
             (; smoothing_length=meta.TimeSteppingMode.smoothing_length, sound_speed=meta.TimeSteppingMode.sound_speed,
@@ -161,16 +163,16 @@ end
                 periodic_images=meta.TimeSteppingMode.periodic_images) : nothing,
         kernel_output_mode = K, cell_subdivision = meta.GPUCellSubdivision,
         x_cell_subdivision = meta.GPUXCellSubdivision,
-        partitioned_cell_list = meta.GPUPartitionedCellList &&
+        partitioned_cell_list = !is_isph && meta.GPUPartitionedCellList &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&
             !(D == 2 && use_symmetric) &&
             !(meta.VariableResolution === nothing && D == 2 && B === NoMDBC && meta.GPUBoundaryForces),
-        pack_vel_rho = meta.GPUPackVelRho && D == 3 && T === Float32 &&
+        pack_vel_rho = !is_isph && meta.GPUPackVelRho && D == 3 && T === Float32 &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
-        pack_vel_rho_p = meta.GPUPackVelRhoP && D == 2 && T === Float32 &&
+        pack_vel_rho_p = !is_isph && meta.GPUPackVelRhoP && D == 2 && T === Float32 &&
             (B === NoMDBC || B === SimpleMDBC) && meta.Periodicity === nothing &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
-        pack_position = meta.GPUPackPosition && D == 3 && position_type === Float32 && meta.VariableResolution === nothing &&
+        pack_position = !is_isph && meta.GPUPackPosition && D == 3 && position_type === Float32 && meta.VariableResolution === nothing &&
             !(meta.TimeSteppingMode isa DualSPHysicsSymplectic),
         spherical_row_clip = meta.GPUSphericalRowClip && meta.GPUCellSubdivision >= 2 &&
             meta.VariableResolution === nothing && !(meta.TimeSteppingMode isa DualSPHysicsSymplectic) &&

@@ -5459,8 +5459,23 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
 - **Universal simulation support:** Works across uniform-resolution, two-level
   and nested `VariableResolution`, `PeriodicBoundary`, `PeriodicBox`,
   `DampingZone`/`DampingBox`/`DampingCylinder`/`UniformFlowZone`, `OpenBoundaries`,
-  `RK4TimeStepping`, `DualSPHysicsSymplectic`, `GPUWorkspace`, micro-scale
-  domains, slim `OutputVariables`, and all 11 SPHERIC validation cases.
+  `RK4TimeStepping`, `DualSPHysicsSymplectic`, `ISPHTimeStepping`, `GPUWorkspace`,
+  micro-scale domains, slim `OutputVariables`, and all 11 SPHERIC validation cases.
+- **Matrix-free GPU Incompressible SPH (`ISPHTimeStepping`):** First-class
+  `TimeSteppingMode` solving the Pressure Poisson Equation directly on
+  `GPUCellGrid` via warm-started Jacobi-PCG (`GPUPPE.jl` + `GPUISPHDriver.jl`).
+  Supports 2D/3D, `Float32`/`Float64`, all kernels and viscosity models
+  (`ZeroViscosity`, `Laminar`, `MonaghanGingold`, `ArtificialViscosity`,
+  `LaminarSPS`), gravity, `SimExternalForces`, `SimDamping`, `SimMotion` /
+  `SimRotation`, `GPUFloating`, `Periodicity`, free-surface Dirichlet `p = 0`
+  detection (`free_surface = true`), Asai et al. (2012) density-invariant hybrid
+  RHS (`density_invariant = true`), Adami et al. (2012) wall pressure
+  extrapolation (`boundary_pressure_bc = :adami`), free-surface-safe Lind et al.
+  (2012) Fickian shifting, direct VTKHDF `Pressure` export, and `SimMeasurements`
+  pressure probes — with zero WCSPH memory overhead. On SPHERIC Test 06
+  (`MovingSquare`, `Re = 100`, `dx = 0.025 m`), `ISPHTimeStepping` reaches
+  `1.63%` total drag NRMSE (`1.72%` pressure, `2.01%` viscous) vs `19.84%` in
+  WCSPH (`c₀ = 160 m/s`).
 - **Live dashboard & scrubbing:** Progress/ETA bar, solver KPIs (`Iteration`,
   `Δt`, `M particle-steps/s`, `ms/step`, cell-list rebuilds, grid dimensions,
   CUDA graph execution path), 4 live sparklines (`Δt`, throughput, max fluid

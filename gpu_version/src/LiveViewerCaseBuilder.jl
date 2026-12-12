@@ -750,6 +750,7 @@ function _build_time_stepping(root, spec::AbstractDict)
     ts == "SingleNeighborTimeStepping" && return SM.SingleNeighborTimeStepping()
     ts == "RK4TimeStepping"            && return SM.RK4TimeStepping()
     ts == "DualSPHysicsSymplectic"     && return SM.DualSPHysicsSymplectic()
+    ts == "ISPHTimeStepping"           && return SM.ISPHTimeStepping()
     throw(ArgumentError("Unsupported time stepping mode '$ts'"))
 end
 

@@ -5,13 +5,15 @@ using StaticArrays
 using LinearAlgebra: dot
 using ..SPHKernels: SPHKernelInstance, Wᵢⱼ, ∇Wᵢⱼ
 using ..SPHViscosityModels: SPHViscosity, ZeroViscosity, ArtificialViscosity, Laminar, MonaghanGingold, LaminarSPS
-using ..SimulationGeometry: ParticleType, Fluid, Fixed, Moving, Floating
+using ..SimulationGeometry: ParticleType, Fluid, Fixed, Moving, Floating, Frozen
+using ..OpenBoundaries: OpenChannel, ImpingingJet
 using ..PeriodicBoundaries: AbstractPeriodicBoundary, PeriodicBoundary, PeriodicBox, wrap_periodic_position
-using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, row_range, load_grid
+using ..GPUCellGrid: CellGrid, cell_coords, linear_cell, row_range, load_grid, bin_scale, reach, x_reach
 
 export PPEWorkspace, solve_ppe!, launch_ppe_rhs!, launch_ppe_apply!, launch_ppe_project!,
        launch_isph_viscous!, launch_adami_wall_pressure!, launch_isph_shift!,
-       launch_isph_predictor_update!, launch_isph_corrector_update!, compute_isph_dt
+       launch_isph_predictor_update!, launch_isph_corrector_update!, compute_isph_dt,
+       launch_isph_open_inlet_pressure!, launch_isph_open_boundary_values!
 
 """
     PPEWorkspace{T}(n)
@@ -129,6 +131,40 @@ end
     return linear_cell(grid, cell_coords(xq, inv_s))
 end
 
+# Zero-overhead open-boundary role helpers (compile away when `open_cfg === nothing`)
+@inline _group_at(::Nothing, i) = Int32(0)
+@inline _group_at(groups, i) = @inbounds Int32(groups[i])
+
+@inline _is_inlet_buffer(::Nothing, grp::Int32) = false
+@inline _is_inlet_buffer(flow::OpenChannel, grp::Int32) = grp == flow.inlet_marker
+@inline _is_inlet_buffer(::ImpingingJet, grp::Int32) = grp == Int32(2)
+
+@inline _is_outlet_buffer(::Nothing, grp::Int32) = false
+@inline _is_outlet_buffer(flow::OpenChannel, grp::Int32) = grp == flow.outlet_marker
+@inline _is_outlet_buffer(::ImpingingJet, grp::Int32) = (grp == Int32(3)) | (grp == Int32(4))
+
+@inline _is_interior_fluid(::Nothing, pti::Int32, grp::Int32) = pti == Int32(Fluid)
+@inline _is_interior_fluid(flow::OpenChannel, pti::Int32, grp::Int32) = (pti == Int32(Fluid)) & (grp == flow.fluid_marker)
+@inline _is_interior_fluid(::ImpingingJet, pti::Int32, grp::Int32) = (pti == Int32(Fluid)) & (grp == Int32(1))
+
+@inline _inlet_velocity(::Nothing, ::Val{D}, ::Type{T}) where {D, T} = zero(SVector{D, T})
+@inline _inlet_velocity(flow::OpenChannel, ::Val{2}, ::Type{T}) where {T} = SVector{2, T}(T(flow.velocity), zero(T))
+@inline _inlet_velocity(flow::OpenChannel, ::Val{3}, ::Type{T}) where {T} = SVector{3, T}(T(flow.velocity), zero(T), zero(T))
+@inline _inlet_velocity(flow::ImpingingJet, ::Val{2}, ::Type{T}) where {T} = SVector{2, T}(zero(T), -T(flow.velocity))
+
+@inline _outlet_pressure(::Nothing, x::SVector{D, TP}, rho0::T, g::T) where {D, T, TP} = zero(T)
+@inline _outlet_pressure(flow::OpenChannel, x::SVector{D, TP}, rho0::T, g::T) where {D, T, TP} =
+    T(flow.outlet_pressure) + rho0 * g * max(zero(T), T(TP(flow.water_level) - x[D]))
+@inline _outlet_pressure(flow::ImpingingJet, x::SVector{2, TP}, rho0::T, g::T) where {T, TP} = T(flow.outlet_pressure)
+
+@inline _inlet_tangential_grav(::Nothing, grav::SVector{D, T}) where {D, T} = zero(SVector{D, T})
+@inline _inlet_tangential_grav(::OpenChannel, grav::SVector{D, T}) where {D, T} = grav
+@inline _inlet_tangential_grav(::ImpingingJet, grav::SVector{2, T}) where {T} = zero(SVector{2, T})
+
+@inline _outlet_tangential_grav(::Nothing, grav::SVector{D, T}) where {D, T} = zero(SVector{D, T})
+@inline _outlet_tangential_grav(::OpenChannel, grav::SVector{D, T}) where {D, T} = grav
+@inline _outlet_tangential_grav(::ImpingingJet, grav::SVector{2, T}) where {T} = grav
+
 # -----------------------------------------------------------------------------
 # 1. Viscous + Gravity Predictor Kernel (all viscosity models + boundary forces)
 # -----------------------------------------------------------------------------
@@ -185,25 +221,32 @@ function isph_sps_strain_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
     Velocity::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     CellStart::CuDeviceVector{Int32},
     gridarg,
     SimKernel::SPHKernelInstance{<:Any, D, T},
     m0::T,
     rho0::T,
     cs_dx2::T,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds if Int32(ParticleType[i]) != Int32(Fluid)
-        nu_t[i] = zero(T)
-        return nothing
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+        if !_is_interior_fluid(open_cfg, pti, grpi)
+            nu_t[i] = zero(T)
+            return nothing
+        end
     end
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds begin
         xi = Position[i]
         vi = Velocity[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
     end
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
@@ -223,8 +266,10 @@ function isph_sps_strain_kernel!(
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                jlo = max(jlo, fz_start)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
+                    Int32(ParticleType[j]) == Int32(Frozen) && continue
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
@@ -247,6 +292,7 @@ function isph_viscous_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
     Velocity::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     CellStart::CuDeviceVector{Int32},
     gridarg,
     SimKernel::SPHKernelInstance{<:Any, D, T},
@@ -257,12 +303,16 @@ function isph_viscous_kernel!(
     c0::T,
     grav::SVector{D, T},
     boundary_forces::Bool,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds pti = Int32(ParticleType[i])
-    is_fluid = pti == Int32(Fluid)
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+    end
+    is_fluid = _is_interior_fluid(open_cfg, pti, grpi)
     is_active_body = (pti == Int32(Moving) || pti == Int32(Floating)) || (boundary_forces && pti == Int32(Fixed))
     if !is_fluid && !is_active_body
         @inbounds Acc[i] = zero(SVector{D, T})
@@ -273,6 +323,7 @@ function isph_viscous_kernel!(
     @inbounds begin
         xi = Position[i]
         vi = Velocity[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
     end
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
@@ -294,9 +345,11 @@ function isph_viscous_kernel!(
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                jlo = max(jlo, fz_start)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
                     ptj = Int32(ParticleType[j])
+                    ptj == Int32(Frozen) && continue
                     # Boundary particles only accumulate viscous force from fluid neighbors
                     if !is_fluid && ptj != Int32(Fluid)
                         continue
@@ -327,16 +380,30 @@ function isph_predictor_update_kernel!(
     Velocity::CuDeviceVector{SVector{D, T}},
     Acc::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     dt::T,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds if Int32(ParticleType[i]) == Int32(Fluid)
-        v_star = Velocity[i] + dt * Acc[i]
-        Velocity[i] = v_star
-        x_new = Position[i] + SVector{D, TP}(dt * v_star)
-        Position[i] = wrap_periodic_position(x_new, per)
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        pti == Int32(Fluid) || return nothing
+        grpi = _group_at(GroupMarker, i)
+        if _is_inlet_buffer(open_cfg, grpi)
+            v_in = _inlet_velocity(open_cfg, Val(D), T)
+            Velocity[i] = v_in
+            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt * v_in), per)
+        elseif _is_outlet_buffer(open_cfg, grpi)
+            v_out = Velocity[i]
+            Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(dt * v_out), per)
+        else
+            v_star = Velocity[i] + dt * Acc[i]
+            Velocity[i] = v_star
+            x_new = Position[i] + SVector{D, TP}(dt * v_star)
+            Position[i] = wrap_periodic_position(x_new, per)
+        end
     end
     return nothing
 end
@@ -346,22 +413,28 @@ function isph_corrector_update_kernel!(
     Velocity::CuDeviceVector{SVector{D, T}},
     AccProj::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     dt::T,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds if Int32(ParticleType[i]) == Int32(Fluid)
-        ap = AccProj[i]
-        Velocity[i] = Velocity[i] + dt * ap
-        x_new = Position[i] + SVector{D, TP}((T(0.5) * dt * dt) * ap)
-        Position[i] = wrap_periodic_position(x_new, per)
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+        if _is_interior_fluid(open_cfg, pti, grpi)
+            ap = AccProj[i]
+            Velocity[i] = Velocity[i] + dt * ap
+            x_new = Position[i] + SVector{D, TP}((T(0.5) * dt * dt) * ap)
+            Position[i] = wrap_periodic_position(x_new, per)
+        end
     end
     return nothing
 end
 
 # -----------------------------------------------------------------------------
-# 3. PPE RHS, Free-Surface Detection & Density-Invariant Kernel
+# 3. PPE RHS, Free-Surface Detection, Outlet Dirichlet & Density-Invariant Kernel
 # -----------------------------------------------------------------------------
 
 function ppe_rhs_kernel!(
@@ -372,32 +445,43 @@ function ppe_rhs_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
     Velocity::CuDeviceVector{SVector{D, T}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     CellStart::CuDeviceVector{Int32},
     gridarg,
     SimKernel::SPHKernelInstance{<:Any, D, T},
     m0::T,
     rho0::T,
+    dt::T,
     inv_dt::T,
+    g_scalar::T,
+    grav::SVector{D, T},
     detect_fs::Bool,
     fs_thresh::T,
     density_inv::Bool,
     alpha_rho::T,
     update_density::Bool,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds if Int32(ParticleType[i]) != Int32(Fluid)
-        b[i] = zero(T)
-        diag[i] = one(T)
-        free_surface[i] = UInt8(0)
-        return nothing
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+        if !_is_interior_fluid(open_cfg, pti, grpi)
+            b[i] = zero(T)
+            diag[i] = one(T)
+            # UInt8(2) marks outlet-buffer Dirichlet particles (p = p_out)
+            free_surface[i] = (pti == Int32(Fluid) && _is_outlet_buffer(open_cfg, grpi)) ? UInt8(2) : UInt8(0)
+            return nothing
+        end
     end
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds begin
         xi = Position[i]
         vi = Velocity[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
     end
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
@@ -408,6 +492,7 @@ function ppe_rhs_kernel!(
     vol0 = m0 / rho0
     div_v = zero(T)
     d_ii = zero(T)
+    dirichlet_rhs = zero(T)
     # Self-contribution W(0) to normalized kernel sum λ_i = ∑ V_j W_ij
     w_sum = (detect_fs || density_inv || update_density) ? vol0 * Wᵢⱼ(SimKernel, zero(T)) : one(T)
     nimg = _periodic_shift_count(per)
@@ -420,9 +505,13 @@ function ppe_rhs_kernel!(
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                jlo = max(jlo, fz_start)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
-                    xij = SVector{D, T}(xq - Position[j])
+                    ptj = Int32(ParticleType[j])
+                    ptj == Int32(Frozen) && continue
+                    xj = Position[j]
+                    xij = SVector{D, T}(xq - xj)
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
@@ -430,9 +519,23 @@ function ppe_rhs_kernel!(
                         w_sum += vol0 * Wᵢⱼ(SimKernel, q)
                     end
                     gW = ∇Wᵢⱼ(SimKernel, q, xij)
-                    div_v += vol0 * dot(Velocity[j] - vi, gW)
-                    if Int32(ParticleType[j]) == Int32(Fluid)
-                        d_ii += -T(2) * vol0 * dot(xij, gW) / (d2 + SimKernel.η²)
+                    vj = Velocity[j]
+                    grpj = _group_at(GroupMarker, j)
+                    is_in_j = (ptj == Int32(Fluid)) && _is_inlet_buffer(open_cfg, grpj)
+                    is_out_j = (ptj == Int32(Fluid)) && _is_outlet_buffer(open_cfg, grpj)
+                    if is_in_j
+                        vj = vj + dt * _inlet_tangential_grav(open_cfg, grav)
+                    elseif is_out_j
+                        vj = vj + dt * _outlet_tangential_grav(open_cfg, grav)
+                    end
+                    div_v += vol0 * dot(vj - vi, gW)
+                    if ptj == Int32(Fluid) && !is_in_j
+                        w = -T(2) * vol0 * dot(xij, gW) / (d2 + SimKernel.η²)
+                        d_ii += w
+                        if is_out_j
+                            # Move known Dirichlet outlet term -w * p_out(x_j) to RHS
+                            dirichlet_rhs += w * _outlet_pressure(open_cfg, xj, rho0, g_scalar)
+                        end
                     end
                 end
             end
@@ -449,7 +552,7 @@ function ppe_rhs_kernel!(
             b[i] = zero(T)
             diag[i] = one(T)
         else
-            rhs = -(rho0 * inv_dt) * div_v
+            rhs = -(rho0 * inv_dt) * div_v + dirichlet_rhs
             if density_inv
                 # Asai et al. (2012): add -α (ρ₀ - ρ*) / Δt²
                 rho_star = rho0 * w_sum
@@ -463,7 +566,7 @@ function ppe_rhs_kernel!(
 end
 
 # -----------------------------------------------------------------------------
-# 4. Matrix-Free SPD PPE Operator (-L + gauge * I) with Free-Surface Dirichlet
+# 4. Matrix-Free SPD PPE Operator (-L + gauge * I) with Free-Surface & Outlet Dirichlet
 # -----------------------------------------------------------------------------
 
 function ppe_apply_kernel!(
@@ -472,30 +575,37 @@ function ppe_apply_kernel!(
     free_surface::CuDeviceVector{UInt8},
     Position::CuDeviceVector{SVector{D, TP}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     CellStart::CuDeviceVector{Int32},
     gridarg,
     SimKernel::SPHKernelInstance{<:Any, D, T},
     m0::T,
     rho0::T,
     gauge::T,
-    use_fs::Bool,
+    use_dirichlet::Bool,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds if Int32(ParticleType[i]) != Int32(Fluid)
-        y[i] = zero(T)
-        return nothing
-    end
-    @inbounds if use_fs && free_surface[i] != UInt8(0)
-        y[i] = x[i]
-        return nothing
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+        if use_dirichlet && free_surface[i] != UInt8(0)
+            y[i] = x[i]
+            return nothing
+        end
+        if !_is_interior_fluid(open_cfg, pti, grpi)
+            y[i] = zero(T)
+            return nothing
+        end
     end
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
     @inbounds begin
         xi = Position[i]
         pi = x[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
     end
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
@@ -515,16 +625,20 @@ function ppe_apply_kernel!(
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                jlo = max(jlo, fz_start)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
                     Int32(ParticleType[j]) == Int32(Fluid) || continue
+                    if open_cfg !== nothing && _is_inlet_buffer(open_cfg, _group_at(GroupMarker, j))
+                        continue
+                    end
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
                     q = sqrt(d2) * SimKernel.h⁻¹
                     gW = ∇Wᵢⱼ(SimKernel, q, xij)
                     w = -T(2) * vol0 * dot(xij, gW) / (d2 + SimKernel.η²)
-                    pj = (use_fs && free_surface[j] != UInt8(0)) ? zero(T) : x[j]
+                    pj = (use_dirichlet && free_surface[j] != UInt8(0)) ? zero(T) : x[j]
                     acc += w * (pi - pj)
                 end
             end
@@ -534,9 +648,213 @@ function ppe_apply_kernel!(
     return nothing
 end
 
+function ppe_mask_pressure_kernel!(
+    Pressure::CuDeviceVector{T},
+    free_surface::CuDeviceVector{UInt8},
+    ParticleType::CuDeviceVector,
+    GroupMarker,
+    open_cfg,
+    use_dirichlet::Bool,
+) where {T}
+    i = _thread_id()
+    i <= length(Pressure) || return nothing
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+        keep = _is_interior_fluid(open_cfg, pti, grpi) && (!use_dirichlet || free_surface[i] == UInt8(0))
+        if !keep
+            Pressure[i] = zero(T)
+        end
+    end
+    return nothing
+end
+
+function ppe_set_dirichlet_pressure_kernel!(
+    Pressure::CuDeviceVector{T},
+    free_surface::CuDeviceVector{UInt8},
+    Position::CuDeviceVector{SVector{D, TP}},
+    ParticleType::CuDeviceVector,
+    GroupMarker,
+    open_cfg,
+    rho0::T,
+    g_scalar::T,
+) where {D, T, TP}
+    i = _thread_id()
+    i <= length(Pressure) || return nothing
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+        fs = free_surface[i]
+        if fs == UInt8(2) && pti == Int32(Fluid) && _is_outlet_buffer(open_cfg, grpi)
+            Pressure[i] = _outlet_pressure(open_cfg, Position[i], rho0, g_scalar)
+        elseif !_is_interior_fluid(open_cfg, pti, grpi) || fs != UInt8(0)
+            Pressure[i] = zero(T)
+        end
+    end
+    return nothing
+end
+
 # -----------------------------------------------------------------------------
-# 5. Adami et al. (2012) Wall Pressure Extrapolation
+# 5. Open-Boundary Inlet Pressure Extrapolation, Outlet Velocity & Adami Walls
 # -----------------------------------------------------------------------------
+
+function isph_open_inlet_pressure_kernel!(
+    Pressure::CuDeviceVector{T},
+    Position::CuDeviceVector{SVector{D, TP}},
+    ParticleType::CuDeviceVector,
+    GroupMarker::CuDeviceVector,
+    CellStart::CuDeviceVector{Int32},
+    gridarg,
+    SimKernel::SPHKernelInstance{<:Any, D, T},
+    rho0::T,
+    g_scalar::T,
+    grav::SVector{D, T},
+    clamp_negative::Bool,
+    flow,
+) where {D, T, TP}
+    i = _thread_id()
+    i <= length(Position) || return nothing
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = Int32(GroupMarker[i])
+        if pti != Int32(Fluid) || !_is_inlet_buffer(flow, grpi)
+            return nothing
+        end
+        xi = Position[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
+    end
+    grid = load_grid(gridarg)
+    R = reach(grid)
+    Rx = x_reach(grid)
+    # Sample right on the inlet plane for true zero-normal-gradient (∂p/∂n = 0)
+    # extension across all buffer layers without a mirrored tent kink.
+    ghost = flow isa OpenChannel ?
+        setindex(xi, TP(flow.inlet), 1) :
+        SVector{2, TP}(xi[1], TP(flow.inlet[3]))
+    cg = cell_coords(ghost, bin_scale(grid, TP(SimKernel.H⁻¹)))
+    lx = cg[1] - grid.origin[1]
+    ly = cg[2] - grid.origin[2]
+    lz = D == 3 ? cg[3] - grid.origin[3] : Int32(0)
+    xlo = max(Int32(0), lx - Rx)
+    xhi = min(grid.dims[1] - Int32(1), lx + Rx)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    num = zero(T)
+    den = zero(T)
+    @inbounds if xlo <= xhi
+        for dz in dz_lo:dz_hi
+            z = lz + dz
+            (D == 2 || (Int32(0) <= z < grid.dims[3])) || continue
+            zbase = D == 3 ? grid.dims[1] * grid.dims[2] * z : Int32(0)
+            for dy in -R:R
+                y = ly + dy
+                (Int32(0) <= y < grid.dims[2]) || continue
+                first_cell = Int32(1) + xlo + grid.dims[1] * y + zbase
+                jlo = max(CellStart[first_cell] + Int32(1), fz_start)
+                jhi = CellStart[first_cell + (xhi - xlo) + Int32(1)]
+                for j in jlo:jhi
+                    if _is_interior_fluid(flow, Int32(ParticleType[j]), Int32(GroupMarker[j]))
+                        xj = Position[j]
+                        delta = SVector{D, T}(xj - ghost)
+                        d2 = sum(abs2, delta)
+                        if d2 <= SimKernel.H²
+                            w = Wᵢⱼ(SimKernel, sqrt(d2) * SimKernel.h⁻¹)
+                            p_ext = flow isa OpenChannel ? (Pressure[j] + rho0 * dot(grav, SVector{D, T}(xi - xj))) : Pressure[j]
+                            num += p_ext * w
+                            den += w
+                        end
+                    end
+                end
+            end
+        end
+    end
+    p_in = den > T(1e-12) ? (num / den) : _outlet_pressure(flow, xi, rho0, g_scalar)
+    if clamp_negative && flow.outlet_pressure >= zero(T) && p_in < zero(T)
+        p_in = zero(T)
+    end
+    @inbounds Pressure[i] = p_in
+    return nothing
+end
+
+function isph_open_boundary_values_kernel!(
+    Velocity::CuDeviceVector{SVector{D, T}},
+    Pressure::CuDeviceVector{T},
+    Position::CuDeviceVector{SVector{D, TP}},
+    ParticleType::CuDeviceVector,
+    GroupMarker::CuDeviceVector,
+    CellStart::CuDeviceVector{Int32},
+    gridarg,
+    SimKernel::SPHKernelInstance{<:Any, D, T},
+    rho0::T,
+    g_scalar::T,
+    flow,
+) where {D, T, TP}
+    i = _thread_id()
+    i <= length(Position) || return nothing
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        if pti == Int32(Frozen)
+            Velocity[i] = zero(SVector{D, T})
+            Pressure[i] = zero(T)
+            return nothing
+        end
+        pti == Int32(Fluid) || return nothing
+        grpi = Int32(GroupMarker[i])
+        if _is_inlet_buffer(flow, grpi)
+            Velocity[i] = _inlet_velocity(flow, Val(D), T)
+            return nothing
+        end
+        _is_outlet_buffer(flow, grpi) || return nothing
+        xi = Position[i]
+        prev_v = Velocity[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
+    end
+    grid = load_grid(gridarg)
+    R = reach(grid)
+    Rx = x_reach(grid)
+    plane = flow isa OpenChannel ? flow.outlet : (grpi == Int32(3) ? flow.outlets[1] : flow.outlets[2])
+    ghost = setindex(xi, TP(plane), 1)
+    cg = cell_coords(ghost, bin_scale(grid, TP(SimKernel.H⁻¹)))
+    lx = cg[1] - grid.origin[1]
+    ly = cg[2] - grid.origin[2]
+    lz = D == 3 ? cg[3] - grid.origin[3] : Int32(0)
+    xlo = max(Int32(0), lx - Rx)
+    xhi = min(grid.dims[1] - Int32(1), lx + Rx)
+    dz_lo = D == 3 ? -R : Int32(0)
+    dz_hi = D == 3 ? R : Int32(0)
+    v_num = zero(SVector{D, T})
+    den = zero(T)
+    @inbounds if xlo <= xhi
+        for dz in dz_lo:dz_hi
+            z = lz + dz
+            (D == 2 || (Int32(0) <= z < grid.dims[3])) || continue
+            zbase = D == 3 ? grid.dims[1] * grid.dims[2] * z : Int32(0)
+            for dy in -R:R
+                y = ly + dy
+                (Int32(0) <= y < grid.dims[2]) || continue
+                first_cell = Int32(1) + xlo + grid.dims[1] * y + zbase
+                jlo = max(CellStart[first_cell] + Int32(1), fz_start)
+                jhi = CellStart[first_cell + (xhi - xlo) + Int32(1)]
+                for j in jlo:jhi
+                    if _is_interior_fluid(flow, Int32(ParticleType[j]), Int32(GroupMarker[j]))
+                        delta = SVector{D, T}(Position[j] - ghost)
+                        d2 = sum(abs2, delta)
+                        if d2 <= SimKernel.H²
+                            w = Wᵢⱼ(SimKernel, sqrt(d2) * SimKernel.h⁻¹)
+                            v_num += w * Velocity[j]
+                            den += w
+                        end
+                    end
+                end
+            end
+        end
+    end
+    @inbounds begin
+        Velocity[i] = den > T(1e-12) ? (v_num / den) : prev_v
+        Pressure[i] = _outlet_pressure(flow, xi, rho0, g_scalar)
+    end
+    return nothing
+end
 
 function adami_wall_pressure_kernel!(
     Pressure::CuDeviceVector{T},
@@ -552,12 +870,20 @@ function adami_wall_pressure_kernel!(
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds if Int32(ParticleType[i]) == Int32(Fluid)
-        return nothing
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        if pti == Int32(Fluid)
+            return nothing
+        end
+        if pti == Int32(Frozen)
+            Pressure[i] = zero(T)
+            return nothing
+        end
+        xi = Position[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
     end
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
-    @inbounds xi = Position[i]
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
     nx = grid.dims[1]
@@ -576,6 +902,7 @@ function adami_wall_pressure_kernel!(
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                jlo = max(jlo, fz_start)
                 for j in jlo:jhi
                     Int32(ParticleType[j]) == Int32(Fluid) || continue
                     xij = SVector{D, T}(xq - Position[j])
@@ -608,6 +935,7 @@ function ppe_project_kernel!(
     Pressure::CuDeviceVector{T},
     Position::CuDeviceVector{SVector{D, TP}},
     ParticleType::CuDeviceVector,
+    GroupMarker,
     CellStart::CuDeviceVector{Int32},
     gridarg,
     SimKernel::SPHKernelInstance{<:Any, D, T},
@@ -617,12 +945,16 @@ function ppe_project_kernel!(
     use_adami::Bool,
     boundary_forces::Bool,
     accumulate_total::Bool,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds pti = Int32(ParticleType[i])
-    is_fluid = pti == Int32(Fluid)
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+    end
+    is_fluid = _is_interior_fluid(open_cfg, pti, grpi)
     is_active_body = (pti == Int32(Moving) || pti == Int32(Floating)) || (boundary_forces && pti == Int32(Fixed))
     if !is_fluid && !is_active_body
         @inbounds AccProj[i] = zero(SVector{D, T})
@@ -633,6 +965,7 @@ function ppe_project_kernel!(
     @inbounds begin
         xi = Position[i]
         pi = Pressure[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
     end
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
@@ -652,9 +985,11 @@ function ppe_project_kernel!(
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                jlo = max(jlo, fz_start)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
                     ptj = Int32(ParticleType[j])
+                    ptj == Int32(Frozen) && continue
                     if !is_fluid && ptj != Int32(Fluid)
                         continue
                     end
@@ -782,6 +1117,7 @@ function isph_shift_kernel!(
     Position::CuDeviceVector{SVector{D, TP}},
     Velocity,
     ParticleType::CuDeviceVector,
+    GroupMarker,
     CellStart::CuDeviceVector{Int32},
     gridarg,
     SimKernel::SPHKernelInstance{<:Any, D, T},
@@ -792,21 +1128,27 @@ function isph_shift_kernel!(
     max_shift::T,
     use_fs::Bool,
     wall_normal_proj::Bool,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
     do_vel = (Velocity !== nothing) && (VelShift !== nothing)
-    @inbounds if Int32(ParticleType[i]) != Int32(Fluid) || (use_fs && free_surface[i] != UInt8(0))
-        Shift[i] = zero(SVector{D, T})
-        if do_vel
-            VelShift[i] = zero(SVector{D, T})
+    @inbounds begin
+        pti = Int32(ParticleType[i])
+        grpi = _group_at(GroupMarker, i)
+        if !_is_interior_fluid(open_cfg, pti, grpi) || (use_fs && free_surface[i] == UInt8(1))
+            Shift[i] = zero(SVector{D, T})
+            if do_vel
+                VelShift[i] = zero(SVector{D, T})
+            end
+            return nothing
         end
-        return nothing
+        xi = Position[i]
+        fz_start = CellStart[Int32(2)] + Int32(1)
     end
     grid = load_grid(gridarg)
     R = typeof(grid).parameters[2]
-    @inbounds xi = Position[i]
     vi = do_vel ? (@inbounds Velocity[i]) : zero(SVector{D, T})
     H_p = TP(SimKernel.H)
     Hinv_p = TP(SimKernel.H⁻¹)
@@ -831,9 +1173,11 @@ function isph_shift_kernel!(
             zoff = dz * ny
             for dy in Int32(-R):Int32(R)
                 jlo, jhi = row_range(grid, CellStart, c, (dy + zoff) * nx)
+                jlo = max(jlo, fz_start)
                 for j in jlo:jhi
                     (img == Int32(1) && j == i) && continue
                     ptj = Int32(ParticleType[j])
+                    ptj == Int32(Frozen) && continue
                     xij = SVector{D, T}(xq - Position[j])
                     d2 = sum(abs2, xij)
                     (zero(T) < d2 < SimKernel.H²) || continue
@@ -899,11 +1243,13 @@ function isph_apply_shift_kernel!(
     Shift::CuDeviceVector{SVector{D, T}},
     VelShift,
     ParticleType::CuDeviceVector,
+    GroupMarker,
+    open_cfg,
     per,
 ) where {D, T, TP}
     i = _thread_id()
     i <= length(Position) || return nothing
-    @inbounds if Int32(ParticleType[i]) == Int32(Fluid)
+    @inbounds if _is_interior_fluid(open_cfg, Int32(ParticleType[i]), _group_at(GroupMarker, i))
         Position[i] = wrap_periodic_position(Position[i] + SVector{D, TP}(Shift[i]), per)
         if Velocity !== nothing && VelShift !== nothing
             Velocity[i] = Velocity[i] + VelShift[i]
@@ -984,59 +1330,70 @@ end
 function launch_isph_viscous!(
     Acc, ws::PPEWorkspace{T}, Position, Velocity, ParticleType, CellStart, grid,
     SimKernel::SPHKernelInstance{<:Any, D, T}, SimConstants, visc::SPHViscosity;
-    boundary_forces::Bool = false, periodicity = nothing, threads::Int = 128,
+    boundary_forces::Bool = false, GroupMarker = nothing, open_boundary = nothing,
+    periodicity = nothing, threads::Int = 128,
 ) where {D, T}
     n = length(Position)
     blocks = cld(n, threads)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     if visc isa LaminarSPS && length(ws.strain_rate) == n
         cs_dx2 = T((Float64(visc.SmagorinskyConstant) * Float64(SimConstants.dx))^2)
         @cuda threads=threads blocks=blocks isph_sps_strain_kernel!(
-            ws.strain_rate, Position, Velocity, ParticleType, CellStart, grid,
-            SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀), cs_dx2, periodicity,
+            ws.strain_rate, Position, Velocity, ParticleType, GroupMarker, CellStart, grid,
+            SimKernel, T(SimConstants.m₀), T(SimConstants.ρ₀), cs_dx2, open_cfg, periodicity,
         )
     end
     grav = _gravity_vec(Val(D), T, T(SimConstants.g))
     @cuda threads=threads blocks=blocks isph_viscous_kernel!(
-        Acc, Position, Velocity, ParticleType, CellStart, grid, SimKernel, visc,
+        Acc, Position, Velocity, ParticleType, GroupMarker, CellStart, grid, SimKernel, visc,
         ws.strain_rate, T(SimConstants.m₀), T(SimConstants.ρ₀), T(SimConstants.c₀),
-        grav, boundary_forces, periodicity,
+        grav, boundary_forces, open_cfg, periodicity,
     )
     return nothing
 end
 
 function launch_isph_predictor_update!(
-    Position, Velocity, Acc, ParticleType, dt::T; periodicity = nothing, threads::Int = 128,
+    Position, Velocity, Acc, ParticleType, dt::T;
+    GroupMarker = nothing, open_boundary = nothing, periodicity = nothing, threads::Int = 128,
 ) where {T}
     n = length(Position)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(n, threads) isph_predictor_update_kernel!(
-        Position, Velocity, Acc, ParticleType, dt, periodicity,
+        Position, Velocity, Acc, ParticleType, GroupMarker, dt, open_cfg, periodicity,
     )
     return nothing
 end
 
 function launch_isph_corrector_update!(
-    Position, Velocity, AccProj, ParticleType, dt::T; periodicity = nothing, threads::Int = 128,
+    Position, Velocity, AccProj, ParticleType, dt::T;
+    GroupMarker = nothing, open_boundary = nothing, periodicity = nothing, threads::Int = 128,
 ) where {T}
     n = length(Position)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(n, threads) isph_corrector_update_kernel!(
-        Position, Velocity, AccProj, ParticleType, dt, periodicity,
+        Position, Velocity, AccProj, ParticleType, GroupMarker, dt, open_cfg, periodicity,
     )
     return nothing
 end
 
 function launch_ppe_rhs!(
     ws::PPEWorkspace{T}, Position, Velocity, ParticleType, CellStart, grid,
-    SimKernel, m0::T, rho0::T, dt::T;
+    SimKernel::SPHKernelInstance{<:Any, D, T}, m0::T, rho0::T, dt::T;
     Density = ws.b, free_surface::Bool = false, free_surface_threshold::Real = 0.75,
     density_invariant::Bool = false, density_relaxation::Real = 0.01,
-    update_density::Bool = false, periodicity = nothing, threads::Int = 128,
-) where {T}
+    update_density::Bool = false, g::Real = zero(T),
+    GroupMarker = nothing, open_boundary = nothing,
+    periodicity = nothing, threads::Int = 128,
+) where {D, T}
     n = length(Position)
+    g_T = T(g)
+    grav = _gravity_vec(Val(D), T, g_T)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(n, threads) ppe_rhs_kernel!(
-        ws.b, ws.diag, ws.free_surface, Density, Position, Velocity, ParticleType,
-        CellStart, grid, SimKernel, m0, rho0, inv(dt), free_surface,
+        ws.b, ws.diag, ws.free_surface, Density, Position, Velocity, ParticleType, GroupMarker,
+        CellStart, grid, SimKernel, m0, rho0, dt, inv(dt), g_T, grav, free_surface,
         T(free_surface_threshold), density_invariant, T(density_relaxation),
-        update_density, periodicity,
+        update_density, open_cfg, periodicity,
     )
     return nothing
 end
@@ -1044,12 +1401,15 @@ end
 function launch_ppe_apply!(
     y, x, ws::PPEWorkspace{T}, Position, ParticleType, CellStart, grid,
     SimKernel, m0::T, rho0::T;
-    gauge::T = T(1e-6), free_surface::Bool = false, periodicity = nothing, threads::Int = 128,
+    gauge::T = T(1e-6), free_surface::Bool = false,
+    GroupMarker = nothing, open_boundary = nothing,
+    periodicity = nothing, threads::Int = 128,
 ) where {T}
     n = length(Position)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(n, threads) ppe_apply_kernel!(
-        y, x, ws.free_surface, Position, ParticleType, CellStart, grid,
-        SimKernel, m0, rho0, gauge, free_surface, periodicity,
+        y, x, ws.free_surface, Position, ParticleType, GroupMarker, CellStart, grid,
+        SimKernel, m0, rho0, gauge, free_surface, open_cfg, periodicity,
     )
     return nothing
 end
@@ -1058,13 +1418,47 @@ end
 function launch_ppe_apply!(
     y, x, Position, ParticleType, CellStart, grid,
     SimKernel, m0::T, rho0::T;
-    gauge::T = T(1e-6), periodicity = nothing, threads::Int = 128,
+    gauge::T = T(1e-6), GroupMarker = nothing, open_boundary = nothing,
+    periodicity = nothing, threads::Int = 128,
 ) where {T}
     n = length(Position)
     dummy_fs = CUDA.zeros(UInt8, n)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(n, threads) ppe_apply_kernel!(
-        y, x, dummy_fs, Position, ParticleType, CellStart, grid,
-        SimKernel, m0, rho0, gauge, false, periodicity,
+        y, x, dummy_fs, Position, ParticleType, GroupMarker, CellStart, grid,
+        SimKernel, m0, rho0, gauge, false, open_cfg, periodicity,
+    )
+    return nothing
+end
+
+function launch_isph_open_inlet_pressure!(
+    Pressure, Position, ParticleType, GroupMarker, CellStart, grid,
+    SimKernel::SPHKernelInstance{<:Any, D, T}, SimConstants, open_boundary;
+    clamp_negative::Bool = false, threads::Int = 128,
+) where {D, T}
+    open_boundary === nothing && return nothing
+    flow = hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary
+    n = length(Position)
+    g_T = T(SimConstants.g)
+    grav = _gravity_vec(Val(D), T, g_T)
+    @cuda threads=threads blocks=cld(n, threads) isph_open_inlet_pressure_kernel!(
+        Pressure, Position, ParticleType, GroupMarker, CellStart, grid, SimKernel,
+        T(SimConstants.ρ₀), g_T, grav, clamp_negative, flow,
+    )
+    return nothing
+end
+
+function launch_isph_open_boundary_values!(
+    Velocity, Pressure, Position, ParticleType, GroupMarker, CellStart, grid,
+    SimKernel::SPHKernelInstance{<:Any, D, T}, SimConstants, open_boundary;
+    threads::Int = 128,
+) where {D, T}
+    open_boundary === nothing && return nothing
+    flow = hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary
+    n = length(Position)
+    @cuda threads=threads blocks=cld(n, threads) isph_open_boundary_values_kernel!(
+        Velocity, Pressure, Position, ParticleType, GroupMarker, CellStart, grid, SimKernel,
+        T(SimConstants.ρ₀), T(SimConstants.g), flow,
     )
     return nothing
 end
@@ -1088,13 +1482,15 @@ function launch_ppe_project!(
     SimKernel, m0::T, rho0::T;
     AccTotal = AccProj, pressure_gradient::Symbol = :symmetric,
     boundary_pressure_bc::Symbol = :neumann, boundary_forces::Bool = false,
-    accumulate_total::Bool = false, periodicity = nothing, threads::Int = 128,
+    accumulate_total::Bool = false, GroupMarker = nothing, open_boundary = nothing,
+    periodicity = nothing, threads::Int = 128,
 ) where {T}
     n = length(Position)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     @cuda threads=threads blocks=cld(n, threads) ppe_project_kernel!(
-        AccProj, AccTotal, Pressure, Position, ParticleType, CellStart, grid,
+        AccProj, AccTotal, Pressure, Position, ParticleType, GroupMarker, CellStart, grid,
         SimKernel, m0, rho0, pressure_gradient === :difference,
-        boundary_pressure_bc === :adami, boundary_forces, accumulate_total, periodicity,
+        boundary_pressure_bc === :adami, boundary_forces, accumulate_total, open_cfg, periodicity,
     )
     return nothing
 end
@@ -1103,7 +1499,8 @@ end
     launch_isph_shift!(Shift, VelShift, ws, Position, Velocity, ParticleType,
                        CellStart, grid, SimKernel, m0, rho0, shift_coeff, max_shift;
                        free_surface = false, velocity_correction = true,
-                       wall_normal_projection = true, periodicity = nothing,
+                       wall_normal_projection = true, GroupMarker = nothing,
+                       open_boundary = nothing, periodicity = nothing,
                        threads = 128)
 
 Compute and apply 2nd-order accurate Lind et al. (2012) Fickian particle
@@ -1122,6 +1519,8 @@ function launch_isph_shift!(
     free_surface::Bool = false,
     velocity_correction::Bool = true,
     wall_normal_projection::Bool = true,
+    GroupMarker = nothing,
+    open_boundary = nothing,
     periodicity = nothing,
     threads::Int = 128,
 ) where {D, T}
@@ -1129,15 +1528,16 @@ function launch_isph_shift!(
     blocks = cld(n, threads)
     vol0_f64 = Float64(m0) / Float64(rho0)
     dx_nom = T(D == 2 ? sqrt(vol0_f64) : cbrt(vol0_f64))
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
     vel_arg = (velocity_correction && Velocity !== nothing) ? Velocity : nothing
     vshift_arg = vel_arg === nothing ? nothing : (VelShift === nothing ? similar(Velocity) : VelShift)
     @cuda threads=threads blocks=blocks isph_shift_kernel!(
-        Shift, vshift_arg, ws.free_surface, Position, vel_arg, ParticleType, CellStart, grid,
+        Shift, vshift_arg, ws.free_surface, Position, vel_arg, ParticleType, GroupMarker, CellStart, grid,
         SimKernel, m0, rho0, dx_nom, shift_coeff, max_shift, free_surface, wall_normal_projection,
-        periodicity,
+        open_cfg, periodicity,
     )
     @cuda threads=threads blocks=blocks isph_apply_shift_kernel!(
-        Position, vel_arg, Shift, vshift_arg, ParticleType, periodicity,
+        Position, vel_arg, Shift, vshift_arg, ParticleType, GroupMarker, open_cfg, periodicity,
     )
     return nothing
 end
@@ -1151,13 +1551,15 @@ function launch_isph_shift!(
     free_surface::Bool = false,
     velocity_correction::Bool = Velocity !== nothing,
     wall_normal_projection::Bool = true,
+    GroupMarker = nothing,
+    open_boundary = nothing,
     periodicity = nothing,
     threads::Int = 128,
 ) where {T}
     return launch_isph_shift!(
         Shift, VelShift, ws, Position, Velocity, ParticleType, CellStart, grid,
         SimKernel, m0, rho0, shift_coeff, max_shift;
-        free_surface, velocity_correction, wall_normal_projection, periodicity, threads,
+        free_surface, velocity_correction, wall_normal_projection, GroupMarker, open_boundary, periodicity, threads,
     )
 end
 
@@ -1168,10 +1570,15 @@ end
                free_surface = false, free_surface_threshold = 0.75,
                density_invariant = false, density_relaxation = 0.01,
                Density = ws.b, update_density = false,
+               GroupMarker = nothing, open_boundary = nothing,
                periodicity = nothing, threads = 128)
 
 Solve the ISPH Pressure Poisson Equation on the GPU using warm-started
 matrix-free Jacobi-Preconditioned Conjugate Gradient (PCG).
+When `open_boundary` is supplied (`OpenChannel` or `ImpingingJet`), inlet buffer
+particles act as homogeneous Neumann boundaries and outlet buffer particles
+prescribe exact Dirichlet pressure `p = p_out` (+ hydrostatic head when `g ≠ 0`
+for `OpenChannel`).
 Returns `(iterations, rel_residual)`.
 """
 function solve_ppe!(
@@ -1194,48 +1601,63 @@ function solve_ppe!(
     density_relaxation::Real = 0.01,
     Density = ws.b,
     update_density::Bool = false,
+    GroupMarker = nothing,
+    open_boundary = nothing,
     periodicity = nothing,
     threads::Int = 128,
 ) where {T<:AbstractFloat}
     m0 = T(SimConstants.m₀)
     rho0 = T(SimConstants.ρ₀)
+    g_T = T(SimConstants.g)
     dt_T = T(dt)
+    n = length(Position)
+    blocks = cld(n, threads)
+    open_cfg = open_boundary === nothing ? nothing : (hasproperty(open_boundary, :configuration) ? open_boundary.configuration : open_boundary)
 
     launch_ppe_rhs!(
         ws, Position, Velocity, ParticleType, CellStart, grid, SimKernel, m0, rho0, dt_T;
         Density, free_surface, free_surface_threshold, density_invariant, density_relaxation,
-        update_density, periodicity, threads,
+        update_density, g = g_T, GroupMarker, open_boundary = open_cfg, periodicity, threads,
     )
 
-    n_fs = free_surface ? Int(sum(ws.free_surface)) : 0
-    has_dirichlet = free_surface && n_fs > 0
-    g_T = has_dirichlet ? zero(T) : T(gauge)
+    n_dir = (free_surface || open_cfg !== nothing) ? Int(sum(ws.free_surface)) : 0
+    has_dirichlet = n_dir > 0
+    g_reg = has_dirichlet ? zero(T) : T(gauge)
 
-    if has_dirichlet
-        # Zero Dirichlet pressure on free-surface particles and non-fluid particles
-        @. Pressure = ifelse((Int32(ParticleType) == Int32(Fluid)) & (ws.free_surface == UInt8(0)), Pressure, zero(T))
-    else
+    @cuda threads=threads blocks=blocks ppe_mask_pressure_kernel!(
+        Pressure, ws.free_surface, ParticleType, GroupMarker, open_cfg, has_dirichlet,
+    )
+    if !has_dirichlet
         # Closed Neumann domain: enforce compatibility ∑ b_i = 0 over fluid particles
         n_fluid = Int(sum(Int32.(ParticleType) .== Int32(Fluid)))
         if n_fluid > 0
             b_mean = T(Float64(sum(ws.b)) / n_fluid)
             @. ws.b = ifelse(Int32(ParticleType) == Int32(Fluid), ws.b - b_mean, zero(T))
         end
-        @. Pressure = ifelse(Int32(ParticleType) == Int32(Fluid), Pressure, zero(T))
     end
 
     b_norm = sqrt(Float64(dot(ws.b, ws.b)))
     if b_norm == 0.0 || !isfinite(b_norm)
+        fill!(Pressure, zero(T))
+        if has_dirichlet
+            @cuda threads=threads blocks=blocks ppe_set_dirichlet_pressure_kernel!(
+                Pressure, ws.free_surface, Position, ParticleType, GroupMarker, open_cfg, rho0, g_T,
+            )
+        end
         ws.total_steps += 1
         return (0, 0.0)
     end
 
     launch_ppe_apply!(ws.Ad, Pressure, ws, Position, ParticleType, CellStart, grid, SimKernel, m0, rho0;
-        gauge = g_T, free_surface = has_dirichlet, periodicity, threads)
+        gauge = g_reg, free_surface = has_dirichlet, GroupMarker, open_boundary = open_cfg, periodicity, threads)
     @. ws.r = ws.b - ws.Ad
     r_norm = sqrt(Float64(dot(ws.r, ws.r)))
     if r_norm / b_norm <= rtol
-        if !has_dirichlet
+        if has_dirichlet
+            @cuda threads=threads blocks=blocks ppe_set_dirichlet_pressure_kernel!(
+                Pressure, ws.free_surface, Position, ParticleType, GroupMarker, open_cfg, rho0, g_T,
+            )
+        else
             n_fluid = Int(sum(Int32.(ParticleType) .== Int32(Fluid)))
             if n_fluid > 0
                 p_mean = T(Float64(sum(Pressure)) / n_fluid)
@@ -1247,7 +1669,7 @@ function solve_ppe!(
         return (0, r_norm / b_norm)
     end
 
-    @. ws.z = ws.r / (ws.diag + g_T)
+    @. ws.z = ws.r / (ws.diag + g_reg)
     copyto!(ws.d, ws.z)
     rz_old = Float64(dot(ws.r, ws.z))
 
@@ -1255,7 +1677,7 @@ function solve_ppe!(
     for k in 1:maxiter
         iter = k
         launch_ppe_apply!(ws.Ad, ws.d, ws, Position, ParticleType, CellStart, grid, SimKernel, m0, rho0;
-            gauge = g_T, free_surface = has_dirichlet, periodicity, threads)
+            gauge = g_reg, free_surface = has_dirichlet, GroupMarker, open_boundary = open_cfg, periodicity, threads)
         dAd = Float64(dot(ws.d, ws.Ad))
         (dAd <= 0.0 || !isfinite(dAd)) && break
         α = T(rz_old / dAd)
@@ -1265,7 +1687,7 @@ function solve_ppe!(
         if r_norm / b_norm <= rtol
             break
         end
-        @. ws.z = ws.r / (ws.diag + g_T)
+        @. ws.z = ws.r / (ws.diag + g_reg)
         rz_new = Float64(dot(ws.r, ws.z))
         β = T(rz_new / rz_old)
         @. ws.d = ws.z + β * ws.d
@@ -1273,8 +1695,10 @@ function solve_ppe!(
     end
 
     if has_dirichlet
-        # Free-surface flows cannot sustain tension at free surface; keep Dirichlet p = 0
-        @. Pressure = ifelse((Int32(ParticleType) == Int32(Fluid)) & (ws.free_surface == UInt8(0)), Pressure, zero(T))
+        # Preserve Dirichlet p = 0 on free surface and p = p_out on outlet buffers
+        @cuda threads=threads blocks=blocks ppe_set_dirichlet_pressure_kernel!(
+            Pressure, ws.free_surface, Position, ParticleType, GroupMarker, open_cfg, rho0, g_T,
+        )
     else
         n_fluid = Int(sum(Int32.(ParticleType) .== Int32(Fluid)))
         if n_fluid > 0

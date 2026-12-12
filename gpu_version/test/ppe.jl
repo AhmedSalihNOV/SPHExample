@@ -568,5 +568,286 @@ using SPHExampleGPU.ProduceHDFVTK.HDF5: h5open
         @test Array(dpcs) == Array(dp_fs0)
         @test Array(dvcs) == Array(dv_fs0)
     end
+
+    @testset "RunSimulation ISPH Open Boundaries (OpenChannel 2D/3D + ImpingingJet)" begin
+        # 1. 2D uniform OpenChannel (p_out = 0, Float32) & pressurized duct (p_out = 500 Pa, Float64, emission on final step)
+        let
+            dx = 0.01; h = 0.02
+            water = [SVector(Float64(x), Float64(y)) for x in 0.005:0.01:0.995 for y in 0.01:0.01:0.2]
+            inlet = [SVector(-0.005, Float64(y)) for y in 0.01:0.01:0.2]
+            outlet = [SVector(1.005, Float64(y)) for y in 0.01:0.01:0.2]
+            geom0 = [SPHGeometry{2, Float32}(pts; Density = 1000, Type = Fluid, GroupMarker = m)
+                     for (m, pts) in enumerate((water, inlet, outlet))]
+            flow = OpenChannel{Float32}(Inlet = -0.005, Outlet = 1.005, WaterLevel = 0.2, Velocity = 1.0,
+                Spacing = dx, Duration = 0.055, OutletLayers = 5)
+            geoms = open_channel_geometry(geom0, flow)
+            dir = mktempdir()
+            meta = SimulationMetaData{2, Float32}(SimulationName = "isph_open_u0", SaveLocation = dir,
+                SimulationTime = 0.055, OutputTimes = 0.055, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true, GPUDoublePosition = true,
+                TimeSteppingMode = ISPHTimeStepping(rtol = 1e-4, maxiter = 150, shifting_strength = 0.0, fixed_dt = 0.0025))
+            consts = SimulationConstants{Float32}(2; dx = dx, g = 0.0, c₀ = 20.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            logger = SimulationLogger(dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimParticles = sp, SimLogger = logger, SimKernel = kernel,
+                    SimViscosity = ZeroViscosity(), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = meta.TimeSteppingMode, SimOpenBoundaries = flow)
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            st = res.final_state.open_boundary
+            p = res.final_state.particles
+            fl = findall(==(Fluid), p.Type)
+            @test res.final_state.complete
+            @test st.emitted_particles == 100
+            @test st.retired_particles > 0
+            @test st.active_fluid == st.initial_active_fluid + st.emitted_particles - st.retired_particles
+            @test maximum(norm(v - SVector{2, Float32}(1, 0)) for v in p.Velocity[fl]) < 1e-6
+            @test maximum(abs, p.Pressure[fl]) < 1e-4
+            @test all(k -> p.Position[k][1] <= flow.outlet + flow.outlet_layers * flow.spacing + 1e-8, fl)
+        end
+
+        let
+            dx = 0.02; h = 1.5 * dx; H = 0.2; L = 0.6; U = 1.0
+            ys = [(j + 0.5) * dx for j in 0:9]
+            water = [SVector(Float64(x), y) for x in dx:dx:(L - dx) for y in ys]
+            inlet = [SVector(0.0, y) for y in ys]
+            outlet = [SVector(L, y) for y in ys]
+            geom0 = [
+                SPHGeometry{2, Float64}(water; Density = 1000, Type = Fluid, GroupMarker = 1),
+                SPHGeometry{2, Float64}(inlet; Density = 1000, Type = Fluid, GroupMarker = 2),
+                SPHGeometry{2, Float64}(outlet; Density = 1000, Type = Fluid, GroupMarker = 3),
+            ]
+            flow = OpenChannel{Float64}(Inlet = 0.0, Outlet = L, WaterLevel = H, Velocity = U,
+                Spacing = dx, Duration = 0.1, InletLayers = 5, OutletLayers = 6, OutletPressure = 500.0)
+            geoms = open_channel_geometry(geom0, flow)
+            dir = mktempdir()
+            meta = SimulationMetaData{2, Float64}(SimulationName = "isph_open_p500", SaveLocation = dir,
+                SimulationTime = 0.04, OutputTimes = 0.04, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true,
+                TimeSteppingMode = ISPHTimeStepping(rtol = 1e-7, maxiter = 600, shifting_strength = 0.0,
+                    pressure_gradient = :difference, fixed_dt = 0.005))
+            consts = SimulationConstants{Float64}(2; dx = dx, g = 0.0, c₀ = 20.0)
+            kernel = SPHKernelInstance{2, Float64}(WendlandC2(); h = h)
+            logger = SimulationLogger(dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimParticles = sp, SimLogger = logger, SimKernel = kernel,
+                    SimViscosity = ZeroViscosity(), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = meta.TimeSteppingMode, SimOpenBoundaries = flow)
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            p = res.final_state.particles
+            fl = findall(==(Fluid), p.Type)
+            fz = findall(==(Frozen), p.Type)
+            out_i = [k for k in fl if p.GroupMarker[k] == flow.outlet_marker]
+            @test res.final_state.open_boundary.emitted_particles == 20
+            @test all(k -> p.Pressure[k] == 500.0, out_i)
+            @test maximum(abs(p.Pressure[k] - 500.0) for k in fl) < 1e-3
+            @test maximum(norm(p.Velocity[k] - SVector(1.0, 0.0)) for k in fl) < 1e-6
+            @test all(k -> p.Pressure[k] == 0.0, fz)
+        end
+
+        # 2. 2D Poiseuille OpenChannel (Dirichlet p_out = 250 Pa, Neumann inlet, parabolic velocity)
+        let
+            dx = 0.02; h = 1.5 * dx; H = 0.2; L = 1.0; U = 1.0
+            walls = [SVector(ix * dx, (jw + 0.5) * dx) for ix in -6:58 for jw in (-3, -2, -1, 10, 11, 12)]
+            ys = [(j + 0.5) * dx for j in 0:9]
+            water = [SVector(Float64(x), y) for x in dx:dx:(L - dx) for y in ys]
+            inlet = [SVector(0.0, y) for y in ys]
+            outlet = [SVector(L, y) for y in ys]
+            geom0 = [
+                SPHGeometry{2, Float32}(water; Density = 1000, Type = Fluid, GroupMarker = 1),
+                SPHGeometry{2, Float32}(inlet; Density = 1000, Type = Fluid, GroupMarker = 2),
+                SPHGeometry{2, Float32}(outlet; Density = 1000, Type = Fluid, GroupMarker = 3),
+                SPHGeometry{2, Float32}(walls; Density = 1000, Type = Fixed, GroupMarker = 10),
+            ]
+            flow = OpenChannel{Float32}(Inlet = 0.0, Outlet = L, WaterLevel = H, Velocity = U,
+                Spacing = dx, Duration = 0.35, InletLayers = 5, OutletLayers = 6, OutletPressure = 250.0f0)
+            geoms = open_channel_geometry(geom0, flow)
+            dir = mktempdir()
+            meta = SimulationMetaData{2, Float32}(SimulationName = "isph_open_pois", SaveLocation = dir,
+                SimulationTime = 0.25, OutputTimes = 0.25, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true,
+                TimeSteppingMode = ISPHTimeStepping(rtol = 1e-4, maxiter = 250, shifting_strength = 0.2,
+                    boundary_pressure_bc = :adami, fixed_dt = 0.002))
+            consts = SimulationConstants{Float32}(2; dx = dx, g = 0.0, c₀ = 20.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            logger = SimulationLogger(dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimParticles = sp, SimLogger = logger, SimKernel = kernel,
+                    SimViscosity = Laminar(ν₀ = 0.05), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = meta.TimeSteppingMode, SimOpenBoundaries = flow)
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            p = res.final_state.particles
+            fl = findall(==(Fluid), p.Type)
+            in_i = [k for k in fl if p.GroupMarker[k] == 2]
+            out_i = [k for k in fl if p.GroupMarker[k] == 3]
+            int_i = [k for k in fl if p.GroupMarker[k] == 1]
+            @test all(k -> p.Pressure[k] == 250.0f0, out_i)
+            @test maximum(norm(p.Velocity[k] - SVector{2, Float32}(U, 0)) for k in in_i) < 1e-6
+            p_left = sum(p.Pressure[k] for k in int_i if 0.05 <= p.Position[k][1] <= 0.15) / count(k -> 0.05 <= p.Position[k][1] <= 0.15, int_i)
+            p_mid = sum(p.Pressure[k] for k in int_i if 0.45 <= p.Position[k][1] <= 0.55) / count(k -> 0.45 <= p.Position[k][1] <= 0.55, int_i)
+            p_right = sum(p.Pressure[k] for k in int_i if 0.85 <= p.Position[k][1] <= 0.95) / count(k -> 0.85 <= p.Position[k][1] <= 0.95, int_i)
+            @test p_left > p_mid > p_right > 250.0f0
+            vx_center = sum(p.Velocity[k][1] for k in int_i if 0.55 <= p.Position[k][1] <= 0.85 && 0.08 <= p.Position[k][2] <= 0.12) /
+                        count(k -> 0.55 <= p.Position[k][1] <= 0.85 && 0.08 <= p.Position[k][2] <= 0.12, int_i)
+            vx_wall = sum(p.Velocity[k][1] for k in int_i if 0.55 <= p.Position[k][1] <= 0.85 && p.Position[k][2] <= 0.025) /
+                      count(k -> 0.55 <= p.Position[k][1] <= 0.85 && p.Position[k][2] <= 0.025, int_i)
+            @test vx_center > 1.15f0 * U
+            @test vx_wall < 0.75f0 * U
+        end
+
+        # 3. 2D Hydrostatic Gravity OpenChannel (g = 9.81, free_surface = true, hydrostatic outlet Dirichlet)
+        let
+            dx = 0.02; h = 1.5 * dx; H = 0.2; L = 0.8; U = 0.5
+            walls = [SVector(ix * dx, (jw + 0.5) * dx) for ix in -6:48 for jw in (-3, -2, -1)]
+            ys = [(j + 0.5) * dx for j in 0:9]
+            water = [SVector(Float64(x), y) for x in dx:dx:(L - dx) for y in ys]
+            inlet = [SVector(0.0, y) for y in ys]
+            outlet = [SVector(L, y) for y in ys]
+            geom0 = [
+                SPHGeometry{2, Float32}(water; Density = 1000, Type = Fluid, GroupMarker = 1),
+                SPHGeometry{2, Float32}(inlet; Density = 1000, Type = Fluid, GroupMarker = 2),
+                SPHGeometry{2, Float32}(outlet; Density = 1000, Type = Fluid, GroupMarker = 3),
+                SPHGeometry{2, Float32}(walls; Density = 1000, Type = Fixed, GroupMarker = 10),
+            ]
+            flow = OpenChannel{Float32}(Inlet = 0.0, Outlet = L, WaterLevel = H, Velocity = U,
+                Spacing = dx, Duration = 0.15, InletLayers = 5, OutletLayers = 6)
+            geoms = open_channel_geometry(geom0, flow)
+            dir = mktempdir()
+            meta = SimulationMetaData{2, Float32}(SimulationName = "isph_open_hydro", SaveLocation = dir,
+                SimulationTime = 0.10, OutputTimes = 0.10, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true,
+                TimeSteppingMode = ISPHTimeStepping(rtol = 1e-4, maxiter = 200, free_surface = true,
+                    free_surface_threshold = 0.80, density_invariant = true, density_relaxation = 0.01,
+                    boundary_pressure_bc = :adami, shifting_strength = 0.2, fixed_dt = 0.002))
+            consts = SimulationConstants{Float32}(2; dx = dx, g = 9.81, c₀ = 20.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = Float32(h))
+            logger = SimulationLogger(dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimParticles = sp, SimLogger = logger, SimKernel = kernel,
+                    SimViscosity = Laminar(ν₀ = 0.005), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = meta.TimeSteppingMode, SimOpenBoundaries = flow)
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            p = res.final_state.particles
+            fl = findall(==(Fluid), p.Type)
+            int_i = [k for k in fl if p.GroupMarker[k] == 1]
+            out_i = [k for k in fl if p.GroupMarker[k] == 3]
+            @test all(isfinite, p.Pressure[fl])
+            @test all(k -> isapprox(p.Pressure[k], 1000.0f0 * 9.81f0 * max(0.0f0, Float32(H - p.Position[k][2])); atol = 1e-2), out_i)
+            p_bot = sum(p.Pressure[k] for k in int_i if 0.1 <= p.Position[k][1] <= 0.7 && p.Position[k][2] < 0.04) /
+                    count(k -> 0.1 <= p.Position[k][1] <= 0.7 && p.Position[k][2] < 0.04, int_i)
+            p_top = sum(p.Pressure[k] for k in int_i if 0.1 <= p.Position[k][1] <= 0.7 && p.Position[k][2] > 0.16) /
+                    count(k -> 0.1 <= p.Position[k][1] <= 0.7 && p.Position[k][2] > 0.16, int_i)
+            @test p_bot > 1400.0f0
+            @test p_top < 350.0f0
+            @test p_bot > p_top
+        end
+
+        # 4. 3D OpenChannel in ISPH
+        let
+            positions(xs) = [SVector(Float64(x), y, z) for x in xs for y in (0.02, 0.04, 0.06) for z in (0.02, 0.04, 0.06)]
+            geom0 = [SPHGeometry{3, Float32}(pts; Density = 1000, Type = Fluid, GroupMarker = m)
+                     for (m, pts) in enumerate((positions(0.02:0.02:0.38), positions((0.0,)), positions((0.4,))))]
+            flow = OpenChannel{Float32}(Inlet = 0, Outlet = 0.4, WaterLevel = 0.06, Velocity = 1,
+                Spacing = 0.02, Duration = 0.055, OutletLayers = 5)
+            geoms = open_channel_geometry(geom0, flow)
+            dir = mktempdir()
+            meta = SimulationMetaData{3, Float32}(SimulationName = "isph_open_3d", SaveLocation = dir,
+                SimulationTime = 0.055, OutputTimes = 0.055, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true, GPUDoublePosition = true,
+                TimeSteppingMode = ISPHTimeStepping(rtol = 1e-4, maxiter = 150, shifting_strength = 0.0, fixed_dt = 0.005))
+            consts = SimulationConstants{Float32}(3; dx = 0.02, g = 0.0, c₀ = 20.0)
+            kernel = SPHKernelInstance{3, Float32}(WendlandC2(); h = 0.02f0)
+            logger = SimulationLogger(dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimParticles = sp, SimLogger = logger, SimKernel = kernel,
+                    SimViscosity = ZeroViscosity(), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = meta.TimeSteppingMode, SimOpenBoundaries = flow)
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            st = res.final_state.open_boundary
+            p = res.final_state.particles
+            fl = findall(==(Fluid), p.Type)
+            @test st.emitted_particles == 18
+            @test st.retired_particles > 0
+            @test st.active_fluid == st.initial_active_fluid + st.emitted_particles - st.retired_particles
+            @test maximum(norm(v - SVector{3, Float32}(1, 0, 0)) for v in p.Velocity[fl]) < 1e-6
+        end
+
+        # 5. 2D ImpingingJet in ISPH (NoMDBC, free surface, stagnation peak + Dirichlet p_out = 0)
+        let
+            dx = 0.0025; h = Float32(sqrt(2) * dx); Vjet = 20.0f0; duration = 0.008
+            inlet_h = 0.125; plate_hw = 0.2; out_h = 0.03; layers = 4; jet_hw = 0.015
+            flow = ImpingingJet{Float32}(Spacing = dx, Duration = duration, Velocity = Vjet,
+                Inlet = (-jet_hw, jet_hw, inlet_h), Outlets = (-plate_hw, plate_hw),
+                OutletHeight = out_h, Layers = layers,
+                VerticalLimits = (-layers * dx, inlet_h + 0.1 * (inlet_h + (layers - 1) * dx)),
+                OutletPressure = 0.0f0)
+            pts(xs, ys) = [SVector{2, Float64}(x, y) for x in xs for y in ys]
+            reg(p, m, k; vel = zero(SVector{2, Float32})) = SPHGeometry{2, Float32}(
+                Particles = particle_struct_array(p, 1000.0f0; Velocity = fill(vel, length(p))),
+                GroupMarker = Int(m), Type = k)
+            wall_pts = pts((-plate_hw - 6 * dx):dx:(plate_hw + 5 * dx), (-(layers - 1) * dx):dx:0.0)
+            noz_x = collect((-jet_hw):dx:jet_hw)
+            events = ceil(Int, duration * Float64(Vjet) / dx) + 1
+            reserve = [SVector{2, Float64}(x, inlet_h + (layers - 1) * dx) for _ in 1:events for x in noz_x]
+            geoms = [
+                reg(wall_pts, 10, Fixed),
+                reg(pts(noz_x, 0.12:dx:(inlet_h - dx)), 1, Fluid; vel = SVector{2, Float32}(0, -Vjet)),
+                reg(pts(noz_x, inlet_h:dx:(inlet_h + (layers - 1) * dx)), 2, Fluid; vel = SVector{2, Float32}(0, -Vjet)),
+                reg(pts((-plate_hw - (layers - 1) * dx):dx:(-plate_hw), dx:dx:out_h), 3, Fluid),
+                reg(pts(plate_hw:dx:(plate_hw + (layers - 1) * dx), dx:dx:out_h), 4, Fluid),
+                reg(reserve, flow.reserve_marker, Frozen),
+            ]
+            dir = mktempdir()
+            meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, NoMDBC, NoLog}(
+                SimulationName = "isph_open_jet", SaveLocation = dir, SimulationTime = duration,
+                OutputTimes = duration, VisualizeInParaview = false, OpenLogFile = false,
+                GPUClipTimeStepToOutput = true,
+                TimeSteppingMode = ISPHTimeStepping(rtol = 1e-3, maxiter = 150, free_surface = true,
+                    free_surface_threshold = 0.75, density_invariant = false,
+                    boundary_pressure_bc = :adami, shifting_strength = 0.2, cfl_convective = 0.1))
+            consts = SimulationConstants{Float32}(2; dx = dx, g = 9.81, c₀ = 230.0)
+            kernel = SPHKernelInstance{2, Float32}(WendlandC2(); h = h)
+            logger = SimulationLogger(dir)
+            sp = AllocateDataStructures(geoms, meta)
+            res = redirect_stdout(devnull) do
+                RunSimulation(SimGeometry = geoms, SimMetaData = meta, SimConstants = consts,
+                    SimParticles = sp, SimLogger = logger, SimKernel = kernel,
+                    SimViscosity = Laminar(ν₀ = 0.005), SimDensityDiffusion = ZeroDensityDiffusion(),
+                    SimTimeStepping = meta.TimeSteppingMode, SimOpenBoundaries = flow)
+            end
+            isopen(logger.LoggerIo) && close(logger.LoggerIo)
+            st = res.final_state.open_boundary
+            p = res.final_state.particles
+            fl = findall(==(Fluid), p.Type)
+            int_i = [k for k in fl if p.GroupMarker[k] == 1]
+            in_i = [k for k in fl if p.GroupMarker[k] == 2]
+            out_i = [k for k in fl if p.GroupMarker[k] in (3, 4)]
+            wall_c = [k for k in eachindex(p.Type) if p.Type[k] == Fixed && abs(p.Position[k][1]) <= 0.02 && p.Position[k][2] > -0.001]
+            @test res.final_state.complete
+            @test st.emitted_particles > 0
+            @test st.active_fluid == st.initial_active_fluid + st.emitted_particles - st.retired_particles
+            @test all(isfinite, p.Pressure[fl])
+            @test maximum(norm(p.Velocity[k] - SVector{2, Float32}(0, -Vjet)) for k in in_i) < 1e-5
+            @test all(k -> p.Pressure[k] == 0.0f0, out_i)
+            @test minimum(p.Position[k][2] for k in int_i) > 0.0
+            @test maximum(abs(p.Position[k][1]) for k in int_i) > 0.05
+            @test maximum(p.Pressure[wall_c]) > 50_000.0f0
+        end
+    end
 end
 

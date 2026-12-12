@@ -1,10 +1,12 @@
 """
-    ImpingingJet{T}(; Spacing, Duration, Velocity, Inlet, Outlets, OutletHeight, Layers, VerticalLimits)
+    ImpingingJet{T}(; Spacing, Duration, Velocity, Inlet, Outlets, OutletHeight,
+        Layers, VerticalLimits, OutletPressure=zero(T))
 
-Planar downward inlet and lateral outlet conditions for a 2D mDBC jet.
+Planar downward inlet and lateral outlet conditions for a 2D jet.
 `Inlet=(xmin,xmax,height)` and `Outlets=(left,right)` define the open zones;
 `VerticalLimits=(bottom,top)` bounds escaped fluid. All lengths are in metres.
-Both inlet and outlets fix density to the simulation reference density.
+In WCSPH both inlet and outlets fix density to the simulation reference density;
+in `ISPHTimeStepping` the outlet buffers prescribe Dirichlet `p = OutletPressure`.
 The inlet fixes velocity; outlet velocity uses zeroth-order ghost extrapolation.
 Construct all particle geometry, wall ghosts and inactive reserves in the
 simulation file, then pass this configuration as `SimOpenBoundaries`.
@@ -19,15 +21,19 @@ struct ImpingingJet{T}
     layers::Int32
     vertical_limits::SVector{2,Float64}
     reserve_marker::Int32
+    outlet_pressure::T
 end
-function ImpingingJet{T}(;Spacing,Duration,Velocity,Inlet,Outlets,OutletHeight,Layers,VerticalLimits) where {T<:AbstractFloat}
-    all(x -> isfinite(x) && x > 0,(Spacing,Duration,T(Velocity),OutletHeight)) || throw(ArgumentError("jet spacing, duration, velocity and outlet height must be finite and positive"))
+function ImpingingJet{T}(;Spacing,Duration,Velocity,Inlet,Outlets,OutletHeight,Layers,VerticalLimits,
+        OutletPressure = zero(T)) where {T<:AbstractFloat}
+    p_out = T(OutletPressure)
+    all(x -> isfinite(x) && x > 0,(Spacing,Duration,T(Velocity),OutletHeight)) && isfinite(p_out) ||
+        throw(ArgumentError("jet spacing, duration, velocity and outlet height must be finite and positive, and outlet pressure finite"))
     inlet,outlets,limits = SVector{3,Float64}(Inlet),SVector{2,Float64}(Outlets),SVector{2,Float64}(VerticalLimits)
     all(isfinite,inlet) && all(isfinite,outlets) && all(isfinite,limits) &&
         outlets[1] < inlet[1] < inlet[2] < outlets[2] && limits[1] < 0 < OutletHeight < inlet[3] < limits[2] ||
         throw(ArgumentError("jet planes and limits must be finite and ordered"))
     2 <= Layers <= typemax(Int32) || throw(ArgumentError("jet buffers require at least two layers"))
-    return ImpingingJet(Float64(Spacing),Float64(Duration),T(Velocity),inlet,outlets,Float64(OutletHeight),Int32(Layers),limits,Int32(5))
+    return ImpingingJet(Float64(Spacing),Float64(Duration),T(Velocity),inlet,outlets,Float64(OutletHeight),Int32(Layers),limits,Int32(5),p_out)
 end
 
 function prepare_open_boundary(flow::ImpingingJet{T},particles,constants,kernel,metadata;origin = nothing) where T
@@ -46,7 +52,7 @@ function prepare_open_boundary(flow::ImpingingJet{T},particles,constants,kernel,
         SVector(flow.outlets[1] - pos_origin[1], flow.outlets[2] - pos_origin[1]),
         flow.outlet_height - pos_origin[2], flow.layers,
         SVector(flow.vertical_limits[1] - pos_origin[2], flow.vertical_limits[2] - pos_origin[2]),
-        flow.reserve_marker)
+        flow.reserve_marker, flow.outlet_pressure)
     times,positions = fill(Inf,length(particles)),zeros(SVector{2,Float64},length(particles))
     for (k,i) in enumerate(reserve)
         times[particles.ID[i]] = (1+(k-1)÷rows)*flow.spacing/flow.velocity
@@ -118,7 +124,7 @@ function jet_events_kernel!(positions,velocity,density,types,groups,ids,cells,po
             groups[i],types[i] = Int32(2),Fluid
             store_pos_cell!(pos_cells,i,positions[i],cells,grid,kernel.H)
             CUDA.@atomic state.counters[1] += Int32(1)
-            CUDA.@atomic step.f[F_DX] = max(step.f[F_DX],Float64(2kernel.H))
+            _request_open_rebuild!(step, kernel.H)
         elseif types[i] == Fluid
             TP = eltype(eltype(positions))
             x,y = positions[i]

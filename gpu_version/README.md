@@ -5472,7 +5472,11 @@ viewer = launch_case_builder() # opens http://127.0.0.1:8088/builder.html
   `GPUDoublePosition = true` on `sm_86`), all kernels and viscosity models
   (`ZeroViscosity`, `Laminar`, `MonaghanGingold`, `ArtificialViscosity`,
   `LaminarSPS`), gravity, `SimExternalForces`, `SimDamping`, `SimMotion` /
-  `SimRotation`, `GPUFloating`, `Periodicity`, free-surface Dirichlet `p = 0`
+  `SimRotation`, `GPUFloating`, `Periodicity`, `SimOpenBoundaries`
+  (`OpenChannel` 2D/3D and `ImpingingJet` 2D with inlet injection/recycling,
+  prescribed inlet velocity, zero-gradient Neumann inlet pressure, and Dirichlet
+  outlet pressure `p = OutletPressure` + hydrostatic head when `g ≠ 0`),
+  free-surface Dirichlet `p = 0`
   detection (`free_surface = true`), Asai et al. (2012) density-invariant hybrid
   RHS (`density_invariant = true`), Adami et al. (2012) wall pressure
   extrapolation (`boundary_pressure_bc = :adami`), free-surface-safe 2nd-order

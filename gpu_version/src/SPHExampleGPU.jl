@@ -36,10 +36,10 @@ module SPHExampleGPU
         "ProduceHDFVTK.jl",
         "ExternalForces.jl",
         "GPUCellGrid.jl",
-        "GPUPPE.jl",
         "GPUL2Policy.jl",
         "GPUKernels.jl",
         "OpenBoundaries.jl",
+        "GPUPPE.jl",
         "PrescribedRotation.jl",
         "MotionTrajectories.jl",
         "PrescribedMotions.jl",
@@ -69,7 +69,8 @@ module SPHExampleGPU
 
     using .GPUPPE
     export GPUPPE, PPEWorkspace, solve_ppe!, launch_ppe_rhs!, launch_ppe_apply!, launch_ppe_project!,
-           launch_isph_viscous!, launch_adami_wall_pressure!, launch_isph_shift!
+           launch_isph_viscous!, launch_adami_wall_pressure!, launch_isph_shift!,
+           launch_isph_open_inlet_pressure!, launch_isph_open_boundary_values!
 
     using .SPHKernels
     export SPHKernel, AbstractWendlandKernel, SPHKernelInstance, WendlandC0, WendlandC2, WendlandC4, WendlandC6, WendlandCM05, WendlandCM04, CubicSpline, Wᵢⱼ, ∇Wᵢⱼ, tensile_correction

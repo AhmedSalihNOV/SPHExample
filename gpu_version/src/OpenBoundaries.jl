@@ -14,14 +14,19 @@ export ImpingingJet,OpenChannel,open_channel_geometry,prepare_open_boundary,laun
 """
     OpenChannel{T}(; Inlet, Outlet, WaterLevel, Velocity, Spacing, Duration,
         InletLayers=5, OutletLayers=8, FluidMarker=1, InletMarker=2,
-        OutletMarker=3, ReserveMarker=4, HydrostaticCorrection=false)
+        OutletMarker=3, ReserveMarker=4, HydrostaticCorrection=false,
+        OutletPressure=zero(T))
 
 One-way X-directed 2D or 3D flow with prescribed velocity and zeroth-order ghost
-density extrapolation. `open_channel_geometry` expands the seed lines into
-buffer layers and preallocates inactive inlet particles for `Duration`.
+density extrapolation (WCSPH) or Neumann inlet / Dirichlet outlet pressure
+`p = OutletPressure` (+ hydrostatic head `ρ₀ g max(0, WaterLevel - x_D)` when
+`g ≠ 0`) with zero-gradient outlet velocity extrapolation (`ISPHTimeStepping`).
+`open_channel_geometry` expands the seed lines into buffer layers and
+preallocates inactive inlet particles for `Duration`.
 Emission, conversion and retirement stay on CUDA; opposite ends have no
 periodic neighbour interactions. Pass the configuration as `SimOpenBoundaries`.
-Currently requires nonperiodic, expanding-grid 2D/3D DBC and standard stepping.
+Currently requires nonperiodic, expanding-grid 2D/3D domains and standard or
+ISPH stepping.
 Inactive reserves use `Frozen`; distinguish them from lost physical particles.
 `HydrostaticCorrection=true` extrapolates departures from the hydrostatic
 background, then restores that background at the ghost point. This preserves
@@ -42,18 +47,20 @@ struct OpenChannel{T}
     outlet_marker::Int32
     reserve_marker::Int32
     hydrostatic_correction::Bool
+    outlet_pressure::T
 end
 
 function OpenChannel{T}(;Inlet,Outlet,WaterLevel,Velocity,Spacing,Duration,InletLayers = 5,OutletLayers = 8,
-        FluidMarker = 1,InletMarker = 2,OutletMarker = 3,ReserveMarker = 4,HydrostaticCorrection = false) where {T<:AbstractFloat}
+        FluidMarker = 1,InletMarker = 2,OutletMarker = 3,ReserveMarker = 4,HydrostaticCorrection = false,
+        OutletPressure = zero(T)) where {T<:AbstractFloat}
     left,right,level,duration = Float64.((Inlet,Outlet,WaterLevel,Duration))
-    speed,spacing = T(Velocity),Float64(Spacing)
-    all(isfinite,(left,right,level,duration,speed,spacing)) && right > left && speed > 0 && spacing > 0 && duration > 0 ||
-        throw(ArgumentError("open-channel bounds must be finite, Outlet > Inlet, and velocity/spacing/duration positive"))
+    speed,spacing,p_out = T(Velocity),Float64(Spacing),T(OutletPressure)
+    all(isfinite,(left,right,level,duration,speed,spacing,p_out)) && right > left && speed > 0 && spacing > 0 && duration > 0 ||
+        throw(ArgumentError("open-channel bounds and outlet pressure must be finite, Outlet > Inlet, and velocity/spacing/duration positive"))
     markers = Int32.((FluidMarker,InletMarker,OutletMarker,ReserveMarker))
     all(>(0),markers) && length(unique(markers)) == 4 || throw(ArgumentError("open-channel markers must be positive and distinct"))
     InletLayers >= 2 && OutletLayers >= 2 || throw(ArgumentError("open boundaries need at least two buffer layers"))
-    return OpenChannel(left,right,level,speed,spacing,duration,Int32(InletLayers),Int32(OutletLayers),markers...,Bool(HydrostaticCorrection))
+    return OpenChannel(left,right,level,speed,spacing,duration,Int32(InletLayers),Int32(OutletLayers),markers...,Bool(HydrostaticCorrection),p_out)
 end
 
 @inline channel_vector(::Val{D},x::T) where {D,T} = SVector{D,T}(ntuple(k -> k == 1 ? x : zero(T),Val(D)))
@@ -116,7 +123,7 @@ function prepare_open_boundary(flow::OpenChannel{T},particles,constants,kernel,m
         flow.inlet - pos_origin[1], flow.outlet - pos_origin[1], flow.water_level - pos_origin[D],
         flow.velocity, flow.spacing, flow.duration, flow.inlet_layers, flow.outlet_layers,
         flow.fluid_marker, flow.inlet_marker, flow.outlet_marker, flow.reserve_marker,
-        flow.hydrostatic_correction)
+        flow.hydrostatic_correction, flow.outlet_pressure)
     times = fill(Inf,length(particles))
     pos_type = iszero(pos_origin) ? eltype(particles.Position) : SVector{D,Float64}
     positions = zeros(pos_type,length(particles))
@@ -202,6 +209,12 @@ function launch_open_boundary_values!(state,position,velocity,density,types,grou
     return nothing
 end
 
+@inline function _request_open_rebuild!(step::DeviceStep, H)
+    CUDA.@atomic step.f[F_DX] = max(step.f[F_DX], Float64(2 * H))
+    return nothing
+end
+@inline _request_open_rebuild!(::HostStep, H) = nothing
+
 function open_events_kernel!(positions,velocity,density,types,groups,ids,cells,pos_cells,grid,state,kernel,constants,step,n)
     step_active(step) || return nothing
     i = thread_index()
@@ -244,7 +257,7 @@ function open_events_kernel!(positions,velocity,density,types,groups,ids,cells,p
         if changed
             # Force a rebuild before any subsequent force evaluation sees a
             # changed active set. The existing graph stop/readback handles it.
-            CUDA.@atomic step.f[F_DX] = max(step.f[F_DX],Float64(2kernel.H))
+            _request_open_rebuild!(step, kernel.H)
         end
     end
     return nothing

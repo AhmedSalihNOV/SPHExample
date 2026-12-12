@@ -3783,7 +3783,7 @@ end
         st = isph_state === nothing ? allocate_isph_state(gpu, SimViscosity) : isph_state
         return isph_simulation_loop!(SimViscosity, SimKernel, SimMetaData, SimConstants,
             gpu, cl, sup, motion, rotation, floating, external_forces, damping,
-            state, st; logger, sample_deadline)
+            state, st; open_boundary, logger, sample_deadline)
     end
     HourGlass = SimMetaData.HourGlass
     h = SimKernel.h
@@ -4641,14 +4641,15 @@ end
         throw(ArgumentError("Current-stage timestep retries require uniform resolution; strict variable-resolution stepping is not implemented"))
     end
     if SimOpenBoundaries !== nothing
-        supported_open_mode = (SimOpenBoundaries isa OpenChannel{FloatType} && BMode === NoMDBC) ||
-            (SimOpenBoundaries isa ImpingingJet{FloatType} && BMode in (SimpleMDBC,UpdatedMDBC))
+        is_isph_open = SimTimeStepping isa ISPHTimeStepping
+        supported_open_mode = (SimOpenBoundaries isa OpenChannel{FloatType} && (BMode === NoMDBC || (is_isph_open && BMode in (SimpleMDBC, UpdatedMDBC)))) ||
+            (SimOpenBoundaries isa ImpingingJet{FloatType} && (BMode in (SimpleMDBC, UpdatedMDBC) || (is_isph_open && BMode === NoMDBC)))
         supported_open_mode && (SimOpenBoundaries isa OpenChannel ? Dimensions in (2,3) : Dimensions == 2) && SMode === NoShifting &&
             SimMetaData.Periodicity === nothing && SimMetaData.VariableResolution === nothing && !SimMetaData.GPUFixedGrid &&
             !(SimTimeStepping isa DualSPHysicsSymplectic) && SimMetaData.TotalTime == 0 && SimMetaData.Iteration == 0 &&
             SimMotion === nothing && SimRotation === nothing &&
             SimExternalForces === nothing && SimDamping === nothing ||
-            throw(ArgumentError("Open boundaries require matching precision, nonperiodic expanding-grid (2D/3D channel or 2D jet), no shifting, standard stepping and no prescribed/external particle motion; OpenChannel uses DBC and ImpingingJet requires mDBC"))
+            throw(ArgumentError("Open boundaries require matching precision, nonperiodic expanding-grid (2D/3D channel or 2D jet), no shifting, standard or ISPH stepping and no prescribed/external particle motion; WCSPH OpenChannel uses DBC and ImpingingJet requires mDBC"))
     end
     custom_interaction_mass = any(g -> g.Floating !== nothing && g.Floating.InteractionMass !== nothing,SimGeometry)
     if custom_interaction_mass

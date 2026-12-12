@@ -223,8 +223,10 @@ Supports 2D and 3D geometries, `Float32` and `Float64`, all SPH kernels and
 viscosity models (`ZeroViscosity`, `Laminar`, `MonaghanGingold`,
 `ArtificialViscosity`, `LaminarSPS`), gravity, `SimExternalForces`, `SimDamping`,
 `SimMotion` / `SimRotation`, `GPUFloating` rigid bodies, `Periodicity`,
-`SimMeasurements` (including direct PPE pressure probes), VTKHDF output,
-grid export, ParaView, and LiveViewer.
+`SimOpenBoundaries` (`OpenChannel` 2D/3D and `ImpingingJet` 2D with inlet
+injection/recycling, prescribed inlet velocity, Neumann inlet pressure, and
+Dirichlet outlet pressure `OutletPressure`), `SimMeasurements` (including direct
+PPE pressure probes), VTKHDF output, grid export, ParaView, and LiveViewer.
 
 # Keywords
 - `rtol = 1e-3`: Relative PCG residual tolerance `‖r‖₂ / ‖b‖₂`.

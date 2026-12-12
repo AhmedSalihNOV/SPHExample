@@ -6,6 +6,11 @@ const O = SPHExampleGPU.OpenBoundaries
     @test_throws ArgumentError OpenChannel{Float32}(Inlet = 0,Outlet = 1,WaterLevel = 0.2,Velocity = -1,Spacing = 0.01,Duration = 1)
     @test_throws ArgumentError OpenChannel{Float32}(Inlet = 1,Outlet = 0,WaterLevel = 0.2,Velocity = 1,Spacing = 0.01,Duration = 1)
     @test_throws ArgumentError OpenChannel{Float32}(Inlet = 0,Outlet = 1,WaterLevel = 0.2,Velocity = 1,Spacing = 0.01,Duration = 1,ReserveMarker = 1)
+    @test_throws ArgumentError OpenChannel{Float32}(Inlet = 0,Outlet = 1,WaterLevel = 0.2,Velocity = 1,Spacing = 0.01,Duration = 1,OutletPressure = NaN)
+    @test_throws ArgumentError OpenChannel{Float32}(Inlet = 0,Outlet = 1,WaterLevel = 0.2,Velocity = 1,Spacing = 0.01,Duration = 1,OutletPressure = Inf)
+    flow_p = OpenChannel{Float32}(Inlet = 0,Outlet = 1,WaterLevel = 0.2,Velocity = 1,Spacing = 0.01,Duration = 1,OutletPressure = 250.0)
+    @test flow_p.outlet_pressure === 250.0f0
+    @test_throws ArgumentError ImpingingJet{Float32}(Spacing = 0.005,Duration = 0.01,Velocity = 20,Inlet = (-0.015,0.015,0.125),Outlets = (-0.2,0.2),OutletHeight = 0.03,Layers = 4,VerticalLimits = (-0.02,0.15),OutletPressure = NaN)
 end
 
 function channel_fixture(::Type{T},duration) where T

@@ -200,7 +200,7 @@ function run_isph()
     rho0 = 1000.0f0
     T = Float32
 
-    h = T(1.5 * dx)
+    h = T(2.0 * dx)
     kernel = SPHKernelInstance{2, T}(WendlandC2(); h = h)
     consts = SimulationConstants{T}(2; dx = T(dx), ρ₀ = rho0, c₀ = T(10.0))
 
@@ -277,6 +277,44 @@ function run_isph()
 
     drag_rows = Vector{NTuple{4, Float64}}()
     saved_t4 = false
+    vtk_dir = joinpath(case_dir, "isph_vtk")
+    mkpath(vtk_dir)
+    save_every = max(1, round(Int, 0.1 / Float64(dt)))
+    frame_idx = 0
+    function write_vtk_frame(idx::Int, pos_d, vel_d, p_d, m_d)
+        hp = Array(pos_d); hv = Array(vel_d); hpr = Array(p_d); hm = Array(m_d)
+        np = length(hp)
+        open(joinpath(vtk_dir, @sprintf("isph_%04d.vtk", idx)), "w") do io
+            println(io, "# vtk DataFile Version 3.0")
+            println(io, "SPHExampleGPU ISPH MovingSquare")
+            println(io, "ASCII")
+            println(io, "DATASET POLYDATA")
+            println(io, "POINTS ", np, " float")
+            for k in 1:np
+                @printf(io, "%.5f %.5f 0.0\n", hp[k][1], hp[k][2])
+            end
+            println(io, "VERTICES ", np, " ", 2 * np)
+            for k in 0:(np - 1)
+                println(io, "1 ", k)
+            end
+            println(io, "POINT_DATA ", np)
+            println(io, "SCALARS Pressure float 1")
+            println(io, "LOOKUP_TABLE default")
+            for k in 1:np
+                @printf(io, "%.3f\n", hpr[k])
+            end
+            println(io, "SCALARS GroupMarker int 1")
+            println(io, "LOOKUP_TABLE default")
+            for k in 1:np
+                println(io, hm[k])
+            end
+            println(io, "VECTORS Velocity float")
+            for k in 1:np
+                @printf(io, "%.5f %.5f 0.0\n", hv[k][1], hv[k][2])
+            end
+        end
+    end
+    write_vtk_frame(0, d_pos, d_vel, d_p, d_marker)
     t0_wall = time()
 
     for step in 1:nsteps
@@ -341,6 +379,11 @@ function run_isph()
                 @printf("t=%5.2f s | step=%4d/%d | PCG=%3d (%.1e) | Cd=%.3f (p=%.3f, v=%.3f) | %.1fs\n",
                         t_next, step, nsteps, iters, rel_res, cdp + cdv, cdp, cdv, time() - t0_wall)
             end
+        end
+
+        if step % save_every == 0 || step == nsteps
+            frame_idx += 1
+            write_vtk_frame(frame_idx, d_pos, d_vel, d_p, d_marker)
         end
 
         if !saved_t4 && t_next >= 4.0

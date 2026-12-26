@@ -486,11 +486,11 @@ end
         dx6 = 0.05; rho6 = 1000.0; c6 = 40.0
         consts6 = SimulationConstants{Float64}(2; dx = dx6, ρ₀ = rho6, g = 0.0, c₀ = c6, δᵩ = 0.1, CFL = 0.2)
         kern6 = SPHKernelInstance{2, Float64}(WendlandC2(); h = 1.5 * dx6)
-        # Asymmetric fluid patch on x > 0 (y in [0, 4*dx]) beside a vertical moving wall at x < 0
-        # so an interior wall particle near y = 3.5*dx has asymmetric y neighbors (y_b - y_j != 0)
-        # and outward normal n_hat along +x.
-        w6 = [SVector((i + 0.5) * dx6, (j + 0.5) * dx6) for j in 0:5, i in -3:-1]
-        f6 = [SVector((i + 0.5) * dx6, (j + 0.5) * dx6) for j in 0:3, i in 0:5]
+        # Asymmetric fluid patch on x > 0 (y in [0, 7*dx]) beside a vertical moving wall at x < 0
+        # so interior wall particles at j = 3 have symmetric y neighbors (n_hat == (1, 0), V₀*wsum ≈ 0.25)
+        # while particles near the top/bottom have asymmetric y neighbors.
+        w6 = [SVector((i + 0.5) * dx6, (j + 0.5) * dx6) for j in 0:8, i in -3:-1]
+        f6 = [SVector((i + 0.5) * dx6, (j + 0.5) * dx6) for j in 0:6, i in 0:5]
         geom6 = [
             SPHGeometry{2, Float64}(vec(w6); Density = rho6, GroupMarker = 1, Type = Moving),
             SPHGeometry{2, Float64}(vec(f6); Density = rho6, GroupMarker = 2, Type = Fluid),
@@ -736,4 +736,86 @@ end
         first_row = [i for i in eachindex(types) if types[i] == Fluid && positions[i][D] < dx && inside(positions[i])]
         @test all(n -> isapprox(n, up; atol = 1e-12), Array(sup.boundary_data.fluid_wall_normals)[first_row])
     end
+end
+
+@testset "SalihBC free-surface floating pressure & momentum conservation" begin
+    cell_list = SPHExampleGPU.SPHCellList
+    kernels = SPHExampleGPU.GPUKernels
+    dx = 0.02
+    h = 1.5 * dx
+    rho0 = 1000.0
+    c0 = 25.0
+    g = 9.81
+    consts = SimulationConstants{Float64}(2; dx, ρ₀ = rho0, c₀ = c0, g, δᵩ = 0.0, CFL = 0.2)
+    kern = SPHKernelInstance{2, Float64}(WendlandC2(); h)
+
+    # Half-submerged floating box in free-surface hydrostatic water (waterline at y = 0).
+    # Above-waterline hull particles (y > 0) must not get sub-atmospheric suction (P_wall >= 0),
+    # and fluid-floating interaction must obey Newton's 3rd law even when fluid has P < 0.
+    box = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for j in -3:3, i in -2:2]
+    fluid = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for j in -8:-1, i in -7:6 if !(j >= -3 && -2 <= i <= 2)]
+    hydro_f = hydrostatic_density(fluid, consts; water_level = 0.0)
+    # Perturb fluid slightly below rho0 near the hull to trigger negative fluid pressure (heave-up suction)
+    neg_fluid_rho = [p[2] > -2 * dx ? rho0 * 0.9995 : r for (p, r) in zip(fluid, hydro_f)]
+    geom = [
+        SPHGeometry{2, Float64}(vec(box); Density = rho0, GroupMarker = 1, Type = Floating),
+        SPHGeometry{2, Float64}(fluid; Density = neg_fluid_rho, GroupMarker = 2, Type = Fluid),
+    ]
+    meta = SimulationMetaData{2, Float64, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+        SimulationName = "SalihBC_FloatFS", SaveLocation = mktempdir(),
+        VisualizeInParaview = false, OpenLogFile = false, GPUCacheInteractionFields = true)
+    parts = AllocateDataStructures(geom, meta)
+    step = SPHExampleGPU.GPUStepState.StepState{Float64}()
+
+    for partitioned in (false, true)
+        gpu = cell_list.upload_particles(parts, meta)
+        cl = cell_list.CellListWorkspace{2, Float64}(length(parts); partitioned)
+        sup = cell_list.GPUSupportArrays{2, Float64}(gpu, meta; kernel = kern)
+        cell_list.rebuild_cell_list!(gpu, cl, kern.H⁻¹; boundary_mode = SalihBC(), support = sup, kernel = kern)
+        grid = cell_list.kernel_grid(cl)
+        kernels.launch_salih_bc!(gpu.Density, gpu.Position, gpu.Velocity, gpu.GhostIndex, gpu.Type, cl.CellStart,
+            grid, step, kern, consts, sup.boundary_data; inverse_density = sup.InvDensity, pressure = sup.Pressure)
+        fill!(gpu.Acceleration, zero(SVector{2, Float64}))
+        fill!(sup.dρdtI, 0.0)
+        kernels.launch_interactions!(
+            sup.dρdtI, gpu.Acceleration, gpu.Kernel, gpu.KernelGradient, sup.∇Cᵢ, sup.∇◌rᵢ,
+            gpu.Position, gpu.Density, gpu.Velocity, gpu.Type, cl.CellStart, gpu.CellID, grid, step,
+            ZeroDensityDiffusion(), Laminar(ν₀ = 1e-6), kern, consts, Val(false), Val(false);
+            boundary_data = sup.boundary_data, boundary_forces = Val(true), has_floating = Val(true),
+            wall_cell_start = partitioned ? cell_list.wall_cell_start(cl) : nothing,
+            wall_row_mask = partitioned ? cell_list.wall_row_mask(cl) : nothing,
+            n_fluid_dev = partitioned ? cl.n_fluid_dev : nothing,
+            n_fluid = partitioned ? cl.n_fluid : nothing)
+        CUDA.synchronize()
+        pos_h = Array(gpu.Position); typ_h = Array(gpu.Type); prs_h = Array(sup.Pressure); acc_h = Array(gpu.Acceleration)
+        dry_hull_p = [prs_h[i] for i in eachindex(typ_h) if typ_h[i] == Floating && pos_h[i][2] > 0.0]
+        @test !isempty(dry_hull_p) && all(>=(0.0), dry_hull_p)
+        # Exact fluid + floating linear momentum conservation (no one-sided anti-stick imbalance)
+        @test norm(sum(acc_h)) < 1e-10
+    end
+
+    # Grazing neighbor at d = H - 1e-6 has V₀ * wsum <= 1e-5 and must stay inactive;
+    # submerged g = 0 negative-pressure wake must still preserve P_wall < 0.
+    consts_ng = SimulationConstants{Float64}(2; dx, ρ₀ = rho0, c₀ = c0, g = 0.0, δᵩ = 0.0, CFL = 0.2)
+    w_pts = [SVector(0.0, 0.0), SVector(0.0, 10 * dx)]
+    f_pts = [SVector(kern.H - 1e-6, 0.0), SVector(dx, 10 * dx)]
+    geom_g = [
+        SPHGeometry{2, Float64}(w_pts; Density = rho0, GroupMarker = 1, Type = Fixed),
+        SPHGeometry{2, Float64}(f_pts; Density = fill(rho0 * 0.998, 2), GroupMarker = 2, Type = Fluid),
+    ]
+    parts_g = AllocateDataStructures(geom_g, meta)
+    gpu_g = cell_list.upload_particles(parts_g, meta)
+    cl_g = cell_list.CellListWorkspace{2, Float64}(length(parts_g))
+    sup_g = cell_list.GPUSupportArrays{2, Float64}(gpu_g, meta; kernel = kern)
+    cell_list.rebuild_cell_list!(gpu_g, cl_g, kern.H⁻¹; boundary_mode = SalihBC(), support = sup_g, kernel = kern)
+    kernels.launch_salih_bc!(gpu_g.Density, gpu_g.Position, gpu_g.Velocity, gpu_g.GhostIndex, gpu_g.Type, cl_g.CellStart,
+        cell_list.kernel_grid(cl_g), step, kern, consts_ng, sup_g.boundary_data;
+        inverse_density = sup_g.InvDensity, pressure = sup_g.Pressure)
+    CUDA.synchronize()
+    pos_g = Array(gpu_g.Position); gidx_g = Array(gpu_g.GhostIndex)
+    act_g = Array(sup_g.boundary_data.active); prs_g = Array(sup_g.Pressure)
+    grazing_slot = only([s for s in eachindex(gidx_g) if abs(pos_g[gidx_g[s]][2]) < 1e-9])
+    submerged_slot = only([s for s in eachindex(gidx_g) if abs(pos_g[gidx_g[s]][2] - 10 * dx) < 1e-9])
+    @test !act_g[grazing_slot]
+    @test act_g[submerged_slot] && prs_g[gidx_g[submerged_slot]] < -100.0
 end

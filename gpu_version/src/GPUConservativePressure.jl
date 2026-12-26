@@ -4724,11 +4724,11 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                     while j <= jhi
                         if j != w && (Partitioned || Int32(ParticleType[j]) == Int32(Fluid))
                             act_j = active[j] != UInt8(0)
-                            if act_j || UseReg
+                            if act_j || UseReg || p_bulk !== nothing
                                 # Exact opposite of fluid j's fluid-wall term: x_jw = x_j - x_w
                                 xjw = SVector{D, T}(Position[j] - xqw)
                             r2 = dot(xjw, xjw)
-                            if r2 > zero(T) && ((act_j && r2 <= H²) || (UseReg && r2 < r0_sq))
+                            if r2 > zero(T) && (((act_j || p_bulk !== nothing) && r2 <= H²) || (UseReg && r2 < r0_sq))
                                 inv_d = _cp_inv_d(r2, Val(FastMath))
                                 d = r2 * inv_d
                                 df_over_d = zero(T)
@@ -4738,9 +4738,6 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                     VwVj = (m₀ * _cp_inv_rho(InvDensity, Density, w, T)) * (mj * _cp_inv_rho(InvDensity, Density, j, T))
                                     cij = _cp_gl_c(SimKernel, q, xjw, d, inv_d, VwVj, Val(EdgeWeight))
                                     df_over_d = cij * dot(lam[j], xjw)
-                                    if p_bulk !== nothing
-                                        df_w += (T(2) * p_bulk[j] * VwVj) * _cp_kernel_gradient(SimKernel, q, xjw, d)
-                                    end
                                     if isfinite(beta)
                                         pj = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
                                         cij_lim = EdgeWeight === :kernel ? cij : _cp_radial_c(SimKernel, q, xjw, d, inv_d, VwVj)
@@ -4762,6 +4759,11 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                         df_w -= alpha_v * (f_stress - mor_fac * dv_mor)
                                     end
                                 end
+                                if p_bulk !== nothing && r2 <= H²
+                                    mj_b = _cp_mass(pmass, j, m₀)
+                                    VwVj_b = (m₀ * _cp_inv_rho(InvDensity, Density, w, T)) * (mj_b * _cp_inv_rho(InvDensity, Density, j, T))
+                                    df_w += (T(2) * p_bulk[j] * VwVj_b) * _cp_kernel_gradient(SimKernel, d * h⁻¹, xjw, d)
+                                end
                                 if UseReg && r2 < r0_sq
                                     vj = Velocity !== nothing ? Velocity[j] : nothing
                                     df_over_d += _cp_reg_force_over_d(xjw, d, inv_d, vj, vw, r0_inv, k_el, k_damp)
@@ -4769,7 +4771,7 @@ function _cp_solver_floating_reaction_kernel!(Acceleration, lam, tau, active,
                                 df_w -= df_over_d * xjw
                             end
                             end
-                    end
+                        end
                     j += Int32(1)
                 end
             end

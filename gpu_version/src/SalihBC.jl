@@ -268,7 +268,7 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
     valid = owner <= nghost
     K == 1 && !valid && return nothing
     grid = load_grid(gridarg)
-    (; ρ₀, c₀, g, dx, Cb, BackgroundPressure) = SimConstants
+    (; ρ₀, c₀, g, dx, m₀, Cb, BackgroundPressure) = SimConstants
     inv_ρ₀ = inv(ρ₀)
     wsum = zero(T)
     pnum = zero(T)
@@ -310,7 +310,9 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
             zero(wall_velocity)
         end
 
-        active = isfinite(wsum) && wsum > zero(T)
+        # Require a non-negligible fluid volume fraction V₀ * wsum so grazing splash
+        # particles at d ≈ H cannot extrapolate across a full H lever arm.
+        active = isfinite(wsum) && (m₀ * inv_ρ₀) * wsum > T(1e-5)
         state_slot = data.slots === nothing ? i : owner
         data.active[state_slot] = active
 
@@ -342,6 +344,13 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
             # full gravity g acts on the fluid in all directions (exact hydrostatics).
             g_eff = SVector{D, T}(gravity - dot(acceleration, n_hat) * n_hat)
             p_raw = (pnum + dot(g_eff, mnum)) * inv_w
+            # Above a free surface (fluid below the wall particle so g · (x_b - x_j) < 0),
+            # extrapolating liquid hydrostatics into air yields unphysical sub-atmospheric
+            # suction on dry hull/wall particles. Clamp to atmospheric gauge pressure (0)
+            # without disturbing closed/submerged negative wakes (g = 0 or g · mnum >= 0).
+            if dot(gravity, mnum) < zero(T) && p_raw < zero(T)
+                p_raw = zero(T)
+            end
             ρ_wall, p_wall = inverse_equation_of_state_gamma7_clamped(p_raw, c₀, ρ₀)
         end
 

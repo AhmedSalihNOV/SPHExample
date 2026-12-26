@@ -1372,7 +1372,7 @@ function interaction_kernel!(dρdtI, Acceleration, Kernel, KernelGradient, ∇C�
                                 g_as = defer_grad ? ((vol_j_as * radial_factor) * xᵢⱼ) : (vol_j_as * ∇ᵢWᵢⱼ)
                                 ap_as = (-(pressure_sum * ρᵢ⁻¹)) * g_as
                                 a_tot_p_as += ap_as
-                                if is_wall(ParticleType[j])
+                                if is_wall(ParticleType[j]) && ParticleType[j] != Floating
                                     g_wl_as += g_as
                                     a_wl_p_as += ap_as
                                 else
@@ -2246,7 +2246,7 @@ end
                 dρdt += ρ_ale * volume_j * dot(cp_dvi, g_ale)
             end
         end
-        if use_salih_as && typeᵢ == Fluid
+        if use_salih_as && typeᵢ == Fluid && typeⱼ != Floating
             vol_w = volume_j
             g_w = defer_grad ? ((vol_w * radial_factor) * xᵢⱼ) : (vol_w * ∇ᵢWᵢⱼ)
             g_wl_as += g_w

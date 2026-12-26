@@ -52,6 +52,8 @@ julia --project=gpu_version "gpu_version/validation cases/spheric_test_06/Moving
 - `SPH_CP_REG_DAMP`: radial dashpot damping on the short-range pair regularizer (default `0.25` with `NoShifting`).
 - `SPH_CP_ITERS` / `SPH_CP_PPE_EVERY`: CP Block-PCG iterations (default `2`) and Helmholtz PPE cadence `M` (default `4`).
 - `SPH_C0`: sound-speed override in m/s. Set it to `40` to reproduce the Re = 100 SalihBC formulation comparisons.
+- `SPH_TIME_STEPPING`: WCSPH time-stepping scheme when `SPH_ISPH=false`: `symplectic` (default) or `single_neighbor` (`SingleNeighborTimeStepping`). On an RTX A1000 Laptop GPU (`Re = 100`, `dx = 0.025`, `c₀ = 40`), `single_neighbor` cuts warmed step time from `1.60 ms/step` to `1.22 ms/step` (`1.31×` faster) with unchanged step count (`38,076` vs `38,071` over 7 s) and matching wall-resolved drag RMSE (`0.074` vs `0.075` viscous; `0.111` vs `0.116` pressure).
+- `SPH_CFL`: acoustic CFL factor (default `0.2`). Keeping `c₀ = 40` and raising `SPH_CFL=0.4` with `SPH_TIME_STEPPING=single_neighbor` halves the step count (`19,035` steps, `23.86 s` projected warmed 7 s vs `60.86 s`, **`2.55×` faster**) while preserving wall-resolved drag accuracy across `Re = 50, 100, 150` (acoustic instability appears by `SPH_CFL=0.6`). Lowering `SPH_C0` instead (`c₀ = 30` or `25`) degrades pressure drag RMSE (`0.125` / `0.274` vs `0.111`) and becomes unstable at `c₀ = 20`.
 - `open_paraview`: opens the combined particle + pressure/viscous drag comparison state (`ForceComparison_ReXXX.py` via `paraview_force_plot.py`) against the official and the wall-resolved finite-difference curves. Set to `false` for headless runs.
 
 ## Viscous drag

@@ -75,6 +75,13 @@ let
     cp_ppe_screen = parse(Float64, get(ENV, "SPH_CP_PPE_SCREEN", string(default_ppe_screen)))
     c0_override = strip(get(ENV, "SPH_C0", ""))
     c0_val = isempty(c0_override) ? (use_isph ? 10.0 : 40.0) : parse(Float64, c0_override)
+    cfl_override = strip(get(ENV, "SPH_CFL", ""))
+    cfl_val = isempty(cfl_override) ? 0.2 : parse(Float64, cfl_override)
+    wcsph_time_stepping = let raw = lowercase(strip(get(ENV, "SPH_TIME_STEPPING", "symplectic")))
+        raw == "symplectic" ? SymplecticTimeStepping() :
+        raw == "single_neighbor" ? SingleNeighborTimeStepping() :
+        throw(ArgumentError("Unsupported SPH_TIME_STEPPING=$(raw); use \"symplectic\" or \"single_neighbor\""))
+    end
     use_divclean = !use_isph && get(ENV, "SPH_DIVCLEAN", "0") in ("1", "true")
     bg_pressure = parse(Float64, get(ENV, "SPH_BG_PRESSURE", "0.0"))
     use_tic = let raw = lowercase(strip(get(ENV, "SPH_TIC", "")))
@@ -110,7 +117,7 @@ let
         g = 0.0,
         c₀ = c0_val,
         δᵩ = 0.1,
-        CFL = 0.2,
+        CFL = cfl_val,
         BackgroundPressure = bg_pressure,
     )
 
@@ -195,8 +202,10 @@ let
     ppe_tag = cp_ppe > 0.0 ? "_ppe" : ""
     visc_tag = cp_visc > 0.0 ? "_cvisc" : ""
     c0_tag = isempty(c0_override) ? "" : "_c$(round(Int, c0_val))"
+    ts_tag = (!use_isph && wcsph_time_stepping isa SingleNeighborTimeStepping) ? "_sn" : ""
+    cfl_tag = isempty(cfl_override) ? "" : "_cfl$(replace(cfl_override, '.' => 'p'))"
     default_run_name = use_isph ? "Re$(reynolds)_dx$(dx)_isph" :
-        "Re$(reynolds)_dx$(dx)" * (use_cp ? cp_tag * shift_tag * bc_tag * ppe_tag * visc_tag * c0_tag : "_wcsph" * bc_tag * c0_tag)
+        "Re$(reynolds)_dx$(dx)" * (use_cp ? cp_tag * shift_tag * bc_tag * ppe_tag * visc_tag * c0_tag * ts_tag * cfl_tag : "_wcsph" * bc_tag * c0_tag * ts_tag * cfl_tag)
     save_location = let custom = strip(get(ENV, "SPH_OUTPUT_DIR", ""))
         isempty(custom) ? joinpath(@__DIR__, "runs", default_run_name) : abspath(custom)
     end
@@ -229,7 +238,7 @@ let
     )
 
     SimViscosity = Laminar(ν₀ = 1.0 / reynolds)
-    SimDensityDiffusion = AntuonoDensityDiffusion()
+    SimDensityDiffusion = AntuonoDensityDiffusion(; frozen = use_cp)
 
     mkpath(SimMetaData.SaveLocation)
     CleanUpSimulationFolder(SimMetaData.SaveLocation)
@@ -249,7 +258,7 @@ let
         preconditioner = isph_preconditioner,
         pressure_warm_start = warm_start,
         isph_projection...,
-    ) : SymplecticTimeStepping()
+    ) : wcsph_time_stepping
 
     try
         RunSimulation(

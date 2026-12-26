@@ -464,4 +464,66 @@ if CUDA.functional()
             @test accs[1] ≈ accs[2] rtol = (T === Float32 ? T(1e-4) : T(1e-10)) atol = (T === Float32 ? T(1e-3) : T(1e-9))
         end
     end
+
+    @testset "SingleNeighbor ClonedPressureBoundary skips pre-predictor correction cleanly" begin
+        dx = 0.05
+        constants = SimulationConstants{Float32}(2; dx, c₀ = 20.0, ρ₀ = 1000.0, g = 9.81)
+        kernel = SPHKernelInstance{2, Float32}(WendlandC2(); dx = Float32(dx))
+        wall_pts = SVector{2, Float64}[]
+        ghost_pts = SVector{2, Float64}[]
+        ghost_nrm = SVector{2, Float32}[]
+        for j in -3:-1, i in -3:8
+            p = SVector((i + 0.5) * dx, (j + 0.5) * dx)
+            push!(wall_pts, p)
+            off = SVector(0.0, -2.0 * p[2])
+            push!(ghost_pts, p + off)
+            push!(ghost_nrm, SVector{2, Float32}(off))
+        end
+        fluid_pts = [SVector((i + 0.5) * dx, (j + 0.5) * dx) for j in 0:4, i in 0:5][:]
+
+        for BMode in (UpdatedMDBC, SalihBC)
+            wall_geom = BMode === SalihBC ?
+                SPHGeometry{2, Float32}(wall_pts; Density = constants.ρ₀, GroupMarker = 1, Type = Fixed) :
+                SPHGeometry{2, Float32}(Particles = particle_struct_array(wall_pts, constants.ρ₀;
+                    GhostPoints = ghost_pts, GhostNormals = ghost_nrm), GroupMarker = 1, Type = Fixed)
+            geom = [wall_geom, SPHGeometry{2, Float32}(fluid_pts; Density = constants.ρ₀, GroupMarker = 2, Type = Fluid)]
+            results = map((false, true)) do fuse_corr
+                dir = mktempdir()
+                meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, BMode, NoLog}(
+                    SimulationName = "SingleNeighborSkip04a_$(nameof(BMode))_$(fuse_corr)",
+                    SaveLocation = dir,
+                    SimulationTime = 0.004,
+                    OutputTimes = 0.004,
+                    OutputVariables = ["Density", "Velocity"],
+                    GPUCacheInteractionFields = true,
+                    GPUFuseCorrector = fuse_corr,
+                    VisualizeInParaview = false,
+                    OpenLogFile = false,
+                )
+                logger = SimulationLogger(dir)
+                particles = AllocateDataStructures(geom, meta)
+                try
+                    RunSimulation(
+                        SimGeometry = geom,
+                        SimMetaData = meta,
+                        SimConstants = constants,
+                        SimLogger = logger,
+                        SimParticles = particles,
+                        SimKernel = kernel,
+                        SimViscosity = Laminar(ν₀ = 0.01),
+                        SimDensityDiffusion = LinearDensityDiffusion(),
+                        SimTimeStepping = SingleNeighborTimeStepping(),
+                    )
+                finally
+                    isopen(logger.LoggerIo) && close(logger.LoggerIo)
+                end
+                ord = sortperm(particles.ID)
+                return (Position = particles.Position[ord], Velocity = particles.Velocity[ord], Density = particles.Density[ord])
+            end
+            @test all(isfinite, results[1].Density)
+            @test isapprox(results[1].Density, results[2].Density; rtol = 1f-5)
+            @test maximum(norm.(results[1].Position .- results[2].Position)) < 1e-6
+            @test maximum(norm.(results[1].Velocity .- results[2].Velocity)) < 1f-4
+        end
+    end
 end

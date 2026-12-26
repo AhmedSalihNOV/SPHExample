@@ -3269,7 +3269,13 @@ function enqueue_step!(@nospecialize(ctx), timed::Bool; finish_current::Bool = t
         # CPU "02 Apply MDBC before Half TimeStep": the boundary densities the
         # predictor and the final density update start from are corrected
         # every step, the carried derivative is kept.
-        if UseMDBC
+        # ClonedPressureBoundary modes overwrite wall densities at the half-step
+        # (07 Updated mDBC corrector) and copy them directly into the final step,
+        # so the pre-predictor pass is redundant unless an observer or open
+        # boundary inspects pre-corrector wall densities.
+        if UseMDBC && (!(get(ctx, :boundary_mode, SimpleMDBC()) isa ClonedPressureBoundary) ||
+                get(ctx, :density_observer, nothing) !== nothing ||
+                get(ctx, :open_boundary, nothing) !== nothing)
             @phase HourGlass "04a NeighborLoopMDBC before Half TimeStep" timed enqueue_boundary_correction!(ctx, state, false; prepared = true)
         end
     else

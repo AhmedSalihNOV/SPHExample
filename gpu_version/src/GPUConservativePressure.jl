@@ -550,6 +550,7 @@ mutable struct ConservativePressureWorkspace{D, T, S, L}
     vel_grad::CuVector{SMatrix{D, D, T, L}}
     # Optional Transport-Velocity / Variable-Mass Conservative ALE buffers
     shift_vel::CuVector{SVector{D, T}}
+    lam_shift::CuVector{SVector{4, Float32}}
     pmass::CuVector{T}
     pmass_half::CuVector{T}
     dm_dt::CuVector{T}
@@ -603,6 +604,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
     n_tv = conservative_viscosity ? Int(n_tau) : 0
     n_vg = velocity_filter ? n_i : 0
     n_sv = advect_shift ? n_i : 0
+    n_ls = (D == 2 && T === Float32 && advect_shift) ? n_i : 0
     n_pm = variable_mass ? n_i : 0
 
     r_buf = if r_scratch !== nothing && n_i > 0 && sizeof(r_scratch) >= n_i * sizeof(SVector{D, T})
@@ -667,6 +669,7 @@ function ConservativePressureWorkspace{D, T}(n::Integer;
         CUDA.zeros(SMatrix{D, D, T, L}, n_tv),
         CUDA.zeros(SMatrix{D, D, T, L}, n_vg),
         CUDA.zeros(SVector{D, T}, n_sv),
+        CUDA.zeros(SVector{4, Float32}, n_ls),
         CUDA.zeros(T, n_pm),
         CUDA.zeros(T, n_pm),
         dm_dt_vec,
@@ -1217,6 +1220,21 @@ function _cp_reorder_mat_scatter_kernel!(dst, c1, c2, c3, n::Int32)
 end
 
 reorder_conservative_pressure!(::Nothing, perm, grid_host = nothing, n_active = nothing) = nothing
+function _cp_pack_lam_shift_kernel!(lam_shift, lam, shift_vel, active, n::Int32)
+    i = thread_index()
+    i > n && return nothing
+    @inbounds begin
+        if active[i] != UInt8(0)
+            li = lam[i]
+            sv = shift_vel[i]
+            lam_shift[i] = SVector{4, Float32}(Float32(li[1]), Float32(li[2]), Float32(sv[1]), Float32(sv[2]))
+        else
+            lam_shift[i] = zero(SVector{4, Float32})
+        end
+    end
+    return nothing
+end
+
 function reorder_conservative_pressure!(st::ConservativePressureState{D, T}, perm, grid_host = nothing,
                                         n_active = nothing) where {D, T}
     ws = st.ws
@@ -1265,6 +1283,9 @@ function reorder_conservative_pressure!(st::ConservativePressureState{D, T}, per
     if !isempty(ws.shift_vel)
         @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_reorder_lambda_kernel!(ws.Ap, ws.shift_vel, perm, n)
         copyto!(ws.shift_vel, 1, ws.Ap, 1, n_re)
+    end
+    if !isempty(ws.lam_shift)
+        @cuda threads=_CP_VEC_THREADS blocks=blocks _cp_pack_lam_shift_kernel!(ws.lam_shift, ws.lambda, ws.shift_vel, ws.active, n)
     end
     if !isempty(ws.vel_grad)
         dmat_f = reinterpret(T, ws.dmat)
@@ -2600,6 +2621,10 @@ function prepare_conservative_pressure!(state::ConservativePressureState{D, T}, 
             m₀, c₀, ρ₀, ρ₀⁻¹, T(SimConstants.dx), alpha_tv,
             n_active, nothing, periodicity, part_val, spherical_row_clip, Val(true), consistent_wall, Val(use_vmas),
             Velocity, cfg.shifting_flow_coeff)
+        if !isempty(ws.lam_shift)
+            vec_blocks = cld(Int(n_active), _CP_VEC_THREADS)
+            @cuda threads=_CP_VEC_THREADS blocks=vec_blocks _cp_pack_lam_shift_kernel!(ws.lam_shift, ws.lambda, ws.shift_vel, ws.active, n_active)
+        end
     end
     ws.fused_ready = true
     return nothing
@@ -2614,30 +2639,34 @@ end
 # and exact Newton's 3rd law F_ij = -F_ji) and writes active_out / fs_skin_out / p_bulk_out
 # committed after apply_delta via _cp_commit_fused_state_kernel! (pointer-invariant for graphs).
 @inline function _cp_load_state(vel_rho, ::Nothing, Density, InvDensity, Pressure, j::Int32,
-                                c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, ::Bool) where {T}
+                                c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, ::Bool, ::Val{NeedRho} = Val(false)) where {T, NeedRho}
     @inbounds begin
+        ρ = NeedRho ? Density[j] : zero(T)
         inv_ρ = _cp_inv_rho(InvDensity, Density, j, T)
         p = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
-        return nothing, inv_ρ, p
+        return nothing, inv_ρ, p, ρ
     end
 end
 @inline function _cp_load_state(vel_rho, Velocity, Density, InvDensity, Pressure, j::Int32,
-                                c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, need_vel::Bool) where {T}
+                                c₀::T, ρ₀::T, ρ₀⁻¹::T, p_bg::T, need_vel::Bool, ::Val{NeedRho} = Val(false)) where {T, NeedRho}
     @inbounds if vel_rho isa AbstractVector{VelRhoP{2, Float32}}
         vr = load_vel_rho(vel_rho, j)
-        inv_ρ = InvDensity === nothing ? inv(T(vr.rho)) : InvDensity[j]
-        p = Pressure === nothing ? T(vr.p) : Pressure[j]
-        return vr.vel, inv_ρ, p
+        ρ = T(vr.rho)
+        inv_ρ = inv(ρ)
+        p = T(vr.p)
+        return vr.vel, inv_ρ, p, ρ
     elseif vel_rho !== nothing
         vr = load_vel_rho(vel_rho, j)
-        inv_ρ = InvDensity === nothing ? inv(T(vr.rho)) : InvDensity[j]
-        p = Pressure === nothing ? EquationOfStateGamma7(T(vr.rho), c₀, ρ₀, ρ₀⁻¹, p_bg) : Pressure[j]
-        return vr.vel, inv_ρ, p
+        ρ = T(vr.rho)
+        inv_ρ = InvDensity === nothing ? inv(ρ) : InvDensity[j]
+        p = Pressure === nothing ? EquationOfStateGamma7(ρ, c₀, ρ₀, ρ₀⁻¹, p_bg) : Pressure[j]
+        return vr.vel, inv_ρ, p, ρ
     else
         v = need_vel ? Velocity[j] : zero(eltype(Velocity))
+        ρ = NeedRho ? Density[j] : zero(T)
         inv_ρ = _cp_inv_rho(InvDensity, Density, j, T)
         p = _cp_pressure(Pressure, Density, j, c₀, ρ₀, ρ₀⁻¹, p_bg)
-        return v, inv_ρ, p
+        return v, inv_ρ, p, ρ
     end
 end
 
@@ -2894,11 +2923,12 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                 else
                     Vi_m0 = Vi * m₀
                     V0 = m₀ * ρ₀⁻¹
-                    vi_s, _, pi = _cp_load_state(vel_rho, Velocity, Density, InvDensity, Pressure, i, c₀, ρ₀, ρ₀⁻¹, p_bg, need_vel || (ShiftMode === :zero_work && Velocity !== nothing))
+                    vi_s, _, pi, ρi = _cp_load_state(vel_rho, Velocity, Density, InvDensity, Pressure, i, c₀, ρ₀, ρ₀⁻¹, p_bg, need_vel || (ShiftMode === :zero_work && Velocity !== nothing), Val(density_gradient_out !== nothing))
                     vi = vi_s
                     p_bi = UseBulk ? p_bulk_in[i] : zero(T)
                     fsph = zero(SVector{D, T})
                     gp_diff = zero(SVector{D, T})
+                    grho_diff = density_gradient_out !== nothing ? zero(SVector{D, T}) : nothing
                     grad_C = zero(SVector{D, T})
                     v_diff_sum = zero(SVector{D, T})
                     u_rel_num = zero(T)
@@ -2963,7 +2993,7 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                             inv_d = _cp_inv_d(r2, Val(FastMath))
                                             d = r2 * inv_d
                                             q = d * h⁻¹
-                                            vj_s, inv_ρj, pj = _cp_load_state(vel_rho, Velocity, Density, InvDensity, Pressure, j, c₀, ρ₀, ρ₀⁻¹, p_bg, need_vel)
+                                            vj_s, inv_ρj, pj, ρj = _cp_load_state(vel_rho, Velocity, Density, InvDensity, Pressure, j, c₀, ρ₀, ρ₀⁻¹, p_bg, need_vel, Val(density_gradient_out !== nothing))
                                             mj = is_fluid_j ? _cp_mass(pmass, j, m₀) : m₀
                                             Vj = mj * inv_ρj
                                             need_w = need_w_all || !is_fluid_j
@@ -2982,6 +3012,9 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                                             p_sph_j = is_fluid_j ? (pi + pj) : _cp_wall_pressure_sum(boundary_data, pi, pj)
                                             fsph -= p_sph_j * ((Vi * Vj) * g)
                                             gp_diff += (Vj * (pj - pi)) * g
+                                            if density_gradient_out !== nothing
+                                                grho_diff += (Vj * (ρj - ρi)) * g
+                                            end
                                             if need_grad_c
                                                 if use_adv_rep
                                                     wr_j = wj * inv_W_dx
@@ -3081,10 +3114,8 @@ function _cp_fused_rhs_diag_kernel!(lam_io, r_out, p_out, dmat_out,
                     end
 
                     if density_gradient_out !== nothing
-                        # Only fluid pairs are summed so far (Partitioned): ∇ρ = ∇p / c² with c² = c₀² (ρ/ρ₀)⁶.
-                        s_c = inv(ρ₀ * _cp_inv_rho(InvDensity, Density, i, T))
-                        s_c2 = s_c * s_c
-                        density_gradient_out[i] = _sym_solve_renorm(Bi, gp_diff) * inv((c₀ * c₀) * (s_c2 * s_c2 * s_c2))
+                        # Only fluid pairs are summed so far (Partitioned): exact renormalized ∇ρ.
+                        density_gradient_out[i] = _sym_solve_renorm(Bi, grho_diff)
                     end
 
                     # Pass 2 (Partitioned WallStart): skipped in 1 instruction when WallRowMask[c] == 0.
@@ -3700,29 +3731,43 @@ function _cp_update_kernel!(lam, r, p, Ap_z, dmat,
                             ::Val{T}, ::Val{SolveMu}, ::Val{UseTol},
                             ::Val{IsLast} = Val(false),
                             Density = nothing, pmass = nothing,
-                            ::Val{ScaledP} = Val(false)) where {T, SolveMu, UseTol, IsLast, ScaledP}
+                            ::Val{ScaledP} = Val(false),
+                            lam_shift = nothing, shift_vel = nothing) where {T, SolveMu, UseTol, IsLast, ScaledP}
     _cp_step_active(step) || return nothing
-    _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol)) && return nothing
+    if !(IsLast && lam_shift !== nothing)
+        _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol)) && return nothing
+    end
     i = thread_index()
     if IsLast
         if i <= n_active
             @inbounds if active[i] != UInt8(0)
-                rz_cur = scalars[Int32(1) + cur]
-                pAp_cur = scalars[Int32(4) + cur]
-                lam_conv = UseTol && (rz_cur <= tol_sq * scalars[Int32(13)])
-                alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30 && !lam_conv) ? T(rz_cur / pAp_cur) : zero(T)
-                pi_vec = ScaledP ? ((pmass === nothing ? Density[i] : (Density[i] / pmass[i])) * p[i]) : p[i]
-                lam[i] = lam[i] + alpha * pi_vec
-                if SolveMu
-                    d_sc = d_mu[i]
-                    if d_sc > zero(T)
-                        rz_m = scalars[Int32(7) + cur]
-                        pAp_m = scalars[Int32(10) + cur]
-                        mu_conv = UseTol && (rz_m <= tol_sq * scalars[Int32(14)])
-                        alpha_m = (pAp_m > 1e-30 && rz_m > 1e-30 && !mu_conv) ? T(rz_m / pAp_m) : zero(T)
-                        mu[i] = mu[i] + alpha_m * p_mu[i]
+                conv = _cp_std_converged(scalars, cur, tol_sq, Val(SolveMu), Val(UseTol))
+                lam_new = lam[i]
+                if !conv
+                    rz_cur = scalars[Int32(1) + cur]
+                    pAp_cur = scalars[Int32(4) + cur]
+                    lam_conv = UseTol && (rz_cur <= tol_sq * scalars[Int32(13)])
+                    alpha = (pAp_cur > 1e-30 && rz_cur > 1e-30 && !lam_conv) ? T(rz_cur / pAp_cur) : zero(T)
+                    pi_vec = ScaledP ? ((pmass === nothing ? Density[i] : (Density[i] / pmass[i])) * p[i]) : p[i]
+                    lam_new = lam_new + alpha * pi_vec
+                    lam[i] = lam_new
+                    if SolveMu
+                        d_sc = d_mu[i]
+                        if d_sc > zero(T)
+                            rz_m = scalars[Int32(7) + cur]
+                            pAp_m = scalars[Int32(10) + cur]
+                            mu_conv = UseTol && (rz_m <= tol_sq * scalars[Int32(14)])
+                            alpha_m = (pAp_m > 1e-30 && rz_m > 1e-30 && !mu_conv) ? T(rz_m / pAp_m) : zero(T)
+                            mu[i] = mu[i] + alpha_m * p_mu[i]
+                        end
                     end
                 end
+                if lam_shift !== nothing
+                    sv = shift_vel[i]
+                    lam_shift[i] = SVector{4, Float32}(Float32(lam_new[1]), Float32(lam_new[2]), Float32(sv[1]), Float32(sv[2]))
+                end
+            elseif lam_shift !== nothing
+                lam_shift[i] = zero(SVector{4, Float32})
             end
         end
         return nothing
@@ -5767,10 +5812,12 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
                 ws.active, ws.scalars,
                 Position, nothing, Density, InvDensity, ParticleType, CellStart, CellID, grid, cell_overflow, SimKernel,
                 m₀, n_active, cur, nxt, tol_sq, solve_step, periodicity, part_val, Val(true), Val(false), spherical_row_clip, Val(true), use_tol, ew_val, eff_pmass, Val(true), Val(k < eff_iters))
+            pack_ls = (k == eff_iters) && use_advect_shift && !isempty(ws.lam_shift)
             @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_update_kernel!(
                 ws.lambda, ws.r, ws.p, ws.Ap, ws.dmat,
                 ws.mu, ws.r_mu, ws.p_mu, ws.Ap_mu, ws.d_mu,
-                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true))
+                ws.active, ws.scalars, n_active, cur, nxt, tol_sq, solve_step, Val(T), Val(false), use_tol, Val(k == eff_iters), Density, eff_pmass, Val(true),
+                pack_ls ? ws.lam_shift : nothing, pack_ls ? ws.shift_vel : nothing)
             if k < eff_iters
                 @cuda threads=_CP_VEC_THREADS blocks=vec_blocks fastmath=true _cp_p_update_kernel!(
                     ws.p, ws.Ap, ws.p_mu, ws.Ap_mu, ws.active,
@@ -5842,6 +5889,8 @@ function launch_conservative_pressure_pre_interaction!(state::ConservativePressu
     cp_apply = (;
         lam = ws.lambda,
         active = ws.active,
+        all_active = Val(cfg.free_surface_threshold == zero(T) && eff_fs_mask === nothing),
+        lam_shift = (use_fused && use_advect_shift && !isempty(ws.lam_shift)) ? ws.lam_shift : nothing,
         p_bulk = use_bulk ? ws.p_bulk : nothing,
         vel_grad = use_vfilt ? ws.vel_grad : nothing,
         beta = cfg.max_correction_ratio,

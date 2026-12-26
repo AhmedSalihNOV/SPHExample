@@ -1831,15 +1831,17 @@ end
     end
 
     if cp_apply !== nothing && xᵢⱼ² > zero(T)
-        act_j = @inbounds cp_apply.active[j] != UInt8(0)
+        act_j = cp_apply.all_active isa Val{true} ? true : (@inbounds cp_apply.active[j] != UInt8(0))
         do_cp = cp_act_i && act_j
+        has_ls = cp_apply.lam_shift !== nothing
+        ls_j = has_ls ? (@inbounds cp_apply.lam_shift[j]) : zero(SVector{4, Float32})
         if do_cp || (cp_apply.use_reg isa Val{true} && xᵢⱼ² < cp_apply.r0_sq)
             inv_d = FastMath ? CUDA.rsqrt(xᵢⱼ²) : inv(dᵢⱼ)
             df_over_d = zero(T)
             if do_cp
                 ViVj_m0 = (mass_eff * ρⱼ⁻¹) * ρᵢ⁻¹
                 rf_cp = radial_grad ? radial_factor : zero(T)
-                lj = @inbounds cp_apply.lam[j]
+                lj = has_ls ? SVector{2, T}(T(ls_j[1]), T(ls_j[2])) : (@inbounds cp_apply.lam[j])
                 if cp_apply.edge_weight isa Val{:kernel} && radial_grad
                     w_lim = ViVj_m0 * abs(rf_cp)
                     s_cp = inv_d * dot(cp_li - lj, xᵢⱼ)
@@ -1911,7 +1913,7 @@ end
             acc += df_over_d * xᵢⱼ
         end
         if !(cp_apply.use_ale isa Val{:none})
-            dvj = @inbounds cp_apply.shift_vel[j]
+            dvj = has_ls ? SVector{2, T}(T(ls_j[3]), T(ls_j[4])) : (@inbounds cp_apply.shift_vel[j])
             g_ale = radial_grad ? (radial_factor * xᵢⱼ) : ∇ᵢWᵢⱼ
             Vi_ale = cp_mi * ρᵢ⁻¹
             Vj_ale = volume_j
@@ -2585,9 +2587,15 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
                     inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
                         inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
                     ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
-                    cp_act_i = cp_apply !== nothing ? (cp_apply.active[source_i] != UInt8(0)) : false
-                    cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
-                    cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
+                    cp_act_i = cp_apply !== nothing ? (cp_apply.all_active isa Val{true} ? true : (cp_apply.active[source_i] != UInt8(0))) : false
+                    if cp_apply !== nothing && cp_apply.lam_shift !== nothing
+                        cp_ls_i = cp_apply.lam_shift[source_i]
+                        cp_li = cp_act_i ? SVector{2, T}(T(cp_ls_i[1]), T(cp_ls_i[2])) : zero(vᵢ)
+                        cp_dvi = SVector{2, T}(T(cp_ls_i[3]), T(cp_ls_i[4]))
+                    else
+                        cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
+                        cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
+                    end
                     cp_mi = (cp_apply !== nothing && cp_apply.pmass !== nothing) ? cp_apply.pmass[source_i] : m₀
                     psi_i = cleaning_psi(cleaning, source_i, Fluid, T)
                     own_lo = FluidCellStart[c] + Int32(1)
@@ -2631,9 +2639,15 @@ function partitioned_fluid_interaction_kernel!(dρdtI, Acceleration, Kernel, Ker
             inv_W_dx = (is_consistent_shifting(Val(FlagShift)) && shifting_repulsion(FlagShift) > 0.0) ?
                 inv(Wᵢⱼ(SimKernel, SimConstants.dx * SimKernel.h⁻¹)) : zero(T)
             ρᵢ⁻¹ = interaction_inverse_density(InvDensity, source_i, ρᵢ)
-            cp_act_i = cp_apply !== nothing ? (cp_apply.active[source_i] != UInt8(0)) : false
-            cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
-            cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
+            cp_act_i = cp_apply !== nothing ? (cp_apply.all_active isa Val{true} ? true : (cp_apply.active[source_i] != UInt8(0))) : false
+            if cp_apply !== nothing && cp_apply.lam_shift !== nothing
+                cp_ls_i = cp_apply.lam_shift[source_i]
+                cp_li = cp_act_i ? SVector{2, T}(T(cp_ls_i[1]), T(cp_ls_i[2])) : zero(vᵢ)
+                cp_dvi = SVector{2, T}(T(cp_ls_i[3]), T(cp_ls_i[4]))
+            else
+                cp_li = (cp_apply !== nothing && cp_act_i) ? cp_apply.lam[source_i] : zero(vᵢ)
+                cp_dvi = (cp_apply !== nothing && cp_apply.shift_vel !== nothing) ? cp_apply.shift_vel[source_i] : zero(vᵢ)
+            end
             cp_mi = (cp_apply !== nothing && cp_apply.pmass !== nothing) ? cp_apply.pmass[source_i] : m₀
             if TIC || corrected_pressure_enabled(Val(FlagShift))
                 tic_active = true
@@ -4651,7 +4665,7 @@ end
         # or extra wall outputs, wall targets perform zero useful work and the wall
         # kernel is skipped completely. Callers must keep wall Acceleration/dρdtI
         # zeroed across startup and freeze rebuilds.
-        salih_moving_skip_ok = boundary_mode isa SalihBC && predictor_output === nothing &&
+        salih_moving_skip_ok = boundary_mode isa SalihBC &&
             (corrector_output === nothing ||
              (!(get(corrector_output, :rk4_final, Val(false)) isa Val{true}) &&
               fluid_blocks + wall_copy_blocks <= length(corrector_output.partials)))

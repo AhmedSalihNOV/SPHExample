@@ -149,7 +149,7 @@ end
         @test !enabled(motion = (; active = true))
         @test !enabled(floating = (; active = true))
         @test !enabled(external_forces = (1,))
-        @test !enabled(rotation = 1)
+        @test enabled(rotation = 1)
         @test !enabled(open_boundary = 1)
         meta.GPUInteractionFastMath = false
         @test !enabled()
@@ -322,6 +322,67 @@ end
             @test maximum(k -> norm(pb.Position[ib[k]] - pf.Position[if_[k]]), eachindex(ib)) < 5f-5
             @test maximum(k -> abs(pb.Density[ib[k]] - pf.Density[if_[k]]), eachindex(ib)) < 2f-2
         end
+    end
+
+    @testset "SalihBC + PrescribedMotion predictor fusion parity" begin
+        dx = 0.05f0
+        consts = SimulationConstants{Float32}(2; dx = dx, c₀ = 20.0f0, ρ₀ = 1000.0f0, g = 0.0f0, δᵩ = 0.1f0, CFL = 0.2f0)
+        kern = SPHKernelInstance{2, Float32}(WendlandC2(); h = 1.5f0 * dx)
+        walls = SVector{2, Float64}[]; fluid = SVector{2, Float64}[]; body = SVector{2, Float64}[]
+        for j in -2:10, i in -2:10
+            p = SVector((i + 0.5) * Float64(dx), (j + 0.5) * Float64(dx))
+            if !(0 <= i < 9 && 0 <= j < 9)
+                push!(walls, p)
+            elseif 3 <= i <= 5 && 3 <= j <= 5
+                push!(body, p)
+            else
+                push!(fluid, p)
+            end
+        end
+        geom = [
+            SPHGeometry{2, Float32}(walls; Density = consts.ρ₀, GroupMarker = 1, Type = Fixed),
+            SPHGeometry{2, Float32}(fluid; Density = consts.ρ₀, GroupMarker = 2, Type = Fluid),
+            SPHGeometry{2, Float32}(body;  Density = consts.ρ₀, GroupMarker = 3, Type = Moving),
+        ]
+        motion = PrescribedMotion(3;
+            translation = SampledTrajectory([0.0, 0.02], [SVector(0.0, 0.0), SVector(0.01, 0.0)];
+                velocities = [SVector(0.5, 0.0), SVector(0.5, 0.0)]))
+        function run_salih_pm(fp::Bool)
+            dir = mktempdir()
+            logger = SimulationLogger(dir)
+            try
+                meta = SimulationMetaData{2, Float32, NoShifting, NoKernelOutput, SalihBC, NoLog}(
+                    SimulationName = "PFSalihMotion", SaveLocation = dir,
+                    SimulationTime = 0.006, OutputTimes = 1.0,
+                    VisualizeInParaview = false, OpenLogFile = false,
+                    GPUDoublePosition = false, GPUOriginShift = true,
+                    GPUFusePredictor = fp, GPUFuseCorrector = true,
+                    GPUCacheInteractionFields = true, GPUBoundaryForces = false,
+                )
+                parts = AllocateDataStructures(geom, meta)
+                res = redirect_stdout(devnull) do
+                    RunSimulation(; SimGeometry = geom, SimMetaData = meta, SimConstants = consts,
+                        SimKernel = kern, SimLogger = logger, SimParticles = parts,
+                        SimViscosity = Laminar(ν₀ = 0.01), SimDensityDiffusion = AntuonoDensityDiffusion(; frozen = true),
+                        SimTimeStepping = SymplecticTimeStepping(), SimMotion = motion)
+                end
+                return parts, res
+            finally
+                close(logger.LoggerIo)
+                rm(dir; recursive = true, force = true)
+            end
+        end
+        pb, rb = run_salih_pm(false)
+        pf, rf = run_salih_pm(true)
+        @test !rb.configuration.effective.fuse_predictor
+        @test rf.configuration.effective.fuse_predictor
+        @test rf.configuration.effective.pack_vel_rho_p
+        @test rf.performance.steps == rb.performance.steps
+        ib = sortperm(pb.ID); if_ = sortperm(pf.ID)
+        @test pb.ID[ib] == pf.ID[if_]
+        @test maximum(k -> norm(pb.Position[ib[k]] - pf.Position[if_[k]]), eachindex(ib)) < 1f-5
+        @test maximum(k -> norm(pb.Velocity[ib[k]] - pf.Velocity[if_[k]]), eachindex(ib)) < 1f-4
+        @test maximum(k -> abs(pb.Density[ib[k]] - pf.Density[if_[k]]), eachindex(ib)) < 1f-2
     end
 end
 

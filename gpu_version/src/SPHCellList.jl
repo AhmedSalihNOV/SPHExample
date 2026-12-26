@@ -2338,11 +2338,12 @@ function predictor_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, f
                  (meta.TimeSteppingMode isa RK4TimeStepping && S === NoShifting && meta.Periodicity === nothing &&
                   divergence_cleaning === nothing && !rk4_3d_cloned_sph))
     cp_ok = _cp_supports_stage_fusion(meta, conservative_pressure, viscosity, open_boundary; for_corrector = false)
+    rotation_ok = rotation === nothing || meta.TimeSteppingMode isa SymplecticTimeStepping
     return !symmetric_interactions && meta.GPUFusePredictor && meta.GPUInteractionFastMath &&
         scheme_ok && cp_ok &&
         meta.VariableResolution === nothing && !motion.active &&
         (floating === nothing || !floating.active) && isempty(external_forces) &&
-        rotation === nothing && open_boundary === nothing
+        rotation_ok && open_boundary === nothing
 end
 
 function corrector_fusion_enabled(meta::SimulationMetaData{D,T,S,K,B}; motion, floating,
@@ -2534,7 +2535,11 @@ function launch_solver_interactions!(@nospecialize(ctx), @nospecialize(position)
         sup.DensityGradient !== nothing ||
             throw(ArgumentError("AntuonoDensityDiffusion requires DensityGradient support arrays; allocate support with antuono_diffusion = true."))
         frozen_gradient = SimDensityDiffusion.frozen && get(ctx, :rk4_state, nothing) === nothing
-        if frozen_gradient && cleaning_half && can_fuse_cp && provides_density_gradient(cp_state, step)
+        is_pred_cp = !cleaning_half && !get(ctx, :SingleNeighbor, false)
+        can_fuse_grad_exact = can_fuse_cp && provides_density_gradient(cp_state, step) &&
+            cp_state.cfg.solve_every == 1 && !(is_pred_cp && cp_state.cfg.predictor_iterations == 0)
+        if ((frozen_gradient && cleaning_half) || (!frozen_gradient && can_fuse_grad_exact)) &&
+                can_fuse_cp && provides_density_gradient(cp_state, step)
             cp_density_gradient = sup.DensityGradient
         elseif !frozen_gradient || cleaning_half || refresh_density_gradient
             launch_renormalized_density_gradient!(
@@ -4421,7 +4426,7 @@ end
 
     initialize_external_forces = !state.primed && (!isempty(external_forces) || sup.PairSignal !== nothing)
     skip_wall_outputs = cl.partitioned && boundary_mode isa ClonedPressureBoundary &&
-        (stationary_walls || (boundary_mode isa SalihBC && !fuse_predictor &&
+        (stationary_walls || (boundary_mode isa SalihBC &&
          (!fuse_corrector || !(SimMetaData.TimeSteppingMode isa RK4TimeStepping)))) &&
         bforces isa Val{false} &&
         FlagKernel isa Val{false} && (FlagShift isa Val{false} || is_concentration_shifting(FlagShift)) &&

@@ -727,10 +727,11 @@ and shadow `VelRho` buffers, saving 4 bytes/particle relative to
 fused 3D DBC). Inactive in 2D or `Float64`. Set `GPUPackVelRho = false` to
 store separate `Velocity` and `Density` device arrays.
 
-`GPUPackVelRhoP = true` (opt-in, default `false`) packs 2D `Float32`
+`GPUPackVelRhoP = true` (default `true` for 2D `Float32` `SalihBC`, opt-in
+default `false` otherwise) packs 2D `Float32`
 `(vx, vy, ρ, P)` into canonical 16-byte `VelRhoP{2, Float32}` slots (zero
-padding waste) for supported nonperiodic 2D `Float32` `NoMDBC` / `SimpleMDBC`
-simulations. Neighbor gathers read `(vⱼ, ρⱼ, Pⱼ)` in a single 128-bit
+padding waste) for supported nonperiodic 2D `Float32` `NoMDBC` / `SimpleMDBC` /
+`SalihBC` simulations. Neighbor gathers read `(vⱼ, ρⱼ, Pⱼ)` in a single 128-bit
 `LDG.E.128` transaction without recomputing `EquationOfStateGamma7` inside pair
 loops, while predictor/corrector updates write `(vx, vy, ρ, P)` in a single
 128-bit `STG.E.128` transaction and `Velocity` / `Density` remain zero-allocation
@@ -1020,7 +1021,7 @@ function SimulationMetaData{Dimensions, FloatType, SMode, KMode, BMode, LMode}(;
         GPUXCellSubdivision::Int                = max(4, GPUCellSubdivision),
         GPUPartitionedCellList::Bool            = true,
         GPUPackVelRho::Bool                     = true,
-        GPUPackVelRhoP::Bool                    = false,
+        GPUPackVelRhoP::Bool                    = (Dimensions == 2 && FloatType === Float32 && BMode === SalihBC),
         GPUPackPosition::Bool                   = false,
         GPUSphericalRowClip::Bool               = true,
         GPURebuildSkin::Real                    = 0.0,

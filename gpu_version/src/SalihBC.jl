@@ -39,9 +39,9 @@ end
 
 @inline function _salih_range_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                     jlo::Int32, jhi::Int32, lane::Int32, ::Val{K}, xi::SVector{D, TP}, Position,
-                                    Density, Velocity, ParticleType, vel_rho,
+                                    Density, Velocity, ParticleType, vel_rho, Pressure, ::Val{PressureReady},
                                     SimKernel, Cb::T, inv_ρ₀::T, p_bg::T,
-                                    ::Val{FluidOnly}) where {D, T, TP, K, FluidOnly}
+                                    ::Val{FluidOnly}) where {D, T, TP, K, FluidOnly, PressureReady}
     H² = SimKernel.H²
     j = jlo + lane
     @inbounds while j <= jhi
@@ -58,11 +58,11 @@ end
                     vr = load_vel_rho(vel_rho, j)
                     vj = vr.vel
                     ρj = vr.rho
-                    pj = _salih_pair_eos(ρj, Cb, inv_ρ₀)
+                    pj = (PressureReady && Pressure !== nothing) ? (Pressure[j] - p_bg) : _salih_pair_eos(ρj, Cb, inv_ρ₀)
                 else
                     vj = Velocity[j]
                     ρj = Density[j]
-                    pj = _salih_pair_eos(ρj, Cb, inv_ρ₀)
+                    pj = (PressureReady && Pressure !== nothing) ? (Pressure[j] - p_bg) : _salih_pair_eos(ρj, Cb, inv_ρ₀)
                 end
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_pair_accum(
                     wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, pj, SimKernel)
@@ -75,9 +75,9 @@ end
 
 @inline function _salih_periodic_range_accum(wsum::T, pnum::T, mnum::SVector{D, T}, vnum::SVector{D, T}, rnum::SVector{D, T}, dmin::T,
                                              jlo::Int32, jhi::Int32, lane::Int32, ::Val{K}, xi::SVector{D, TP}, Position,
-                                             row, Density, Velocity, ParticleType, vel_rho,
+                                             row, Density, Velocity, ParticleType, vel_rho, Pressure, ::Val{PressureReady},
                                              SimKernel, Cb::T, inv_ρ₀::T, p_bg::T,
-                                             ::Val{FluidOnly}) where {D, T, TP, K, FluidOnly}
+                                             ::Val{FluidOnly}) where {D, T, TP, K, FluidOnly, PressureReady}
     H² = SimKernel.H²
     shift = SVector{D, TP}(row.shift)
     j = jlo + lane
@@ -95,11 +95,11 @@ end
                     vr = load_vel_rho(vel_rho, j)
                     vj = vr.vel
                     ρj = vr.rho
-                    pj = _salih_pair_eos(ρj, Cb, inv_ρ₀)
+                    pj = (PressureReady && Pressure !== nothing) ? (Pressure[j] - p_bg) : _salih_pair_eos(ρj, Cb, inv_ρ₀)
                 else
                     vj = Velocity[j]
                     ρj = Density[j]
-                    pj = _salih_pair_eos(ρj, Cb, inv_ρ₀)
+                    pj = (PressureReady && Pressure !== nothing) ? (Pressure[j] - p_bg) : _salih_pair_eos(ρj, Cb, inv_ρ₀)
                 end
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_pair_accum(
                     wsum, pnum, mnum, vnum, rnum, dmin, xij, d2, vj, ρj, pj, SimKernel)
@@ -111,10 +111,10 @@ end
 end
 
 @inline function _salih_neighborhood(xi::SVector{D, TP}, Position, grid, CellStart,
-                                     Density, Velocity, ParticleType, vel_rho,
+                                     Density, Velocity, ParticleType, vel_rho, Pressure, ::Val{PressureReady},
                                      SimKernel, Cb::T, inv_ρ₀::T, p_bg::T,
                                      ::Nothing, periodic_bounds, ::Val{FluidOnly},
-                                     cell_overflow, ::Val{SphClip}, lane::Int32, ::Val{K}) where {D, T, TP, FluidOnly, SphClip, K}
+                                     cell_overflow, ::Val{SphClip}, lane::Int32, ::Val{K}) where {D, T, TP, FluidOnly, SphClip, K, PressureReady}
     H = SimKernel.H
     H² = SimKernel.H²
     H⁻¹ = SimKernel.H⁻¹
@@ -169,7 +169,7 @@ end
             if jlo <= jhi
                 wsum, pnum, mnum, vnum, rnum, dmin = _salih_range_accum(
                     wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, lane, Val(K), xi, Position,
-                    Density, Velocity, ParticleType, vel_rho,
+                    Density, Velocity, ParticleType, vel_rho, Pressure, Val(PressureReady),
                     SimKernel, Cb, inv_ρ₀, p_bg, Val(FluidOnly))
             end
         end
@@ -178,10 +178,10 @@ end
 end
 
 @inline function _salih_neighborhood(xi::SVector{D, TP}, Position, grid::CellGrid{D}, CellStart,
-                                     Density, Velocity, ParticleType, vel_rho,
+                                     Density, Velocity, ParticleType, vel_rho, Pressure, ::Val{PressureReady},
                                      SimKernel, Cb::T, inv_ρ₀::T, p_bg::T,
                                      periodicity::PeriodicBoundary, periodic_bounds, ::Val{FluidOnly},
-                                     cell_overflow, ::Val{SphClip}, lane::Int32, ::Val{K}) where {D, T, TP, FluidOnly, SphClip, K}
+                                     cell_overflow, ::Val{SphClip}, lane::Int32, ::Val{K}) where {D, T, TP, FluidOnly, SphClip, K, PressureReady}
     H = SimKernel.H
     s = cell_size(grid, H)
     cg = cell_coords(xi, bin_scale(grid, TP(SimKernel.H⁻¹)))
@@ -198,7 +198,7 @@ end
         if jlo <= jhi
             wsum, pnum, mnum, vnum, rnum, dmin = _salih_periodic_range_accum(
                 wsum, pnum, mnum, vnum, rnum, dmin, jlo, jhi, lane, Val(K), xi, Position, row,
-                Density, Velocity, ParticleType, vel_rho,
+                Density, Velocity, ParticleType, vel_rho, Pressure, Val(PressureReady),
                 SimKernel, Cb, inv_ρ₀, p_bg, Val(FluidOnly))
         end
     end
@@ -207,11 +207,11 @@ end
 
 function fluid_wall_normals_kernel!(normals::AbstractVector{SVector{D, T}}, Position, ParticleType, CellID,
                                     WallStarts, WallRowMask, gridarg, step, SimKernel, n::Int32,
-                                    periodicity, periodic_bounds) where {D, T}
+                                    periodicity, periodic_bounds, ::Val{FluidOnly} = Val(false)) where {D, T, FluidOnly}
     step_active(step) || return nothing
     i = thread_index()
-    i > step_particle_count(step, n) && return nothing
-    @inbounds ParticleType[i] == Fluid || return nothing
+    i > (FluidOnly ? n : step_particle_count(step, n)) && return nothing
+    FluidOnly || (@inbounds ParticleType[i] == Fluid || return nothing)
     c = @inbounds CellID[i]
     WallRowMask === nothing || !iszero(@inbounds WallRowMask[c]) || return nothing
     grid = load_grid(gridarg)
@@ -242,13 +242,15 @@ state before the interactions; it does nothing when `boundary_data` has no `flui
 lists the walls: `wall_cell_start(cells)` for a partitioned cell list, else its `CellStart`.
 """
 function launch_fluid_wall_normals!(data, Position, ParticleType, CellID, wall_starts, grid, step, SimKernel;
-                                    wall_row_mask = nothing, periodicity = nothing, periodic_bounds = nothing)
+                                    wall_row_mask = nothing, periodicity = nothing, periodic_bounds = nothing,
+                                    n_fluid = nothing)
     (data === nothing || !hasproperty(data, :fluid_wall_normals)) && return nothing
-    n = length(data.fluid_wall_normals)
+    fluid_only = n_fluid !== nothing
+    n = fluid_only ? min(Int(n_fluid), length(data.fluid_wall_normals)) : length(data.fluid_wall_normals)
     n == 0 && return nothing
     @cuda threads=256 blocks=cld(n, 256) fastmath=(eltype(eltype(data.fluid_wall_normals)) === Float32) fluid_wall_normals_kernel!(
         data.fluid_wall_normals, Position, ParticleType, CellID, wall_starts, periodicity === nothing ? wall_row_mask : nothing,
-        grid, step, SimKernel, Int32(n), periodicity, periodic_bounds)
+        grid, step, SimKernel, Int32(n), periodicity, periodic_bounds, Val(fluid_only))
     return nothing
 end
 
@@ -256,9 +258,9 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
                           Velocity, GhostIndex, ParticleType, CellStart, gridarg, step,
                           SimKernel, SimConstants, data, motion, groups,
                           prescribed_motion, coefficient_slot::Int32,
-                          InvDensity, Pressure, nghost::Int32, periodicity, periodic_bounds,
+                          InvDensity, Pressure, ::Val{PressureReady}, nghost::Int32, periodicity, periodic_bounds,
                           floating_state, ::Val{FluidOnly}, vel_rho,
-                          cell_overflow, ::Val{SphClip}, ::Val{K} = Val(1)) where {T, D, TP, FluidOnly, SphClip, K}
+                          cell_overflow, ::Val{SphClip}, ::Val{K} = Val(1)) where {T, D, TP, FluidOnly, SphClip, K, PressureReady}
     step_active(step) || return nothing
     t = thread_index()
     owner = (t - Int32(1)) ÷ Int32(K) + Int32(1)
@@ -283,7 +285,7 @@ function salih_bc_kernel!(Density::AbstractVector{T}, Position::AbstractVector{S
         if ptype != Frozen
             xi = Position[i]
             wsum, pnum, mnum, vnum, rnum, dmin = _salih_neighborhood(
-                xi, Position, grid, CellStart, Density, Velocity, ParticleType, vel_rho,
+                xi, Position, grid, CellStart, Density, Velocity, ParticleType, vel_rho, Pressure, Val(PressureReady),
                 SimKernel, Cb, inv_ρ₀, BackgroundPressure, periodicity, periodic_bounds, Val(FluidOnly),
                 cell_overflow, Val(SphClip), lane, Val(K))
         end
@@ -367,6 +369,7 @@ function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType,
                           SimKernel, SimConstants, data; threads = 128, lanes::Val = Val(1), motion = nothing, groups = nothing,
                           prescribed_motion = nothing, prepared::Bool = false, coefficient_slot::Integer = 1,
                           fraction = 0.0, inverse_density = nothing, pressure = nothing,
+                          pressure_ready::Val = Val(false),
                           periodicity = nothing, periodic_bounds = nothing,
                           floating_state = nothing, fluid_only::Val = Val(false),
                           vel_rho = nothing, cell_overflow = nothing, spherical_row_clip::Val = Val(false))
@@ -387,7 +390,7 @@ function launch_salih_bc!(Density, Position, Velocity, GhostIndex, ParticleType,
         Density, Position, Velocity, GhostIndex, ParticleType, CellStart, grid, step,
         SimKernel, SimConstants, data, motion, groups,
         prescribed_motion, Int32(coefficient_slot),
-        inverse_density, pressure, Int32(n), periodicity, periodic_bounds,
+        inverse_density, pressure, pressure_ready, Int32(n), periodicity, periodic_bounds,
         floating_state, fluid_only, vel_rho, cell_overflow, spherical_row_clip, lanes)
     return nothing
 end

@@ -2320,7 +2320,6 @@ function _cp_supports_stage_fusion(meta::SimulationMetaData{D,T,S,K,B}, cp, visc
         no_fs_masks
     for_corrector || return base_ok
     return base_ok &&
-        !(cfg.pressure_projection > zero(cfg.pressure_projection)) &&
         (floating === nothing || !floating.active)
 end
 
@@ -2734,7 +2733,8 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             gpu.GhostIndex
         GPUKernels.launch_fluid_wall_normals!(sup.boundary_data, position, gpu.Type, gpu.CellID,
             cl.partitioned ? wall_cell_start(cl) : cl.CellStart, kernel_grid(cl), step, SimKernel;
-            wall_row_mask = wall_row_mask(cl), periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup))
+            wall_row_mask = wall_row_mask(cl), periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
+            n_fluid = cl.partitioned && get(ctx, :open_boundary, nothing) === nothing && cl.n_fluid >= 0 ? cl.n_fluid : nothing)
         GPUKernels.launch_salih_bc!(density, position, velocity,
             salih_owners, gpu.Type, cl.CellStart, kernel_grid(cl),
             step, SimKernel, SimConstants, sup.boundary_data; threads, lanes,
@@ -2742,6 +2742,7 @@ function enqueue_boundary_correction!(@nospecialize(ctx), @nospecialize(step), h
             prescribed_motion = get(ctx, :rotation, nothing), prepared,
             coefficient_slot, fraction,
             inverse_density = inv_density, pressure = pressure_cache,
+            pressure_ready = Val(pressure_cache !== nothing && (!half || stage_override === nothing)),
             periodicity = cl.periodicity, periodic_bounds = periodic_bounds(sup),
             floating_state = floating_mdbc_state(ctx, half; fraction),
             fluid_only, vel_rho, cell_overflow, spherical_row_clip)

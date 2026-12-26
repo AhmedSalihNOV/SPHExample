@@ -30,7 +30,7 @@ function run_isph_impinging_jet(;
 
     SimViscosity = LaminarSPS(ν₀ = 1e-6)
     SimDensityDiffusion = ZeroDensityDiffusion()
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
         rtol = 1e-3,
         maxiter = 200,
         free_surface = true,
@@ -38,7 +38,6 @@ function run_isph_impinging_jet(;
         free_surface_threshold = 0.75,
         density_invariant = false,
         boundary_pressure_bc = :adami,
-        preconditioner = :jacobi,
         shifting_strength = 0.2,
         max_shift_fraction = 0.05,
     )

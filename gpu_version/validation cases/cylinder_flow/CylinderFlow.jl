@@ -95,8 +95,8 @@ function run_cylinder(; solver::Symbol, reynolds::Real, n::Int, output_dir::Abst
         GPUFixedGrid = true, GPUGridExpansion = ((false, false), sides === :periodic ? (false, false) : (true, true)), GPUBoundaryForces = false,
         GPUCacheInteractionFields = !use_isph)
     # ISPH: settings of the channel-flow case. WCSPH: settings of the moving square (SPHERIC Test 06). No setting depends on the Reynolds number.
-    SimTimeStepping = use_isph ? ISPHTimeStepping(rtol = 1e-3, maxiter = 100, free_surface = false, density_invariant = false,
-        boundary_pressure_bc = :neumann, preconditioner = :multigrid, shifting_strength = 0.5,
+    SimTimeStepping = use_isph ? isph_case_time_stepping(rtol = 1e-3, maxiter = 100, free_surface = false, density_invariant = false,
+        boundary_pressure_bc = :neumann, shifting_strength = 0.5,
         max_shift_fraction = 0.05, pressure_incremental = true) : SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
     SimConservativePressure = use_isph || !conservative_pressure ? nothing : ConservativePressure(;

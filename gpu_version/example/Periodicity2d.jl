@@ -155,13 +155,12 @@ function run_periodicity_2d(;
             SimConstants = case.constants,
             SimKernel = SimKernel,
             SimLogger = SimLogger,
-            SimTimeStepping = ISPHTimeStepping(
+            SimTimeStepping = isph_case_time_stepping(
                 rtol = 1.5e-2, maxiter = 50, pcg_check_every = 10,
                 free_surface = true, free_surface_detection = :geometric,
                 density_invariant = true,
                 boundary_pressure_bc = :adami,
                 shifting_strength = 0.2, max_shift_fraction = 0.05,
-                preconditioner = :multigrid,
                 pressure_incremental = true,
             ),
             SimViscosity = SimViscosity,

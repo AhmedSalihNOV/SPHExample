@@ -95,14 +95,13 @@ function run_isph_floating_cylinder_2d(;
 
     SimViscosity = LaminarSPS(ν₀ = 1e-6)
     SimDensityDiffusion = ZeroDensityDiffusion()
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
         rtol = 1.5e-3,
         maxiter = 120,
         free_surface = true,
         free_surface_detection = :geometric,
         density_invariant = true,
         boundary_pressure_bc = :adami,
-        preconditioner = :jacobi,
         shifting_strength = 0.2,
         max_shift_fraction = 0.05,
     )

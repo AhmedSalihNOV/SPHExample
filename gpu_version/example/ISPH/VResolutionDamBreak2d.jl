@@ -125,13 +125,13 @@ function run_isph_vresolution_dambreak_2d(;
 
     SimViscosity = ArtificialViscosity(α = 0.05)
     SimDensityDiffusion = ZeroDensityDiffusion()
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
+        backend = :variable_resolution,
         rtol = 1.5e-3,
         maxiter = 120,
         free_surface = true,
         density_invariant = true,
         boundary_pressure_bc = :adami,
-        preconditioner = :jacobi,
         shifting_strength = 0.2,
         max_shift_fraction = 0.05,
     )

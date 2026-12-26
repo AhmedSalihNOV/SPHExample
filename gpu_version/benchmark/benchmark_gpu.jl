@@ -79,18 +79,17 @@ function _convert_bench_case(kw, ::Val{:isph}, case_name)
     )
     enclosed = occursin("MovingSquare", case_name)
     ts = if enclosed
-        ISPHTimeStepping(
+        isph_case_time_stepping(
             rtol = 1e-2, maxiter = 150,
             free_surface = false, density_invariant = false,
-            boundary_pressure_bc = :neumann, preconditioner = :multigrid,
+            boundary_pressure_bc = :neumann,
             shifting_strength = 0.5, max_shift_fraction = 0.05,
         )
     else
-        ISPHTimeStepping(
+        isph_case_time_stepping(
             rtol = D == 2 ? 1.5e-3 : 2e-3, maxiter = 120,
             free_surface = true, free_surface_detection = :geometric,
             density_invariant = true, boundary_pressure_bc = :adami,
-            preconditioner = :jacobi,
             shifting_strength = 0.2, max_shift_fraction = 0.05,
         )
     end

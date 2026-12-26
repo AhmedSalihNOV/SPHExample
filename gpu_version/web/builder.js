@@ -152,7 +152,7 @@
       density_relaxation: 0.01,
       boundary_pressure_bc: "neumann",
       pressure_gradient: "symmetric",
-      preconditioner: "jacobi",
+      preconditioner: "auto",
       pcg_check_every: 8,
       kernel_gradient_renormalization: false,
       renormalization_min_eigenvalue: 0.25,
@@ -7051,7 +7051,7 @@
     $("inpIsphRenormMinEig").value = isph.renormalization_min_eigenvalue ?? isph.renormalizationMinEigenvalue ?? 0.25;
     $("inpIsphShiftStrength").value = isph.shifting_strength ?? isph.shiftingStrength ?? 0.5;
     $("inpIsphMaxShift").value = isph.max_shift_fraction ?? isph.maxShiftFraction ?? 0.05;
-    $("selIsphPreconditioner").value = isph.preconditioner ?? "jacobi";
+    $("selIsphPreconditioner").value = isph.preconditioner ?? "auto";
     $("inpIsphCheckEvery").value = isph.pcg_check_every ?? isph.pcgCheckEvery ?? 8;
     updateTimeSteppingFieldsVisibility();
 

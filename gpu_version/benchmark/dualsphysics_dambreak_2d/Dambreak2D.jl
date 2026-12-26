@@ -296,12 +296,11 @@ function run_dualsphysics_dambreak_2d(;
     SimViscosity = ArtificialViscosity(α = use_isph ? 0.02 : α_visco; boundary_factor = 1)
     SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : FourtakasDensityDiffusion()
     SimTimeStepping = use_isph ?
-        ISPHTimeStepping(
+        isph_case_time_stepping(
             rtol = 1.5e-3, maxiter = 120,
             free_surface = true, free_surface_detection = :geometric,
             density_invariant = true,
             boundary_pressure_bc = :adami,
-            preconditioner = :jacobi,
             shifting_strength = 0.2, max_shift_fraction = 0.05,
         ) :
         SymplecticTimeStepping()

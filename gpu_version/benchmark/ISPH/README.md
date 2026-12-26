@@ -205,6 +205,11 @@ julia --project=gpu_version gpu_version/benchmark/ISPH/RunISPH.jl --list
 julia --project=gpu_version gpu_version/benchmark/ISPH/RunISPH.jl --select Dambreak2D,Sloshing,WaveGeneration --no-visualize
 ```
 
+The nine case wrappers use balanced incremental projection and an extrapolated
+pressure warm start, with automatic persistent multigrid on eligible
+single-GPU cases and standard multigrid otherwise. The dedicated solver
+microbenchmarks below keep their explicitly controlled variants unchanged.
+
 ## Core GPU throughput benchmark (`benchmark_gpu.jl`)
 
 Benchmark all shared CPU/GPU cases (`StillWedge`, `DamBreak2D`, `MovingSquare2D`,

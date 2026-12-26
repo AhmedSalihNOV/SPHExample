@@ -84,14 +84,13 @@ function run_isph_still_wedge_middle_square(;
 
     SimViscosity = ArtificialViscosity(α = 0.02)
     SimDensityDiffusion = ZeroDensityDiffusion()
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
         rtol = 1e-3,
         maxiter = 150,
         free_surface = true,
         free_surface_detection = :geometric,
         density_invariant = true,
         boundary_pressure_bc = :adami,
-        preconditioner = :jacobi,
         shifting_strength = 0.2,
         max_shift_fraction = 0.05,
         pressure_incremental = true,

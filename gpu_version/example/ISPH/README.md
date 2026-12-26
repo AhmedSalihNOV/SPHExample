@@ -46,6 +46,18 @@ Environment overrides supported by every script:
 - `SPH_ISPH_OPEN_LOG=false`: disable automatic log-file launch.
 - `SPH_LIVE_VIEWER=true`: stream live frames to `LiveViewer`.
 
+## Recommended case solver profile
+
+Uniform single-GPU cases use balanced incremental pressure projection
+(`incremental_pressure_weight = 0.5` and `trapezoidal_predictor = true`) with
+an extrapolated pressure warm start. Their `:auto` preconditioner selects
+persistent multigrid PCG on supported closed, nonperiodic Float32 cases when
+CUDA cooperative launch is available, and standard two-level multigrid
+otherwise. DualGPU and variable-resolution cases use standard multigrid and
+retain their compatible projection settings. Case-specific tolerances,
+boundary conditions, and physics remain unchanged; explicit keyword arguments
+to `isph_case_time_stepping` can override the recommended defaults.
+
 ## Ported ISPH case catalog (37 cases)
 
 ### 1. Dam Breaks & Hydrostatics
@@ -54,7 +66,7 @@ Environment overrides supported by every script:
 | ---: | --- | :---: | --- |
 | 1 | [Dambreak2dMDBC.jl](./Dambreak2dMDBC.jl) | 2D | Free-surface dam break, `SimpleMDBC` ghosts, Adami wall pressure, geometric free-surface PPE |
 | 2 | [Dambreak3d.jl](./Dambreak3d.jl) | 3D | 3D dam break, 3D spherical row clip + `GPURebuildSkin = 0.04` |
-| 3 | [DualGPUDamBreak3D.jl](./DualGPUDamBreak3D.jl) | 3D | Distributed Dual-GPU ISPH (`GPUDualISPH`, virtual `(0,0)` fallback on 1 GPU) |
+| 3 | [DualGPUDamBreak3D.jl](./DualGPUDamBreak3D.jl) | 3D | Distributed Dual-GPU ISPH (`GPUDualISPH`, standard multigrid; virtual `(0,0)` fallback on 1 GPU) |
 | 4 | [StillWedgeMDBC.jl](./StillWedgeMDBC.jl) | 2D | Hydrostatic tank with 45° bottom wedge, Van Kan incremental PPE |
 | 5 | [StillWedgeMiddleSquareMDBC.jl](./StillWedgeMiddleSquareMDBC.jl) | 2D | Hydrostatic wedge tank with central obstacle (`SimpleMDBC`), Van Kan incremental PPE |
 | 6 | [DucklingMDBC.jl](./DucklingMDBC.jl) | 3D | 3D duckling tank with `SimpleMDBC` boundary normals |
@@ -64,8 +76,8 @@ Environment overrides supported by every script:
 
 | # | Script | Dim | Physics & ISPH highlights |
 | ---: | --- | :---: | --- |
-| 8 | [MovingSquare2d.jl](./MovingSquare2d.jl) | 2D | Closed-tank moving square, 2-level Galerkin `:multigrid` PPE + Fickian shifting |
-| 9 | [LidDrivenCavity2d.jl](./LidDrivenCavity2d.jl) | 2D | Re = 100 cavity, `SimpleMDBC`, `:multigrid` PPE + θ-method `implicit_viscous` |
+| 8 | [MovingSquare2d.jl](./MovingSquare2d.jl) | 2D | Closed-tank moving square, automatic persistent/2-level multigrid PPE + Fickian shifting |
+| 9 | [LidDrivenCavity2d.jl](./LidDrivenCavity2d.jl) | 2D | Re = 100 cavity, `SimpleMDBC`, automatic persistent/2-level multigrid PPE + θ-method `implicit_viscous` |
 | 10 | [Poiseuille2d.jl](./Poiseuille2d.jl) | 2D | Periodic plane Poiseuille flow with `ExternalForce` + `implicit_viscous` |
 | 11 | [Periodicity2d.jl](./Periodicity2d.jl) | 2D | Shifted-periodic dam break (`PeriodicBoundary` with vertical seam shift) |
 | 12 | [SloshingTank.jl](./SloshingTank.jl) | 2D | Rolling sloshing tank (`SimRotation` / `ExternalForce`) with wall pressure probe |
@@ -83,7 +95,7 @@ Environment overrides supported by every script:
 | 19 | [Bathymetry2d.jl](./Bathymetry2d.jl) | 2D | Shoaling waves over Delaunay-interpolated surveyed bathymetry |
 | 20 | [Damping.jl](./Damping.jl) | 3D | Planar, angled, box, and cylindrical `SimDamping` zones |
 | 21 | [RZFlow2d.jl](./RZFlow2d.jl) | 2D | Recirculating barrier flow driven by `UniformFlowZone` relaxation |
-| 22 | [VResolutionDamBreak2d.jl](./VResolutionDamBreak2d.jl) | 2D | Coupled two-domain variable-resolution ISPH (`GPUVariableResolutionISPH`) |
+| 22 | [VResolutionDamBreak2d.jl](./VResolutionDamBreak2d.jl) | 2D | Coupled two-domain variable-resolution ISPH (`GPUVariableResolutionISPH`) with standard multigrid |
 
 ### 4. Floating Bodies, Motors & Multibody FSI
 

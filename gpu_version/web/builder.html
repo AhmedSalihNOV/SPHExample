@@ -1051,10 +1051,11 @@
                   </label>
                 </div>
                 <div class="grid-2">
-                  <label class="mini-field" title="Matrix-free SPD PCG preconditioner: :jacobi diagonal, :chebyshev polynomial, or :multigrid 2-level cell-grid exact Galerkin">
+                  <label class="mini-field" title="Automatic selects persistent multigrid when supported, otherwise standard multigrid; manual options are also available">
                     <span>Preconditioner</span>
                     <select id="selIsphPreconditioner">
-                      <option value="jacobi" selected>Jacobi</option>
+                      <option value="auto" selected>Automatic (recommended)</option>
+                      <option value="jacobi">Jacobi</option>
                       <option value="chebyshev">Chebyshev</option>
                       <option value="multigrid">Multigrid</option>
                     </select>

@@ -105,14 +105,13 @@ function run_isph_poiseuille_2d(;
     visc_dt = 0.125 * (2.0 * dx^2) / visc_nu
     SimViscosity = Laminar(ν₀ = visc_nu)
     SimDensityDiffusion = ZeroDensityDiffusion()
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
         rtol = 1e-3,
         maxiter = 80,
         free_surface = false,
         density_invariant = false,
         pressure_gradient = :difference,
         boundary_pressure_bc = :neumann,
-        preconditioner = :multigrid,
         shifting_strength = 0.0,
         fixed_dt = min(visc_dt, simulation_time),
     )

@@ -80,13 +80,13 @@ function run_isph_dual_gpu_dambreak_3d(;
             SimParticles = SimParticles,
             SimViscosity = ArtificialViscosity(α = 0.02),
             SimDensityDiffusion = ZeroDensityDiffusion(),
-            SimTimeStepping = ISPHTimeStepping(
+            SimTimeStepping = isph_case_time_stepping(
+                backend = :dual_gpu,
                 rtol = 2e-3,
                 maxiter = 120,
                 free_surface = true,
                 density_invariant = true,
                 boundary_pressure_bc = :adami,
-                preconditioner = :jacobi,
                 shifting_strength = 0.2,
                 max_shift_fraction = 0.05,
             ),

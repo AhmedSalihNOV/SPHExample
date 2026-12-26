@@ -188,7 +188,7 @@ let
     SimViscosity = ArtificialViscosity(α = use_isph ? 0.02 : 0.04)
     SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : LinearDensityDiffusion()
     SimTimeStepping = use_isph ?
-        ISPHTimeStepping(
+        isph_case_time_stepping(
             rtol = 1e-3, maxiter = 150,
             free_surface = true, free_surface_detection = fs_detection,
             density_invariant = false,

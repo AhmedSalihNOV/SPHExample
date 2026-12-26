@@ -50,8 +50,8 @@ const ISPH_CASE_CATALOG = ISPHCaseEntry[
     ISPHCaseEntry(7,  "DucklingMeasurements",       ISPH_CASE_GROUPS[1], "DucklingMeasurements.jl",       :run_isph_duckling_measurements,       3, "3D duckling tank with pressure/velocity/wave probes"),
 
     # Group 2: Enclosed, Periodic & Open-Boundary Flows
-    ISPHCaseEntry(8,  "MovingSquare2d",             ISPH_CASE_GROUPS[2], "MovingSquare2d.jl",             :run_isph_moving_square_2d,            2, "2D moving square in closed tank (multigrid PPE)"),
-    ISPHCaseEntry(9,  "LidDrivenCavity2d",          ISPH_CASE_GROUPS[2], "LidDrivenCavity2d.jl",          :run_isph_lid_driven_cavity_2d,        2, "2D Re=100 lid-driven cavity (implicit viscous + MG)"),
+    ISPHCaseEntry(8,  "MovingSquare2d",             ISPH_CASE_GROUPS[2], "MovingSquare2d.jl",              :run_isph_moving_square_2d,            2, "2D moving square in closed tank (automatic persistent/standard multigrid PPE)"),
+    ISPHCaseEntry(9,  "LidDrivenCavity2d",          ISPH_CASE_GROUPS[2], "LidDrivenCavity2d.jl",            :run_isph_lid_driven_cavity_2d,        2, "2D Re=100 lid-driven cavity (implicit viscous + automatic persistent/standard multigrid)"),
     ISPHCaseEntry(10, "Poiseuille2d",               ISPH_CASE_GROUPS[2], "Poiseuille2d.jl",               :run_isph_poiseuille_2d,               2, "2D periodic plane Poiseuille channel flow"),
     ISPHCaseEntry(11, "Periodicity2d",              ISPH_CASE_GROUPS[2], "Periodicity2d.jl",              :run_isph_periodicity_2d,              2, "2D shifted-periodic dam break over step & baffle"),
     ISPHCaseEntry(12, "SloshingTank",               ISPH_CASE_GROUPS[2], "SloshingTank.jl",               :run_isph_sloshing_tank,               2, "2D prescribed-rotation rolling sloshing tank"),

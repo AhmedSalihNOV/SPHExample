@@ -507,7 +507,11 @@ endsolid unit_box
         @test built_def.sim_ts.density_invariant === false
         @test built_def.sim_ts.boundary_pressure_bc === :neumann
         @test built_def.sim_ts.pressure_gradient === :symmetric
-        @test built_def.sim_ts.preconditioner === :jacobi
+        @test built_def.sim_ts.preconditioner === :auto
+        @test built_def.sim_ts.pressure_incremental === true
+        @test built_def.sim_ts.incremental_pressure_weight == 0.5
+        @test built_def.sim_ts.trapezoidal_predictor === true
+        @test built_def.sim_ts.pressure_warm_start === :extrapolate
         @test built_def.sim_ts.mixed_precision === false
         @test built_def.sim_ts.pcg_check_every == 8
         @test built_def.sim_ts.kernel_gradient_renormalization === false
@@ -554,6 +558,23 @@ endsolid unit_box
         @test ts.shifting_strength ≈ 0.25
         @test ts.max_shift_fraction ≈ 0.03
 
+        dual_spec = deepcopy(by_id["dam_break_2d"])
+        dual_spec["timeStepping"] = "ISPHTimeStepping"
+        dual_spec["gpu"]["dualGPU"] = true
+        dual_ts = CB._build_time_stepping(SPHExampleGPU, dual_spec)
+        @test dual_ts.preconditioner === :multigrid
+        @test !dual_ts.pressure_incremental
+        @test dual_ts.incremental_pressure_weight == 1.0
+        @test !dual_ts.trapezoidal_predictor
+
+        refined_spec = deepcopy(by_id["refined_dam_break_2d"])
+        refined_spec["timeStepping"] = "ISPHTimeStepping"
+        refined_ts = CB._build_time_stepping(SPHExampleGPU, refined_spec)
+        @test refined_ts.preconditioner === :multigrid
+        @test !refined_ts.pressure_incremental
+        @test refined_ts.incremental_pressure_weight == 1.0
+        @test !refined_ts.trapezoidal_predictor
+
         # CamelCase aliases & dict-form timeStepping also accepted
         spec_camel = deepcopy(by_id["dam_break_2d"])
         spec_camel["timeStepping"] = Dict{String, Any}(
@@ -578,9 +599,10 @@ endsolid unit_box
         disc_isph = CB.discretize_builder_case(spec_isph)
         @test disc_isph["estimatedVramBytes"] > disc_wcsph["estimatedVramBytes"]
 
-        # Generated Julia script emits ISPHTimeStepping(...) with all configured knobs
+        # Generated Julia script emits the shared ISPH case preset with configured knobs
         s_isph = CB.generate_case_script(spec_isph)
-        @test occursin("SimTimeStepping = ISPHTimeStepping(", s_isph)
+        @test occursin("SimTimeStepping = isph_case_time_stepping(", s_isph)
+        @test occursin("backend = :single_gpu", s_isph)
         @test occursin("rtol = 0.0001", s_isph)
         @test occursin("maxiter = 200", s_isph)
         @test occursin("free_surface = true", s_isph)
@@ -633,6 +655,8 @@ endsolid unit_box
         html_src = read(normpath(joinpath(@__DIR__, "..", "web", "builder.html")), String)
         js_src   = read(normpath(joinpath(@__DIR__, "..", "web", "builder.js")), String)
         @test occursin("value=\"ISPHTimeStepping\"", html_src)
+        @test occursin("<option value=\"auto\" selected>Automatic (recommended)</option>", html_src)
+        @test occursin("preconditioner: \"auto\"", js_src)
         for id in ("isphFields", "selIsphBoundaryBC", "selIsphPressureGrad",
                    "selIsphPreconditioner", "inpIsphCheckEvery",
                    "inpIsphRtol", "inpIsphMaxiter", "chkIsphFreeSurface",

@@ -42,14 +42,13 @@ function run_isph_wheel_periodic_3d(;
 
     SimViscosity = ArtificialViscosity(α = c.artificial_viscosity)
     SimDensityDiffusion = ZeroDensityDiffusion()
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
         rtol = 2e-3,
         maxiter = 120,
         free_surface = true,
         free_surface_detection = :kernel_sum,
         density_invariant = true,
         boundary_pressure_bc = :adami,
-        preconditioner = :jacobi,
         shifting_strength = 0.2,
         max_shift_fraction = 0.05,
     )

@@ -77,8 +77,8 @@ function run_channel(; flow::Symbol, solver::Symbol, reynolds::Real, dx::Real, h
         GPUCacheInteractionFields = !use_isph)
     # Both solvers use the settings of the lid-driven cavity (SPHERIC Test 03), except for explicit
     # viscosity in ISPH and linear density diffusion in WCSPH. No setting depends on the Reynolds number.
-    SimTimeStepping = use_isph ? ISPHTimeStepping(rtol = 1e-3, maxiter = 100, free_surface = false, density_invariant = false,
-        boundary_pressure_bc = :neumann, preconditioner = :multigrid, shifting_strength = 0.5,
+    SimTimeStepping = use_isph ? isph_case_time_stepping(rtol = 1e-3, maxiter = 100, free_surface = false, density_invariant = false,
+        boundary_pressure_bc = :neumann, shifting_strength = 0.5,
         max_shift_fraction = 0.05, pressure_incremental = true) : SymplecticTimeStepping()
     SimMetaData.TimeSteppingMode = SimTimeStepping
     SimConservativePressure = use_isph || boundary_mode !== SalihBC ? nothing : ConservativePressure(;

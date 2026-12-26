@@ -153,6 +153,44 @@ module SPHExampleGPU
            LogMode, NoLog, StoreLog,
            TimeSteppingMode, SymplecticTimeStepping, SingleNeighborTimeStepping, RK4TimeStepping, DualSPHysicsSymplectic, ISPHTimeStepping,
            OUTPUT_VARIABLES, DEFAULT_OUTPUT_VARIABLES, SLIM_OUTPUT_VARIABLES, resolve_output_variables!, position_float_type, host_position_float_type
+    export isph_case_time_stepping
+
+    """
+        isph_case_time_stepping(; backend = :single_gpu, kwargs...)
+
+    Construct the recommended ISPH configuration used by the runnable GPU cases.
+    Uniform single-GPU cases use balanced incremental projection, an extrapolated
+    pressure guess, and automatic selection between persistent and standard
+    multigrid PCG. DualGPU and variable-resolution cases retain their supported
+    projection scheme and use standard multigrid. Other case-specific settings
+    are preserved. Use `ISPHTimeStepping` directly to request a different solver
+    configuration.
+    """
+    function isph_case_time_stepping(; backend::Symbol = :single_gpu, kwargs...)
+        options = (; kwargs...)
+        recommended = if backend === :single_gpu
+            (;
+                preconditioner = :auto,
+                pressure_warm_start = :extrapolate,
+                pressure_incremental = true,
+                incremental_pressure_weight = 0.5,
+                trapezoidal_predictor = true,
+            )
+        elseif backend in (:dual_gpu, :variable_resolution)
+            (; preconditioner = :multigrid)
+        else
+            throw(ArgumentError("Unsupported ISPH case backend :$backend; use :single_gpu, :dual_gpu or :variable_resolution"))
+        end
+        if backend === :single_gpu && haskey(options, :pressure_incremental) &&
+           !options.pressure_incremental && !haskey(options, :incremental_pressure_weight)
+            recommended = merge(recommended, (; incremental_pressure_weight = 1.0))
+        end
+        if backend !== :single_gpu && haskey(options, :preconditioner) &&
+           options.preconditioner === :auto
+            options = merge(options, (; preconditioner = :multigrid))
+        end
+        return ISPHTimeStepping(; merge(recommended, options)...)
+    end
 
     using .SimulationConstantsConfiguration
     export SimulationConstants

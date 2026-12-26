@@ -960,6 +960,20 @@ function _parse_isph_symbol(raw::AbstractString, field::String, allowed::Tuple{V
     return sym
 end
 
+function _builder_isph_backend(spec::AbstractDict)::Symbol
+    refinement = get(spec, "refinement", nothing)
+    refinement isa AbstractVector && !isempty(refinement) && return :variable_resolution
+
+    gpu = get(spec, "gpu", nothing)
+    raw_dual = gpu isa AbstractDict ? get(gpu, "dualGPU", false) : false
+    raw_dual isa Bool && raw_dual && return :dual_gpu
+    if raw_dual isa AbstractString
+        mode = lowercase(strip(raw_dual))
+        !isempty(mode) && mode != "false" && mode != "off" && return :dual_gpu
+    end
+    return :single_gpu
+end
+
 function _parse_isph_spec(spec::AbstractDict)
     raw_isph = get(spec, "isph", nothing)
     d = if raw_isph isa AbstractDict
@@ -968,6 +982,9 @@ function _parse_isph_spec(spec::AbstractDict)
         raw_ts = get(spec, "timeStepping", nothing)
         raw_ts isa AbstractDict ? raw_ts : Dict{String, Any}()
     end
+    single_gpu = _builder_isph_backend(spec) === :single_gpu
+    default_preconditioner = single_gpu ? "auto" : "multigrid"
+    default_incremental = single_gpu
 
     rtol = _get_f64_any(d, ("rtol",), 1e-3)
     rtol > 0.0 || throw(ArgumentError("ISPH rtol must be positive, got $rtol"))
@@ -1034,9 +1051,9 @@ function _parse_isph_spec(spec::AbstractDict)
         (:neumann, :adami),
     )
     preconditioner = _parse_isph_symbol(
-        _get_str_any(d, ("preconditioner",), "jacobi"),
+        _get_str_any(d, ("preconditioner",), default_preconditioner),
         "preconditioner",
-        (:jacobi, :chebyshev, :multigrid),
+        (:auto, :jacobi, :chebyshev, :multigrid),
     )
     mixed_precision = _get_bool_any(d, ("mixed_precision", "mixedPrecision"), false)
     pcg_check_every = _get_int_any(d, ("pcg_check_every", "pcgCheckEvery"), 8)
@@ -1050,7 +1067,7 @@ function _parse_isph_spec(spec::AbstractDict)
     (isfinite(renormalization_min_eigenvalue) && renormalization_min_eigenvalue > 0.0) ||
         throw(ArgumentError("ISPH renormalization_min_eigenvalue must be finite and positive, got $renormalization_min_eigenvalue"))
     pressure_incremental = _get_bool_any(
-        d, ("pressure_incremental", "pressureIncremental"), false,
+        d, ("pressure_incremental", "pressureIncremental"), default_incremental,
     )
 
     return (;
@@ -1077,7 +1094,8 @@ function _build_time_stepping(root, spec::AbstractDict)
     ts == "DualSPHysicsSymplectic"     && return SM.DualSPHysicsSymplectic()
     if ts == "ISPHTimeStepping"
         p = _parse_isph_spec(spec)
-        return SM.ISPHTimeStepping(;
+        return root.isph_case_time_stepping(;
+            backend = _builder_isph_backend(spec),
             rtol = p.rtol,
             maxiter = p.maxiter,
             gauge = p.gauge,
@@ -1113,6 +1131,7 @@ function _format_time_stepping_code(spec::AbstractDict)::String
     ts != "ISPHTimeStepping" && return "$(ts)()"
     p = _parse_isph_spec(spec)
     lines = String[
+        "backend = :$(_builder_isph_backend(spec))",
         "rtol = $(_fmt_num(p.rtol))",
         "maxiter = $(p.maxiter)",
         "free_surface = $(p.free_surface)",
@@ -1159,7 +1178,7 @@ function _format_time_stepping_code(spec::AbstractDict)::String
         push!(lines, "fixed_dt = $(_fmt_num(p.fixed_dt))")
     isfinite(p.max_dt) &&
         push!(lines, "max_dt = $(_fmt_num(p.max_dt))")
-    return "ISPHTimeStepping(\n        " * join(lines, ",\n        ") * ",\n    )"
+    return "isph_case_time_stepping(\n        " * join(lines, ",\n        ") * ",\n    )"
 end
 
 function _build_measurements(root, spec::AbstractDict, dims::Int)
@@ -4538,10 +4557,10 @@ function _isph_ported_templates(base_templates::AbstractVector)
                     "free_surface_detection" => "kernel_sum",
                     "density_invariant" => false,
                     "boundary_pressure_bc" => base_id == "spheric_test_06" ? "adami" : "neumann",
-                    "preconditioner" => base_id == "spheric_test_22" ? "jacobi" : "multigrid",
+                    "preconditioner" => "auto",
                     "shifting_strength" => base_id == "spheric_test_22" ? 0.0 : 0.5,
                     "max_shift_fraction" => 0.05,
-                    "pressure_incremental" => false,
+                    "pressure_incremental" => true,
                 )
             else
                 is_hydrostatic = occursin("still", base_id) || occursin("hydrostatic", base_id)
@@ -4552,10 +4571,10 @@ function _isph_ported_templates(base_templates::AbstractVector)
                     "free_surface_detection" => "geometric",
                     "density_invariant" => true,
                     "boundary_pressure_bc" => "adami",
-                    "preconditioner" => "jacobi",
+                    "preconditioner" => "auto",
                     "shifting_strength" => 0.2,
                     "max_shift_fraction" => 0.05,
-                    "pressure_incremental" => is_hydrostatic,
+                    "pressure_incremental" => true,
                 )
             end
         end

@@ -15,6 +15,55 @@ Base.include(RunnerMod, RUN_ISPH_SCRIPT) do expr
     expr isa Expr && expr.head === :if ? nothing : expr
 end
 
+@testset "Recommended ISPH case profile" begin
+    single_gpu = isph_case_time_stepping()
+    @test single_gpu.preconditioner === :auto
+    @test single_gpu.pressure_incremental
+    @test single_gpu.incremental_pressure_weight == 0.5
+    @test single_gpu.trapezoidal_predictor
+    @test single_gpu.pressure_warm_start === :extrapolate
+
+    custom = isph_case_time_stepping(
+        rtol = 2e-3, preconditioner = :chebyshev, pressure_incremental = false,
+    )
+    @test custom.rtol == 2e-3
+    @test custom.preconditioner === :chebyshev
+    @test !custom.pressure_incremental
+    @test custom.incremental_pressure_weight == 1.0
+
+    for backend in (:dual_gpu, :variable_resolution)
+        compatible = isph_case_time_stepping(backend = backend)
+        @test compatible.preconditioner === :multigrid
+        @test !compatible.pressure_incremental
+        @test compatible.incremental_pressure_weight == 1.0
+        @test !compatible.trapezoidal_predictor
+        @test compatible.pressure_warm_start === :value
+    end
+    @test isph_case_time_stepping(
+        backend = :dual_gpu, preconditioner = :auto,
+    ).preconditioner === :multigrid
+    @test ISPHTimeStepping().preconditioner === :jacobi
+    @test ISPHTimeStepping().pressure_warm_start === :value
+    @test_throws ArgumentError isph_case_time_stepping(backend = :invalid)
+
+    eligible = (;
+        partitioned = true,
+        has_open_boundary = false,
+        has_periodicity = false,
+        spherical_clip = false,
+        mixed_precision = false,
+        has_projected_history = false,
+        cooperative_launch = true,
+    )
+    resolve = SPHExampleGPU.SPHCellList._resolve_isph_case_preconditioner
+    @test resolve(:auto, Float32; eligible...) === :multigrid_persistent
+    @test resolve(:auto, Float64; eligible...) === :multigrid
+    @test resolve(:auto, Float32; merge(eligible, (; has_periodicity = true))...) === :multigrid
+    @test resolve(:auto, Float32; merge(eligible, (; has_open_boundary = true))...) === :multigrid
+    @test resolve(:auto, Float32; merge(eligible, (; cooperative_launch = false))...) === :multigrid
+    @test resolve(:jacobi, Float32; eligible...) === :jacobi
+end
+
 @testset "ISPH folder catalog & list-group selector (max 5 at a time)" begin
     @test isdir(ISPH_FOLDER)
     @test RunnerMod.MAX_ISPH_CASES_AT_ONCE == 5
@@ -74,6 +123,10 @@ end
         @test spec["densityDiffusion"]["type"] == "ZeroDensityDiffusion"
         @test spec["shiftingMode"] == "NoShifting"
         @test haskey(spec, "isph")
+        parsed = CB._parse_isph_spec(spec)
+        @test parsed.preconditioner === :auto
+        @test parsed.pressure_incremental
+        @test occursin("isph_case_time_stepping(", CB.generate_case_script(spec))
     end
 
     @test_throws ArgumentError CB.run_builder_batch!(nothing, Any[])

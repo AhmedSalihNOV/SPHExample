@@ -29,14 +29,19 @@ julia --project=gpu_version "gpu_version/validation cases/ISPH/WetBedDamBreak.jl
 Environment overrides: `SPH_ISPH_DURATION`, `SPH_ISPH_SAVE_DIR`,
 `SPH_ISPH_VISUALIZE=false`, `SPH_ISPH_OPEN_LOG=false`, `SPH_LIVE_VIEWER=true`.
 
+Closed, uniform single-GPU cases use balanced incremental projection and an
+extrapolated pressure warm start. Their automatic preconditioner chooses
+persistent multigrid when the device and case are eligible, and standard
+multigrid otherwise; the periodic Taylor–Green case uses the standard fallback.
+
 ## Case catalog (11 cases)
 
 | # | Script | SPHERIC Test | Dim | Highlights |
 | ---: | --- | :---: | :---: | --- |
-| 1 | [LidDrivenCavity.jl](./LidDrivenCavity.jl) | Test 03 | 2D | Multigrid ISPH + implicit viscous predictor |
-| 2 | [RippledBed.jl](./RippledBed.jl) | Test 04 | 2D | Periodic oscillatory channel (multigrid ISPH) |
-| 3 | [MovingSquare.jl](./MovingSquare.jl) | Test 06 | 2D | Moving square drag benchmark (multigrid ISPH) |
-| 4 | [TaylorGreenVortex.jl](./TaylorGreenVortex.jl) | Test 22 | 2D | Bi-periodic torus (ISPH) |
+| 1 | [LidDrivenCavity.jl](./LidDrivenCavity.jl) | Test 03 | 2D | Automatic persistent/standard multigrid ISPH + implicit viscous predictor |
+| 2 | [RippledBed.jl](./RippledBed.jl) | Test 04 | 2D | Periodic oscillatory channel (standard multigrid fallback) |
+| 3 | [MovingSquare.jl](./MovingSquare.jl) | Test 06 | 2D | Moving square drag benchmark (automatic persistent/standard multigrid ISPH) |
+| 4 | [TaylorGreenVortex.jl](./TaylorGreenVortex.jl) | Test 22 | 2D | Bi-periodic balanced projection (standard multigrid fallback) |
 | 5 | [DamBreak3DObstacle.jl](./DamBreak3DObstacle.jl) | Test 02 | 3D | MARIN 3D dam break & obstacle (free-surface ISPH) |
 | 6 | [WetBedDamBreak.jl](./WetBedDamBreak.jl) | Test 05 | 2D | Wet-bed dam break & rising gate (free-surface ISPH) |
 | 7 | [SloshingImpact.jl](./SloshingImpact.jl) | Test 10 | 2D | Rolling sloshing impact (free-surface ISPH) |

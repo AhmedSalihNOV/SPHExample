@@ -30,14 +30,13 @@ function run_isph_rz_flow_2d(;
     SimLogger = SimulationLogger(SimMetaData.SaveLocation)
     SimParticles = AllocateDataStructures(case.geometry, SimMetaData)
     SimLiveViewer = open_live_viewer ? LiveViewer(; title = SimMetaData.SimulationName * "_ISPH") : nothing
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
         rtol = 1.5e-3,
         maxiter = 120,
         free_surface = true,
         free_surface_detection = :geometric,
         density_invariant = true,
         boundary_pressure_bc = :adami,
-        preconditioner = :jacobi,
         shifting_strength = 0.2,
         max_shift_fraction = 0.05,
     )

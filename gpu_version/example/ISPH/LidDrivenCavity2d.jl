@@ -91,13 +91,12 @@ function run_isph_lid_driven_cavity_2d(;
 
     SimViscosity = lid_driven_cavity_2d_viscosity()
     SimDensityDiffusion = ZeroDensityDiffusion()
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
         rtol = 1e-3,
         maxiter = 100,
         free_surface = false,
         density_invariant = false,
         boundary_pressure_bc = :neumann,
-        preconditioner = :multigrid,
         shifting_strength = 0.5,
         max_shift_fraction = 0.05,
         pressure_incremental = true,

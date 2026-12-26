@@ -718,6 +718,13 @@ julia --project=gpu_version gpu_version/example/ISPH/RunISPH.jl --list
 julia --project=gpu_version gpu_version/example/ISPH/RunISPH.jl --select Dambreak2dMDBC,MovingSquare2d,LidDrivenCavity2d --no-visualize
 ```
 
+These case presets share a compatibility-aware solver profile: uniform
+single-GPU cases use balanced incremental projection and extrapolated pressure
+warm starts, with `:auto` selecting persistent multigrid PCG when supported and
+standard multigrid otherwise. DualGPU and variable-resolution cases retain
+their supported projection settings and use standard multigrid. Direct
+`ISPHTimeStepping` configurations are unchanged.
+
 Dedicated improved WCSPH (`SalihBC` + `ConservativePressure`, requiring zero
 `GhostPoints`/`GhostNormals`) ports of all 37 fluid-coupled examples live in
 [`gpu_version/example/WCSPH/`](example/WCSPH/README.md), with a matching

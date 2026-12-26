@@ -1,5 +1,24 @@
 # Included in SPHCellList. Matrix-free GPU ISPH (Pressure Poisson Equation) driver.
 
+@inline function _resolve_isph_case_preconditioner(
+    requested::Symbol,
+    ::Type{T};
+    partitioned::Bool,
+    has_open_boundary::Bool,
+    has_periodicity::Bool,
+    spherical_clip::Bool,
+    mixed_precision::Bool,
+    has_projected_history::Bool,
+    cooperative_launch::Bool,
+) where {T}
+    requested === :auto || return requested
+    if T === Float32 && partitioned && !has_open_boundary && !has_periodicity &&
+       !spherical_clip && !mixed_precision && !has_projected_history && cooperative_launch
+        return :multigrid_persistent
+    end
+    return :multigrid
+end
+
 struct ISPHParticleHistoryTag{I <: Integer, G <: Unsigned}
     id::I
     particle_type::ParticleType
@@ -501,7 +520,23 @@ end
         !meta.GPUSyncTimers && !has_dt_diag && meta.GPUTimestepDiagnosticsEvery == 0
     use_device_dt = device_cfl && rotation === nothing
     batch_motion = scheme.batch_steps && scheme.fixed_dt === nothing && rotation !== nothing
-    precond_id = GPUPPE._ppe_preconditioner_id(scheme.preconditioner)
+    preconditioner = scheme.preconditioner
+    if preconditioner === :auto
+        cooperative_launch = CUDA.attribute(
+            CUDA.device(), CUDA.DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH,
+        ) == 1
+        preconditioner = _resolve_isph_case_preconditioner(
+            preconditioner, T;
+            partitioned = cl.partitioned,
+            has_open_boundary = has_open,
+            has_periodicity = per !== nothing,
+            spherical_clip = use_sph_clip,
+            mixed_precision = scheme.mixed_precision,
+            has_projected_history = isph_state.ppe.subspace !== nothing,
+            cooperative_launch,
+        )
+    end
+    precond_id = GPUPPE._ppe_preconditioner_id(preconditioner)
     did_step = false
     batch_slot = batch_size = 0
     batch_limit = 0.0
@@ -919,7 +954,7 @@ end
                 always_inline,
                 use_graph,
                 graph_generation = Int(cl.generation),
-                preconditioner = scheme.preconditioner,
+                preconditioner,
                 check_every = scheme.pcg_check_every,
                 incremental = scheme.pressure_incremental,
                 incremental_guess_is_zero = inc_guess_is_zero,

@@ -132,10 +132,10 @@ let
     SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : AntuonoDensityDiffusion()
     SimMeasurements = MeasurementConfig(velocity_probes = vel_probes)
     SimTimeStepping = if use_isph
-        ISPHTimeStepping(
+        isph_case_time_stepping(
             rtol = 1e-3, maxiter = 100,
             free_surface = false, density_invariant = false,
-            boundary_pressure_bc = :neumann, preconditioner = :multigrid,
+            boundary_pressure_bc = :neumann,
             shifting_strength = 0.5, max_shift_fraction = 0.05,
             pressure_incremental = true, implicit_viscous = true,
         )

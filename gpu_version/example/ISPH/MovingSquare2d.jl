@@ -88,13 +88,12 @@ function run_isph_moving_square_2d(;
 
     SimViscosity = LaminarSPS(ν₀ = 1e-6)
     SimDensityDiffusion = ZeroDensityDiffusion()
-    SimTimeStepping = ISPHTimeStepping(
+    SimTimeStepping = isph_case_time_stepping(
         rtol = 1e-2,
         maxiter = 150,
         free_surface = false,
         density_invariant = false,
         boundary_pressure_bc = :neumann,
-        preconditioner = :multigrid,
         shifting_strength = 0.5,
         max_shift_fraction = 0.05,
     )

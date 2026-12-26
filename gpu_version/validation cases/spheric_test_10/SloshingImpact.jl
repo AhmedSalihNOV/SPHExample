@@ -151,7 +151,7 @@ let
     SimViscosity = is_oil ? LaminarSPS(ν₀ = cfg.nu) : ArtificialViscosity(α = 0.02)
     SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : ComplexDensityDiffusion()
     SimTimeStepping = use_isph ?
-        ISPHTimeStepping(
+        isph_case_time_stepping(
             rtol = 1e-3, maxiter = 150, max_dt = 5e-4,
             free_surface = true, free_surface_detection = fs_detection,
             density_invariant = false,

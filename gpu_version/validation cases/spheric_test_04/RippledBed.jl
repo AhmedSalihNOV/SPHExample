@@ -129,10 +129,10 @@ let
     SimViscosity = Laminar(ν₀ = 1e-6)
     SimDensityDiffusion = use_isph ? ZeroDensityDiffusion() : ZeroGravityLinearDensityDiffusion()
     SimTimeStepping = use_isph ?
-        ISPHTimeStepping(
+        isph_case_time_stepping(
             rtol = 1e-3, maxiter = 100,
             free_surface = false, density_invariant = false,
-            boundary_pressure_bc = :neumann, preconditioner = :multigrid,
+            boundary_pressure_bc = :neumann,
             shifting_strength = 0.5, max_shift_fraction = 0.05,
         ) :
         SymplecticTimeStepping()
